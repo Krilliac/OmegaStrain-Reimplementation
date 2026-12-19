@@ -55,7 +55,7 @@ struct LauncherPreferences
 [[nodiscard]] std::expected<LauncherPreferences, std::string> LoadLauncherPreferences(
     const std::filesystem::path& config_path);
 
-// [launcher UI thread] Preserves parsed entries other than the three
+// [launcher UI thread] Preserves parsed entries other than the
 // launcher-owned settings, validates the canonical result with the runtime
 // parser, and atomically replaces the target using a same-directory temporary.
 // Selected paths are encoded as strict UTF-8. Diagnostics never include a

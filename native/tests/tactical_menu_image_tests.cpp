@@ -1,7 +1,10 @@
 #include "omega/runtime/tactical_menu_image.h"
 
 #include "enhanced_tactical_hud_view.h"
+#include "pc_controls_view.h"
+#include "pc_debrief_view.h"
 #include "pc_pause_menu_view.h"
+#include "vanilla_fnt_text_renderer.h"
 
 #include <algorithm>
 #include <array>
@@ -505,6 +508,339 @@ void TestEnhancedHudWeaponSilhouettesAndAlliedRadar() {
   Check(render_hud(nan_ally) == empty_radar_frame,
         "non-finite kind==4 allied radar blip coordinates are safely ignored");
 }
+
+void TestVanillaFntRendererStylesAndPage4UiStyle() {
+  using namespace omega::app;
+
+  // 1. Build a synthetic 64x16 indexed font atlas with raw PS2 GS alpha entries
+  //    (0x00=transparent, 0x80=opaque white, 0x40=50% white) and 8 distinct 8x12
+  //    glyph cells covering ASCII 0x21..0x5A.
+  constexpr std::uint32_t kAtlasW = 64U;
+  constexpr std::uint32_t kAtlasH = 16U;
+  std::vector<std::uint8_t> indices(kAtlasW * kAtlasH, 0U);
+  for (std::uint32_t cell = 0U; cell < 8U; ++cell) {
+    const std::uint32_t x0 = cell * 8U;
+    for (std::uint32_t gy = 1U; gy < 13U; ++gy) {
+      for (std::uint32_t gx = 1U; gx < 7U; ++gx) {
+        bool solid = false;
+        bool half = false;
+        switch (cell) {
+        case 0U:
+          solid = (gx == 1U || gx == 6U || gy == 1U || gy == 12U);
+          half = (gx == 2U && gy > 2U && gy < 11U);
+          break;
+        case 1U:
+          solid = (gx == 3U || gx == 4U || gy == 6U);
+          break;
+        case 2U:
+          solid = (gx == 1U || gy == 1U || gy == 6U || gy == 12U);
+          break;
+        case 3U:
+          solid = ((gx + gy) % 3U == 0U);
+          break;
+        case 4U:
+          solid = (gx == 1U || gx == 6U || gy == 6U);
+          break;
+        case 5U:
+          solid = (gy == 1U || gy == 12U || gx == 3U);
+          break;
+        case 6U:
+          solid = (gx == 2U || gx == 5U || gy == 2U || gy == 11U);
+          break;
+        default:
+          solid = (gx >= 2U && gx <= 5U && (gy == 2U || gy == 6U || gy == 10U));
+          break;
+        }
+        if (solid)
+          indices[gy * kAtlasW + (x0 + gx)] = 1U;
+        else if (half)
+          indices[gy * kAtlasW + (x0 + gx)] = 2U;
+      }
+    }
+  }
+  const std::array<std::uint8_t, 12U> gs_palette{{
+      0U,   0U,   0U,   0x00U, // idx 0: transparent
+      255U, 255U, 255U, 0x80U, // idx 1: full PS2 GS alpha -> 255
+      255U, 255U, 255U, 0x40U, // idx 2: half PS2 GS alpha -> 128
+  }};
+
+  std::vector<std::uint8_t> atlas_rgba;
+  Check(ExpandIndexedFontAtlasToRgba8(kAtlasW, kAtlasH, indices, gs_palette,
+                                      true, atlas_rgba) &&
+            atlas_rgba.size() == static_cast<std::size_t>(kAtlasW) * kAtlasH * 4U,
+        "ExpandIndexedFontAtlasToRgba8 expands valid GS indexed atlas");
+  Check(atlas_rgba[3U] == 0U &&
+            atlas_rgba[(1U * kAtlasW + 1U) * 4U + 3U] == 255U &&
+            atlas_rgba[(3U * kAtlasW + 2U) * 4U + 3U] == 128U,
+        "ExpandIndexedFontAtlasToRgba8 maps PS2 GS alpha 0x00/0x40/0x80 -> "
+        "0/128/255");
+
+  // Luminance-derived alpha path (IgnoresTextureAlpha) and fail-closed guards.
+  const std::array<std::uint8_t, 8U> luma_palette{{
+      0U,   0U,   0U,   0x80U, // idx 0: black -> luma 0
+      255U, 255U, 255U, 0x00U, // idx 1: white with zero raw alpha -> luma 255
+  }};
+  const std::array<std::uint8_t, 2U> luma_idx{0U, 1U};
+  std::vector<std::uint8_t> luma_rgba;
+  Check(ExpandIndexedFontAtlasToRgba8(2U, 1U, luma_idx, luma_palette, false,
+                                      luma_rgba) &&
+            luma_rgba.size() == 8U && luma_rgba[3U] == 0U &&
+            luma_rgba[7U] == 255U,
+        "ExpandIndexedFontAtlasToRgba8 derives luminance alpha when "
+        "uses_palette_alpha==false");
+
+  const std::vector<std::uint8_t> sentinel_rgba = atlas_rgba;
+  const std::array<std::uint8_t, 2U> oob_idx{0U, 9U};
+  Check(!ExpandIndexedFontAtlasToRgba8(0U, 1U, luma_idx, luma_palette, true,
+                                       atlas_rgba) &&
+            !ExpandIndexedFontAtlasToRgba8(2U, 1U, oob_idx, luma_palette, true,
+                                           atlas_rgba) &&
+            !ExpandIndexedFontAtlasToRgba8(
+                2U, 1U, luma_idx, std::span<const std::uint8_t>{luma_palette}.first(3U),
+                true, atlas_rgba) &&
+            atlas_rgba == sentinel_rgba,
+        "ExpandIndexedFontAtlasToRgba8 fails closed on invalid extents, "
+        "palette stride, and out-of-range indices without mutating output");
+
+  // Build glyph UV table covering ASCII 0x21 ('!') through 0x5A ('Z').
+  std::vector<VanillaGlyphUvRect> glyphs(0x5AU - 0x21U + 1U);
+  for (std::size_t i = 0U; i < glyphs.size(); ++i) {
+    const std::uint32_t cell = static_cast<std::uint32_t>(i % 8U);
+    glyphs[i] = VanillaGlyphUvRect{
+        .u_left = static_cast<float>(cell * 8U) / static_cast<float>(kAtlasW),
+        .u_right =
+            static_cast<float>((cell + 1U) * 8U) / static_cast<float>(kAtlasW),
+        .v_top = 0.0F,
+        .v_bottom = 14.0F / static_cast<float>(kAtlasH),
+    };
+  }
+  const VanillaBitmapFontView font_view{
+      .glyphs = glyphs,
+      .space_advance_px = 6.0F,
+      .atlas_rgba8 = atlas_rgba,
+      .atlas_width = kAtlasW,
+      .atlas_height = kAtlasH,
+  };
+  Check(font_view.valid() && !VanillaBitmapFontView{}.valid(),
+        "VanillaBitmapFontView::valid validates non-empty glyph/atlas views");
+
+  // Direct DrawVanillaBitmapTextRgba8 check: bitmap vs fallback + max-width clamp.
+  std::vector<std::uint8_t> text_bmp(128U * 32U * 4U, 0U);
+  std::vector<std::uint8_t> text_fb(128U * 32U * 4U, 0U);
+  DrawVanillaBitmapTextRgba8(ipca_ui::MakeSurface(text_bmp, 128U, 32U),
+                             font_view, "STAGE 1/4: GATE ~", 4.0F, 8.0F, 12.0F,
+                             ipca_ui::Rgba8{255U, 217U, 51U, 255U}, true,
+                             ipca_ui::Rgba8{48U, 126U, 255U, 90U}, 96.0F);
+  DrawVanillaBitmapTextRgba8(ipca_ui::MakeSurface(text_fb, 128U, 32U),
+                             VanillaBitmapFontView{}, "STAGE 1/4: GATE ~", 4.0F,
+                             8.0F, 12.0F, ipca_ui::Rgba8{255U, 217U, 51U, 255U},
+                             true, ipca_ui::Rgba8{48U, 126U, 255U, 90U}, 96.0F);
+  bool text_clamped = true;
+  for (std::uint32_t y = 0U; y < 32U && text_clamped; ++y) {
+    for (std::uint32_t x = 104U; x < 128U; ++x) {
+      if (PixelAtRgba8(text_bmp, 128U, x, y)[3U] != 0U) {
+        text_clamped = false;
+        break;
+      }
+    }
+  }
+  Check(text_bmp != text_fb &&
+            CountDistinctPixelsInRegion(text_bmp, 128U, 4U, 8U, 96U, 16U) > 40U &&
+            text_clamped &&
+            MeasureVanillaBitmapTextWidth(font_view, "30/120", 12.0F) > 20.0F,
+        "DrawVanillaBitmapTextRgba8 renders distinct bitmap glyphs, falls back "
+        "on missing codepoints, and respects max_width_px");
+
+  // 2. EnhancedTacticalHudView: Custom IPCA vs Vanilla (fallback & FNT) vs HC.
+  constexpr std::uint32_t kHudW = kEnhancedHudWidth;
+  constexpr std::uint32_t kHudH = kEnhancedHudHeight;
+  constexpr std::size_t kHudBytes = static_cast<std::size_t>(kHudW) * kHudH * 4U;
+  auto render_hud = [&](const EnhancedTacticalHudData &d) {
+    std::vector<std::uint8_t> buf(kHudBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(buf, kHudW, kHudH, d, TestBitmapGlyph);
+    return buf;
+  };
+  EnhancedTacticalHudData hud{};
+  hud.level_code = "TORONTO3";
+  hud.health_percent = 88U;
+  hud.armor_percent = 72U;
+  hud.ammo_in_mag = 24U;
+  hud.ammo_reserve = 120U;
+  hud.weapon_slot = 0U;
+  hud.objectives_completed = 1U;
+  hud.objectives_total = 4U;
+  hud.objective_stage_label = "SECTOR GATE";
+  hud.bonus_completed = 1U;
+  hud.bonus_total = 2U;
+  hud.has_objective_target = true;
+  hud.objective_distance_meters = 42U;
+  hud.objective_banner_active = true;
+  hud.in_cover = true;
+  hud.has_projected_objective = true;
+  hud.projected_objective_x = 320.0F;
+  hud.projected_objective_y = 180.0F;
+
+  const auto hud_custom = render_hud(hud);
+  EnhancedTacticalHudData hud_van_unmounted = hud;
+  hud_van_unmounted.vanilla_style = true;
+  const auto hud_van_fb = render_hud(hud_van_unmounted);
+  EnhancedTacticalHudData hud_van_fnt_data = hud_van_unmounted;
+  hud_van_fnt_data.vanilla_font = font_view;
+  const auto hud_van_fnt = render_hud(hud_van_fnt_data);
+  EnhancedTacticalHudData hud_custom_hc_data = hud;
+  hud_custom_hc_data.high_contrast = true;
+  EnhancedTacticalHudData hud_van_hc_data = hud_van_fnt_data;
+  hud_van_hc_data.high_contrast = true;
+  Check(hud_van_fb != hud_custom && hud_van_fnt != hud_van_fb &&
+            hud_van_fnt != hud_custom &&
+            render_hud(hud_van_hc_data) == render_hud(hud_custom_hc_data) &&
+            PixelAtRgba8(hud_van_fnt, kHudW, 4U, 444U)[3U] == 0U,
+        "EnhancedTacticalHudView switches cleanly across Custom IPCA, Vanilla "
+        "unmounted fallback, Vanilla FNT bitmap font, and WCAG high-contrast");
+
+  // 3. PcPauseMenuView: Custom IPCA vs Vanilla (fallback & FNT) vs HC + [TAB] pill.
+  constexpr std::uint32_t kPauseW = kPcPauseMenuWidth;
+  constexpr std::uint32_t kPauseH = kPcPauseMenuHeight;
+  constexpr std::size_t kPauseBytes =
+      static_cast<std::size_t>(kPauseW) * kPauseH * 4U;
+  auto render_pause = [&](const PcPauseMenuViewData &d) {
+    std::vector<std::uint8_t> buf(kPauseBytes, 0U);
+    RasterizePcPauseMenuRgba8(buf, kPauseW, kPauseH, d, TestBitmapGlyph);
+    return buf;
+  };
+  PcPauseMenuViewData pause{};
+  pause.active_level_code = "TORONTO3";
+  pause.graphics_preset_label = "ENHANCED PC";
+  pause.dossier.available = true;
+  pause.dossier.stage_index = 2U;
+  pause.dossier.stage_total = 4U;
+  pause.dossier.stage_label = "ATRIUM RELAY";
+  pause.dossier.objectives_completed = 2U;
+  pause.dossier.objectives_total = 4U;
+  pause.dossier.bonus_completed = 1U;
+  pause.dossier.bonus_total = 1U;
+  pause.dossier.shots_fired = 16U;
+  pause.dossier.shots_hit = 12U;
+  pause.dossier.npcs_neutralized = 5U;
+  pause.dossier.npcs_total = 9U;
+  pause.dossier.ammo_in_magazine = 20U;
+  pause.dossier.ammo_reserve = 140U;
+  pause.dossier.weapon_curve_from_gun = true;
+  pause.dossier.weapon_rpm = 600U;
+  pause.dossier.weapon_damage = 28U;
+  pause.dossier.weapon_range_m = 360U;
+
+  const auto pause_custom = render_pause(pause);
+  PcPauseMenuViewData pause_van_unmounted = pause;
+  pause_van_unmounted.vanilla_style = true;
+  const auto pause_van_fb = render_pause(pause_van_unmounted);
+  PcPauseMenuViewData pause_van_fnt_data = pause_van_unmounted;
+  pause_van_fnt_data.vanilla_font = font_view;
+  const auto pause_van_fnt = render_pause(pause_van_fnt_data);
+  PcPauseMenuViewData pause_van_hc_data = pause_van_fnt_data;
+  pause_van_hc_data.high_contrast = true;
+  const auto pause_van_hc = render_pause(pause_van_hc_data);
+  const auto pause_van_hc_outer = PixelAtRgba8(pause_van_hc, kPauseW, 4U, 4U);
+  const auto pause_van_hc_rule = PixelAtRgba8(pause_van_hc, kPauseW, 100U, 15U);
+  const std::size_t footer_tab_diff = RegionDifferenceBytes(
+      pause_custom, pause_van_fb, kPauseW, 370U, 398U, 236U, 28U);
+  Check(pause_van_fb != pause_custom && pause_van_fnt != pause_van_fb &&
+            pause_van_fnt != pause_custom && footer_tab_diff > 100U &&
+            pause_van_hc_outer == std::array<std::uint8_t, 4U>{0U, 0U, 0U, 240U} &&
+            pause_van_hc_rule[0U] == 255U && pause_van_hc_rule[1U] == 255U &&
+            pause_van_hc_rule[2U] == 0U && pause_van_hc != pause_van_fnt,
+        "PcPauseMenuView switches cleanly across Custom IPCA, Vanilla fallback, "
+        "Vanilla FNT, and WCAG high-contrast with distinct [TAB] footer pill");
+
+  // 4. PcDebriefView: Custom IPCA vs Vanilla (fallback & FNT) vs HC.
+  constexpr std::uint32_t kDebW = kPcDebriefWidth;
+  constexpr std::uint32_t kDebH = kPcDebriefHeight;
+  constexpr std::size_t kDebBytes = static_cast<std::size_t>(kDebW) * kDebH * 4U;
+  auto render_debrief = [&](const PcDebriefSummary &d) {
+    std::vector<std::uint8_t> buf(kDebBytes, 0U);
+    RasterizePcDebriefRgba8(buf, kDebW, kDebH, d, TestBitmapGlyph);
+    return buf;
+  };
+  PcDebriefSummary debrief{};
+  debrief.level_code = "TORONTO3";
+  debrief.location_label = "TORONTO SECTOR 3";
+  debrief.elapsed_ms = 112'340U;
+  debrief.best_time_ms = 120'000U;
+  debrief.shots_fired = 24U;
+  debrief.shots_hit = 22U;
+  debrief.npcs_neutralized = 10U;
+  debrief.total_npcs = 10U;
+  debrief.objectives_completed = 4U;
+  debrief.objectives_total = 4U;
+  debrief.bonus_completed = 1U;
+  debrief.bonus_total = 1U;
+  debrief.damage_taken = 0U;
+  debrief.has_next_mission = true;
+
+  const auto deb_custom = render_debrief(debrief);
+  PcDebriefSummary deb_van_unmounted = debrief;
+  deb_van_unmounted.vanilla_style = true;
+  const auto deb_van_fb = render_debrief(deb_van_unmounted);
+  PcDebriefSummary deb_van_fnt_data = deb_van_unmounted;
+  deb_van_fnt_data.vanilla_font = font_view;
+  const auto deb_van_fnt = render_debrief(deb_van_fnt_data);
+  PcDebriefSummary deb_custom_hc_data = debrief;
+  deb_custom_hc_data.high_contrast = true;
+  PcDebriefSummary deb_van_hc_data = deb_van_fnt_data;
+  deb_van_hc_data.high_contrast = true;
+  const auto deb_van_outer = PixelAtRgba8(deb_van_fnt, kDebW, 4U, 4U);
+  Check(deb_van_fb != deb_custom && deb_van_fnt != deb_van_fb &&
+            deb_van_fnt != deb_custom &&
+            render_debrief(deb_van_hc_data) == render_debrief(deb_custom_hc_data) &&
+            deb_van_outer[3U] > 0U && deb_van_outer[3U] < 255U &&
+            deb_van_outer[2U] > deb_van_outer[0U],
+        "PcDebriefView switches cleanly across Custom IPCA, Vanilla fallback, "
+        "Vanilla FNT, and WCAG high-contrast with translucent cobalt vignette");
+
+  // 5. PcControlsView Page 4: 8 rows including row 7 UI STYLE (y = 102 + 7*33 = 333).
+  static_assert(kPcControlsPage4SettingCount == 8U);
+  static_assert(PcControlsRowCountForPage(3U) == 8U);
+  const auto hit_row0 = PcControlsHitAt(40.0, 102.0, false, 3U);
+  const auto hit_row6 = PcControlsHitAt(40.0, 315.0, false, 3U);
+  const auto hit_row7_top = PcControlsHitAt(40.0, 333.0, false, 3U);
+  const auto hit_row7_bind = PcControlsHitAt(420.0, 345.0, false, 3U);
+  const auto hit_row7_bot = PcControlsHitAt(40.0, 358.0, false, 3U);
+  const auto hit_below_row7 = PcControlsHitAt(40.0, 366.0, false, 3U);
+  const auto hit_save_btn = PcControlsHitAt(560.0, 380.0, false, 3U);
+  Check(hit_row0.region == PcControlRegion::Row && hit_row0.action == 0U &&
+            hit_row6.region == PcControlRegion::Row && hit_row6.action == 6U &&
+            hit_row7_top.region == PcControlRegion::Row && hit_row7_top.action == 7U &&
+            hit_row7_bind.region == PcControlRegion::Binding && hit_row7_bind.action == 7U &&
+            hit_row7_bot.region == PcControlRegion::Row && hit_row7_bot.action == 7U &&
+            hit_below_row7.region == PcControlRegion::None &&
+            hit_save_btn.region == PcControlRegion::Save,
+        "PcControlsView Page 4 row 7 UI STYLE hitbox sits at y=[333..359) "
+        "strictly above y=366 gap and y=374 Clear/Save buttons");
+
+  auto gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
+  std::array<char, 8U> fmt_buf{};
+  Check(pc_controls_detail::FormatPage4Value(7U, gfx, fmt_buf) == "CUSTOM IPCA" &&
+            AdjustPcControlsPage4Setting(7U, gfx) &&
+            gfx.ui_style == omega::runtime::UiThemeStyle::VanillaDisc &&
+            pc_controls_detail::FormatPage4Value(7U, gfx, fmt_buf) == "VANILLA DISC",
+        "Page 4 row 7 toggles UI STYLE between CUSTOM IPCA and VANILLA DISC");
+
+  gfx.pc_adapted_text = false;
+  Check(AdjustPcControlsPage4Setting(0U, gfx) &&
+            gfx.preset == omega::runtime::RenderingPreset::EnhancedPc &&
+            !gfx.pc_adapted_text &&
+            gfx.ui_style == omega::runtime::UiThemeStyle::VanillaDisc &&
+            ResetPcControlsPage4Setting(0U, gfx) &&
+            gfx.preset == omega::runtime::RenderingPreset::RetailPs2 &&
+            !gfx.pc_adapted_text &&
+            gfx.ui_style == omega::runtime::UiThemeStyle::VanillaDisc &&
+            ResetPcControlsPage4Setting(7U, gfx) &&
+            gfx.ui_style == omega::runtime::UiThemeStyle::CustomIpca &&
+            !AdjustPcControlsPage4Setting(8U, gfx) &&
+            !ResetPcControlsPage4Setting(8U, gfx),
+        "Page 4 preset toggle/reset preserves both pc_adapted_text and "
+        "ui_style while row 7 reset restores CustomIpca and index 8 fails closed");
+}
 } // namespace
 
 int main() {
@@ -657,6 +993,7 @@ int main() {
 
   TestPcPauseMenuMissionDossier();
   TestEnhancedHudWeaponSilhouettesAndAlliedRadar();
+  TestVanillaFntRendererStylesAndPage4UiStyle();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";

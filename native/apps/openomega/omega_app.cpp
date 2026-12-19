@@ -10756,6 +10756,11 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
                     .code = static_cast<std::uint16_t>(SDL_SCANCODE_P),
                     .action = kTogglePauseMenuAction,
                 },
+                runtime::InputBinding{
+                    .device = runtime::InputDevice::Keyboard,
+                    .code = static_cast<std::uint16_t>(SDL_SCANCODE_HOME),
+                    .action = kToggleUiThemeAction,
+                },
             };
             for (const runtime::InputBinding& binding : sandbox_3d_bindings)
                 append_unique(binding);
@@ -13274,10 +13279,21 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         const bool controls_editor_available = editor_available ||
             (local_controls && textured_level_scene_active() &&
                 front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive());
+        if (local_controls &&
+            front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+            IsRetailPreviewMode() &&
+            (RetailPreviewActive() || retail_front_end_bundle_.has_value() ||
+                (content_ != nullptr && content_->game_data.has_value())))
+        {
+            UpgradeInputBindingsForTexturedLevelScene();
+        }
         // The title opens the PC panel through Options. Until then keep
         // the menu's own pointer sampling and leave the F2 shortcut off.
-        const bool title_controls = local_controls && RetailPreviewActive() &&
-            retail_nav_.screen == content::FrontEndScreenKey::Title;
+        const bool title_controls = local_controls &&
+            ((RetailPreviewActive() &&
+                 retail_nav_.screen == content::FrontEndScreenKey::Title) ||
+                (front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+                    telemetry_and_panel_state_->pc_controls != nullptr));
         const bool title_panel_open = title_controls &&
             telemetry_and_panel_state_->pc_controls != nullptr;
         const bool lobby_panel_open = local_controls &&
@@ -13544,6 +13560,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             running = false;
             result.quit_requested = true;
             break;
+        }
+        if (local_controls && !movie_was_active && !controls_modal && !title_panel_open &&
+            !save_slots_consumed_input && !pause_menu_consumed_input &&
+            !events.window_focus_lost &&
+            front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+            input_snapshot.WasPressed(kToggleUiThemeAction))
+        {
+            ToggleUiThemeLive();
         }
 
         // The project reducer can turn a menu Primary edge into a logical quit
@@ -14328,6 +14352,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             if (input_snapshot.WasPressed(kToggleGraphicsPresetAction))
                 ToggleGraphicsPresetLive();
+            if (input_snapshot.WasPressed(kToggleUiThemeAction))
+                ToggleUiThemeLive();
             if (input_snapshot.WasPressed(kToggleFlashlightAction))
                 ToggleFlashlightLive();
             bool changed_view = false;
@@ -15730,6 +15756,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 static_cast<void>(CycleNonSandboxPopCameraPreset());
             if (input_snapshot.WasPressed(kToggleGraphicsPresetAction))
                 ToggleGraphicsPresetLive();
+            if (input_snapshot.WasPressed(kToggleUiThemeAction))
+                ToggleUiThemeLive();
             if (input_snapshot.WasPressed(kToggleFlashlightAction))
                 ToggleFlashlightLive();
         }
@@ -15961,8 +15989,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             const bool want_hires_env =
                 (hires_env != nullptr && std::string_view{hires_env} == "1");
             const bool use_hires =
-                graphics_settings_.internal_scale_percent > runtime::kMinRenderScalePercent &&
-                (events.screenshot_requested || want_hires_env);
+                want_hires_env ||
+                (events.screenshot_requested &&
+                    graphics_settings_.internal_scale_percent > runtime::kMinRenderScalePercent);
             if (use_hires)
             {
                 constexpr std::uint32_t kHiresWidth = 1280U;
@@ -16433,42 +16462,48 @@ void OmegaApp::LoadRetailFrontEndBundleIfEnabled() noexcept
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-    if (retail_front_end_opt_in == nullptr)
+    const bool vanilla_ui_requested =
+        graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+        !retail_front_end_suppressed_;
+    if (retail_front_end_opt_in == nullptr && !vanilla_ui_requested)
         return;
 
     pc_agents_enabled_ = enable_agents && native_persistence_ && sandbox_3d_active() &&
         !project_diagnostic_launch_consumed_ && !mp_host_port_ && !mp_join_target_ &&
         diagnostic_scene_presentation_->sandbox->HasMountedGeometry();
 
-    if (!content_ || !content_->game_data.has_value())
+    if (!retail_front_end_bundle_.has_value())
     {
-        log_->Warning("presentation",
-            "retail front-end bundle requested but the game data service is unavailable");
-        return;
-    }
-
-    // LoadFrontEndScreen reports domain failures through its expected error
-    // channel, but is not declared noexcept; contain any allocation/decoder
-    // exception here so this loader keeps its noexcept contract and stays
-    // fail-closed (empty bundle, unavailable gate) rather than terminating.
-    try
-    {
-        auto bundle = content_->game_data->LoadFrontEndScreen(
-            content::FrontEndScreenKey::Title);
-        if (!bundle)
+        if (!content_ || !content_->game_data.has_value())
         {
-            // The decoder path already emits a specific stderr diagnostic; keep
-            // the seam's own message host-path free and non-fabricated.
-            log_->Error("presentation", "retail front-end Title bundle load failed");
+            log_->Warning("presentation",
+                "retail front-end bundle requested but the game data service is unavailable");
             return;
         }
-        retail_front_end_bundle_ = std::move(*bundle);
-        log_->Info("presentation", "retail front-end Title bundle loaded (experimental)");
-    }
-    catch (...)
-    {
-        log_->Error("presentation", "retail front-end Title bundle load raised an exception");
-        return;
+
+        // LoadFrontEndScreen reports domain failures through its expected error
+        // channel, but is not declared noexcept; contain any allocation/decoder
+        // exception here so this loader keeps its noexcept contract and stays
+        // fail-closed (empty bundle, unavailable gate) rather than terminating.
+        try
+        {
+            auto bundle = content_->game_data->LoadFrontEndScreen(
+                content::FrontEndScreenKey::Title);
+            if (!bundle)
+            {
+                // The decoder path already emits a specific stderr diagnostic; keep
+                // the seam's own message host-path free and non-fabricated.
+                log_->Error("presentation", "retail front-end Title bundle load failed");
+                return;
+            }
+            retail_front_end_bundle_ = std::move(*bundle);
+            log_->Info("presentation", "retail front-end Title bundle loaded (experimental)");
+        }
+        catch (...)
+        {
+            log_->Error("presentation", "retail front-end Title bundle load raised an exception");
+            return;
+        }
     }
 
     // Optional exact debug start-screen override. It is staged below; an unknown
@@ -20247,6 +20282,16 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_Q),
                 .action = kSandboxCameraDownAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_HOME),
+                .action = kToggleUiThemeAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_TAB),
+                .action = kSandboxToggleCameraAction,
             },
         };
         for (const runtime::InputBinding& binding : kExtraBindings)
@@ -25317,6 +25362,7 @@ void OmegaApp::ClosePcControls() noexcept
             // The GPU host retains and releases any surviving slot at shutdown.
         }
     }
+    RefreshEnhancedTacticalHud();
 }
 
 bool OmegaApp::RefreshPcControls()
@@ -26024,11 +26070,176 @@ void OmegaApp::ReleaseContactShadowResources(
     }
 }
 
+bool OmegaApp::vanilla_ui_font_loaded() const noexcept
+{
+    return telemetry_and_panel_state_ != nullptr &&
+           telemetry_and_panel_state_->vanilla_ui_font != nullptr &&
+           telemetry_and_panel_state_->vanilla_ui_font->loaded;
+}
+
+void OmegaApp::EnsureVanillaUiFontLoaded() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    if (graphics_settings_.ui_style != runtime::UiThemeStyle::VanillaDisc &&
+        !RetailPreviewActive())
+    {
+        return;
+    }
+    try
+    {
+        if (!telemetry_and_panel_state_->vanilla_ui_font)
+        {
+            telemetry_and_panel_state_->vanilla_ui_font =
+                std::make_unique<AppTelemetryAndPanelState::CachedVanillaUiFont>();
+        }
+        auto& cache = *telemetry_and_panel_state_->vanilla_ui_font;
+        if (cache.loaded)
+            return;
+
+        const content::FrontEndScreenBundle* bundle =
+            CachedRetailBundleForScreen(content::FrontEndScreenKey::Title);
+        if (bundle == nullptr && !cache.disk_load_attempted)
+        {
+            cache.disk_load_attempted = true;
+            bundle = LoadRetailBundleForScreen(content::FrontEndScreenKey::Title);
+        }
+        if (bundle == nullptr || cache.attempted)
+            return;
+        cache.attempted = true;
+
+        const retail::FntV3IR* fnt = bundle->ResolveFont("DEFAULT.FNT");
+        if (fnt == nullptr)
+            fnt = bundle->ResolveFont("LARGEFNT.FNT");
+        if (fnt == nullptr && !bundle->fonts().empty())
+            fnt = &bundle->fonts().begin()->second;
+        if (fnt == nullptr || fnt->glyphs.empty())
+            return;
+
+        const content::FrontEndTextureBinding* atlas = bundle->ResolveFontAtlas(*fnt);
+        if (atlas == nullptr)
+            return;
+        const asset::IndexedImageIR& img = atlas->image();
+        if (img.width == 0U || img.height == 0U || img.indices.empty() || img.palette.empty())
+            return;
+
+        std::vector<std::uint8_t> pal_bytes;
+        pal_bytes.reserve(img.palette.size() * 4U);
+        for (const asset::RawGsRgba8& entry : img.palette)
+        {
+            pal_bytes.push_back(entry.red);
+            pal_bytes.push_back(entry.green);
+            pal_bytes.push_back(entry.blue);
+            pal_bytes.push_back(entry.alpha);
+        }
+        const bool uses_palette_alpha =
+            atlas->alpha_mode() == content::FrontEndTextureAlphaMode::UsesPaletteAlpha;
+        std::vector<std::uint8_t> expanded_rgba8;
+        if (!ExpandIndexedFontAtlasToRgba8(img.width, img.height, img.indices,
+                pal_bytes, uses_palette_alpha, expanded_rgba8))
+        {
+            return;
+        }
+
+        std::vector<VanillaGlyphUvRect> glyphs;
+        glyphs.reserve(fnt->glyphs.size());
+        for (const retail::FntV3GlyphIR& g : fnt->glyphs)
+        {
+            glyphs.push_back(VanillaGlyphUvRect{
+                .u_left = g.u_left,
+                .u_right = g.u_right,
+                .v_top = g.v_top,
+                .v_bottom = g.v_bottom,
+            });
+        }
+        cache.glyphs = std::move(glyphs);
+        cache.space_advance_px =
+            fnt->space_advance > 0 ? static_cast<float>(fnt->space_advance) : 0.0F;
+        cache.atlas_rgba8 = std::move(expanded_rgba8);
+        cache.atlas_width = img.width;
+        cache.atlas_height = img.height;
+        cache.loaded = true;
+    }
+    catch (...)
+    {
+        // Fail-soft: views automatically fall back to clean built-in glyph rendering.
+    }
+}
+
+VanillaBitmapFontView OmegaApp::GetVanillaUiFontView() const noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr ||
+        telemetry_and_panel_state_->vanilla_ui_font == nullptr ||
+        !telemetry_and_panel_state_->vanilla_ui_font->loaded)
+    {
+        return {};
+    }
+    const auto& f = *telemetry_and_panel_state_->vanilla_ui_font;
+    const VanillaBitmapFontView view{
+        .glyphs = f.glyphs,
+        .space_advance_px = f.space_advance_px,
+        .atlas_rgba8 = f.atlas_rgba8,
+        .atlas_width = f.atlas_width,
+        .atlas_height = f.atlas_height,
+    };
+    return view.valid() ? view : VanillaBitmapFontView{};
+}
+
+bool OmegaApp::EnsureRetailFrontEndPreviewActive() noexcept
+{
+    if (!IsRetailPreviewMode() ||
+        front_end_state_.mode == FrontEndMode::DiagnosticPlay)
+    {
+        return false;
+    }
+    retail_front_end_suppressed_ = false;
+
+    content::FrontEndScreenKey target_screen = content::FrontEndScreenKey::Title;
+    switch (front_end_state_.mode)
+    {
+    case FrontEndMode::AgentCreation:
+        target_screen = content::FrontEndScreenKey::CreateAgent;
+        break;
+    case FrontEndMode::Profiles:
+    case FrontEndMode::Characters:
+        target_screen = content::FrontEndScreenKey::LoadAgent;
+        break;
+    case FrontEndMode::Title:
+    case FrontEndMode::BriefingRoom:
+    case FrontEndMode::Controls:
+    case FrontEndMode::AssetTopology:
+    case FrontEndMode::DiagnosticPlay:
+    default:
+        target_screen = content::FrontEndScreenKey::Title;
+        break;
+    }
+
+    if (RetailPreviewActive() && retail_nav_.screen == target_screen)
+        return true;
+
+    if (LoadRetailBundleForScreen(content::FrontEndScreenKey::Title) == nullptr)
+        return false;
+
+    if (TryAdoptRetailScreen(target_screen))
+        return RetailPreviewActive();
+    if (target_screen != content::FrontEndScreenKey::Title &&
+        TryAdoptRetailScreen(content::FrontEndScreenKey::Title))
+    {
+        return RetailPreviewActive();
+    }
+    return RetailPreviewActive();
+}
+
 void OmegaApp::ApplyGraphicsSettingsLive(
     const runtime::GraphicsSettings& next) noexcept
 {
+    const bool was_retail_preview_active = RetailPreviewActive();
     const bool pc_text_changed =
         graphics_settings_.pc_adapted_text != next.pc_adapted_text;
+    const bool ui_style_changed =
+        (graphics_settings_.ui_style != next.ui_style) ||
+        (next.ui_style == runtime::UiThemeStyle::CustomIpca && was_retail_preview_active) ||
+        (next.ui_style == runtime::UiThemeStyle::VanillaDisc && retail_front_end_suppressed_);
     const bool shadows_disabled =
         graphics_settings_.actor_contact_shadows && !next.actor_contact_shadows;
     const bool sky_disabled =
@@ -26041,6 +26252,64 @@ void OmegaApp::ApplyGraphicsSettingsLive(
     }
     try
     {
+        if (ui_style_changed)
+        {
+            if (next.ui_style == runtime::UiThemeStyle::VanillaDisc)
+            {
+                retail_front_end_suppressed_ = false;
+                if (IsRetailPreviewMode() &&
+                    front_end_state_.mode != FrontEndMode::DiagnosticPlay)
+                {
+                    static_cast<void>(EnsureRetailFrontEndPreviewActive());
+                }
+                EnsureVanillaUiFontLoaded();
+            }
+            else
+            {
+                const std::optional<content::FrontEndScreenKey> prior_retail_screen =
+                    retail_composed_nav_.has_value()
+                        ? std::optional<content::FrontEndScreenKey>{
+                              retail_composed_nav_->screen}
+                        : std::nullopt;
+                retail_front_end_suppressed_ = true;
+                ReleaseCreateAgentTurntable();
+                if (front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
+                    prior_retail_screen.has_value())
+                {
+                    switch (*prior_retail_screen)
+                    {
+                    case content::FrontEndScreenKey::CreateAgent:
+                        front_end_state_.mode = FrontEndMode::AgentCreation;
+                        front_end_state_.selected_main_row = FrontEndMainRow::CreateAgent;
+                        break;
+                    case content::FrontEndScreenKey::LoadAgent:
+                        front_end_state_.mode = FrontEndMode::Profiles;
+                        front_end_state_.selected_main_row = FrontEndMainRow::LoadAgent;
+                        break;
+                    case content::FrontEndScreenKey::Title:
+                    default:
+                        if (front_end_state_.mode == FrontEndMode::Title ||
+                            front_end_state_.mode == FrontEndMode::BriefingRoom ||
+                            front_end_state_.mode == FrontEndMode::AgentCreation ||
+                            front_end_state_.mode == FrontEndMode::Profiles ||
+                            front_end_state_.mode == FrontEndMode::Characters)
+                        {
+                            front_end_state_.mode = FrontEndMode::Title;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (telemetry_and_panel_state_ != nullptr)
+            {
+                if (telemetry_and_panel_state_->enhanced_hud != nullptr)
+                    telemetry_and_panel_state_->enhanced_hud->has_hash = false;
+                if (telemetry_and_panel_state_->pc_debrief != nullptr)
+                    telemetry_and_panel_state_->pc_debrief->has_hash = false;
+                if (telemetry_and_panel_state_->pc_controls != nullptr)
+                    telemetry_and_panel_state_->pc_controls->graphics_draft = graphics_settings_;
+            }
+        }
         if (pc_text_changed && RetailPreviewActive())
             retail_composed_nav_.reset();
         if (diagnostic_scene_presentation_ != nullptr)
@@ -26073,6 +26342,23 @@ void OmegaApp::ApplyGraphicsSettingsLive(
             }
         }
         RefreshEnhancedTacticalHud();
+        if (ui_style_changed)
+        {
+            if (pause_menu_open())
+            {
+                telemetry_and_panel_state_->pc_pause_menu->dirty = true;
+                static_cast<void>(RefreshPcPauseMenuPanel());
+            }
+            if (pc_debrief_panel_active() || non_sandbox_debrief_open())
+            {
+                static_cast<void>(RefreshPcDebriefPanel());
+            }
+            PushAccessibilityCaption(runtime::SubtitlePriority::Action, "UI",
+                graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc
+                    ? "UI: VANILLA DISC"
+                    : "UI: CUSTOM IPCA");
+            PlayNonSandboxUiSwitchAudio();
+        }
     }
     catch (...)
     {
@@ -26080,14 +26366,35 @@ void OmegaApp::ApplyGraphicsSettingsLive(
     }
 }
 
+void OmegaApp::ToggleUiThemeLive() noexcept
+{
+    const bool currently_vanilla =
+        (graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc) ||
+        RetailPreviewActive();
+    runtime::GraphicsSettings next = graphics_settings_;
+    next.ui_style = currently_vanilla
+        ? runtime::UiThemeStyle::CustomIpca
+        : runtime::UiThemeStyle::VanillaDisc;
+    ApplyGraphicsSettingsLive(next);
+    if (telemetry_and_panel_state_ != nullptr &&
+        telemetry_and_panel_state_->resolved_runtime_config_path.has_value())
+    {
+        static_cast<void>(runtime::SaveRuntimeGraphicsSettingsAtomically(
+            *telemetry_and_panel_state_->resolved_runtime_config_path,
+            graphics_settings_));
+    }
+}
+
 void OmegaApp::ToggleGraphicsPresetLive() noexcept
 {
     const bool keep_pc_text = graphics_settings_.pc_adapted_text;
+    const runtime::UiThemeStyle keep_ui_style = graphics_settings_.ui_style;
     runtime::GraphicsSettings next =
         (graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc)
             ? runtime::GraphicsSettings::MakeRetailPs2()
             : runtime::GraphicsSettings::MakeEnhancedPc();
     next.pc_adapted_text = keep_pc_text;
+    next.ui_style = keep_ui_style;
     ApplyGraphicsSettingsLive(next);
     if (telemetry_and_panel_state_ != nullptr &&
         telemetry_and_panel_state_->pc_controls != nullptr)
@@ -29299,6 +29606,13 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         summary.has_next_mission = rt.available_level_codes.size() > 1U;
         summary.high_contrast = accessibility_settings_.high_contrast_hud;
         summary.gamepad_mode = sdl_input_ != nullptr && sdl_input_->GamepadEnabled();
+        summary.vanilla_style =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        if (summary.vanilla_style)
+        {
+            EnsureVanillaUiFontLoaded();
+            summary.vanilla_font = GetVanillaUiFontView();
+        }
         if (rt.debrief_preview_seeded && summary.elapsed_ms == 0U && summary.shots_fired == 0U)
         {
             summary.elapsed_ms = 254'000U;
@@ -29339,7 +29653,15 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         mix(summary.damage_taken);
         mix(static_cast<std::uint64_t>(summary.has_next_mission ? 1U : 0U) |
             (static_cast<std::uint64_t>(summary.high_contrast ? 1U : 0U) << 1U) |
-            (static_cast<std::uint64_t>(summary.gamepad_mode ? 1U : 0U) << 2U));
+            (static_cast<std::uint64_t>(summary.gamepad_mode ? 1U : 0U) << 2U) |
+            (static_cast<std::uint64_t>(summary.vanilla_style ? 1U : 0U) << 3U) |
+            (static_cast<std::uint64_t>(summary.vanilla_font.valid() ? 1U : 0U) << 4U));
+        if (summary.vanilla_font.valid())
+        {
+            mix(summary.vanilla_font.glyphs.size());
+            mix(summary.vanilla_font.atlas_width);
+            mix(summary.vanilla_font.atlas_height);
+        }
 
         auto& slot = telemetry_and_panel_state_->pc_debrief;
         if (!slot)
@@ -30040,6 +30362,10 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             dossier.coop_is_host = rt.mp_is_host;
         }
 
+        const bool vanilla_pause_style =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        if (vanilla_pause_style)
+            EnsureVanillaUiFontLoaded();
         const PcPauseMenuViewData view_data{
             .mode = static_cast<PcPauseMenuMode>(panel.mode),
             .selected_main_index = panel.selected_main_index,
@@ -30053,6 +30379,8 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             .high_contrast = accessibility_settings_.high_contrast_hud,
             .missions = view_missions,
             .dossier = std::move(dossier),
+            .vanilla_style = vanilla_pause_style,
+            .vanilla_font = vanilla_pause_style ? GetVanillaUiFontView() : VanillaBitmapFontView{},
         };
         RasterizePcPauseMenuRgba8(
             std::span<std::uint8_t>{panel.pixels},
@@ -30165,7 +30493,13 @@ void OmegaApp::HandlePcPauseMenuInput(
     {
         constexpr std::size_t kOptionCount =
             static_cast<std::size_t>(PcPauseMenuOption::Count);
-        if (up)
+        if (input_snapshot.WasPressed(kToggleUiThemeAction) ||
+            input_snapshot.WasPressed(kSandboxToggleCameraAction))
+        {
+            ToggleUiThemeLive();
+            panel.dirty = true;
+        }
+        else if (up)
         {
             panel.selected_main_index = (panel.selected_main_index + kOptionCount - 1U) % kOptionCount;
             panel.dirty = true;
@@ -30210,6 +30544,11 @@ void OmegaApp::HandlePcPauseMenuInput(
             case PcPauseMenuOption::ReturnToTitle:
                 ClosePauseMenu();
                 front_end_state_.mode = FrontEndMode::Title;
+                if (graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+                    !retail_front_end_suppressed_)
+                {
+                    static_cast<void>(EnsureRetailFrontEndPreviewActive());
+                }
                 return;
             case PcPauseMenuOption::Quit:
                 ClosePauseMenu();
@@ -30298,6 +30637,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         !diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open;
     const bool hud_requested =
         graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc ||
+        graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc ||
         (non_sandbox_live && telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled);
     const bool should_show =
         hud_requested &&
@@ -30321,6 +30661,13 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         data.high_contrast = accessibility_settings_.high_contrast_hud;
         data.enhanced_preset =
             graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc;
+        data.vanilla_style =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        if (data.vanilla_style)
+        {
+            EnsureVanillaUiFontLoaded();
+            data.vanilla_font = GetVanillaUiFontView();
+        }
 
         std::string level_code_storage;
         auto slot_to_index_and_label =
@@ -30748,7 +31095,15 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             (static_cast<std::uint64_t>(data.enhanced_preset ? 1U : 0U) << 11U) |
             (static_cast<std::uint64_t>(data.target_locked ? 1U : 0U) << 12U) |
             (static_cast<std::uint64_t>(data.has_projected_objective ? 1U : 0U) << 13U) |
-            (static_cast<std::uint64_t>(data.projected_objective_clamped ? 1U : 0U) << 14U));
+            (static_cast<std::uint64_t>(data.projected_objective_clamped ? 1U : 0U) << 14U) |
+            (static_cast<std::uint64_t>(data.vanilla_style ? 1U : 0U) << 15U) |
+            (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 16U));
+        if (data.vanilla_font.valid())
+        {
+            mix(data.vanilla_font.glyphs.size());
+            mix(data.vanilla_font.atlas_width);
+            mix(data.vanilla_font.atlas_height);
+        }
         if (data.has_projected_objective)
         {
             const float px_clamped = std::isfinite(data.projected_objective_x)

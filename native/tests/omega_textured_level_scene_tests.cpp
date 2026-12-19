@@ -42,6 +42,51 @@
 #include <utility>
 #include <vector>
 
+namespace omega::content::detail
+{
+struct RetailFrontEndPresentationCapabilityTestAccess final
+{
+    [[nodiscard]] static RetailFrontEndPresentationCapability Make() noexcept
+    {
+        return RetailFrontEndPresentationCapability(
+            RetailFrontEndPresentationCapability::ConstructionKey{});
+    }
+};
+
+struct FrontEndScreenBundleTestAccess final
+{
+    [[nodiscard]] static FrontEndTextureBinding MakeTextureBinding(
+        asset::IndexedImageIR image,
+        const asset::IndexedImageEncoding sampling_encoding,
+        const FrontEndTextureAlphaMode alpha_mode) noexcept
+    {
+        return FrontEndTextureBinding(std::move(image), sampling_encoding, alpha_mode);
+    }
+
+    [[nodiscard]] static FrontEndVisualScope MakeScope(
+        asset::FrontendVisualDocumentIR document,
+        FrontEndVisualScope::ResourceSet resources,
+        FrontEndVisualScope::TextureMap textures)
+    {
+        return FrontEndVisualScope(
+            std::move(document), std::move(resources), std::move(textures));
+    }
+
+    [[nodiscard]] static FrontEndScreenBundle MakeTitleBundleWithFonts(
+        asset::FrontendWidgetDocumentIR widget_document,
+        std::string primary_scope,
+        FrontEndScreenBundle::VisualScopeMap visual_scopes,
+        FrontEndScreenBundle::FontMap fonts,
+        FrontEndScreenBundle::TextureMap font_atlases)
+    {
+        return FrontEndScreenBundle(FrontEndScreenKey::Title,
+            std::move(widget_document), std::move(primary_scope),
+            std::move(visual_scopes), std::move(fonts), std::move(font_atlases),
+            {}, RetailFrontEndPresentationCapabilityTestAccess::Make());
+    }
+};
+} // namespace omega::content::detail
+
 namespace omega::app::detail
 {
 struct OmegaAppTestAccess final
@@ -965,6 +1010,26 @@ struct OmegaAppTestAccess final
         const OmegaApp& app) noexcept
     {
         return app.CurrentRenderAtmosphere();
+    }
+
+    static void InstallRetailBundleForTest(
+        OmegaApp& app,
+        const content::FrontEndScreenKey key,
+        content::FrontEndScreenBundle bundle) noexcept
+    {
+        if (auto* const slot = app.RetailBundleSlotForScreen(key))
+            *slot = std::move(bundle);
+    }
+
+    [[nodiscard]] static bool RetailPreviewActive(const OmegaApp& app) noexcept
+    {
+        return app.RetailPreviewActive();
+    }
+
+    [[nodiscard]] static std::expected<void, runtime::FrontEndPresentationGateError>
+    AuthorizeFrontEnd(const OmegaApp& app) noexcept
+    {
+        return app.AuthorizeCurrentFrontEndPresentation();
     }
 };
 } // namespace omega::app::detail
@@ -2936,8 +3001,8 @@ void TestPcControlsPage3ViewAndSettings()
               PcControlsRowCountForPage(0U) == 16U &&
               PcControlsRowCountForPage(1U) == 6U &&
               PcControlsRowCountForPage(2U) == 12U &&
-              PcControlsRowCountForPage(3U) == 7U,
-        "PC controls exposes 4 pages with 16/6/12/7 row counts");
+              PcControlsRowCountForPage(3U) == 8U,
+        "PC controls exposes 4 pages with 16/6/12/8 row counts");
 
     // Page 3 hitboxes cover 6 left rows (0..5) and 6 right rows (6..11).
     Check(PcControlsHitAt(30.0, 110.0, false, 2U).region == PcControlRegion::Row &&
@@ -5309,27 +5374,35 @@ void TestWave25GraphicsPresetSwitchLivePage4AndActorShadows(
               PcControlsHitAt(420.0, 112.0, false, 3U).action == 0U &&
               PcControlsHitAt(40.0, 315.0, false, 3U).region == PcControlRegion::Row &&
               PcControlsHitAt(40.0, 315.0, false, 3U).action == 6U &&
-              PcControlsHitAt(40.0, 350.0, false, 3U).region == PcControlRegion::None,
-        "Page 4 hit-testing covers all 7 full-width graphics rows and value keycaps");
+              PcControlsHitAt(40.0, 350.0, false, 3U).region == PcControlRegion::Row &&
+              PcControlsHitAt(40.0, 350.0, false, 3U).action == 7U &&
+              PcControlsHitAt(40.0, 366.0, false, 3U).region == PcControlRegion::None,
+        "Page 4 hit-testing covers all 8 full-width graphics rows and value keycaps");
 
     auto gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
     gfx.pc_adapted_text = false;
+    gfx.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
     Check(AdjustPcControlsPage4Setting(0U, gfx) &&
               gfx.preset == omega::runtime::RenderingPreset::EnhancedPc &&
               gfx.internal_scale_percent == 200U && gfx.enhanced_lighting &&
               gfx.actor_contact_shadows && gfx.anisotropic_filtering &&
-              gfx.filmic_tonemap && !gfx.pc_adapted_text,
-        "Page 4 row 0 toggles PS2 Classic -> Enhanced PC while preserving pc_adapted_text");
+              gfx.filmic_tonemap && !gfx.pc_adapted_text &&
+              gfx.ui_style == omega::runtime::UiThemeStyle::VanillaDisc,
+        "Page 4 row 0 toggles PS2 Classic -> Enhanced PC while preserving pc_adapted_text and ui_style");
     Check(AdjustPcControlsPage4Setting(1U, gfx) && gfx.internal_scale_percent == 100U &&
               AdjustPcControlsPage4Setting(2U, gfx) && !gfx.enhanced_lighting &&
               AdjustPcControlsPage4Setting(3U, gfx) && !gfx.actor_contact_shadows &&
               AdjustPcControlsPage4Setting(4U, gfx) && !gfx.anisotropic_filtering &&
               AdjustPcControlsPage4Setting(5U, gfx) && !gfx.filmic_tonemap &&
               AdjustPcControlsPage4Setting(6U, gfx) && gfx.pc_adapted_text &&
-              !AdjustPcControlsPage4Setting(7U, gfx) &&
-              !ResetPcControlsPage4Setting(7U, gfx),
-        "Page 4 rows 1..6 toggle individual graphics flags and reject index 7");
-    for (std::size_t i = 0U; i < 7U; ++i)
+              AdjustPcControlsPage4Setting(7U, gfx) &&
+              gfx.ui_style == omega::runtime::UiThemeStyle::CustomIpca &&
+              AdjustPcControlsPage4Setting(7U, gfx) &&
+              gfx.ui_style == omega::runtime::UiThemeStyle::VanillaDisc &&
+              !AdjustPcControlsPage4Setting(8U, gfx) &&
+              !ResetPcControlsPage4Setting(8U, gfx),
+        "Page 4 rows 1..7 toggle individual graphics flags and reject index 8");
+    for (std::size_t i = 0U; i < 8U; ++i)
         Check(ResetPcControlsPage4Setting(i, gfx), "Page 4 single-row reset succeeds");
     Check(gfx == omega::runtime::GraphicsSettings::MakeRetailPs2(),
         "ResetPcControlsPage4Setting restores exact PS2 Classic defaults");
@@ -9225,6 +9298,374 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         }
     }
 }
+
+[[nodiscard]] omega::content::FrontEndScreenBundle MakeSyntheticVanillaFontTitleBundle()
+{
+    using omega::asset::Float3IR;
+    using omega::asset::FrontendColorRgba8IR;
+    using omega::asset::FrontendTriangleIR;
+    using omega::asset::FrontendVisualDocumentIR;
+    using omega::asset::FrontendVisualNodeIR;
+    using omega::asset::FrontendWidgetBindingIR;
+    using omega::asset::FrontendWidgetDocumentIR;
+    using omega::asset::FrontendWidgetIR;
+    using omega::asset::FrontendWidgetKind;
+    using omega::content::FrontEndScreenBundle;
+    using omega::content::FrontEndTextureAlphaMode;
+    using omega::content::FrontEndVisualScope;
+    using omega::content::detail::FrontEndScreenBundleTestAccess;
+
+    FrontendVisualNodeIR root{
+        .identifier = "ROOT_root",
+        .transform_values = {
+            1.0F, 0.0F, 0.0F,
+            0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 1.0F,
+            0.0F, 0.0F, 0.0F,
+        },
+        .positions = {
+            Float3IR{.x = -320.0F, .y = 224.0F, .z = 17.0F},
+            Float3IR{.x = 320.0F, .y = 224.0F, .z = 17.0F},
+            Float3IR{.x = 320.0F, .y = -224.0F, .z = 17.0F},
+            Float3IR{.x = -320.0F, .y = -224.0F, .z = 17.0F},
+        },
+        .uvs = {{.u = 0.0F, .v = 0.0F}},
+        .colors = {FrontendColorRgba8IR{.red = 8U, .green = 20U, .blue = 56U, .alpha = 255U}},
+        .triangles = {
+            FrontendTriangleIR{
+                .position_indices = {0U, 1U, 2U},
+                .uv_indices = {0U, 0U, 0U},
+                .color_indices = {0U, 0U, 0U},
+            },
+            FrontendTriangleIR{
+                .position_indices = {0U, 2U, 3U},
+                .uv_indices = {0U, 0U, 0U},
+                .color_indices = {0U, 0U, 0U},
+            },
+        },
+    };
+    FrontendVisualDocumentIR visual_doc{.root = std::move(root)};
+    auto scope = FrontEndScreenBundleTestAccess::MakeScope(
+        std::move(visual_doc), FrontEndVisualScope::ResourceSet{"ROOT_root"}, {});
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", std::move(scope));
+
+    FrontendWidgetIR root_widget{
+        .kind = FrontendWidgetKind::Container,
+        .identifier = "ROOT",
+        .rectangle = {.left = -320.0F, .top = 224.0F, .width = 640.0F, .height = 448.0F},
+        .visible = true,
+        .enabled = true,
+        .binding = FrontendWidgetBindingIR{
+            .transform_values = {
+                1.0F, 0.0F, 0.0F,
+                0.0F, 1.0F, 0.0F,
+                0.0F, 0.0F, 1.0F,
+                0.0F, 0.0F, 0.0F,
+            },
+        },
+    };
+
+    // Build a 128x64 synthetic Indexed8 font atlas (16x8 grid of 8x8 glyph cells) for 0x21..0x5F.
+    constexpr std::uint32_t kAtlasW = 128U;
+    constexpr std::uint32_t kAtlasH = 64U;
+    omega::asset::IndexedImageIR atlas_img{};
+    atlas_img.width = kAtlasW;
+    atlas_img.height = kAtlasH;
+    atlas_img.source_encoding = omega::asset::IndexedImageEncoding::Indexed8;
+    atlas_img.palette = {
+        omega::asset::RawGsRgba8{.red = 0U, .green = 0U, .blue = 0U, .alpha = 0U},
+        omega::asset::RawGsRgba8{.red = 255U, .green = 255U, .blue = 255U, .alpha = 0x80U},
+    };
+    atlas_img.indices.assign(static_cast<std::size_t>(kAtlasW) * kAtlasH, std::uint8_t{0U});
+
+    omega::retail::FntV3IR fnt{};
+    fnt.atlas_reference = "DEFAULT.TDX";
+    fnt.space_advance = 5;
+    constexpr std::size_t kGlyphCount = 64U; // 0x21 ('!') .. 0x60
+    fnt.glyphs.reserve(kGlyphCount);
+    for (std::size_t gi = 0U; gi < kGlyphCount; ++gi)
+    {
+        const std::uint32_t cell_x = static_cast<std::uint32_t>(gi % 16U) * 8U;
+        const std::uint32_t cell_y = static_cast<std::uint32_t>(gi / 16U) * 8U;
+        for (std::uint32_t py = 1U; py < 7U; ++py)
+        {
+            for (std::uint32_t px = 1U; px < 7U; ++px)
+            {
+                const bool border = (px == 1U || px == 6U || py == 1U || py == 6U);
+                const bool diag = (((px + py + static_cast<std::uint32_t>(gi)) & 1U) == 0U);
+                if (border || diag)
+                {
+                    atlas_img.indices[(cell_y + py) * kAtlasW + (cell_x + px)] = 1U;
+                }
+            }
+        }
+        fnt.glyphs.push_back(omega::retail::FntV3GlyphIR{
+            .u_left = static_cast<float>(cell_x) / static_cast<float>(kAtlasW),
+            .u_right = static_cast<float>(cell_x + 7U) / static_cast<float>(kAtlasW),
+            .v_top = static_cast<float>(cell_y) / static_cast<float>(kAtlasH),
+            .v_bottom = static_cast<float>(cell_y + 8U) / static_cast<float>(kAtlasH),
+        });
+    }
+
+    FrontEndScreenBundle::FontMap fonts;
+    fonts.emplace("DEFAULT.FNT", std::move(fnt));
+    FrontEndScreenBundle::TextureMap atlases;
+    atlases.emplace("DEFAULT.TDX",
+        FrontEndScreenBundleTestAccess::MakeTextureBinding(
+            std::move(atlas_img), omega::asset::IndexedImageEncoding::Indexed8,
+            FrontEndTextureAlphaMode::UsesPaletteAlpha));
+
+    return FrontEndScreenBundleTestAccess::MakeTitleBundleWithFonts(
+        FrontendWidgetDocumentIR{.root = std::move(root_widget)},
+        "TITLE", std::move(scopes), std::move(fonts), std::move(atlases));
+}
+
+[[nodiscard]] std::string ReadFileText(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return {};
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void TestWave33VanillaDiscVsCustomIpcaUiSwitch(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave33_ui_switch";
+    const std::filesystem::path input_path = work_dir / "wave33_input_bindings.cfg";
+    const std::filesystem::path cfg_path = work_dir / "wave33_openomega.cfg";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false) &&
+              WriteFileText(cfg_path, "log.minimum_severity=warning\n") &&
+              omega::runtime::SaveInputBindingProfileToFile(
+                  input_path, omega::runtime::DefaultInputBindingProfile())
+                  .has_value(),
+        "Wave 33 mounted level + config fixtures write cleanly");
+
+    // 1. In-Game Page 4 Row 7 (UI STYLE) persistence, Home & Pause Tab live switching,
+    //    Insert preset preservation, and CPU-cached .FNT bitmap font with 0 GPU leaks.
+    {
+        omega::runtime::RuntimeSettings w33_settings = settings;
+        w33_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 33 content starts cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(std::move(*cfg), w33_settings,
+            std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, input_path);
+        Check(created.has_value(), "Wave 33 non-sandbox app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Access::SetResolvedRuntimeConfigPath(app, cfg_path);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 33 enters DiagnosticPlay cleanly");
+
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        const auto step_one = [&]() {
+            Access::SetNextRunElapsedOverride(app, w33_settings.frame.simulation_step);
+            return app.Run(1).has_value();
+        };
+        const auto tap = [&](const SDL_Scancode code) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            return step_one();
+        };
+
+        // Install synthetic Title bundle with DEFAULT.FNT + DEFAULT.TDX; verify CustomIpca
+        // leaves vanilla_ui_font_loaded() == false (zero overhead when unset!).
+        Access::InstallRetailBundleForTest(app,
+            omega::content::FrontEndScreenKey::Title,
+            MakeSyntheticVanillaFontTitleBundle());
+        Access::RefreshEnhancedHudDirect(app);
+        Check(app.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca &&
+                  !app.vanilla_ui_font_loaded(),
+            "Wave 33 default CustomIpca keeps vanilla .FNT font unloaded with zero overhead");
+
+        const auto custom_hud_span = Access::EnhancedHudPixels(app);
+        const std::vector<std::uint8_t> custom_hud_pixels(
+            custom_hud_span.begin(), custom_hud_span.end());
+        const std::size_t hud_tex_baseline = Access::HostGpuSnapshot(app).textures.resident_slots;
+        const std::size_t hud_mesh_baseline = Access::HostMeshSnapshot(app).resident_slots;
+        Check(!custom_hud_pixels.empty(), "Wave 33 CustomIpca HUD rasterizes non-empty pixels");
+
+        // Open F2 Controls -> Page 4 (']' x3) -> Up wraps 0 -> Row 7 (UI STYLE) -> Enter -> F8 Save -> F2 Close.
+        Check(tap(SDL_SCANCODE_F2) && Access::PcControlsOpen(app) &&
+                  tap(SDL_SCANCODE_RIGHTBRACKET) && tap(SDL_SCANCODE_RIGHTBRACKET) &&
+                  tap(SDL_SCANCODE_RIGHTBRACKET) && Access::PcControlsPage(app) == 3U &&
+                  tap(SDL_SCANCODE_UP) && tap(SDL_SCANCODE_RETURN) &&
+                  tap(SDL_SCANCODE_F8) && tap(SDL_SCANCODE_F2) && !Access::PcControlsOpen(app),
+            "Wave 33 Page 4 Row 7 toggles UI STYLE to VANILLA DISC and saves via F8");
+
+        const std::string saved_cfg_vanilla = ReadFileText(cfg_path);
+        const auto vanilla_hud_span = Access::EnhancedHudPixels(app);
+        const std::vector<std::uint8_t> vanilla_hud_pixels(
+            vanilla_hud_span.begin(), vanilla_hud_span.end());
+        Check(app.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc &&
+                  app.vanilla_ui_font_loaded() &&
+                  saved_cfg_vanilla.find("graphics.ui_style") != std::string::npos &&
+                  saved_cfg_vanilla.find("vanilla-disc") != std::string::npos &&
+                  saved_cfg_vanilla.find("log.minimum_severity") != std::string::npos &&
+                  vanilla_hud_pixels.size() == custom_hud_pixels.size() &&
+                  vanilla_hud_pixels != custom_hud_pixels &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == hud_tex_baseline &&
+                  Access::HostMeshSnapshot(app).resident_slots == hud_mesh_baseline,
+            "Wave 33 Page 4 VanillaDisc persists graphics.ui_style=vanilla-disc, loads CPU .FNT font, re-skins HUD, and adds 0 GPU slots");
+
+        // Re-open F2 -> Page 4 -> Up to Row 7 -> Delete resets to CustomIpca -> F8 Save -> F2 Close.
+        Check(tap(SDL_SCANCODE_F2) &&
+                  tap(SDL_SCANCODE_RIGHTBRACKET) && tap(SDL_SCANCODE_RIGHTBRACKET) &&
+                  tap(SDL_SCANCODE_RIGHTBRACKET) &&
+                  tap(SDL_SCANCODE_UP) && tap(SDL_SCANCODE_DELETE) &&
+                  tap(SDL_SCANCODE_F8) && tap(SDL_SCANCODE_F2) && !Access::PcControlsOpen(app),
+            "Wave 33 Page 4 Row 7 Delete + F8 resets UI STYLE back to default CustomIpca");
+        const std::string saved_cfg_reset = ReadFileText(cfg_path);
+        const auto restored_hud_span = Access::EnhancedHudPixels(app);
+        Check(app.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca &&
+                  saved_cfg_reset.find("graphics.ui_style") == std::string::npos &&
+                  std::equal(restored_hud_span.begin(), restored_hud_span.end(),
+                      custom_hud_pixels.begin(), custom_hud_pixels.end()),
+            "Wave 33 resetting UI STYLE strips graphics.ui_style from openomega.cfg and restores CustomIpca HUD pixels");
+
+        // Live Home hotkey toggles CustomIpca -> VanillaDisc, and Insert preserves VanillaDisc across presets!
+        Check(tap(SDL_SCANCODE_HOME) &&
+                  app.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc &&
+                  ReadFileText(cfg_path).find("vanilla-disc") != std::string::npos,
+            "Wave 33 Home hotkey toggles live in-game HUD to VanillaDisc and persists config");
+        Check(tap(SDL_SCANCODE_INSERT) &&
+                  app.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc &&
+                  app.enhanced_hud_active() &&
+                  tap(SDL_SCANCODE_INSERT) &&
+                  app.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc,
+            "Wave 33 Insert preset switch preserves VanillaDisc ui_style and keeps Vanilla HUD active in PS2 Classic");
+
+        // Pause Menu Tab & Home toggle live between VanillaDisc and CustomIpca!
+        Check(tap(SDL_SCANCODE_P) && app.pause_menu_open(),
+            "Wave 33 P opens Pause Menu in VanillaDisc style");
+        const auto vanilla_pause_span = Access::PcPauseMenuPixels(app);
+        const std::vector<std::uint8_t> vanilla_pause_pixels(
+            vanilla_pause_span.begin(), vanilla_pause_span.end());
+
+        Check(tap(SDL_SCANCODE_TAB) && app.pause_menu_open() &&
+                  app.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca,
+            "Wave 33 Tab inside Pause Menu Main toggles live to CustomIpca");
+        const auto custom_pause_span = Access::PcPauseMenuPixels(app);
+        const std::vector<std::uint8_t> custom_pause_pixels(
+            custom_pause_span.begin(), custom_pause_span.end());
+        Check(!vanilla_pause_pixels.empty() &&
+                  custom_pause_pixels.size() == vanilla_pause_pixels.size() &&
+                  custom_pause_pixels != vanilla_pause_pixels,
+            "Wave 33 Pause Menu rasterizes distinctly between VanillaDisc (.FNT) and CustomIpca");
+
+        Check(tap(SDL_SCANCODE_HOME) && app.pause_menu_open() &&
+                  app.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc,
+            "Wave 33 Home inside Pause Menu Main toggles live back to VanillaDisc");
+        const auto vanilla_pause_again = Access::PcPauseMenuPixels(app);
+        Check(std::equal(vanilla_pause_again.begin(), vanilla_pause_again.end(),
+                  vanilla_pause_pixels.begin(), vanilla_pause_pixels.end()),
+            "Wave 33 toggling back to VanillaDisc reproduces exact Vanilla Pause Menu pixels");
+
+        Check(tap(SDL_SCANCODE_P) && !app.pause_menu_open(),
+            "Wave 33 P closes Pause Menu cleanly");
+        Access::ReleaseDiagnosticScene(app);
+        Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 33 in-game scope tears down with 0 GPU mesh leaks");
+    }
+
+    // 2. Front-End Home live bidirectional toggle: VanillaDisc <-> CustomIpca
+    //    (RetailPreviewActive() == true -> false -> true).
+    {
+        omega::runtime::RuntimeSettings fe_settings = settings;
+        fe_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        auto cfg_fe = omega::runtime::ParseConfigText("");
+        Check(cfg_fe.has_value(), "Wave 33 Front-End config parses cleanly");
+        if (cfg_fe)
+        {
+            auto created_fe = Access::CreateNonSandbox(
+                std::move(*cfg_fe), fe_settings, omega::runtime::ContentStartupState{},
+                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created_fe.has_value(), "Wave 33 Front-End DeveloperDiagnostics app creates cleanly");
+            if (created_fe)
+            {
+                auto app_fe = std::move(*created_fe);
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+                Access::InstallRetailBundleForTest(app_fe,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+
+                Check(app_fe.Run(1).has_value() &&
+                          Access::AuthorizeFrontEnd(app_fe).has_value() &&
+                          Access::RetailPreviewActive(app_fe) &&
+                          !Access::ActiveFrontEndDrawList(app_fe).commands().empty(),
+                    "Wave 33 Front-End starts in VanillaDisc decoded Title preview when graphics.ui_style=vanilla-disc");
+                const auto* const retail_draw_list_addr =
+                    &Access::ActiveFrontEndDrawList(app_fe);
+
+                Check(PushKey(SDL_SCANCODE_HOME, true) && PushKey(SDL_SCANCODE_HOME, false) &&
+                          app_fe.Run(1).has_value() &&
+                          app_fe.active_ui_theme_style() == omega::runtime::UiThemeStyle::CustomIpca &&
+                          !Access::RetailPreviewActive(app_fe) &&
+                          &Access::ActiveFrontEndDrawList(app_fe) != retail_draw_list_addr &&
+                          !Access::ActiveFrontEndDrawList(app_fe).commands().empty(),
+                    "Wave 33 Front-End Home switches live from VanillaDisc preview to CustomIpca project Front-End");
+
+                Check(PushKey(SDL_SCANCODE_HOME, true) && PushKey(SDL_SCANCODE_HOME, false) &&
+                          app_fe.Run(1).has_value() &&
+                          app_fe.active_ui_theme_style() == omega::runtime::UiThemeStyle::VanillaDisc &&
+                          Access::RetailPreviewActive(app_fe) &&
+                          &Access::ActiveFrontEndDrawList(app_fe) == retail_draw_list_addr &&
+                          !Access::ActiveFrontEndDrawList(app_fe).commands().empty(),
+                    "Wave 33 Front-End Home switches live back from CustomIpca to VanillaDisc decoded Title preview");
+            }
+        }
+    }
+
+    // 3. RetailRequired MUST remain unconditionally fail-closed (PresentationUnavailable)
+    //    even when graphics.ui_style == VanillaDisc and a Title bundle is resident!
+    {
+        omega::runtime::RuntimeSettings rr_settings = settings;
+        rr_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        auto cfg_rr = omega::runtime::ParseConfigText("");
+        Check(cfg_rr.has_value(), "Wave 33 RetailRequired config parses cleanly");
+        if (cfg_rr)
+        {
+            auto created_rr = Access::CreateNonSandbox(
+                std::move(*cfg_rr), rr_settings, omega::runtime::ContentStartupState{},
+                false, omega::runtime::FrontEndPresentationMode::RetailRequired);
+            Check(created_rr.has_value(), "Wave 33 RetailRequired app constructs cleanly");
+            if (created_rr)
+            {
+                auto app_rr = std::move(*created_rr);
+                Access::InstallRetailBundleForTest(app_rr,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+                const auto auth = Access::AuthorizeFrontEnd(app_rr);
+                Check(!auth.has_value() &&
+                          auth.error().code ==
+                              omega::runtime::FrontEndPresentationGateErrorCode::
+                                  PresentationUnavailable &&
+                          !Access::RetailPreviewActive(app_rr) &&
+                          !app_rr.Run(1).has_value(),
+                    "Wave 33 RetailRequired remains fail-closed (PresentationUnavailable) even with graphics.ui_style=vanilla-disc");
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -9271,6 +9712,7 @@ int main()
         TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
+        TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -21,7 +21,7 @@ namespace omega::runtime
 {
 namespace
 {
-constexpr std::array<std::string_view, 25> kKnownSettings{
+constexpr std::array<std::string_view, 26> kKnownSettings{
     "log.minimum_severity",
     "log.ring_capacity",
     "jobs.worker_count",
@@ -47,6 +47,7 @@ constexpr std::array<std::string_view, 25> kKnownSettings{
     "graphics.anisotropic_filtering",
     "graphics.filmic_tonemap",
     "graphics.pc_adapted_text",
+    "graphics.ui_style",
 };
 
 constexpr std::string_view kContentDataRootKey = "content.data_root";
@@ -458,6 +459,22 @@ std::expected<RuntimeSettings, std::string> ResolveRuntimeSettings(const ConfigS
             settings.graphics.pc_adapted_text);
         !r)
         return std::unexpected(r.error());
+    if (const auto ui_style_value = config.GetString("graphics.ui_style"))
+    {
+        if (*ui_style_value == "custom-ipca")
+        {
+            settings.graphics.ui_style = UiThemeStyle::CustomIpca;
+        }
+        else if (*ui_style_value == "vanilla-disc")
+        {
+            settings.graphics.ui_style = UiThemeStyle::VanillaDisc;
+        }
+        else
+        {
+            return std::unexpected(
+                "graphics.ui_style: must be custom-ipca or vanilla-disc");
+        }
+    }
     return settings;
 }
 
@@ -477,6 +494,7 @@ constexpr std::string_view kGraphicsActorContactShadowsKey = "graphics.actor_con
 constexpr std::string_view kGraphicsAnisotropicFilteringKey = "graphics.anisotropic_filtering";
 constexpr std::string_view kGraphicsFilmicTonemapKey = "graphics.filmic_tonemap";
 constexpr std::string_view kGraphicsPcAdaptedTextKey = "graphics.pc_adapted_text";
+constexpr std::string_view kGraphicsUiStyleKey = "graphics.ui_style";
 
 enum class ConfigPathCheck : std::uint8_t
 {
@@ -818,6 +836,11 @@ std::expected<void, std::string> SaveRuntimeGraphicsSettingsAtomically(
         return std::unexpected(
             std::string("graphics.internal_scale_percent must be in [100, 200]"));
     }
+    if (settings.ui_style != UiThemeStyle::CustomIpca &&
+        settings.ui_style != UiThemeStyle::VanillaDisc)
+    {
+        return std::unexpected(std::string("graphics.ui_style is invalid"));
+    }
 
     const ConfigPathCheck initial_check =
         InspectSafeConfigOutputPath(config_path, /*create_missing_parents=*/true);
@@ -855,6 +878,7 @@ std::expected<void, std::string> SaveRuntimeGraphicsSettingsAtomically(
         const bool write_aniso = settings.anisotropic_filtering != base.anisotropic_filtering;
         const bool write_filmic = settings.filmic_tonemap != base.filmic_tonemap;
         const bool write_pc_text = settings.pc_adapted_text != base.pc_adapted_text;
+        const bool write_ui_style = settings.ui_style != base.ui_style;
 
         std::string candidate;
         bool wrote_preset = false;
@@ -864,6 +888,7 @@ std::expected<void, std::string> SaveRuntimeGraphicsSettingsAtomically(
         bool wrote_aniso = false;
         bool wrote_filmic = false;
         bool wrote_pc_text = false;
+        bool wrote_ui_style = false;
 
         if (existing.has_value())
         {
@@ -939,6 +964,16 @@ std::expected<void, std::string> SaveRuntimeGraphicsSettingsAtomically(
                     }
                     continue;
                 }
+                if (entry.key == kGraphicsUiStyleKey)
+                {
+                    if (write_ui_style)
+                    {
+                        AppendConfigLine(
+                            candidate, kGraphicsUiStyleKey, UiThemeStyleName(settings.ui_style));
+                        wrote_ui_style = true;
+                    }
+                    continue;
+                }
                 AppendConfigLine(candidate, entry.key, entry.value);
             }
         }
@@ -974,6 +1009,10 @@ std::expected<void, std::string> SaveRuntimeGraphicsSettingsAtomically(
         {
             AppendConfigLine(candidate, kGraphicsPcAdaptedTextKey,
                 settings.pc_adapted_text ? "true" : "false");
+        }
+        if (write_ui_style && !wrote_ui_style)
+        {
+            AppendConfigLine(candidate, kGraphicsUiStyleKey, UiThemeStyleName(settings.ui_style));
         }
 
         if (candidate.size() > kMaxSavedConfigBytes)

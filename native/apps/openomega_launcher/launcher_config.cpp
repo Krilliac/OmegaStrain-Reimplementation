@@ -44,6 +44,7 @@ constexpr std::string_view kGraphicsActorContactShadowsKey = "graphics.actor_con
 constexpr std::string_view kGraphicsAnisotropicFilteringKey = "graphics.anisotropic_filtering";
 constexpr std::string_view kGraphicsFilmicTonemapKey = "graphics.filmic_tonemap";
 constexpr std::string_view kGraphicsPcAdaptedTextKey = "graphics.pc_adapted_text";
+constexpr std::string_view kGraphicsUiStyleKey = "graphics.ui_style";
 
 [[nodiscard]] bool IsContinuationByte(const unsigned char byte) noexcept
 {
@@ -515,6 +516,22 @@ std::expected<LauncherPreferences, std::string> LoadLauncherPreferences(
             kGraphicsPcAdaptedTextKey, preferences.graphics.pc_adapted_text);
         !ok)
         return std::unexpected(std::move(ok).error());
+    if (const auto ui_style_val = store.GetString(kGraphicsUiStyleKey))
+    {
+        if (*ui_style_val == "custom-ipca")
+        {
+            preferences.graphics.ui_style = runtime::UiThemeStyle::CustomIpca;
+        }
+        else if (*ui_style_val == "vanilla-disc")
+        {
+            preferences.graphics.ui_style = runtime::UiThemeStyle::VanillaDisc;
+        }
+        else
+        {
+            return std::unexpected(
+                "launcher graphics ui style must be custom-ipca or vanilla-disc");
+        }
+    }
     return preferences;
 }
 
@@ -551,6 +568,11 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     {
         return std::unexpected("launcher graphics render scale must be between 100 and 200");
     }
+    if (preferences.graphics.ui_style != runtime::UiThemeStyle::CustomIpca &&
+        preferences.graphics.ui_style != runtime::UiThemeStyle::VanillaDisc)
+    {
+        return std::unexpected("launcher graphics ui style is invalid");
+    }
 
     auto existing = LoadExistingStore(config_path);
     if (!existing)
@@ -572,6 +594,8 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     const bool write_gfx_filmic = preferences.graphics.filmic_tonemap != gfx_base.filmic_tonemap;
     const bool write_gfx_pc_text =
         preferences.graphics.pc_adapted_text != gfx_base.pc_adapted_text;
+    const bool write_gfx_ui_style =
+        preferences.graphics.ui_style != gfx_base.ui_style;
 
     std::string candidate;
     bool wrote_source = false;
@@ -590,6 +614,7 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     bool wrote_gfx_aniso = false;
     bool wrote_gfx_filmic = false;
     bool wrote_gfx_pc_text = false;
+    bool wrote_gfx_ui_style = false;
     const bool non_default_ui_scale =
         preferences.accessibility.ui_scale_percent != runtime::kDefaultAccessibilityUiScalePercent;
     if (existing->has_value())
@@ -747,6 +772,16 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
                 }
                 continue;
             }
+            if (entry.key == kGraphicsUiStyleKey)
+            {
+                if (write_gfx_ui_style)
+                {
+                    AppendEntry(candidate, kGraphicsUiStyleKey,
+                        runtime::UiThemeStyleName(preferences.graphics.ui_style));
+                    wrote_gfx_ui_style = true;
+                }
+                continue;
+            }
             AppendEntry(candidate, entry.key, entry.value);
         }
     }
@@ -810,6 +845,11 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     {
         AppendEntry(candidate, kGraphicsPcAdaptedTextKey,
             preferences.graphics.pc_adapted_text ? "true" : "false");
+    }
+    if (write_gfx_ui_style && !wrote_gfx_ui_style)
+    {
+        AppendEntry(candidate, kGraphicsUiStyleKey,
+            runtime::UiThemeStyleName(preferences.graphics.ui_style));
     }
 
     auto validated = runtime::ParseConfigText(candidate);

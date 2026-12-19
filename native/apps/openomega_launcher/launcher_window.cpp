@@ -47,6 +47,7 @@ enum class FocusTarget : std::uint8_t
     ExtractedFolder,
     OwnedIso,
     GraphicsMode,
+    UiStyle,
     Gamepad,
     HighContrastHud,
     AudioCaptions,
@@ -73,10 +74,11 @@ enum class StatusTone : std::uint8_t
     Error,
 };
 
-constexpr std::array<FocusTarget, 11> kFocusOrder{
+constexpr std::array<FocusTarget, 12> kFocusOrder{
     FocusTarget::ExtractedFolder,
     FocusTarget::OwnedIso,
     FocusTarget::GraphicsMode,
+    FocusTarget::UiStyle,
     FocusTarget::Gamepad,
     FocusTarget::HighContrastHud,
     FocusTarget::AudioCaptions,
@@ -94,6 +96,7 @@ struct LauncherLayout
     D2D1_RECT_F owned_iso{};
     D2D1_RECT_F settings_card{};
     D2D1_RECT_F graphics_mode{};
+    D2D1_RECT_F ui_style{};
     D2D1_RECT_F gamepad{};
     D2D1_RECT_F high_contrast_hud{};
     D2D1_RECT_F audio_captions{};
@@ -765,10 +768,24 @@ class LauncherWindow final
         layout.extracted_folder = D2D1::RectF(left + 22.0F, 218.0F, left + 238.0F, 262.0F);
         layout.owned_iso = D2D1::RectF(left + 250.0F, 218.0F, left + 466.0F, 262.0F);
         layout.settings_card = D2D1::RectF(left, 402.0F, right, 560.0F);
-        const float gamepad_width = std::min(248.0F, std::max(200.0F, (right - left) * 0.28F));
-        layout.gamepad = D2D1::RectF(right - 20.0F - gamepad_width, 418.0F, right - 20.0F, 472.0F);
+        constexpr float kGamepadWidth = 156.0F;
+        constexpr float kControlGap = 10.0F;
+        layout.gamepad = D2D1::RectF(right - 20.0F - kGamepadWidth, 418.0F, right - 20.0F, 472.0F);
+        const float mid_left = left + 178.0F;
+        const float mid_right = std::max(mid_left + 260.0F, layout.gamepad.left - kControlGap);
+        const float mid_avail = std::max(240.0F, mid_right - mid_left - kControlGap);
+        // At default 980px client width (`right - left == 892`, `mid_avail == 518`), keep
+        // `graphics_mode` at `[left + 178 .. left + 398]` (`220` DIPs) or wider proportional split,
+        // while scaling gracefully down to `780px` minimum width (`mid_avail == 318`) with >= 154
+        // DIPs per card so neither title nor badge ever clips.
+        const float gfx_width =
+            mid_avail >= 440.0F
+                ? 220.0F
+                : static_cast<float>(static_cast<int>(mid_avail * 0.51F + 0.5F));
         layout.graphics_mode =
-            D2D1::RectF(left + 196.0F, 418.0F, layout.gamepad.left - 12.0F, 472.0F);
+            D2D1::RectF(mid_left, 418.0F, mid_left + gfx_width, 472.0F);
+        layout.ui_style =
+            D2D1::RectF(layout.graphics_mode.right + kControlGap, 418.0F, mid_right, 472.0F);
 
         const float a11y_left = left + 22.0F;
         const float a11y_right = right - 20.0F;
@@ -874,19 +891,22 @@ class LauncherWindow final
                                layout.source_card.right - 22.0F, 365.0F));
 
         DrawPanel(layout.settings_card);
+        const float controls_summary_right =
+            std::max(layout.settings_card.left + 168.0F, layout.graphics_mode.left - 10.0F);
         DrawText(L"INPUT & CONTROLS", label_format_.Get(),
                  D2D1::RectF(layout.settings_card.left + 22.0F, 414.0F,
-                             layout.graphics_mode.left - 8.0F, 433.0F),
+                             controls_summary_right, 433.0F),
                  CyanColor());
         DrawText(L"KEYBOARD + MOUSE", body_format_.Get(),
                  D2D1::RectF(layout.settings_card.left + 22.0F, 434.0F,
-                             layout.graphics_mode.left - 8.0F, 455.0F),
+                             controls_summary_right, 455.0F),
                  PrimaryTextColor());
         DrawText(L"Always enabled", status_format_.Get(),
                  D2D1::RectF(layout.settings_card.left + 22.0F, 455.0F,
-                             layout.graphics_mode.left - 8.0F, 474.0F),
+                             controls_summary_right, 474.0F),
                  GreenColor());
         DrawGraphicsModeControl(layout.graphics_mode);
+        DrawUiStyleControl(layout.ui_style);
         DrawGamepadControl(layout.gamepad);
         DrawLine(D2D1::Point2F(layout.settings_card.left + 22.0F, 482.0F),
                  D2D1::Point2F(layout.settings_card.right - 20.0F, 482.0F),
@@ -1033,12 +1053,16 @@ class LauncherWindow final
                      2.0F);
         }
 
+        const float card_width = rectangle.right - rectangle.left;
+        const std::wstring_view gamepad_subtitle =
+            preferences_.gamepad_enabled
+                ? (card_width >= 195.0F ? L"Optional / enabled" : L"Enabled")
+                : (card_width >= 195.0F ? L"Optional / off by default" : L"Optional / off");
         DrawText(L"GAMEPAD INPUT", label_format_.Get(),
                  D2D1::RectF(rectangle.left + 43.0F, rectangle.top + 8.0F, rectangle.right - 10.0F,
                              rectangle.top + 27.0F),
                  PrimaryTextColor());
-        DrawText(preferences_.gamepad_enabled ? L"Optional / enabled"
-                                              : L"Optional / off by default",
+        DrawText(gamepad_subtitle,
                  status_format_.Get(),
                  D2D1::RectF(rectangle.left + 43.0F, rectangle.top + 29.0F, rectangle.right - 10.0F,
                              rectangle.bottom - 4.0F),
@@ -1134,10 +1158,17 @@ class LauncherWindow final
                  enhanced ? PrimaryTextColor() : SecondaryTextColor(),
                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+        const float card_width = rectangle.right - rectangle.left;
         const std::wstring_view title = L"GRAPHICS MODE";
         const std::wstring_view subtitle =
-            enhanced ? L"ENHANCED PC: 1280x896 2x upscale, shadows, lighting, 8x aniso"
-                     : L"PS2 CLASSIC: 640x448 native GS lighting, 1x scale";
+            enhanced ? (card_width >= 340.0F
+                            ? L"ENHANCED PC: 1280x896 2x upscale, shadows, lighting, 8x aniso"
+                            : (card_width >= 210.0F ? L"ENHANCED PC: 1280x896 2x upscale"
+                                                    : L"ENHANCED PC: 1280x896"))
+                     : (card_width >= 300.0F
+                            ? L"PS2 CLASSIC: 640x448 native GS lighting, 1x scale"
+                            : (card_width >= 210.0F ? L"PS2 CLASSIC: 640x448 1x native"
+                                                    : L"PS2 CLASSIC: 640x448"));
         const float title_right = std::max(rectangle.left + 12.0F, badge_rect.left - 8.0F);
         DrawText(title, label_format_.Get(),
                  D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 7.0F, title_right,
@@ -1149,6 +1180,61 @@ class LauncherWindow final
                  enhanced ? GreenColor() : SecondaryTextColor());
 
         if (focused_target_ == FocusTarget::GraphicsMode && ::GetFocus() == window_)
+        {
+            const D2D1_RECT_F focus_rectangle =
+                D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
+                            rectangle.bottom - 2.0F);
+            brush_->SetColor(CyanColor());
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(focus_rectangle, 2.0F, 2.0F),
+                                                 brush_.Get(), 1.5F);
+        }
+    }
+
+    void DrawUiStyleControl(const D2D1_RECT_F& rectangle)
+    {
+        const bool vanilla =
+            preferences_.graphics.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        const bool hovered = hovered_target_ == FocusTarget::UiStyle;
+        brush_->SetColor(hovered ? PanelHoverColor() : Rgba(10U, 27U, 40U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
+                                             brush_.Get());
+        brush_->SetColor(vanilla ? AmberColor() : BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
+                                             vanilla ? 1.5F : 1.0F);
+
+        const std::wstring_view badge_text = vanilla ? L"DISC" : L"IPCA";
+        constexpr float kBadgeWidth = 46.0F;
+        const float badge_right = rectangle.right - 10.0F;
+        const float badge_left = std::max(rectangle.left + 12.0F, badge_right - kBadgeWidth);
+        const D2D1_RECT_F badge_rect =
+            D2D1::RectF(badge_left, rectangle.top + 7.0F, badge_right, rectangle.top + 25.0F);
+        brush_->SetColor(vanilla ? Rgba(68U, 52U, 20U) : TealColor());
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get());
+        brush_->SetColor(vanilla ? AmberColor() : CyanColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get(), 1.0F);
+        DrawText(badge_text, label_format_.Get(), badge_rect, PrimaryTextColor(),
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const float card_width = rectangle.right - rectangle.left;
+        const std::wstring_view title = L"UI STYLE";
+        const std::wstring_view subtitle =
+            vanilla ? (card_width >= 245.0F ? L"VANILLA DISC: Original PS2 UI & FNT HUD"
+                                            : L"VANILLA DISC: PS2 UI")
+                    : (card_width >= 235.0F ? L"CUSTOM IPCA: Modern agency vector UI"
+                                            : L"CUSTOM IPCA: Vector UI");
+        const float title_right = std::max(rectangle.left + 12.0F, badge_rect.left - 8.0F);
+        DrawText(title, label_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 7.0F, title_right,
+                             rectangle.top + 26.0F),
+                 vanilla ? AmberColor() : CyanColor());
+        DrawText(subtitle, status_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 10.0F,
+                             rectangle.bottom - 4.0F),
+                 vanilla ? AmberColor() : SecondaryTextColor());
+
+        if (focused_target_ == FocusTarget::UiStyle && ::GetFocus() == window_)
         {
             const D2D1_RECT_F focus_rectangle =
                 D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
@@ -1279,6 +1365,10 @@ class LauncherWindow final
         if (ContainsPoint(layout.graphics_mode, point))
         {
             return FocusTarget::GraphicsMode;
+        }
+        if (ContainsPoint(layout.ui_style, point))
+        {
+            return FocusTarget::UiStyle;
         }
         if (ContainsPoint(layout.gamepad, point))
         {
@@ -1458,15 +1548,25 @@ class LauncherWindow final
         case FocusTarget::GraphicsMode:
         {
             const bool keep_pc_text = preferences_.graphics.pc_adapted_text;
+            const runtime::UiThemeStyle keep_ui_style = preferences_.graphics.ui_style;
             preferences_.graphics =
                 preferences_.graphics.preset == runtime::RenderingPreset::EnhancedPc
                     ? runtime::GraphicsSettings::MakeRetailPs2()
                     : runtime::GraphicsSettings::MakeEnhancedPc();
             preferences_.graphics.pc_adapted_text = keep_pc_text;
+            preferences_.graphics.ui_style = keep_ui_style;
             PersistPreferencesBestEffort();
             ::InvalidateRect(window_, nullptr, FALSE);
             break;
         }
+        case FocusTarget::UiStyle:
+            preferences_.graphics.ui_style =
+                preferences_.graphics.ui_style == runtime::UiThemeStyle::VanillaDisc
+                    ? runtime::UiThemeStyle::CustomIpca
+                    : runtime::UiThemeStyle::VanillaDisc;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
         case FocusTarget::Gamepad:
             preferences_.gamepad_enabled = !preferences_.gamepad_enabled;
             PersistPreferencesBestEffort();

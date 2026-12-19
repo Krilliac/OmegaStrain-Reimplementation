@@ -23,6 +23,7 @@
 #include "sdl_platform_service.h"
 #include "tactical_gameplay_session.h"
 #include "tactical_mission_world.h"
+#include "vanilla_fnt_text_renderer.h"
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/game_data_service.h"
@@ -679,6 +680,12 @@ public:
         return flashlight_enabled_;
     }
     void ToggleFlashlightLive() noexcept;
+    [[nodiscard]] runtime::UiThemeStyle active_ui_theme_style() const noexcept
+    {
+        return graphics_settings_.ui_style;
+    }
+    [[nodiscard]] bool vanilla_ui_font_loaded() const noexcept;
+    void ToggleUiThemeLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
     [[nodiscard]] bool pc_debrief_panel_active() const noexcept;
     [[nodiscard]] bool pause_menu_open() const noexcept;
@@ -860,6 +867,7 @@ private:
     static constexpr std::uint32_t kToggleFlashlightAction = 53U;
     static constexpr std::uint32_t kTogglePauseMenuAction = 54U;
     static constexpr std::uint32_t kSandboxSelectGadgetAction = 55U;
+    static constexpr std::uint32_t kToggleUiThemeAction = 56U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -986,6 +994,7 @@ private:
     [[nodiscard]] bool RetailPreviewActive() const noexcept
     {
         return IsRetailPreviewMode() &&
+               !retail_front_end_suppressed_ &&
                front_end_state_.mode != FrontEndMode::DiagnosticPlay &&
                retail_front_end_ready_ &&
                retail_front_end_texture_valid_ &&
@@ -994,6 +1003,9 @@ private:
                retail_composed_nav_.has_value() &&
                *retail_composed_nav_ == retail_nav_;
     }
+    void EnsureVanillaUiFontLoaded() noexcept;
+    [[nodiscard]] VanillaBitmapFontView GetVanillaUiFontView() const noexcept;
+    [[nodiscard]] bool EnsureRetailFrontEndPreviewActive() noexcept;
     // [game/main thread; no concurrent use] One-time developer-preview startup.
     // OPENOMEGA_ENABLE_RETAIL_FRONT_END is an explicit per-run opt-in; it never
     // changes RetailRequired authorization. Never throws.
@@ -1916,6 +1928,18 @@ private:
             bool has_hash = false;
         };
         std::unique_ptr<EnhancedHudOverlayState> enhanced_hud;
+        struct CachedVanillaUiFont final
+        {
+            std::vector<VanillaGlyphUvRect> glyphs{};
+            float space_advance_px = 0.0F;
+            std::vector<std::uint8_t> atlas_rgba8{};
+            std::uint32_t atlas_width = 0U;
+            std::uint32_t atlas_height = 0U;
+            bool loaded = false;
+            bool attempted = false;
+            bool disk_load_attempted = false;
+        };
+        std::unique_ptr<CachedVanillaUiFont> vanilla_ui_font;
         std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;
         std::vector<multiplayer_net::MpIpv4Endpoint> mp_discovery_probe_targets{};
         std::uint16_t mp_discovery_broadcast_port = 0U;
@@ -2379,6 +2403,7 @@ private:
     // through RetailPreviewActive(), never through a partial ready/bundle state.
     runtime::RenderDrawList retail_front_end_draw_list_;
     bool retail_front_end_ready_ = false;
+    bool retail_front_end_suppressed_ = false;
     // The first successful compose creates the resident texture; subsequent
     // candidate frames update it in place. Interactive timing uses a private
     // remainder independent of the paused gameplay clock.

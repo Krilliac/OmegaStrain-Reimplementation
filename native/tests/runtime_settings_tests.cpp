@@ -900,6 +900,98 @@ int RuntimeSettingsFailureCount()
             gfx_dir / ".." / "PrivateUser-SecretVault-gfx.cfg", custom_gfx);
         Check(!dotdot_gfx && dotdot_gfx.error().find("PrivateUser") == std::string::npos,
             "SaveRuntimeGraphicsSettingsAtomically rejects '..' traversal without path echo");
+
+        // Wave 33: UiThemeStyle (custom-ipca vs vanilla-disc) parsing, round-trip, default
+        // omission/stripping, and fail-closed validation.
+        static_assert(omega::runtime::UiThemeStyleName(omega::runtime::UiThemeStyle::CustomIpca) ==
+                      "custom-ipca");
+        static_assert(omega::runtime::UiThemeStyleName(omega::runtime::UiThemeStyle::VanillaDisc) ==
+                      "vanilla-disc");
+
+        omega::runtime::LaunchOptions vanilla_ui_opts;
+        vanilla_ui_opts.config_overrides.push_back(
+            {.key = "graphics.preset", .value = "enhanced-pc"});
+        vanilla_ui_opts.config_overrides.push_back(
+            {.key = "graphics.ui_style", .value = "vanilla-disc"});
+        const auto vanilla_ui_cfg = omega::runtime::LoadRuntimeConfig(vanilla_ui_opts);
+        Check(vanilla_ui_cfg.has_value(), "graphics.ui_style=vanilla-disc parses cleanly");
+        if (vanilla_ui_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*vanilla_ui_cfg);
+            auto expected = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            expected.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+            Check(resolved.has_value() && resolved->graphics == expected,
+                "graphics.ui_style=vanilla-disc resolves cleanly on top of enhanced-pc");
+        }
+
+        omega::runtime::LaunchOptions custom_ui_opts;
+        custom_ui_opts.config_overrides.push_back(
+            {.key = "graphics.ui_style", .value = "custom-ipca"});
+        const auto custom_ui_cfg = omega::runtime::LoadRuntimeConfig(custom_ui_opts);
+        if (custom_ui_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*custom_ui_cfg);
+            Check(resolved.has_value() &&
+                      resolved->graphics.ui_style == omega::runtime::UiThemeStyle::CustomIpca,
+                "graphics.ui_style=custom-ipca resolves cleanly");
+        }
+
+        omega::runtime::LaunchOptions bad_ui_style;
+        bad_ui_style.config_overrides.push_back(
+            {.key = "graphics.ui_style", .value = "PrivateUser-SecretVault-bad"});
+        const auto bad_ui_cfg = omega::runtime::LoadRuntimeConfig(bad_ui_style);
+        if (bad_ui_cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*bad_ui_cfg),
+                "graphics.ui_style: must be custom-ipca or vanilla-disc",
+                "invalid graphics.ui_style fails closed without echoing raw value");
+        }
+
+        const auto ui_style_cfg = root / "ui_style_gfx.cfg";
+        Check(WriteTextFile(ui_style_cfg,
+                  "log.minimum_severity = warning\n"
+                  "accessibility.audio_cue_captions = true\n"),
+            "seed config with unrelated keys for graphics.ui_style persistence test");
+        auto vanilla_gfx = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        vanilla_gfx.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(ui_style_cfg, vanilla_gfx)
+                  .has_value(),
+            "SaveRuntimeGraphicsSettingsAtomically persists VanillaDisc ui_style");
+        const auto loaded_vanilla_store = omega::runtime::LoadConfigFile(ui_style_cfg);
+        Check(loaded_vanilla_store.has_value() &&
+                  loaded_vanilla_store->entry_count() == 4U &&
+                  loaded_vanilla_store->GetString("graphics.ui_style") ==
+                      std::optional<std::string_view>{"vanilla-disc"},
+            "persisting VanillaDisc on EnhancedPc writes graphics.preset and graphics.ui_style while preserving unrelated keys");
+        if (loaded_vanilla_store)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_vanilla_store);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Warning &&
+                      resolved->accessibility.audio_cue_captions &&
+                      resolved->graphics == vanilla_gfx,
+                "persisted VanillaDisc ui_style round-trips cleanly");
+        }
+
+        vanilla_gfx.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(ui_style_cfg, vanilla_gfx)
+                  .has_value(),
+            "resetting ui_style to CustomIpca saves atomically");
+        const auto stripped_ui_store = omega::runtime::LoadConfigFile(ui_style_cfg);
+        Check(stripped_ui_store.has_value() &&
+                  stripped_ui_store->entry_count() == 3U &&
+                  !stripped_ui_store->Contains("graphics.ui_style") &&
+                  stripped_ui_store->Contains("graphics.preset") &&
+                  stripped_ui_store->Contains("log.minimum_severity") &&
+                  stripped_ui_store->Contains("accessibility.audio_cue_captions"),
+            "resetting ui_style to default CustomIpca strips graphics.ui_style while preserving preset and unrelated keys");
+
+        auto corrupt_ui_gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
+        corrupt_ui_gfx.ui_style = static_cast<omega::runtime::UiThemeStyle>(99U);
+        CheckInputFreeError(
+            omega::runtime::SaveRuntimeGraphicsSettingsAtomically(ui_style_cfg, corrupt_ui_gfx),
+            "graphics.ui_style is invalid",
+            "SaveRuntimeGraphicsSettingsAtomically rejects invalid UiThemeStyle enum value");
     }
 
     std::filesystem::remove_all(root, file_error);

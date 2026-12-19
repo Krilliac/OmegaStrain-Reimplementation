@@ -32,7 +32,7 @@ inline constexpr std::array<runtime::LogicalInputAction, 6U> kPcControlsPage2Act
 
 inline constexpr std::size_t kPcControlsPageCount = 4U;
 inline constexpr std::size_t kPcControlsPage3SettingCount = 12U;
-inline constexpr std::size_t kPcControlsPage4SettingCount = 7U;
+inline constexpr std::size_t kPcControlsPage4SettingCount = 8U;
 static_assert(kPcControlsActions.size() + kPcControlsPage2Actions.size() ==
     runtime::kLogicalInputActionCount);
 
@@ -165,10 +165,12 @@ constexpr bool AdjustPcControlsPage4Setting(const std::size_t index,
     case 0U:
     {
         const bool keep_pc_text = graphics.pc_adapted_text;
+        const runtime::UiThemeStyle keep_ui_style = graphics.ui_style;
         graphics = (graphics.preset == runtime::RenderingPreset::EnhancedPc)
             ? runtime::GraphicsSettings::MakeRetailPs2()
             : runtime::GraphicsSettings::MakeEnhancedPc();
         graphics.pc_adapted_text = keep_pc_text;
+        graphics.ui_style = keep_ui_style;
         return true;
     }
     case 1U:
@@ -192,6 +194,11 @@ constexpr bool AdjustPcControlsPage4Setting(const std::size_t index,
     case 6U:
         graphics.pc_adapted_text = !graphics.pc_adapted_text;
         return true;
+    case 7U:
+        graphics.ui_style = (graphics.ui_style == runtime::UiThemeStyle::VanillaDisc)
+            ? runtime::UiThemeStyle::CustomIpca
+            : runtime::UiThemeStyle::VanillaDisc;
+        return true;
     default:
         return false;
     }
@@ -208,8 +215,10 @@ constexpr bool ResetPcControlsPage4Setting(const std::size_t index,
     case 0U:
     {
         const bool keep_pc_text = graphics.pc_adapted_text;
+        const runtime::UiThemeStyle keep_ui_style = graphics.ui_style;
         graphics = kDefaultGfx;
         graphics.pc_adapted_text = keep_pc_text;
+        graphics.ui_style = keep_ui_style;
         return true;
     }
     case 1U: graphics.internal_scale_percent = kDefaultGfx.internal_scale_percent; return true;
@@ -218,6 +227,7 @@ constexpr bool ResetPcControlsPage4Setting(const std::size_t index,
     case 4U: graphics.anisotropic_filtering = kDefaultGfx.anisotropic_filtering; return true;
     case 5U: graphics.filmic_tonemap = kDefaultGfx.filmic_tonemap; return true;
     case 6U: graphics.pc_adapted_text = kDefaultGfx.pc_adapted_text; return true;
+    case 7U: graphics.ui_style = kDefaultGfx.ui_style; return true;
     default: return false;
     }
 }
@@ -267,7 +277,7 @@ inline constexpr Rect kSave{532U, 374U, 84U, 24U};
     }
     if (page == 3U)
     {
-        return {24U, 104U + index * 34U, 592U, 28U};
+        return {24U, 102U + index * 33U, 592U, 26U};
     }
     return ActionRow(index);
 }
@@ -281,7 +291,7 @@ inline constexpr Rect kSave{532U, 374U, 84U, 24U};
     const std::size_t page, const Rect row) noexcept
 {
     if (page == 3U)
-        return {row.x + 360U, row.y + 3U, 222U, 22U};
+        return {row.x + 360U, row.y + 3U, 222U, 20U};
     return Keycap(row);
 }
 
@@ -308,10 +318,10 @@ inline constexpr std::array<std::string_view, 12U> kPage3Labels{{
     "HUD SCALE", "HIGH CONTRAST", "TOGGLE AIM", "TOGGLE CROUCH",
     "TOGGLE SPRINT", "AUDIO CAPTIONS",
 }};
-inline constexpr std::array<std::string_view, 7U> kPage4Labels{{
+inline constexpr std::array<std::string_view, 8U> kPage4Labels{{
     "GRAPHICS PRESET", "RENDER SCALE", "ENHANCED LIGHTING",
     "ACTOR SHADOWS", "ANISOTROPIC 8X", "FILMIC TONEMAP",
-    "PC TEXT REWORDING",
+    "PC TEXT REWORDING", "UI STYLE",
 }};
 static_assert(kPage2Labels.size() == kPcControlsPage2Actions.size());
 static_assert(kPage3Labels.size() == kPcControlsPage3SettingCount);
@@ -360,6 +370,10 @@ static_assert(kPage4Labels.size() == kPcControlsPage4SettingCount);
     case 4U: return graphics.anisotropic_filtering ? "ON" : "OFF";
     case 5U: return graphics.filmic_tonemap ? "ON" : "OFF";
     case 6U: return graphics.pc_adapted_text ? "ON" : "OFF";
+    case 7U:
+        return graphics.ui_style == runtime::UiThemeStyle::VanillaDisc
+            ? "VANILLA DISC"
+            : "CUSTOM IPCA";
     default: return "";
     }
 }
@@ -614,7 +628,7 @@ void RasterizePcControls(const std::span<std::byte> pixels,
         }
 
         DrawIpcaTextRgba8(s, labels[i], static_cast<float>(row.x) + 12.0F,
-            static_cast<float>(row.y) + 9.0F, 10.0F,
+            static_cast<float>(row.y) + (static_cast<float>(row.height) - 10.0F) * 0.5F, 10.0F,
             focused ? p.gold : (hovered ? p.ink : p.muted), 0.13F, false, {0U, 0U, 0U, 0U},
             page4 ? 336.0F : 152.0F);
 

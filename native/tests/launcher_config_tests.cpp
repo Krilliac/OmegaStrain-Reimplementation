@@ -398,6 +398,55 @@ int main()
         bad_gfx_scale.graphics.internal_scale_percent = 250U;
         CheckSanitizedFailure(SaveLauncherPreferencesAtomically(gfx_config, bad_gfx_scale),
             "SaveLauncherPreferencesAtomically rejects internal_scale_percent > 200");
+
+        // Wave 33: graphics.ui_style (custom-ipca vs vanilla-disc) round-trip, default
+        // stripping, and fail-closed validation.
+        LauncherPreferences ui_prefs{};
+        ui_prefs.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        ui_prefs.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        Check(SaveLauncherPreferencesAtomically(gfx_config, ui_prefs).has_value(),
+            "VanillaDisc launcher ui_style saves atomically");
+        const auto loaded_ui = LoadLauncherPreferences(gfx_config);
+        const auto loaded_ui_store = omega::runtime::LoadConfigFile(gfx_config);
+        Check(loaded_ui.has_value() && loaded_ui->graphics == ui_prefs.graphics &&
+                  loaded_ui_store &&
+                  loaded_ui_store->GetString("graphics.ui_style") ==
+                      std::optional<std::string_view>{"vanilla-disc"} &&
+                  loaded_ui_store->GetString("log.minimum_severity") ==
+                      std::optional<std::string_view>{"warning"},
+            "VanillaDisc launcher ui_style round-trips and preserves unrelated entries");
+
+        ui_prefs.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+        Check(SaveLauncherPreferencesAtomically(gfx_config, ui_prefs).has_value(),
+            "resetting launcher ui_style to CustomIpca saves atomically");
+        const auto stripped_ui = LoadLauncherPreferences(gfx_config);
+        const auto stripped_ui_store = omega::runtime::LoadConfigFile(gfx_config);
+        Check(stripped_ui.has_value() &&
+                  stripped_ui->graphics.ui_style == omega::runtime::UiThemeStyle::CustomIpca &&
+                  stripped_ui_store && !stripped_ui_store->Contains("graphics.ui_style") &&
+                  stripped_ui_store->Contains("graphics.preset") &&
+                  stripped_ui_store->Contains("log.minimum_severity"),
+            "resetting launcher ui_style to CustomIpca strips graphics.ui_style while preserving preset and unrelated entries");
+
+        const std::filesystem::path explicit_custom_ui = root / "explicit-custom-ui.cfg";
+        Check(WriteTextFile(explicit_custom_ui, "graphics.ui_style = custom-ipca\n"),
+            "explicit graphics.ui_style=custom-ipca fixture writes");
+        const auto parsed_custom_ui = LoadLauncherPreferences(explicit_custom_ui);
+        Check(parsed_custom_ui.has_value() &&
+                  parsed_custom_ui->graphics.ui_style == omega::runtime::UiThemeStyle::CustomIpca,
+            "LoadLauncherPreferences accepts explicit graphics.ui_style=custom-ipca");
+
+        const std::filesystem::path bad_ui_style = root / "bad-ui-style.cfg";
+        Check(WriteTextFile(bad_ui_style,
+                  "graphics.ui_style = PrivateUser-SecretVault-bad\n"),
+            "invalid graphics.ui_style fixture writes");
+        CheckSanitizedFailure(LoadLauncherPreferences(bad_ui_style),
+            "LoadLauncherPreferences rejects invalid graphics.ui_style without echoing raw value");
+
+        LauncherPreferences invalid_enum_ui{};
+        invalid_enum_ui.graphics.ui_style = static_cast<omega::runtime::UiThemeStyle>(77U);
+        CheckSanitizedFailure(SaveLauncherPreferencesAtomically(gfx_config, invalid_enum_ui),
+            "SaveLauncherPreferencesAtomically rejects invalid UiThemeStyle enum value");
     }
 
     std::filesystem::remove_all(root, file_error);

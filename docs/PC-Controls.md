@@ -23,6 +23,10 @@ and gameplay. These controls describe the current PC viewer.
 | Toggle mouse look | M | Unbound |
 | Primary weapon slot | 1 | Unbound |
 | Sidearm slot | 2 | Unbound |
+| Gadget slot | 3 | Unbound |
+| Pause menu | P | Unbound |
+| Graphics preset toggle | Insert | Unbound |
+| UI style toggle | Home | Unbound |
 
 Hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
@@ -74,14 +78,18 @@ stays unavailable during movies, capture/replay runs, fixed-step runs and
 multiplayer sessions. Gameplay or title animation pauses while the panel is
 open. All 22 actions have two slots across Pages 1 and 2 (16 movement, combat
 and equipment actions on Page 1; 6 menu and system actions on Page 2: Confirm,
-Cancel/Back, Next Page, Prev Page, Wireframe and Pause/Quit), and Page 3
+Cancel/Back, Next Page, Prev Page, Wireframe and Pause/Quit). Page 3
 (**Tuning & Accessibility**) exposes all 6 input tuning controls on the left
-column and all 6 accessibility toggles/steppers on the right column.
+column and all 6 accessibility toggles/steppers on the right column, and Page 4
+(**Graphics & Rendering**) exposes 8 full-width rendering and presentation
+controls (Rendering Preset, Internal Resolution Scale, Enhanced Lighting, Actor
+Contact Shadows, Anisotropic Filtering, Filmic Tonemap, PC-Adapted Menu Text,
+and **UI Style**: `CUSTOM IPCA` vs `VANILLA DISC`).
 
 With a mouse, click an action name to select it. Click **Primary** or
-**Secondary** at the top to switch slots, or click **PAGE 1/3 [ ]** to cycle
+**Secondary** at the top to switch slots, or click **PAGE 1/4 [ ]** to cycle
 pages. Click the binding beside an action on Pages 1–2 to start listening, then
-press the new key or mouse button. On Page 3, click any row (or press Enter) to
+press the new key or mouse button. On Pages 3–4, click any row (or press Enter) to
 step or toggle that setting, or click **Clear** / press Delete to reset that
 row to its default.
 The editor uses the **physical left button** for these clicks even if you
@@ -98,15 +106,15 @@ cancel. The Save and Clear buttons are hidden until listening ends.
 With a keyboard, use these shortcuts.
 
 - Up/Down selects a row. Left/Right switches columns at the same row on Pages 1 and 3.
-- `[` or `]` cycles through Pages 1, 2 and 3.
+- `[` or `]` cycles through Pages 1, 2, 3 and 4.
 - Tab switches between primary and secondary slots on Pages 1–2.
 - Enter listens for a key, mouse button or an enabled controller button or trigger
-  on Pages 1–2, or steps/toggles the selected tuning or accessibility setting on Page 3.
+  on Pages 1–2, or steps/toggles the selected setting on Pages 3–4.
   While listening, Tab and Delete are bindable keys. Stick motion is ignored.
 - Escape or F2 while listening cancels that capture and keeps the panel open.
-- Delete while browsing clears the selected binding slot on Pages 1–2, or resets the selected setting to default on Page 3.
-- F8 saves the draft (`input_bindings.cfg` and, when accessibility changed, `openomega.cfg`) and applies it immediately, keeping the panel open.
-- F9 restores default bindings, tuning and accessibility in the draft. F8 is required to apply that reset.
+- Delete while browsing clears the selected binding slot on Pages 1–2, or resets the selected setting to default on Pages 3–4.
+- F8 saves the draft (`input_bindings.cfg` and, when accessibility or graphics/UI style changed, `openomega.cfg`) and applies it immediately, keeping the panel open.
+- F9 restores default bindings, tuning, accessibility and graphics/UI style in the draft. F8 is required to apply that reset.
 - Escape or F2 while browsing closes the panel and discards unsaved changes.
 
 With controller input enabled, the D-pad moves between actions and columns.
@@ -626,3 +634,29 @@ Active toggle latches reset cleanly on window focus loss, opening the F2
 controls or level details overlay, switching camera/inspection views, or player
 incapacitation. When `accessibility.audio_cue_captions` is `false` (default) or
 all active cues expire, the bottom caption strip releases its GPU texture.
+
+## Switch UI style (`graphics.ui_style`: Custom IPCA vs Vanilla Disc)
+
+In `--developer-diagnostics` mode, OpenOmega supports live bidirectional
+switching between the modern project-authored **Custom IPCA** vector UI
+(`custom-ipca`, default) and the **Vanilla Disc** 2004 PS2 presentation style
+(`vanilla-disc`) across the Front-End menus, tactical HUD, Pause Menu & Mission
+Dossier, and Mission Debrief. Normal `RetailRequired` launches remain
+unconditionally fail-closed regardless of `graphics.ui_style`.
+
+| Surface / Config | Control | Behavior |
+| --- | --- | --- |
+| `openomega.cfg` or `--set` | `graphics.ui_style=custom-ipca` or `vanilla-disc` | Selects startup UI theme (`custom-ipca` default, omitted when saving default; invalid values fail closed without echoing raw input) |
+| Windows Launcher (`openomega_launcher.exe`) | **UI STYLE** button (`IPCA` / `DISC`) | Toggles between `CUSTOM IPCA` and `VANILLA DISC` and persists to `openomega.cfg` |
+| PC Controls Page 4 (`GRAPHICS & RENDERING`) | Row 8 **UI STYLE** (`Enter`/click, `Delete` reset, `F8` save) | Toggles `CUSTOM IPCA` / `VANILLA DISC`, applies live on `F8`, and persists to `openomega.cfg` |
+| Front-End, Gameplay & Pause Menu | **Home** | Instantly switches between Custom IPCA and Vanilla Disc live and persists best-effort when a config path is active |
+| Pause Menu (Main screen) | **Tab** (or **Home**) | Toggles `UI: CUSTOM` / `UI: VANILLA` live in place while keeping the Pause Menu open |
+
+When `vanilla-disc` is active with mounted game data, the Front-End activates
+the decoded disc menu preview (`Title` / `CreateAgent` / `LoadAgent`), and the
+in-game tactical HUD, Pause Menu, and Mission Debrief adopt the classic PS2
+cobalt-phosphor palette and rasterize text from the mounted disc `.FNT` glyph
+atlas on CPU (falling back cleanly to built-in glyphs when unmounted, and
+honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
+is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
+rendering presets preserves the active `graphics.ui_style`.

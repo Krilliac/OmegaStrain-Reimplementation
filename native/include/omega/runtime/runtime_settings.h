@@ -46,6 +46,18 @@ enum class RenderingPreset : std::uint8_t
     return preset == RenderingPreset::EnhancedPc ? "enhanced-pc" : "ps2-classic";
 }
 
+enum class UiThemeStyle : std::uint8_t
+{
+    CustomIpca = 0U,
+    VanillaDisc = 1U,
+};
+
+[[nodiscard]] constexpr std::string_view UiThemeStyleName(
+    const UiThemeStyle style) noexcept
+{
+    return style == UiThemeStyle::VanillaDisc ? "vanilla-disc" : "custom-ipca";
+}
+
 struct GraphicsSettings
 {
     RenderingPreset preset = RenderingPreset::RetailPs2;
@@ -55,6 +67,7 @@ struct GraphicsSettings
     bool anisotropic_filtering = false;
     bool filmic_tonemap = false;
     bool pc_adapted_text = true;
+    UiThemeStyle ui_style = UiThemeStyle::CustomIpca;
 
     [[nodiscard]] static constexpr GraphicsSettings MakeRetailPs2() noexcept
     {
@@ -66,6 +79,7 @@ struct GraphicsSettings
             .anisotropic_filtering = false,
             .filmic_tonemap = false,
             .pc_adapted_text = true,
+            .ui_style = UiThemeStyle::CustomIpca,
         };
     }
 
@@ -79,6 +93,7 @@ struct GraphicsSettings
             .anisotropic_filtering = true,
             .filmic_tonemap = true,
             .pc_adapted_text = true,
+            .ui_style = UiThemeStyle::CustomIpca,
         };
     }
 
