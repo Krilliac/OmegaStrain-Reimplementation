@@ -4,6 +4,7 @@
 #include "pc_controls_view.h"
 #include "pc_debrief_view.h"
 #include "pc_movie_view.h"
+#include "pc_mp_lobby_view.h"
 #include "pc_pause_menu_view.h"
 #include "pc_save_slots_view.h"
 #include "vanilla_fnt_text_renderer.h"
@@ -1463,6 +1464,261 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
               RegionDifferenceBytes(cc_w56_def, cc_tab_px, kCcW, 22U, 90U, 270U, 16U) > 150U &&
               RegionDifferenceBytes(cc_w56_def, cc_both_px, kCcW, 120U, 134U, 400U, 220U) == 0U,
           "RasterizeVanillaCommandCenterRgba8 renders medals and sub_view_tab_hint cleanly without touching centered 6-row menu");
+
+    // 6i. Wave 59: VanillaCommandCenter structured sub-view card (bit-exact empty baseline,
+    //     non-overlapping header/footer preservation for 8-row Ranks / Briefing / Dossier).
+    VanillaCommandCenterViewData cc_w59_empty = cc_w56_base;
+    cc_w59_empty.sub_view_heading = "";
+    cc_w59_empty.sub_view_subheading = "";
+    cc_w59_empty.sub_view_line_count = 0U;
+    Check(render_cc(cc_w59_empty) == cc_w56_def,
+          "RasterizeVanillaCommandCenterRgba8 keeps empty sub-view fields bit-exact");
+
+    VanillaCommandCenterViewData cc_w59_ranks = cc_w56_base;
+    cc_w59_ranks.sub_view_heading = "AGENCY RANK LADDER";
+    cc_w59_ranks.sub_view_subheading = "R4 SENIOR AGENT";
+    cc_w59_ranks.sub_view_lines = {{
+        "R1 RECRUIT              0/18  [EARNED]",
+        "R2 FIELD AGENT          2/18  [EARNED]",
+        "R3 FIELD OFFICER        5/18  [EARNED]",
+        "> R4 SENIOR AGENT       8/18  [CURRENT]",
+        "R5 INTELLIGENCE OFFICER 11/18 [LOCKED]",
+        "R6 LEAD OPERATIVE       14/18 [LOCKED]",
+        "R7 FIELD SUPERVISOR     16/18 [LOCKED]",
+        "R8 IPCA DIRECTOR        18/18 [LOCKED]",
+    }};
+    cc_w59_ranks.sub_view_line_count = 8U;
+    const auto cc_ranks_px = render_cc(cc_w59_ranks);
+    bool ranks_trail_ok = true;
+    for (std::size_t i = kCcBytes; i < kCcBytes + kTrailBytes; ++i) {
+      if (cc_ranks_px[i] != 0xA5U) {
+        ranks_trail_ok = false;
+        break;
+      }
+    }
+    Check(ranks_trail_ok && cc_ranks_px != cc_w56_def &&
+              RegionDifferenceBytes(cc_w56_def, cc_ranks_px, kCcW, 22U, 112U, 596U, 276U) > 10'000U &&
+              RegionDifferenceBytes(cc_w56_def, cc_ranks_px, kCcW, 0U, 0U, kCcW, 108U) == 0U &&
+              RegionDifferenceBytes(cc_w56_def, cc_ranks_px, kCcW, 0U, 396U, kCcW, kCcH - 396U) == 0U,
+          "RasterizeVanillaCommandCenterRgba8 renders 8-row sub-view card cleanly without touching header or footer");
+  }
+
+  // 6j. Wave 59: Pause 3:LOADOUT [PREVIEW] badge, R EQMODIFY ballistics, and tab footer hints
+  //     across CustomIpca, WCAG high_contrast, and unmounted VanillaDisc.
+  {
+    PcPauseMenuViewData load_base = pause;
+    load_base.dossier.dossier_tab = 2U;
+    load_base.dossier.active_slot_label = "PRIMARY";
+    load_base.dossier.weapon_class_label = "MARKSMAN";
+    load_base.dossier.weapon_curve_from_gun = true;
+    load_base.dossier.ammo_in_magazine = 8U;
+    load_base.dossier.ammo_reserve = 40U;
+    load_base.dossier.weapon_rpm = 180U;
+    load_base.dossier.weapon_damage = 58U;
+    load_base.dossier.weapon_range_m = 520U;
+    load_base.dossier.weapon_reload_ms = 1450U;
+
+    const auto check_loadout_style = [&](PcPauseMenuViewData tmpl,
+                                         const std::string_view style_name) {
+      const auto setup_live = render_pause(tmpl);
+
+      PcPauseMenuViewData setup_preview = tmpl;
+      setup_preview.dossier.is_slot_preview = true;
+      setup_preview.dossier.active_slot_label = "SIDEARM";
+      const auto setup_preview_px = render_pause(setup_preview);
+
+      PcPauseMenuViewData modify_gun = tmpl;
+      modify_gun.dossier.loadout_modify_subview = true;
+      modify_gun.dossier.weapon_barrel_label = "MATCH LONG";
+      modify_gun.dossier.weapon_spread_deg = 0.35F;
+      const auto modify_gun_px = render_pause(modify_gun);
+
+      PcPauseMenuViewData modify_def = modify_gun;
+      modify_def.dossier.weapon_curve_from_gun = false;
+      modify_def.dossier.weapon_barrel_label = "COMPACT";
+      modify_def.dossier.weapon_spread_deg = 2.40F;
+      const auto modify_def_px = render_pause(modify_def);
+
+      PcPauseMenuViewData modify_preview = modify_gun;
+      modify_preview.dossier.is_slot_preview = true;
+      const auto modify_preview_px = render_pause(modify_preview);
+
+      // Tab 0 & Tab 1 must stay bit-exact even when new Tab 2 fields are set.
+      PcPauseMenuViewData t0_clean = tmpl;
+      t0_clean.dossier.dossier_tab = 0U;
+      PcPauseMenuViewData t0_with_new = modify_preview;
+      t0_with_new.dossier.dossier_tab = 0U;
+      PcPauseMenuViewData t1_clean = tmpl;
+      t1_clean.dossier.dossier_tab = 1U;
+      PcPauseMenuViewData t1_with_new = modify_preview;
+      t1_with_new.dossier.dossier_tab = 1U;
+
+      bool bounds_ok = true;
+      if (!tmpl.vanilla_style) {
+        const std::array<const std::vector<std::uint8_t> *, 3U> frames{
+            &setup_preview_px, &modify_gun_px, &modify_preview_px};
+        for (const auto *frame : frames) {
+          const auto g_ref = PixelAtRgba8(*frame, kPauseW, 286U, 392U);
+          const auto r_ref = PixelAtRgba8(*frame, kPauseW, 622U, 392U);
+          for (std::uint32_t y = 74U; y <= 388U; ++y) {
+            if (PixelAtRgba8(*frame, kPauseW, 286U, y) != g_ref ||
+                PixelAtRgba8(*frame, kPauseW, 622U, y) != r_ref) {
+              bounds_ok = false;
+              break;
+            }
+          }
+        }
+      }
+
+      // Footer hint changes between R: MODIFY (setup) and R: SETUP (modify).
+      const std::size_t footer_diff =
+          RegionDifferenceBytes(setup_live, modify_gun_px, kPauseW, 204U, 366U, 412U, 24U);
+
+      Check(setup_preview_px != setup_live && modify_gun_px != setup_live &&
+                modify_def_px != modify_gun_px &&
+                modify_preview_px != modify_gun_px &&
+                render_pause(t0_clean) == render_pause(t0_with_new) &&
+                render_pause(t1_clean) == render_pause(t1_with_new) &&
+                bounds_ok && footer_diff > 40U,
+            std::string("PcPauseMenuView Tab 2 [PREVIEW] + EQMODIFY + footer hint parity in ") +
+                std::string(style_name));
+    };
+
+    check_loadout_style(load_base, "CustomIpca");
+    PcPauseMenuViewData load_hc = load_base;
+    load_hc.high_contrast = true;
+    check_loadout_style(load_hc, "WCAG high_contrast");
+    PcPauseMenuViewData load_van = load_base;
+    load_van.vanilla_style = true;
+    load_van.vanilla_font = font_view;
+    check_loadout_style(load_van, "VanillaDisc");
+  }
+
+  // 6k. Wave 59: VanillaDisc footer clearance (zero non-backdrop pixels in y >= 396)
+  //     for Movie Browser, Save Slots, and MP Lobby + CustomIpca long-row / header safety.
+  {
+    constexpr std::uint32_t kPanelW = 640U;
+    constexpr std::uint32_t kPanelH = 448U;
+    constexpr std::size_t kPanelBytes = static_cast<std::size_t>(kPanelW) * kPanelH * 4U;
+
+    const auto make_backdrop_ref = [&](const std::uint8_t base_alpha) {
+      std::vector<std::uint8_t> ref(kPanelBytes, 0U);
+      const auto surf = ipca_ui::MakeSurface(ref, kPanelW, kPanelH);
+      vanilla_fnt_detail::DrawPs2DiscModalBackdropRgba8(
+          surf, synth_disc_bg.data(), 64U, 48U, base_alpha, false);
+      return ref;
+    };
+
+    const auto bg_ref_255 = make_backdrop_ref(255U);
+    const auto bg_ref_236 = make_backdrop_ref(236U);
+
+    // 1. Movie Browser VanillaDisc clearance (keyboard + gamepad, .FNT + fallback font).
+    const std::array<PcMovieRow, 8U> full_movies{{
+        {.label = "OPENING_BRIEFING_SEQ_01", .byte_size = 4'194'304ULL},
+        {.label = "TORONTO_SECTOR_INSERTION", .byte_size = 2'097'152ULL},
+        {.label = "MINSK_SAFEHOUSE_INTEL", .byte_size = 3'145'728ULL},
+        {.label = "TOKYO_TOWER_INFILTRATION", .byte_size = 5'242'880ULL},
+        {.label = "BELARUS_RAIL_EXTRACTION", .byte_size = 1'048'576ULL},
+        {.label = "UKRAINE_HARBOR_APPROACH", .byte_size = 2'621'440ULL},
+        {.label = "MYANMAR_RIVER_DEBRIEF", .byte_size = 1'572'864ULL},
+        {.label = std::string_view("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"), .byte_size = 8'388'608ULL},
+    }};
+    VanillaDiscPanelStyle van_mov_nofont = van_modal_disc;
+    van_mov_nofont.vanilla_font = {};
+    for (const bool pad : {false, true}) {
+      for (const VanillaDiscPanelStyle &st : {van_modal_disc, van_mov_nofont}) {
+        std::vector<std::byte> buf(kPanelBytes, std::byte{0U});
+        RasterizePcMovies(buf, full_movies, full_movies.size(), 2U,
+                          "PLAYING BRIEFING ARCHIVE CLIP", TestBitmapGlyph, pad,
+                          {}, false, st, false);
+        const auto u8 = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t *>(buf.data()), buf.size());
+        Check(RegionDifferenceBytes(bg_ref_255, u8, kPanelW, 0U, 396U, kPanelW, kPanelH - 396U) == 0U,
+              "PcMovieBrowser VanillaDisc keeps y >= 396 completely clear of retail backdrop glyphs");
+      }
+    }
+
+    // 2. Save Slots VanillaDisc clearance (8 occupied slots, .FNT + fallback) + CustomIpca badge clamp.
+    std::array<omega::persistence::PcSaveSlotSummary, omega::persistence::kMaxPcSaveSlots> slots8{};
+    for (std::size_t i = 0U; i < slots8.size(); ++i) {
+      slots8[i].occupied = true;
+      slots8[i].label = "CAMPAIGN CHECKPOINT LONG LABEL";
+      slots8[i].level_code = "TORONTO1";
+      slots8[i].player_health = 92U;
+      slots8[i].player_ammo = 120U;
+      slots8[i].agent_name = "OMEGA_OPERATIVE";
+      slots8[i].imported_from_ps2_card = (i % 2U) == 0U;
+    }
+    for (const bool use_fnt : {true, false}) {
+      PcSaveSlotsRenderData sv{};
+      sv.slots = slots8;
+      sv.selected_slot = 7U;
+      sv.status_line = "LONG STATUS LINE VERIFYING HEADER CLAMPING BEFORE BADGE";
+      sv.active_agent_variant_index = (11U << 8U) | 11U;
+      sv.vanilla_disc_style = true;
+      sv.vanilla_font = use_fnt ? font_view : VanillaBitmapFontView{};
+      sv.disc_backdrop_rgba8 = synth_disc_bg.data();
+      sv.disc_backdrop_width = 64U;
+      sv.disc_backdrop_height = 48U;
+      std::vector<std::byte> sv_buf(kPanelBytes, std::byte{0U});
+      RasterizePcSaveSlotsPanelRgba8(sv, sv_buf, TestBitmapGlyph);
+      const auto u8 = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(sv_buf.data()), sv_buf.size());
+      Check(RegionDifferenceBytes(bg_ref_236, u8, kPanelW, 0U, 396U, kPanelW, kPanelH - 396U) == 0U,
+            "PcSaveSlotsPanel VanillaDisc keeps y >= 396 completely clear of retail backdrop glyphs");
+    }
+    {
+      PcSaveSlotsRenderData sv_short{};
+      sv_short.slots = slots8;
+      sv_short.selected_slot = 0U;
+      sv_short.status_line = "OK";
+      sv_short.active_agent_variant_index = (11U << 8U) | 11U;
+      PcSaveSlotsRenderData sv_long = sv_short;
+      sv_long.status_line =
+          "EXTREMELY LONG SAVE SLOT STATUS TEXT THAT MUST CLAMP BEFORE AGENT BADGE";
+      std::vector<std::byte> short_px(kPanelBytes, std::byte{0U});
+      std::vector<std::byte> long_px(kPanelBytes, std::byte{0U});
+      RasterizePcSaveSlotsPanelRgba8(sv_short, short_px, TestBitmapGlyph);
+      RasterizePcSaveSlotsPanelRgba8(sv_long, long_px, TestBitmapGlyph);
+      const auto s_u8 = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(short_px.data()), short_px.size());
+      const auto l_u8 = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(long_px.data()), long_px.size());
+      // Badge & subtitle-right region (x=480..614, y=22..58) stays untouched by long subtitle.
+      Check(RegionDifferenceBytes(s_u8, l_u8, kPanelW, 480U, 22U, 134U, 36U) == 0U &&
+                PixelAtRgba8(l_u8, kPanelW, 0U, 0U) ==
+                    std::array<std::uint8_t, 4U>{8U, 16U, 29U, 216U},
+            "PcSaveSlotsPanel CustomIpca clamps header subtitle before AGENT badge and preserves (0,0)");
+    }
+
+    // 3. MP Lobby VanillaDisc clearance (menu + live session, .FNT + fallback).
+    for (const bool in_session : {false, true}) {
+      for (const bool use_fnt : {true, false}) {
+        PcMpLobbyRenderData mp{};
+        mp.in_session = in_session;
+        mp.is_host = true;
+        mp.bound_port = 33333U;
+        mp.status_line = "CLEAN-ROOM UDP SESSION ACTIVE";
+        mp.lobby.state = omega::multiplayer::MpSessionState::Lobby;
+        mp.lobby.phase = omega::multiplayer::MpLobbyPhase::Lobby;
+        mp.lobby.connected_count = 1U;
+        mp.lobby.can_start_match = true;
+        mp.lobby.slots[0U].occupied = true;
+        mp.lobby.slots[0U].ready = true;
+        mp.lobby.slots[0U].is_host = true;
+        mp.vanilla_disc_style = true;
+        mp.vanilla_font = use_fnt ? font_view : VanillaBitmapFontView{};
+        mp.disc_backdrop_rgba8 = synth_disc_bg.data();
+        mp.disc_backdrop_width = 64U;
+        mp.disc_backdrop_height = 48U;
+        std::vector<std::byte> mp_buf(kPanelBytes, std::byte{0U});
+        RasterizePcMpLobby(mp_buf, mp, TestBitmapGlyph);
+        const auto u8 = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t *>(mp_buf.data()), mp_buf.size());
+        Check(RegionDifferenceBytes(bg_ref_255, u8, kPanelW, 0U, 396U, kPanelW, kPanelH - 396U) == 0U,
+              "PcMpLobbyPanel VanillaDisc keeps y >= 396 completely clear of retail backdrop glyphs");
+      }
+    }
   }
 }
 } // namespace
@@ -1635,6 +1891,81 @@ int main() {
     const std::string overlong_medals(257U, 'M');
     bad_medals.agency_medals_line = overlong_medals;
     CheckRejected(bad_medals, "briefing rejects >256-byte telemetry lines");
+
+    // Wave 59: TacticalMenuScreen::Briefing sub-view body rendering in CustomIpca & WCAG high_contrast.
+    TacticalMenuImageModel b_default_w59 = briefing;
+    b_default_w59.high_contrast = false;
+    b_default_w59.sub_view_heading = "";
+    b_default_w59.sub_view_subheading = "";
+    b_default_w59.sub_view_line_count = 0U;
+    const auto img_default_w59 = BuildTacticalMenuImage(b_default_w59);
+    Check(briefing_image && img_default_w59 &&
+              img_default_w59->rgba8_pixels == briefing_image->rgba8_pixels,
+          "TacticalMenuScreen::Briefing with default Wave 59 sub-view & high_contrast fields stays bit-exact");
+
+    TacticalMenuImageModel b_sub_brief = briefing;
+    b_sub_brief.sub_view_tab_hint = "[A/D | TAB] VIEW: BRIEFING (2/4)";
+    b_sub_brief.sub_view_heading = "SECTOR BRIEFING // TORONTO1";
+    b_sub_brief.sub_view_subheading = "STATUS: DEPLOY READY";
+    b_sub_brief.sub_view_lines = {{
+        "SECTOR: TORONTO SECTOR 1",
+        "CHECKPOINTS: 3/3 VERIFIED",
+        "BEST SCORE: 14500",
+        "BEST TIME: 04:12.50",
+    }};
+    b_sub_brief.sub_view_line_count = 4U;
+
+    TacticalMenuImageModel b_sub_ranks = briefing;
+    b_sub_ranks.sub_view_tab_hint = "[A/D | TAB] VIEW: RANKS (3/4)";
+    b_sub_ranks.sub_view_heading = "AGENCY RANK LADDER (R1-R8)";
+    b_sub_ranks.sub_view_subheading = "R6 LEAD OPERATIVE";
+    b_sub_ranks.sub_view_lines = {{
+        "R1 RECRUIT              0/18  [EARNED]",
+        "R2 FIELD AGENT          2/18  [EARNED]",
+        "R3 FIELD OFFICER        5/18  [EARNED]",
+        "R4 SENIOR AGENT         8/18  [EARNED]",
+        "R5 INTELLIGENCE OFFICER 11/18 [EARNED]",
+        "> R6 LEAD OPERATIVE     14/18 [CURRENT]",
+        "R7 FIELD SUPERVISOR     16/18 [LOCKED]",
+        "R8 IPCA DIRECTOR        18/18 [LOCKED]",
+    }};
+    b_sub_ranks.sub_view_line_count = 8U;
+
+    TacticalMenuImageModel b_sub_hc = b_sub_ranks;
+    b_sub_hc.high_contrast = true;
+
+    TacticalMenuImageModel b_hub_hc = briefing;
+    b_hub_hc.high_contrast = true;
+
+    const auto img_sub_brief = BuildTacticalMenuImage(b_sub_brief);
+    const auto img_sub_ranks = BuildTacticalMenuImage(b_sub_ranks);
+    const auto img_sub_hc = BuildTacticalMenuImage(b_sub_hc);
+    const auto img_hub_hc = BuildTacticalMenuImage(b_hub_hc);
+    Check(img_sub_brief && img_sub_ranks && img_sub_hc && img_hub_hc &&
+              IsFullOpaqueFrame(*img_sub_brief) &&
+              IsFullOpaqueFrame(*img_sub_ranks) &&
+              IsFullOpaqueFrame(*img_sub_hc) &&
+              IsFullOpaqueFrame(*img_hub_hc) &&
+              DifferenceCount(*briefing_image, *img_sub_brief) > 5000U &&
+              DifferenceCount(*img_sub_brief, *img_sub_ranks) > 5000U &&
+              DifferenceCount(*img_sub_ranks, *img_sub_hc) > 5000U &&
+              DifferenceCount(*briefing_image, *img_hub_hc) > 5000U,
+          "TacticalMenuScreen::Briefing renders distinct opaque CustomIpca & WCAG sub-view cards");
+    if (img_sub_hc) {
+      const auto hc_u8 = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(img_sub_hc->rgba8_pixels.data()),
+          img_sub_hc->rgba8_pixels.size());
+      Check(PixelAtRgba8(hc_u8, 960U, 4U, 4U) ==
+                std::array<std::uint8_t, 4U>{0U, 0U, 0U, 255U},
+            "TacticalMenuScreen::Briefing high_contrast uses opaque pure-black WCAG background");
+    }
+
+    TacticalMenuImageModel bad_sub = b_sub_brief;
+    bad_sub.sub_view_line_count = 11U;
+    CheckRejected(bad_sub, "briefing rejects >10 sub-view lines");
+    bad_sub.sub_view_line_count = 1U;
+    bad_sub.sub_view_lines[0U] = "BAD\nLINE";
+    CheckRejected(bad_sub, "briefing rejects non-printable sub-view line bytes");
   }
 
   TacticalMenuImageModel invalid = title;

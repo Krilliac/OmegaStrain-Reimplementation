@@ -1348,9 +1348,15 @@ emulator equivalence. It is not wired into level loading, effects, or the front 
   UV mesh pipeline in `SdlGpuHost` (`omega_sdl_gpu_mesh_smoke`), constrained observed-form
   `retail_mission_ring`, policy-explicit provisional `omega::content::LevelRenderBridge` with
   multi-cell `BuildLevelVisualPreviewBatch` (`omega_level_render_bridge_tests`), and
-  `omega_tool vum-visual-export-glb`. Remaining gaps: evidence-backed retail
-  coordinate/winding/lighting/visibility rules, shipping textured level wiring, and PCSX2 frame
-  parity.
+  `omega_tool vum-visual-export-glb`.
+- Wave 12–59 (`E-0151`–`E-0157` + Waves 19–59) progress: direct ISO9660/extracted-root VFS mounting,
+  PS2 GS `PSMCT32`/`PSMT8`/`PSMT4` TDX unswizzling with mipmap residency, provisional VUM sub-strip
+  geometry decoding with T-record material-to-texture binding, per-vertex lighting modulation,
+  alpha-cutout shading, distance fog, and non-sandbox `textured_level_scene_active()` 3D rendering
+  verified across all 18/18 mounted retail levels (`--developer-diagnostics`, `--mode native-level`,
+  `omega_textured_level_scene_tests`). Remaining gaps: `M2 Gap B` `RetailRequired` fail-closed
+  promotion boundary, evidence-backed retail coordinate/winding/lighting/visibility rules, and
+  PCSX2 v2.0.2 savestate frame parity.
 
 ## M4: Actors and controls
 
@@ -1395,8 +1401,16 @@ implementation.
   audio cues, `stealth_cover` auditory noise alerts, `'G'` `BallisticProjectilePool` throwables,
   `SpatialBvh` collision/spawn/wall-safe camera pullback, box-projected UVs, dark-navy atmospheric
   clear color, 448x64 HUD/palette atlas, `input_bindings.cfg` / `--input-profile` auto-load, and
-  `F5` transactional `CookedAssetCache` hot-reload (`omega_3d_sandbox_app_tests`). Remaining gaps:
-  shipping non-diagnostic actor/audio/input-profile composition and evidence-backed retail
+  `F5` transactional `CookedAssetCache` hot-reload (`omega_3d_sandbox_app_tests`).
+- Wave 12–59 (`E-0154`–`E-0157` + Waves 19–59) progress: multi-part ISO `.SKM`/`.SKL`/`.SKA`
+  skeletal animation with `StepActorPoseBlend` slerp crossfades, 4-slot per-NPC pose buckets
+  (`PatrolA`/`PatrolB`/`CrouchCover`/`PeekAim`/`Downed`/`Reloading`) and visual reload pose cycles
+  in both non-sandbox mounted play and `--3d-sandbox`, `.GUN` weapon curve/recoil/reload/spread
+  telemetry, BVH wall-occluded `.POP SND:` spatial audio emitters with smooth overhead panning,
+  arcing `G` throwables with `.COL` bounce cues, smooth mouse-look + over-the-shoulder aim +
+  grounded jump physics, and the 4-page `F2` Controls/Accessibility/Graphics/UI-Style editor
+  (`input_bindings.cfg` + `openomega.cfg`). Remaining gaps: `M2 Gap B` `RetailRequired` shipping
+  composition, retail `.SO` bytecode/AI semantics, and evidence-backed retail
   actor/camera/AI/combat/audio parity.
 
 ## M5: First mission loop
@@ -1425,9 +1439,14 @@ parity claim.
   from cooked `CookedSceneManifestIR` (multi-phase DAG, triggers, patrols, cover snap, interactive
   `F6`/`F7` checkpoint capture/restore, HUD phase/checkpoint badges, and `CampaignProgressStore`
   checkpoint-mask persistence; `omega_3d_sandbox_app_tests`), plus expanded end-to-end synthetic
-  mission-loop composition in `omega_engine_proof_sample`. Remaining gaps: wiring
-  `InventoryLoadout` into shipping gameplay outside `--3d-sandbox`, retail mission script behavior,
-  and checkpoint golden parity.
+  mission-loop composition in `omega_engine_proof_sample`.
+- Wave 12–59 progress: live non-sandbox `TacticalGameplaySession` wires `InventoryLoadout`
+  (`PRIMARY`/`SIDEARM`/`GADGET`, armor, danger level, supply pickups, and objective stages),
+  `F6`/`F7` quick checkpoints, and 8-slot `F8` `PcSaveSlotsPanel` (`OOSLOT02`/`OOTAC01`) across
+  mounted levels with verified `18/18` bit-exact checkpoint replay (`replay_matches=18`,
+  `mission_checkpoint_golden_tests`, `mission_checkpoint_disc_tests`). Remaining gaps: retail `.SO`
+  mission script bytecode behavior, `M2 Gap B` `RetailRequired` shipping gameplay promotion, and
+  PCSX2 v2.0.2 savestate golden checkpoint parity.
 
 ## M6: Campaign coverage
 
@@ -1488,8 +1507,18 @@ asset lookup/binding, rendering, audio, or behavior.
   and campaign summary refresh) + `BuildProjectFrontEndBriefingSummaryImage` wired live into
   `OmegaApp` (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`,
   `omega_3d_sandbox_app_tests`), and fail-soft objective/checkpoint persistence in `--3d-sandbox`
-  (`E-0138`). Remaining gaps: shipping non-diagnostic multi-level campaign flow and retail
-  save/progression equivalence.
+  (`E-0138`).
+- Wave 12–59 progress: `OOCAMP01` progression drives clean-room 8-tier Agency Ranks (`R1`–`R8`) and
+  6 Agency Medals (`0/6`–`6/6`), three-way UI presentation (`CustomIpca` default, `VanillaDisc` with
+  CPU `.FNT` glyph rasterization covering `17/17` verified disc UI screens, and WCAG
+  `accessibility.high_contrast_hud`), Command Center (`BriefingRoom`) 4-tab sub-views (`1:HUB`,
+  `2:BRIEFING` per-sector stats, `3:MEDALS`/`R` `RANKS`, `4:DOSSIER` career totals), 4-tab Pause
+  Mission Dossier (`1:OBJ`, `2:BRIEF`, `3:LOADOUT` with `Q`/`E` slot preview & `R` `EQMODIFY`,
+  `4:AGENCY`) in both non-sandbox and `--3d-sandbox`, post-mission Debrief with multi-row medal
+  wrapping, `CreateAgent` modular body/head `1–12` turntable customization, and archive-backed
+  `.SUB` movie subtitles (post-`AdoptLevelContent` startup movies + `PcMovieBrowser`). Remaining
+  gaps: `M2 Gap B` `RetailRequired` shipping multi-level campaign promotion, retail `.SO`
+  script/campaign semantics, and PS2 memory-card / retail save-byte equivalence.
 
 ## M7: Multiplayer compatibility
 
@@ -1514,8 +1543,13 @@ Status: in progress (clean-room protocol, lobby controller, real UDP transport, 
   `omega_gameplay`, `omega_content`) remain strictly isolated from multiplayer per
   `tools/check_native_dependencies.py` and
   [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md).
-- Remaining gaps: shipping non-diagnostic multiplayer UI/lobby flow and lawful PS Rewired/DNAS
-  behavioral capture documentation.
+- Wave 12–59 progress: in-app `Shift+F2` Co-Op LAN Lobby (`PcMpLobby` in `CustomIpca`/WCAG and
+  `VanillaDisc`), `OODISC01` LAN discovery, `OOCOOP01` combat/throwable/NPC/objective replication
+  and `OOPOSE01` upper-nibble `LoadoutSlot` + multi-clip `.SKA` peer animation sync across both
+  non-sandbox mounted play and `--3d-sandbox`, top-right HUD squad status strip (`P<N> <HP>%` /
+  `DOWN`), and Pause `4:AGENCY` live peer vitals.
+- Remaining gaps: `M2 Gap B` `RetailRequired` shipping multiplayer promotion and lawful PS
+  Rewired/DNAS behavioral capture documentation.
 - Document the original PS Rewired/DNAS-facing behavior from legal captures.
 - Provide a local/community replacement protocol where lawful and technically feasible.
 - Keep service credentials and packet captures containing personal data out of the repository.
@@ -1544,7 +1578,16 @@ Status: in progress (`E-0134`, `E-0135`, `E-0148`, `E-0149`, `E-0150`).
   `probe-rsp`, `print-launch-plan`) backed by PCSX2-Omega + ReSymbol TCP loopback parity tests, and
   portable visual smoke harness `tools/launch_openomega_smoke.py` (verifying non-blank Direct3D12
   BMP->PNG captures across `menu`, `sandbox`, and `cooked-sandbox`).
-- Remaining gaps: accessibility, full clean-machine release verification, and retail parity.
+- Wave 12–59 progress: all 6 `accessibility.*` options (`ui_scale_percent` `100`–`200`,
+  `high_contrast_hud`, `toggle_aim`, `toggle_crouch`, `toggle_sprint`, `audio_cue_captions`),
+  4-page `F2` controls/accessibility/graphics editor and `openomega_launcher.exe` UI style/graphics
+  persistence, `--mode native-level` + `OPENOMEGA_HIRES_SCREENSHOT=1` `1280x896` HD smoke capture,
+  Windows portable ZIP and install-tree clean-machine verification
+  (`tools/verify_clean_machine_release.py`), and the verified test baseline (`202` CTest targets =
+  `194` non-private + `8` opt-in retail disc tests, `18/18` bit-exact checkpoint replay, `17/17`
+  disc UI screens, `623` Python tests, and all repository policy/dependency/evidence/DCO gates).
+- Remaining gaps: `M2 Gap B` `RetailRequired` shipping promotion, cross-platform clean-machine
+  release verification, and retail behavioral parity against PCSX2 v2.0.2 savestates.
 - Performance budgets, crash recovery, accessibility, controller remapping, packaging,
   license notices, CI matrix, clean-machine install, and full regression suite.
 - No firmware, disc content, executable code, or extracted asset ships with the runtime.

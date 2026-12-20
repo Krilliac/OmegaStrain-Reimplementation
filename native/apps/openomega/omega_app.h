@@ -630,11 +630,17 @@ public:
         None = 0U,
         TacticalTitle,
         TacticalBriefing,
+        BriefingSub,
+        BriefingMedals,
+        BriefingRanks,
+        BriefingDossier,
         Debrief,
         DebriefFailed,
         LevelDetails,
         Movies,
         Pause,
+        PauseLoadout,
+        PauseEqModify,
         Controls,
         SaveSlots,
         MpLobby,
@@ -642,6 +648,22 @@ public:
         HudGadget,
         HudCaptions,
     };
+    [[nodiscard]] static constexpr bool IsPausePreviewMode(
+        const IpcaPreviewViewMode mode) noexcept
+    {
+        return mode == IpcaPreviewViewMode::Pause ||
+            mode == IpcaPreviewViewMode::PauseLoadout ||
+            mode == IpcaPreviewViewMode::PauseEqModify;
+    }
+    [[nodiscard]] static constexpr bool IsBriefingPreviewMode(
+        const IpcaPreviewViewMode mode) noexcept
+    {
+        return mode == IpcaPreviewViewMode::TacticalBriefing ||
+            mode == IpcaPreviewViewMode::BriefingSub ||
+            mode == IpcaPreviewViewMode::BriefingMedals ||
+            mode == IpcaPreviewViewMode::BriefingRanks ||
+            mode == IpcaPreviewViewMode::BriefingDossier;
+    }
     [[nodiscard]] static constexpr IpcaPreviewViewMode ParseIpcaPreviewViewSpec(
         std::string_view spec) noexcept
     {
@@ -668,16 +690,29 @@ public:
             return IpcaPreviewViewMode::TacticalTitle;
         if (eq_ci(spec, "tactical_briefing") || eq_ci(spec, "briefing"))
             return IpcaPreviewViewMode::TacticalBriefing;
+        if (eq_ci(spec, "briefing_sub") || eq_ci(spec, "briefing-sub"))
+            return IpcaPreviewViewMode::BriefingSub;
+        if (eq_ci(spec, "briefing_medals") || eq_ci(spec, "briefing-medals"))
+            return IpcaPreviewViewMode::BriefingMedals;
+        if (eq_ci(spec, "briefing_ranks") || eq_ci(spec, "briefing-ranks"))
+            return IpcaPreviewViewMode::BriefingRanks;
+        if (eq_ci(spec, "briefing_dossier") || eq_ci(spec, "briefing-dossier"))
+            return IpcaPreviewViewMode::BriefingDossier;
         if (eq_ci(spec, "debrief"))
             return IpcaPreviewViewMode::Debrief;
         if (eq_ci(spec, "debrief_failed") || eq_ci(spec, "debrief-failed"))
             return IpcaPreviewViewMode::DebriefFailed;
         if (eq_ci(spec, "level_details"))
             return IpcaPreviewViewMode::LevelDetails;
-        if (eq_ci(spec, "movies"))
+        if (eq_ci(spec, "movies") || eq_ci(spec, "movie_browser") ||
+            eq_ci(spec, "movie-browser"))
             return IpcaPreviewViewMode::Movies;
         if (eq_ci(spec, "pause") || eq_ci(spec, "pause_menu"))
             return IpcaPreviewViewMode::Pause;
+        if (eq_ci(spec, "pause_loadout") || eq_ci(spec, "pause-loadout"))
+            return IpcaPreviewViewMode::PauseLoadout;
+        if (eq_ci(spec, "pause_eqmodify") || eq_ci(spec, "pause-eqmodify"))
+            return IpcaPreviewViewMode::PauseEqModify;
         if (eq_ci(spec, "controls") || eq_ci(spec, "settings"))
             return IpcaPreviewViewMode::Controls;
         if (eq_ci(spec, "save_slots") || eq_ci(spec, "saves"))
@@ -710,6 +745,7 @@ public:
     }
     [[nodiscard]] bool vanilla_ui_font_loaded() const noexcept;
     [[nodiscard]] bool vanilla_command_center_active() const noexcept;
+    [[nodiscard]] bool command_center_panel_active() const noexcept;
     [[nodiscard]] gameplay::CommandCenterSubViewTab command_center_sub_view_tab() const noexcept;
     [[nodiscard]] bool command_center_show_ranks() const noexcept;
     void StepCommandCenterSubViewTabLive(int delta) noexcept;
@@ -1433,9 +1469,16 @@ private:
         UploadedIsoActorGpu iso_npc_gpu{};
         struct SandboxIsoNpcVariant final
         {
+            static constexpr std::size_t kMaxExtraPoseSlots = 3U;
             std::string model_stem{};
             std::optional<content::LoadedSkinnedActorBundle> bundle{};
             UploadedIsoActorGpu actor_gpu{};
+            std::array<UploadedIsoActorGpu, kMaxExtraPoseSlots> extra_pose_gpus{};
+            std::size_t pose_slot_count = 1U;
+            std::array<std::uint8_t, 6U> bucket_to_slot{0U, 0U, 0U, 0U, 0U, 0U};
+            std::array<std::size_t, 4U> slot_clip_indices{0U, 0U, 0U, 0U};
+            std::array<float, 4U> slot_eval_times{-1.0F, -1.0F, -1.0F, -1.0F};
+            std::array<gameplay::ActorPoseBlendState, 4U> slot_pose_blends{};
             float anim_time = 0.0F;
             std::size_t active_clip_index = 0U;
         };
@@ -1446,6 +1489,27 @@ private:
         std::array<std::uint8_t, kMaximumSandboxNpcs> npc_variant_indices{};
         std::array<gameplay::NpcVisualReloadState, kMaximumSandboxNpcs> npc_visual_reload_states{};
         std::uint32_t npc_reload_pose_transitions = 0U;
+        // Transient player .SKA blend & sidecar .GUN telemetry strictly outside
+        // SandboxCheckpoint / ComputeSandboxSceneId so checkpoint determinism is untouched.
+        gameplay::ActorPoseBlendState iso_player_pose_blend{};
+        std::size_t active_player_clip_index = 0U;
+        float last_step_dt_seconds = 1.0F / 60.0F;
+        float player_reload_anim_remaining_seconds = 0.0F;
+        gameplay::RecoilKickState recoil_kick_state{};
+        std::uint32_t recoil_shot_sequence = 0U;
+        bool weapon_curves_loaded = false;
+        std::array<content::WeaponMeshArchetype, 3U> sidecar_slot_weapon_archetypes{
+            content::WeaponMeshArchetype::Carbine,
+            content::WeaponMeshArchetype::Sidearm,
+            content::WeaponMeshArchetype::Gadget,
+        };
+        std::array<bool, 3U> sidecar_slot_weapon_from_gun{false, false, false};
+        std::array<float, 3U> sidecar_slot_weapon_reload_durations{0.0F, 0.0F, 0.0F};
+        std::array<float, 3U> sidecar_slot_weapon_spread_radians{0.0F, 0.0F, 0.0F};
+        std::array<float, 3U> sidecar_slot_weapon_recoil_kick_radians{0.0F, 0.0F, 0.0F};
+        std::array<float, 3U> sidecar_slot_weapon_effective_range{0.0F, 0.0F, 0.0F};
+        std::array<float, 3U> sidecar_slot_weapon_base_damage{0.0F, 0.0F, 0.0F};
+        std::array<float, 3U> sidecar_slot_weapon_fire_interval{0.0F, 0.0F, 0.0F};
         runtime::RenderDrawList hud_draw_list{};
         std::vector<std::byte> hud_pixels{};
         std::string hud_last_text{};
@@ -1997,6 +2061,8 @@ private:
             std::vector<std::uint8_t> pixels;
             runtime::RenderTextureHandle texture{};
             runtime::RenderDrawList draw_list{};
+            std::uint64_t last_state_hash = 0ULL;
+            bool has_hash = false;
             bool dirty = true;
         };
         std::unique_ptr<PcPauseMenuPanel> pc_pause_menu;
@@ -2033,6 +2099,8 @@ private:
             std::vector<std::uint8_t> pixels{};
             runtime::RenderTextureHandle texture{};
             runtime::RenderDrawList draw_list{};
+            std::uint32_t width = 0U;
+            std::uint32_t height = 0U;
             std::uint64_t last_state_hash = 0ULL;
             bool has_hash = false;
         };
@@ -2390,6 +2458,8 @@ private:
         bool hit_target) noexcept;
     void LoadSandboxNpcActorVariants(
         DiagnosticScenePresentation& presentation) noexcept;
+    void LoadSandboxSidecarWeaponCurves(
+        DiagnosticScenePresentation& presentation) noexcept;
     void PlayNonSandboxUiSwitchAudio() noexcept;
     void LoadPlayerWeaponsForPresentation(
         DiagnosticScenePresentation& presentation,
@@ -2442,6 +2512,22 @@ private:
         std::string* out_stats_storage = nullptr,
         std::string* out_medals_storage = nullptr,
         std::string* out_tab_hint_storage = nullptr) const;
+    struct CommandCenterSubViewContent final
+    {
+        std::string heading{};
+        std::string subheading{};
+        std::vector<std::string> lines{};
+    };
+    [[nodiscard]] CommandCenterSubViewContent BuildCommandCenterSubViewContent(
+        gameplay::CommandCenterSubViewTab active_tab,
+        bool show_ranks,
+        const VanillaCommandCenterViewData& data,
+        const profiles::CampaignAgencyRankInfo& rank_info,
+        const profiles::AgencyMedalSummary& medals_summary,
+        std::string_view callsign,
+        std::size_t mission_index,
+        std::size_t mission_count,
+        std::size_t max_lines = 10U) const;
     void LazyLoadVanillaCommandCenterSubViewBundle(
         gameplay::CommandCenterSubViewTab active_tab,
         bool show_ranks = false) noexcept;
@@ -2455,7 +2541,7 @@ private:
         std::size_t mission_index,
         std::size_t mission_count,
         std::vector<std::uint8_t>& out_rgba) noexcept;
-    [[nodiscard]] bool RefreshVanillaCommandCenterPanel() noexcept;
+    [[nodiscard]] bool RefreshVanillaCommandCenterPanel(bool allow_panel = true) noexcept;
     void ReleaseVanillaCommandCenterPanel() noexcept;
     [[nodiscard]] static std::optional<content::OwnedRgba8Texture>
     ExpandSandboxTextureRgba8ForTest(

@@ -15674,6 +15674,283 @@ void TestWave58PauseSlotPreviewAndCommandCenterTelemetryParity(
             "Wave 58 Part 2 tears down with 0 GPU mesh or caption leaks");
     }
 }
+
+void TestWave59CustomIpcaLoadoutEqModifyAndCommandCenterSubViewsParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // 1. ParseIpcaPreviewViewSpec accepts movie_browser alias + Wave 59 sub-state tokens.
+    {
+        using Mode = omega::app::OmegaApp::IpcaPreviewViewMode;
+        Check(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("movie_browser") == Mode::Movies &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("MOVIE-BROWSER") == Mode::Movies &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("movies") == Mode::Movies &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("pause_loadout") ==
+                      Mode::PauseLoadout &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("pause-eqmodify") ==
+                      Mode::PauseEqModify &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("briefing_sub") ==
+                      Mode::BriefingSub &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("briefing_medals") ==
+                      Mode::BriefingMedals &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("briefing_ranks") ==
+                      Mode::BriefingRanks &&
+                  omega::app::OmegaApp::ParseIpcaPreviewViewSpec("briefing_dossier") ==
+                      Mode::BriefingDossier,
+            "Wave 59 ParseIpcaPreviewViewSpec parses movie_browser alias and pause/briefing sub-state tokens");
+    }
+
+    const std::filesystem::path root = work_dir / "wave55_parity_root";
+    omega::runtime::RuntimeSettings w59_settings = settings;
+    w59_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w59_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w59_settings.accessibility.audio_cue_captions = true;
+    w59_settings.accessibility.high_contrast_hud = false;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    // 2. CustomIpca + WCAG Pause 3:LOADOUT Q/E [PREVIEW] + R EQMODIFY without mutating live slot.
+    {
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 59 Part 2 resolves mounted MINSK startup cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), w59_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt);
+        Check(created.has_value(), "Wave 59 CustomIpca non-sandbox app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 59 CustomIpca enters DiagnosticPlay cleanly");
+
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto tap_zero_sim = [&](const SDL_Scancode code) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+            return app.Run(1).has_value();
+        };
+        const auto capture_pause = [&]() {
+            const auto sp = Access::PcPauseMenuPixels(app);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        };
+
+        Check(Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 59 CustomIpca starts with live Primary loadout slot");
+        Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+                  tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  Access::PauseMenuDossierTab(app) == 2U,
+            "Wave 59 CustomIpca opens Pause Menu on Tab 2 (Loadout)");
+        const auto px_custom_slot0 = capture_pause();
+
+        Check(tap_zero_sim(SDL_SCANCODE_E) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{1U}} &&
+                  Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 59 CustomIpca E previews SIDEARM without mutating live active_slot");
+        const auto px_custom_slot1 = capture_pause();
+        Check(!px_custom_slot0.empty() && px_custom_slot1.size() == px_custom_slot0.size() &&
+                  px_custom_slot1 != px_custom_slot0,
+            "Wave 59 CustomIpca Loadout [PREVIEW] slot 1 renders distinct pixels");
+
+        Check(tap_zero_sim(SDL_SCANCODE_R) && Access::PauseMenuLoadoutModifySubview(app),
+            "Wave 59 CustomIpca R toggles EQMODIFY sub-view cleanly");
+        const auto px_custom_eqmod_slot1 = capture_pause();
+        Check(px_custom_eqmod_slot1 != px_custom_slot1,
+            "Wave 59 CustomIpca EQMODIFY renders distinct barrel/spread/curve telemetry");
+
+        Check(tap_zero_sim(SDL_SCANCODE_E) && tap_zero_sim(SDL_SCANCODE_E) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{0U}} &&
+                  Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 59 CustomIpca E wraps EQMODIFY preview back to slot 0 without mutating live slot");
+        const auto px_custom_eqmod_slot0 = capture_pause();
+        Check(px_custom_eqmod_slot0 != px_custom_eqmod_slot1 &&
+                  px_custom_eqmod_slot0 != px_custom_slot0,
+            "Wave 59 CustomIpca EQMODIFY slot 0 renders distinct ballistics vs slot 1 and EQSETUP");
+
+        // Toggle WCAG high-contrast live and verify FNV-1a dirty hash refreshes immediately.
+        omega::runtime::AccessibilitySettings wcag = w59_settings.accessibility;
+        wcag.high_contrast_hud = true;
+        Access::ApplyAccessibilityLiveForTest(app, wcag);
+        const auto px_wcag_eqmod = capture_pause();
+        Check(px_wcag_eqmod != px_custom_eqmod_slot0,
+            "Wave 59 WCAG high-contrast Pause EQMODIFY refreshes via FNV-1a dirty hash");
+        Check(tap_zero_sim(SDL_SCANCODE_R) && !Access::PauseMenuLoadoutModifySubview(app),
+            "Wave 59 WCAG R returns from EQMODIFY to EQSETUP");
+        const auto px_wcag_eqsetup = capture_pause();
+        Check(px_wcag_eqsetup != px_wcag_eqmod,
+            "Wave 59 WCAG Pause EQSETUP differs distinctly from EQMODIFY");
+
+        Check(tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+            "Wave 59 CustomIpca/WCAG Pause closes cleanly");
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 59 Part 2 tears down with 0 GPU mesh or caption leaks");
+    }
+
+    // 3. CustomIpca + WCAG Command Center 4-tab sub-views + Hub 0-texture residency + preview tokens.
+    {
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        omega::persistence::SaveDatabaseLimits cc_limits{};
+        cc_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto cc_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave59_cc_persistence_db", cc_limits);
+        auto started_cc = omega::runtime::StartContent(opts);
+        auto cfg_cc = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(cc_persistence.has_value() && started_cc.has_value() && cfg_cc.has_value(),
+            "Wave 59 Part 3 Command Center persistence + content + config bootstrap cleanly");
+        if (!cc_persistence || !started_cc || !cfg_cc)
+            return;
+
+        auto created_cc = Access::CreateNonSandbox(
+            std::move(*cfg_cc), w59_settings, std::move(*started_cc), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*cc_persistence)));
+        Check(created_cc.has_value(), "Wave 59 Part 3 CustomIpca Command Center app creates cleanly");
+        if (!created_cc)
+            return;
+
+        auto app_cc = std::move(*created_cc);
+        const auto p1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+        const auto p2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveProfile,
+            .profile_slot = omega::app::FrontEndProfileSlot::First});
+        const auto c1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+        const auto c2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+            .character_slot = omega::app::FrontEndCharacterSlot::First});
+        Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+            "Wave 59 Part 3 confirms profile + character cleanly");
+
+        const auto capture_cc = [&]() {
+            const auto sp = Access::VanillaCommandCenterPixels(app_cc);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        };
+        const std::size_t tex_slots_before =
+            Access::HostGpuSnapshot(app_cc).textures.resident_slots;
+
+        Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::BriefingRoom);
+        Check(app_cc.Run(1).has_value() &&
+                  !app_cc.command_center_panel_active() &&
+                  Access::HostGpuSnapshot(app_cc).textures.resident_slots == tex_slots_before,
+            "Wave 59 CustomIpca BriefingRoom Hub allocates 0 extra GPU textures");
+
+        app_cc.StepCommandCenterSubViewTabLive(1); // Hub -> Briefing
+        Check(app_cc.command_center_sub_view_tab() ==
+                  omega::gameplay::CommandCenterSubViewTab::Briefing &&
+                  app_cc.command_center_panel_active() &&
+                  &Access::ActiveFrontEndDrawList(app_cc) ==
+                      Access::VanillaCommandCenterDrawListAddr(app_cc) &&
+                  Access::HostGpuSnapshot(app_cc).textures.resident_slots ==
+                      tex_slots_before + 1U,
+            "Wave 59 CustomIpca Briefing sub-view activates live 960x540 Command Center panel");
+        const auto px_brief_empty = capture_cc();
+
+        const auto* const active_scene = app_cc.briefing_room_session().selected_scene();
+        const std::uint16_t active_slot =
+            (active_scene != nullptr) ? active_scene->mission_slot : std::uint16_t{0U};
+        omega::profiles::CampaignProgress prog{};
+        prog.missions.push_back(omega::profiles::MissionProgressRecord{
+            .mission_slot = active_slot,
+            .status = omega::profiles::MissionProgressStatus::Completed,
+            .best_score = 7150U,
+            .best_time_milliseconds = 98'000U,
+            .checkpoint_mask = 0xFU,
+        });
+        Access::SeedCampaignSummaryForTest(app_cc, prog);
+        Check(app_cc.Run(1).has_value(), "Wave 59 CustomIpca Briefing refreshes after progress update");
+        const auto px_brief_seeded = capture_cc();
+        Check(!px_brief_empty.empty() && px_brief_seeded.size() == px_brief_empty.size() &&
+                  px_brief_seeded != px_brief_empty,
+            "Wave 59 CustomIpca Briefing sub-view renders live per-sector telemetry");
+
+        app_cc.StepCommandCenterSubViewTabLive(1); // Briefing -> Medals
+        const auto px_medals = capture_cc();
+        Check(app_cc.command_center_sub_view_tab() ==
+                  omega::gameplay::CommandCenterSubViewTab::Medals &&
+                  px_medals != px_brief_seeded,
+            "Wave 59 CustomIpca Medals sub-view renders distinct medal card");
+
+        app_cc.ToggleCommandCenterRanksViewLive(); // Medals -> Ranks
+        const auto px_ranks = capture_cc();
+        Check(app_cc.command_center_show_ranks() && px_ranks != px_medals,
+            "Wave 59 CustomIpca R toggles Ranks R1..R8 ladder cleanly");
+
+        app_cc.StepCommandCenterSubViewTabLive(1); // Medals -> Dossier
+        const auto px_dossier = capture_cc();
+        Check(app_cc.command_center_sub_view_tab() ==
+                  omega::gameplay::CommandCenterSubViewTab::Dossier &&
+                  px_dossier != px_ranks && px_dossier != px_medals,
+            "Wave 59 CustomIpca Dossier sub-view renders distinct career totals");
+
+        // Toggle WCAG high-contrast live on Command Center Dossier and verify 0 texture leaks.
+        omega::runtime::AccessibilitySettings wcag_cc = w59_settings.accessibility;
+        wcag_cc.high_contrast_hud = true;
+        Access::ApplyAccessibilityLiveForTest(app_cc, wcag_cc);
+        const auto px_dossier_wcag = capture_cc();
+        Check(app_cc.command_center_panel_active() &&
+                  px_dossier_wcag != px_dossier &&
+                  Access::HostGpuSnapshot(app_cc).textures.resident_slots ==
+                      tex_slots_before + 1U,
+            "Wave 59 WCAG Command Center Dossier re-renders with high-contrast palette and 0 leaks");
+
+        wcag_cc.high_contrast_hud = false;
+        Access::ApplyAccessibilityLiveForTest(app_cc, wcag_cc);
+        app_cc.StepCommandCenterSubViewTabLive(1); // Dossier -> Hub
+        Check(app_cc.command_center_sub_view_tab() ==
+                  omega::gameplay::CommandCenterSubViewTab::Hub &&
+                  !app_cc.command_center_panel_active() &&
+                  Access::HostGpuSnapshot(app_cc).textures.resident_slots == tex_slots_before,
+            "Wave 59 returning to CustomIpca Hub releases live Command Center texture with 0 leaks");
+
+        // Verify new briefing preview tokens render distinct sub-views cleanly.
+        const auto capture_preview = [&](const omega::app::OmegaApp::IpcaPreviewViewMode m) {
+            Access::SetIpcaPreviewModeForTest(app_cc, m);
+            Check(Access::RefreshIpcaPreviewDirectForTest(app_cc),
+                "Wave 59 briefing preview token refreshes cleanly");
+            const auto sp = Access::IpcaPreviewPixels(app_cc);
+            return std::vector<std::byte>(sp.begin(), sp.end());
+        };
+        const auto prev_sub = capture_preview(omega::app::OmegaApp::IpcaPreviewViewMode::BriefingSub);
+        const auto prev_medals =
+            capture_preview(omega::app::OmegaApp::IpcaPreviewViewMode::BriefingMedals);
+        const auto prev_ranks =
+            capture_preview(omega::app::OmegaApp::IpcaPreviewViewMode::BriefingRanks);
+        const auto prev_dossier =
+            capture_preview(omega::app::OmegaApp::IpcaPreviewViewMode::BriefingDossier);
+        Check(!prev_sub.empty() && prev_sub != prev_medals && prev_medals != prev_ranks &&
+                  prev_ranks != prev_dossier && prev_dossier != prev_sub,
+            "Wave 59 briefing_sub/briefing_medals/briefing_ranks/briefing_dossier preview tokens render distinct frames");
+
+        Access::SetIpcaPreviewModeForTest(
+            app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::None);
+        const bool preview_after_clear = Access::RefreshIpcaPreviewDirectForTest(app_cc);
+        Check(!preview_after_clear && !app_cc.ipca_preview_panel_active() &&
+                  Access::HostGpuSnapshot(app_cc).textures.resident_slots == tex_slots_before,
+            "Wave 59 clearing preview mode releases preview texture with 0 leaks");
+
+        Access::ReleaseDiagnosticScene(app_cc);
+        Check(!Access::HasCaptionStripTexture(app_cc) &&
+                  Access::HostMeshSnapshot(app_cc).resident_slots == 0U,
+            "Wave 59 Part 3 tears down with 0 GPU mesh or caption leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -15744,6 +16021,7 @@ int main()
         TestWave56CommandCenterMedalsSubViewsNpcReloadAndDebriefParity(settings, work_dir);
         TestWave57PauseLoadoutModifyAndCommandCenterRanksParity(settings, work_dir);
         TestWave58PauseSlotPreviewAndCommandCenterTelemetryParity(settings, work_dir);
+        TestWave59CustomIpcaLoadoutEqModifyAndCommandCenterSubViewsParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

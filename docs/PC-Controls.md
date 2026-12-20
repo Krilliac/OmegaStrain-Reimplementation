@@ -1,7 +1,8 @@
 # PC controls for the native diagnostic viewer
 
-OpenOmega's `--3d-sandbox` viewer displays mounted levels with diagnostic actors
-and gameplay. These controls describe the current PC viewer.
+OpenOmega's mounted native level viewer (`--developer-diagnostics` non-sandbox
+level play and `--3d-sandbox`) displays mounted levels with tactical actors,
+overlays, and gameplay. These controls describe the current PC viewer.
 
 ## Default controls
 
@@ -126,7 +127,7 @@ Use the face buttons according to their position on the controller.
 | South (bottom) | Start listening for a new binding |
 | West (left) | Clear the current slot in the draft |
 | East (right) | Close and discard unsaved changes |
-| Right shoulder (RB) | Switch between Page 1 and Page 2 |
+| Right shoulder (RB) | Cycle through Pages 1–4 (Bindings, Menu/System, Tuning & Accessibility, Graphics & UI Style) |
 | Start | Save and apply the draft |
 
 When the panel is listening, release the button that started capture before
@@ -661,15 +662,17 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–57)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–59)
 
-In `--developer-diagnostics` mounted level play, the following overlays,
-progression views, and combat controls are active (all `RetailRequired`
-launches remain strictly fail-closed):
+In `--developer-diagnostics` mounted level play (both non-sandbox mounted level
+scenes and `--3d-sandbox`), the following overlays, progression views, and
+combat controls are active (all `RetailRequired` launches remain strictly
+fail-closed):
 
 ### Pause Menu & 4-Tab Mission Dossier (`P`)
 
-Press **P** during mounted play to pause simulation and open the Pause Menu.
+Press **P** during mounted play (non-sandbox level scenes and `--3d-sandbox`) to
+pause simulation and open the Pause Menu with the 4-Tab Mission Dossier.
 
 - **Main options** (**Up**/**Down** or **W**/**S** to select, **Enter** to
   activate, **Esc** or **P** to resume): **Resume** (`RESUME MISSION`),
@@ -677,28 +680,40 @@ Press **P** during mounted play to pause simulation and open the Pause Menu.
   **Controls & Graphics** (`F2` Page 4), **Movies** (disc movie browser),
   **Co-Op LAN** (`Shift+F2`), **Return to Title**, and **Quit**.
 - **4-Tab Dossier**: Press **`[` / `]`** or **Left / Right** (**A / D**) to
-  cycle **`1:OBJ`**, **`2:BRIEF`**, **`3:LOADOUT`** (displays active weapon
-  `.GUN` reload duration alongside RPM, damage, and range; press **R** on the
-  Pause main screen while on **`3:LOADOUT`** to toggle `EQSETUP` loadout
-  overview <-> `EQMODIFY` active `.GUN` barrel/magazine/reload/spread/range
-  telemetry), and **`4:AGENCY`** (displays persistent Agency Rank, campaign
-  progress/best time, clean-room Agency Medals, and live Co-Op peer vitals).
+  cycle **`1:OBJ`**, **`2:BRIEF`**, **`3:LOADOUT`**, and **`4:AGENCY`**:
+  - **`3:LOADOUT`**: displays active weapon `.GUN` reload duration alongside
+    RPM, damage, and range. Press **Q** / **E** while on **`3:LOADOUT`** to
+    cycle a read-only weapon-slot preview (`PRIMARY` / `SIDEARM` / `GADGET`,
+    badged `[PREVIEW]` when inspecting a non-equipped slot; never mutates live
+    `active_slot` and resets automatically on tab exit or `MissionSelect`).
+    Press **R** on the Pause main screen while on **`3:LOADOUT`** to toggle
+    `EQSETUP` loadout overview <-> `EQMODIFY` `.GUN` ballistics telemetry
+    (barrel length class, spread in degrees, reload duration, range, and curve
+    source `RETAIL .GUN` vs `DEFAULT`) in **both** `VanillaDisc` and
+    `CustomIpca` / WCAG styles.
+  - **`4:AGENCY`**: displays persistent Agency Rank, campaign progress/best
+    time, clean-room Agency Medals, and live Co-Op peer vitals.
 - **Live UI switch**: Press **Tab** or **Home** on the Pause Menu main screen
   to toggle `Custom IPCA` <-> `Vanilla Disc` in place.
 
 ### Command Center 4-Tab Sub-Views (`BriefingRoom`)
 
 When a profile and operative are confirmed on the `BriefingRoom` / Command
-Center screen:
+Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
 
 - **`A` / `D`**, **Left / Right**, or **Tab**: cycle **`1:HUB`**,
   **`2:BRIEFING`**, **`3:MEDALS`**, and **`4:DOSSIER`** sub-views (`CMDCENTR`,
-  `BRIEFING`, `MEDALS` / `RANKS`, and `DOSSIERS` under `VanillaDisc`, or
-  matching sub-view tabs under `CustomIpca` / WCAG), resetting to **`1:HUB`**
-  when deploying or leaving `BriefingRoom`.
-- **R** (while on **`3:MEDALS`**): toggle between earned clean-room **Agency
-  Medals** (`MEDALS`) and the 8-tier **Agency Rank Ladder** (`RANKS`, `R1`–`R8`
-  with `[CURRENT]` tier highlight).
+  `BRIEFING`, `MEDALS` / `RANKS`, and `DOSSIERS` under `VanillaDisc`, and
+  structured matching sub-view cards under `CustomIpca` / WCAG), resetting to
+  **`1:HUB`** when deploying or leaving `BriefingRoom`:
+  - **`2:BRIEFING`**: displays selected-sector mission briefing and per-sector
+    progress telemetry (`STATUS`, `CHECKPOINTS`, `BEST SCORE`, `BEST TIME`).
+  - **`3:MEDALS`**: displays earned clean-room **Agency Medals** (`0/6`–`6/6`);
+    press **R** while on **`3:MEDALS`** to toggle to the 8-tier **Agency Rank
+    Ladder** (`RANKS`, `R1`–`R8` with `[CURRENT]` tier highlight).
+  - **`4:DOSSIER`**: displays persistent operative career totals (`CALLSIGN`,
+    `UNIFORM VARIANT`, `OBJECTIVES`, `CHECKPOINTS`, `TOTAL SCORE`, `PLAY TIME`,
+    `MEDALS EARNED`).
 - **`[` / `]`**: cycle target mission sectors while preserving the active
   sub-view tab; **Enter** or **F4** deploys; **Home** toggles
   `Custom IPCA` <-> `Vanilla Disc` live.
@@ -755,10 +770,21 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   `"GRENADE BOUNCE"` accessibility captions, `1.25s` fuse detonation
   cues/splash damage, and `OOCOOP01` co-op replication; mid-flight throwables
   clear cleanly on **F7** checkpoint restore.
+- **Per-NPC pose buckets, visual reload cycles & `--3d-sandbox` `.GUN` parity**:
+  Both non-sandbox mounted level play and `--3d-sandbox` drive 4-slot per-NPC
+  `.SKA` pose buckets (`PatrolA`, `PatrolB`, `CrouchCover`, `PeekAim`,
+  `Downed`, `Reloading`) with smooth pose crossfades and per-NPC visual reload
+  pose cycles (kept strictly visual outside `TacticalWorldSnapshot` /
+  `SandboxCheckpoint` so checkpoints remain bit-exact). `--3d-sandbox` also
+  loads sidecar `.GUN` weapon curves (recoil kick, reload animation duration,
+  NPC/co-op muzzle flashes, and Pause `EQMODIFY` telemetry) alongside stance-
+  and crouch-aware player `.SKA` blending without mutating checkpoint state.
 - **Spatial `.SND` occlusion & movie `.SUB` captions**: Both non-sandbox mounted
   play and `--3d-sandbox` evaluate `.COL` BVH wall occlusion on `.POP SND:`
-  ambient emitters and render trimmed archive-backed `.SUB` subtitle captions
-  during opening movies and `PcMovieBrowser` playback when captions are active.
+  ambient emitters using active camera horizontal forward and smooth overhead
+  stereo panning, and render trimmed archive-backed `.SUB` subtitle captions
+  during opening movies (including post-`AdoptLevelContent` startup movies) and
+  `PcMovieBrowser` playback when captions are active.
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,

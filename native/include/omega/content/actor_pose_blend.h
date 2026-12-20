@@ -191,6 +191,44 @@ namespace detail
     return {};
 }
 
+[[nodiscard]] inline std::optional<std::size_t> FindMatchingClipIndexBoth(
+    const std::span<const asset::CookedAnimationClipIR> clips,
+    const std::span<const std::string_view> primary_keys,
+    const std::span<const std::string_view> secondary_keys,
+    const std::span<const std::string_view> tertiary_keys,
+    const std::span<const std::string_view> excluded_keys) noexcept
+{
+    if (secondary_keys.empty())
+        return std::nullopt;
+    if (!tertiary_keys.empty())
+    {
+        for (std::size_t i = 0U; i < clips.size(); ++i)
+        {
+            const std::string_view name = clips[i].clip_name;
+            if (!excluded_keys.empty() && ContainsAnyAsciiInsensitive(name, excluded_keys))
+                continue;
+            if (ContainsAnyAsciiInsensitive(name, primary_keys) &&
+                ContainsAnyAsciiInsensitive(name, secondary_keys) &&
+                ContainsAnyAsciiInsensitive(name, tertiary_keys))
+            {
+                return i;
+            }
+        }
+    }
+    for (std::size_t i = 0U; i < clips.size(); ++i)
+    {
+        const std::string_view name = clips[i].clip_name;
+        if (!excluded_keys.empty() && ContainsAnyAsciiInsensitive(name, excluded_keys))
+            continue;
+        if (ContainsAnyAsciiInsensitive(name, primary_keys) &&
+            ContainsAnyAsciiInsensitive(name, secondary_keys))
+        {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] inline std::optional<std::size_t> FindMatchingClipIndex(
     const std::span<const asset::CookedAnimationClipIR> clips,
     const std::span<const std::string_view> primary_keys,
@@ -283,10 +321,31 @@ namespace detail
 
     if (query.reloading)
     {
-        if (const auto found = detail::FindMatchingClipIndex(
-                clips, kReloadKeys, stance_keys, kNonDownedExcludeKeys))
+        if (query.crouching)
         {
-            return *found;
+            if (const auto crouched_reload = detail::FindMatchingClipIndexBoth(
+                    clips, kReloadKeys, kCrouchKeys, stance_keys, kNonDownedExcludeKeys))
+            {
+                return *crouched_reload;
+            }
+            if (const auto found = detail::FindMatchingClipIndex(
+                    clips, kReloadKeys, stance_keys, kNonDownedExcludeKeys))
+            {
+                return *found;
+            }
+        }
+        else
+        {
+            if (const auto standing_reload = detail::FindMatchingClipIndex(
+                    clips, kReloadKeys, stance_keys, kStandingExcludeKeys))
+            {
+                return *standing_reload;
+            }
+            if (const auto found = detail::FindMatchingClipIndex(
+                    clips, kReloadKeys, stance_keys, kNonDownedExcludeKeys))
+            {
+                return *found;
+            }
         }
         // Fallback for bundles without a dedicated reload clip: prefer stance-matched aim.
         const std::span<const std::string_view> reload_excl =
@@ -308,10 +367,18 @@ namespace detail
     {
         if (query.crouching)
         {
-            if (const auto crouched_aim = detail::FindMatchingClipIndex(
-                    clips, kAimKeys, kCrouchKeys, kNonDownedExcludeKeys))
+            if (const auto crouched_aim = detail::FindMatchingClipIndexBoth(
+                    clips, kAimKeys, kCrouchKeys, stance_keys, kNonDownedExcludeKeys))
             {
                 return *crouched_aim;
+            }
+        }
+        else if (query.moving)
+        {
+            if (const auto moving_aim = detail::FindMatchingClipIndexBoth(
+                    clips, kAimKeys, kMoveKeys, stance_keys, kStandingExcludeKeys))
+            {
+                return *moving_aim;
             }
         }
         const std::span<const std::string_view> aim_excl =

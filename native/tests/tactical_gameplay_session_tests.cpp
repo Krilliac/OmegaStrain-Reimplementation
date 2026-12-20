@@ -1358,6 +1358,195 @@ void TestLoadoutPreviewSlotSteppingAndLabels()
               StepLoadoutPreviewSlot(255U, -1) == 2U,
         "StepLoadoutPreviewSlot handles INT_MIN, INT_MAX, and out-of-range current_slot clamping");
 }
+
+void TestWave59PoseSelectionOverheadPanAndGunTelemetryHelpers()
+{
+    using omega::asset::CookedAnimationClipIR;
+    using omega::gameplay::ActorClipQuery;
+    using omega::gameplay::ActorWeaponStance;
+    using omega::gameplay::ComputeGunSpreadDegrees;
+    using omega::gameplay::ComputeSpatialAudioMix;
+    using omega::gameplay::FormatGunBarrelLengthLabel;
+    using omega::gameplay::kGunCompactBarrelMaxRangeMeters;
+    using omega::gameplay::kGunMatchLongBarrelMinRangeMeters;
+    using omega::gameplay::kMaxGunSpreadDegrees;
+    using omega::gameplay::kMinPositiveGunSpreadDegrees;
+    using omega::gameplay::SelectActorClipIndex;
+    using omega::gameplay::SpatialAudioMixParams;
+
+    auto make_named_clip = [](const char* name) {
+        CookedAnimationClipIR clip{};
+        clip.clip_name = name;
+        clip.duration_seconds = 1.0F;
+        clip.looping = true;
+        return clip;
+    };
+
+    // 1. SelectActorClipIndex: crouched vs standing reload + moving-aim preference.
+    {
+        const std::array<CookedAnimationClipIR, 5U> crouch_first{{
+            make_named_clip("stand_idle"),
+            make_named_clip("crouch_reload"),
+            make_named_clip("reload"),
+            make_named_clip("aim"),
+            make_named_clip("run_aim"),
+        }};
+        Check(SelectActorClipIndex(
+                  crouch_first, ActorClipQuery{.crouching = true, .reloading = true}) == 1U &&
+                  SelectActorClipIndex(
+                      crouch_first, ActorClipQuery{.crouching = false, .reloading = true}) == 2U &&
+                  SelectActorClipIndex(
+                      crouch_first,
+                      ActorClipQuery{.moving = true, .crouching = false, .aiming_or_firing = true}) ==
+                      4U &&
+                  SelectActorClipIndex(
+                      crouch_first,
+                      ActorClipQuery{.moving = false, .crouching = false, .aiming_or_firing = true}) ==
+                      3U,
+            "SelectActorClipIndex distinguishes crouched vs standing reload and prefers run_aim when moving");
+
+        const std::array<CookedAnimationClipIR, 6U> reload_first{{
+            make_named_clip("stand_idle"),
+            make_named_clip("reload"),
+            make_named_clip("crouch_reload"),
+            make_named_clip("aim"),
+            make_named_clip("walk_aim"),
+            make_named_clip("crouch_walk_aim"),
+        }};
+        Check(SelectActorClipIndex(
+                  reload_first, ActorClipQuery{.crouching = true, .reloading = true}) == 2U &&
+                  SelectActorClipIndex(
+                      reload_first, ActorClipQuery{.crouching = false, .reloading = true}) == 1U &&
+                  SelectActorClipIndex(
+                      reload_first,
+                      ActorClipQuery{.moving = true, .crouching = false, .aiming_or_firing = true}) ==
+                      4U &&
+                  SelectActorClipIndex(
+                      reload_first,
+                      ActorClipQuery{.moving = true, .crouching = true, .aiming_or_firing = true}) ==
+                      5U,
+            "SelectActorClipIndex selects crouch_reload over reload and walk_aim over stationary aim");
+
+        // Fallbacks: standing reload falls back to generic reload when only crouch_reload exists;
+        // moving-aim falls back to stance-matched stationary aim and preserves upright gating.
+        const std::array<CookedAnimationClipIR, 2U> crouch_reload_only{{
+            make_named_clip("stand_idle"),
+            make_named_clip("crouch_reload"),
+        }};
+        const std::array<CookedAnimationClipIR, 3U> stationary_aim_only{{
+            make_named_clip("stand_idle"),
+            make_named_clip("aim_rifle"),
+            make_named_clip("aim_pistol"),
+        }};
+        const std::array<CookedAnimationClipIR, 3U> crouched_move_aim_only{{
+            make_named_clip("stand_idle"),
+            make_named_clip("crouch_run_aim"),
+            make_named_clip("aim"),
+        }};
+        Check(SelectActorClipIndex(
+                  crouch_reload_only, ActorClipQuery{.crouching = false, .reloading = true}) ==
+                      1U &&
+                  SelectActorClipIndex(
+                      stationary_aim_only,
+                      ActorClipQuery{
+                          .moving = true,
+                          .crouching = false,
+                          .aiming_or_firing = true,
+                          .weapon_stance = ActorWeaponStance::Sidearm}) == 2U &&
+                  SelectActorClipIndex(
+                      crouched_move_aim_only,
+                      ActorClipQuery{.moving = true, .crouching = false, .aiming_or_firing = true}) ==
+                      2U,
+            "SelectActorClipIndex preserves reload fallback, stance fallback, and standing upright gating");
+    }
+
+    // 2. ComputeSpatialAudioMix: smooth overhead pan attenuation + bit-exact dz == 0.0F pan.
+    {
+        const std::array<float, 3U> origin{0.0F, 0.0F, 0.0F};
+        const std::array<float, 2U> fwd_north{0.0F, 1.0F};
+        const SpatialAudioMixParams overhead_right =
+            ComputeSpatialAudioMix(origin, fwd_north, {0.25F, 0.0F, 8.0F}, 28.0F, false);
+        const SpatialAudioMixParams overhead_left =
+            ComputeSpatialAudioMix(origin, fwd_north, {-0.25F, 0.0F, 8.0F}, 28.0F, false);
+        const SpatialAudioMixParams overhead_below =
+            ComputeSpatialAudioMix(origin, fwd_north, {0.25F, 0.0F, -8.0F}, 28.0F, false);
+        Check(overhead_right.audible && overhead_right.pan > 0.0F &&
+                  std::fabs(overhead_right.pan) < 0.15F &&
+                  overhead_left.audible && overhead_left.pan < 0.0F &&
+                  std::fabs(overhead_left.pan) < 0.15F &&
+                  std::fabs(overhead_right.pan + overhead_left.pan) <= 1.0e-6F &&
+                  overhead_below.audible &&
+                  std::fabs(overhead_below.pan - overhead_right.pan) <= 1.0e-6F,
+            "ComputeSpatialAudioMix smoothly attenuates overhead emitter pan (horiz=0.25, dz=8 -> |pan|<0.15)");
+
+        const SpatialAudioMixParams flat_diag =
+            ComputeSpatialAudioMix(origin, fwd_north, {3.0F, 4.0F, 0.0F}, 28.0F, false);
+        const float expected_flat_diag_pan = 3.0F / std::hypot(3.0F, 4.0F);
+        const SpatialAudioMixParams flat_right =
+            ComputeSpatialAudioMix(origin, fwd_north, {10.0F, 0.0F, 0.0F}, 28.0F, false);
+        const SpatialAudioMixParams flat_left =
+            ComputeSpatialAudioMix(origin, fwd_north, {-10.0F, 0.0F, 0.0F}, 28.0F, false);
+        const SpatialAudioMixParams flat_ahead =
+            ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 10.0F, 0.0F}, 28.0F, false);
+        Check(flat_diag.audible && flat_diag.pan == expected_flat_diag_pan &&
+                  flat_right.audible && flat_right.pan == 1.0F &&
+                  flat_left.audible && flat_left.pan == -1.0F &&
+                  flat_ahead.audible && flat_ahead.pan == 0.0F,
+            "ComputeSpatialAudioMix stays bit-exact when dz == 0.0F");
+    }
+
+    // 3. FormatGunBarrelLengthLabel & ComputeGunSpreadDegrees edge cases and thresholds.
+    {
+        static_assert(FormatGunBarrelLengthLabel(0.0F) == "TACTICAL");
+        static_assert(FormatGunBarrelLengthLabel(-25.0F) == "TACTICAL");
+        static_assert(FormatGunBarrelLengthLabel(230.0F) == "COMPACT");
+        static_assert(FormatGunBarrelLengthLabel(240.0F) == "COMPACT");
+        static_assert(FormatGunBarrelLengthLabel(kGunCompactBarrelMaxRangeMeters - 0.1F) ==
+                      "COMPACT");
+        static_assert(FormatGunBarrelLengthLabel(kGunCompactBarrelMaxRangeMeters) == "TACTICAL");
+        static_assert(FormatGunBarrelLengthLabel(360.0F) == "TACTICAL");
+        static_assert(FormatGunBarrelLengthLabel(400.0F) == "TACTICAL");
+        static_assert(FormatGunBarrelLengthLabel(kGunMatchLongBarrelMinRangeMeters - 0.1F) ==
+                      "TACTICAL");
+        static_assert(FormatGunBarrelLengthLabel(kGunMatchLongBarrelMinRangeMeters) ==
+                      "MATCH LONG");
+        static_assert(FormatGunBarrelLengthLabel(480.0F) == "MATCH LONG");
+
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        const float flt_max = std::numeric_limits<float>::max();
+
+        Check(FormatGunBarrelLengthLabel(0.0F) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(-1.0F) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(nan) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(inf) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(-inf) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(230.0F) == "COMPACT" &&
+                  FormatGunBarrelLengthLabel(259.9F) == "COMPACT" &&
+                  FormatGunBarrelLengthLabel(260.0F) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(360.0F) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(419.9F) == "TACTICAL" &&
+                  FormatGunBarrelLengthLabel(420.0F) == "MATCH LONG" &&
+                  FormatGunBarrelLengthLabel(480.0F) == "MATCH LONG",
+            "FormatGunBarrelLengthLabel classifies range thresholds and fails safe on zero/negative/NaN/Inf");
+
+        const float marksman_deg = ComputeGunSpreadDegrees(0.005F);
+        const float carbine_deg = ComputeGunSpreadDegrees(0.016F);
+        const float smg_deg = ComputeGunSpreadDegrees(0.026F);
+        Check(ComputeGunSpreadDegrees(0.0F) == 0.0F &&
+                  ComputeGunSpreadDegrees(-0.05F) == 0.0F &&
+                  ComputeGunSpreadDegrees(nan) == 0.0F &&
+                  ComputeGunSpreadDegrees(inf) == 0.0F &&
+                  ComputeGunSpreadDegrees(-inf) == 0.0F &&
+                  ComputeGunSpreadDegrees(1.0e-6F) == kMinPositiveGunSpreadDegrees &&
+                  std::fabs(marksman_deg - 0.286479F) <= 1.0e-3F &&
+                  std::fabs(carbine_deg - 0.916732F) <= 1.0e-3F &&
+                  std::fabs(smg_deg - 1.489690F) <= 1.0e-3F &&
+                  ComputeGunSpreadDegrees(2.0F) == kMaxGunSpreadDegrees &&
+                  ComputeGunSpreadDegrees(flt_max) == kMaxGunSpreadDegrees,
+            "ComputeGunSpreadDegrees converts radians to clamped degrees and fails safe on zero/negative/NaN/Inf");
+    }
+}
 } // namespace
 
 int main()
@@ -1377,6 +1566,7 @@ int main()
     TestNpcVisualReloadCyclePerArchetypeAndFailSafes();
     TestThrowableBounceCuePredicateAndGain();
     TestLoadoutPreviewSlotSteppingAndLabels();
+    TestWave59PoseSelectionOverheadPanAndGunTelemetryHelpers();
 
     if (g_failures != 0)
     {

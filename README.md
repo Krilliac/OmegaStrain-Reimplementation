@@ -1509,7 +1509,8 @@ rendering resources.
 The current native controls are keyboard/mouse first. W/A/S/D or the arrow keys navigate and move;
 Return, keypad Enter, or F1 select; Space or LMB selects in menus and fires the synthetic diagnostic
 cue in play; Escape or Backspace cancels; T or held RMB targets in play, with RMB acting as back in
-menus; F12 writes one fixed 640x448 BMP to the platform-local private OpenOmega screenshots
+menus; F12 writes one fixed 640x448 BMP by default (or an opt-in 1280x896 HD BMP when
+`OPENOMEGA_HIRES_SCREENSHOT=1` is set) to the platform-local private OpenOmega screenshots
 directory; and F10 quits. F12 is reserved from logical gameplay/menu input and from the opening
 movie skip signal. Screenshot host paths and pixels are never written to logs or version control.
 Target and fire cues follow the latest valid normalized mouse position and use target center when
@@ -1576,7 +1577,7 @@ Architecture, completion criteria, and the compatibility-first engine/SDK direct
 [`ADR 0004`](docs/adr/0004-compatibility-first-engine-sdk.md). Research confidence is tracked in
 `analysis/evidence/ledger.jsonl`.
 
-## Developer-diagnostics mounted play & UI parity (Waves 36–55)
+## Developer-diagnostics mounted play & UI parity (Waves 36–59)
 
 When launched with `--developer-diagnostics` and an owner-supplied NTSC-U ISO or extracted disc
 root (`--data-root` / `content.data_root`), the native runtime composes the mounted tactical,
@@ -1591,47 +1592,61 @@ retail `.SO` modules remain passive structural descriptors that are never interp
   project-authored **Custom IPCA** vector UI (`custom-ipca`, default) and **Vanilla Disc**
   (`vanilla-disc`), while `accessibility.high_contrast_hud=true` and
   `accessibility.ui_scale_percent` (`100`–`200`) apply WCAG high-contrast palettes across the
-  tactical HUD, Pause Menu, Debrief, Controls, Save Slots, Co-Op LAN Lobby, and Movie Browser.
-  With mounted disc data under `vanilla-disc`, CPU `.FNT` glyph rasterization and decoded
-  `.GUI`/`.IE`/`.TDX`/`.STRINGS` compositions cover all **17/17 verified retail UI screens**
+  tactical HUD, Pause Menu, Command Center, Debrief, Controls, Save Slots, Co-Op LAN Lobby, and
+  Movie Browser. With mounted disc data under `vanilla-disc`, CPU `.FNT` glyph rasterization and
+  decoded `.GUI`/`.IE`/`.TDX`/`.STRINGS` compositions cover all **17/17 verified retail UI screens**
   (`CommandCenter`, `InGameBaseShell`, `InGamePauseMenu`, `MissionSummary`, `IARCADEN` HUD with
   dynamic `dangermeter` track and `target_lockswitch` reticle, and 12 `NTSC.HOG` modal/sub-view
   routes), suppressing baked PS2 static chrome text on repurposed PC modals while preserving strict
   `LoadFrontEndScreen` validation.
-- **Pause Menu (`P`) & 4-Tab Mission Dossier**: Pressing **P** during mounted play freezes active
-  simulation and combat VFX timers (reload, recoil, muzzle flash, hit marker, tracers) and opens
-  **Resume**, **Mission Select**, **Save / Load** (`F8`), **Controls & Graphics** (`F2`, 4 pages),
-  **Movies**, **Co-Op LAN** (`Shift+F2`), **Return to Title**, and **Quit**. Pressing **`[` / `]`**
-  or **Left / Right** (**A / D**) cycles **`1:OBJ`** (objectives), **`2:BRIEF`** (sector briefing),
-  **`3:LOADOUT`** (active weapon `.GUN` reload duration, RPM, damage, and range), and
-  **`4:AGENCY`** (persistent Agency Rank, campaign progress/best time, clean-room Agency Medals,
-  and live Co-Op peer vitals). Returning to Title, switching levels, or restarting deterministically
-  clears transient combat VFX, HUD overlays, and stale captions with zero GPU texture leaks.
-- **Post-Mission Debrief, Clean-Room Agency Rank & Medals**: Post-mission Debrief toggles between
-  **`01 COMPLETED`** and **`02 FAILED`** objective tabs (**`[` / `]`**, **Left / Right**, or
-  **Tab**), advances (**Enter** / **F4**), replays (**R**), or returns to the briefing hub (**Esc**
-  / **Backspace**). Persistent project-owned `OOCAMP01` progression (`SaveDatabase`) drives clean-room
-  **Agency Ranks** (`R1`–`R8`), 18-mission Command Center completion ring markers, campaign stats
-  (`NN/MM CLEARED  BEST MM:SS  SCORE N`), and 6 clean-room **Agency Medals** (`FIRST DEPLOY`,
-  `FIELD VETERAN`, `SENIOR AGENT`, `CAMPAIGN CLEAR`, `SHARPSHOOTER`, `GHOST PROTOCOL`) across Pause
-  `4:AGENCY` and Mission Debrief (`CustomIpca` and `VanillaDisc`).
+- **Pause Menu (`P`) & 4-Tab Mission Dossier**: Pressing **P** during non-sandbox mounted play or
+  `--3d-sandbox` freezes active simulation and combat VFX timers (reload, recoil, muzzle flash, hit
+  marker, tracers) and opens **Resume**, **Mission Select**, **Save / Load** (`F8`), **Controls &
+  Graphics** (`F2`, 4 pages), **Movies**, **Co-Op LAN** (`Shift+F2`), **Return to Title**, and
+  **Quit**. Pressing **`[` / `]`** or **Left / Right** (**A / D**) cycles **`1:OBJ`** (objectives),
+  **`2:BRIEF`** (sector briefing), **`3:LOADOUT`** (active weapon `.GUN` reload duration, RPM,
+  damage, and range, plus read-only **`Q`/`E`** `PRIMARY`/`SIDEARM`/`GADGET` slot preview and
+  **`R`** `EQSETUP` <-> `EQMODIFY` `.GUN` barrel/spread/reload/curve-source telemetry across both
+  `VanillaDisc` and `CustomIpca`/WCAG), and **`4:AGENCY`** (persistent Agency Rank, campaign
+  progress/best time, clean-room Agency Medals, and live Co-Op peer vitals). Returning to Title,
+  switching levels, or restarting deterministically clears transient combat VFX, HUD overlays, and
+  stale captions with zero GPU texture leaks.
+- **Command Center 4-Tab Sub-Views, Post-Mission Debrief, Clean-Room Agency Rank & Medals**:
+  Command Center (`BriefingRoom`) supports 4-tab sub-views across **both** `VanillaDisc` and
+  `CustomIpca`/WCAG (`1:HUB`, `2:BRIEFING` with per-sector status/checkpoints/best score/best time,
+  `3:MEDALS` with **`R`** toggle to the **`RANKS`** `R1`–`R8` ladder, and `4:DOSSIER` career
+  totals). Post-mission Debrief toggles between **`01 COMPLETED`** and **`02 FAILED`** objective
+  tabs (**`[` / `]`**, **Left / Right**, or **Tab**), advances (**Enter** / **F4**), replays
+  (**R**), or returns to the briefing hub (**Esc** / **Backspace**), wrapping earned medals cleanly
+  across multiple rows inside the Debrief frame. Persistent project-owned `OOCAMP01` progression
+  (`SaveDatabase`) drives clean-room **Agency Ranks** (`R1`–`R8`), 18-mission Command Center
+  completion ring markers, campaign stats (`NN/MM CLEARED  BEST MM:SS  SCORE N`), and 6 clean-room
+  **Agency Medals** (`FIRST DEPLOY`, `FIELD VETERAN`, `SENIOR AGENT`, `CAMPAIGN CLEAR`,
+  `SHARPSHOOTER`, `GHOST PROTOCOL`) across Command Center, Pause `4:AGENCY`, and Mission Debrief.
 - **Tactical Combat, Checkpoints (`F6`/`F7`/`F8`), Modular Agents & Throwables (`G`)**: Mounted
-  tactical sessions wire arcing **G** throwables (`BallisticProjectilePool` with `.COL` wall-bounce
-  distraction noise, bounce audio/`"GRENADE BOUNCE"` caption cues, `1.25s` fuse splash detonation,
-  and checkpoint-restore clear), `.GUN`-derived reload timing and stance-matched reload/recoil
-  poses, dynamic NPC weapon-archetype stances and held-slot selection, `.COL` BVH wall-occluded
-  `.POP SND:` spatial emitters, rate-limited combat audio (`CombatAudioCooldownGate`), prioritized
-  `"STAGE N/M"` and `"SUPPLY ACQUIRED"` HUD captions, and archive-backed movie `.SUB` subtitles
-  with trimmed speaker tags. **F6**/**F7** checkpoints and **F8** (**Shift+F8** in `--3d-sandbox`)
-  8-slot `PcSaveSlotsPanel` (`OOSLOT02` / `OOTAC01`) preserve bit-exact 18/18 level replay
-  (including armor, danger level, `Gadget` slot, and `CreateAgent` modular body/head `1–12`
-  variants) while clearing transient combat VFX and post-checkpoint captions on load.
-- **Co-Op LAN Synchronization (`Shift+F2`)**: OpenOmega's clean-room UDP replacement protocols
-  (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01` upper-nibble `LoadoutSlot`
-  sync, `OODISC01` LAN discovery) replicate remote peer 3D weapon slot switching, multi-clip `.SKA`
-  skeletal poses (non-sandbox and `--3d-sandbox`), shared NPC damage and objective masks,
-  `ThrowableToss` projectiles, rate-limited remote combat audio cues, and the top-right HUD squad
-  status strip (`P<N> <HP>%` / `DOWN`).
+  tactical sessions (non-sandbox and `--3d-sandbox`) wire arcing **G** throwables
+  (`BallisticProjectilePool` with `.COL` wall-bounce distraction noise, bounce audio/`"GRENADE
+  BOUNCE"` caption cues, `1.25s` fuse splash detonation, and checkpoint-restore clear), `.GUN`-derived
+  weapon curves/recoil/muzzle-flash/reload timing, stance- and crouch-aware player `.SKA` blending,
+  4-slot per-NPC pose buckets (`PatrolA`/`PatrolB`/`CrouchCover`/`PeekAim`/`Downed`/`Reloading`)
+  with per-NPC visual reload pose cycles (outside checkpoints), dynamic NPC weapon-archetype stances
+  and held-slot selection, `.COL` BVH wall-occluded `.POP SND:` spatial emitters with active
+  camera-forward and smooth overhead panning, rate-limited combat audio
+  (`CombatAudioCooldownGate`), prioritized `"STAGE N/M"` and `"SUPPLY ACQUIRED"` HUD captions, and
+  archive-backed movie `.SUB` subtitles (both post-`AdoptLevelContent` startup movies and
+  `PcMovieBrowser` playback, with trimmed speaker tags). **F6**/**F7** checkpoints and **F8**
+  (**Shift+F8** in `--3d-sandbox`) 8-slot `PcSaveSlotsPanel` (`OOSLOT02` / `OOTAC01`) preserve
+  bit-exact **18/18** level checkpoint replay (including armor, danger level, `Gadget` slot, and
+  `CreateAgent` modular body/head `1–12` variants) while clearing transient combat VFX and
+  post-checkpoint captions on load.
+- **Co-Op LAN Synchronization (`Shift+F2`) & Verification Baseline**: OpenOmega's clean-room UDP
+  replacement protocols (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01`
+  upper-nibble `LoadoutSlot` sync, `OODISC01` LAN discovery) replicate remote peer 3D weapon slot
+  switching, multi-clip `.SKA` skeletal poses (non-sandbox and `--3d-sandbox`), shared NPC damage
+  and objective masks, `ThrowableToss` projectiles, rate-limited remote combat audio cues, and the
+  top-right HUD squad status strip (`P<N> <HP>%` / `DOWN`). The current verified baseline covers
+  **17/17** real-disc UI screens, **202** CTest targets (`194` non-private + `8` opt-in retail disc),
+  **18/18** bit-exact checkpoint replay across mounted retail levels, and **623** Python tests.
   All ranks, medals, save formats, controls, and network protocols are original OpenOmega designs
   and make no claim of PS2 save-byte, campaign-table, or PS2 online wire equivalence.
 

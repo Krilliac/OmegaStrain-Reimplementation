@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -83,6 +84,10 @@ struct PcPauseMissionDossier
     std::uint32_t weapon_reload_ms = 0U;
     std::string_view agency_medals_line{};
     std::span<const std::string_view> agency_medal_names{};
+    bool loadout_modify_subview = false;
+    bool is_slot_preview = false;
+    float weapon_spread_deg = 0.0F;
+    std::string weapon_barrel_label{};
 };
 
 struct PcPauseMenuViewData
@@ -251,6 +256,46 @@ inline void AppendReloadDurationText(ipca_ui::StackText& out,
     out.AppendChar('S');
 }
 
+[[nodiscard]] inline std::string_view ResolveLoadoutBarrelLabel(
+    const PcPauseMissionDossier& d) noexcept
+{
+    if (!d.weapon_barrel_label.empty())
+        return d.weapon_barrel_label;
+    if (d.weapon_class_label.find("MARKSMAN") != std::string::npos)
+        return "MATCH LONG";
+    if (d.weapon_class_label.find("SMG") != std::string::npos)
+        return "COMPACT";
+    return "TACTICAL";
+}
+
+[[nodiscard]] inline float ResolveLoadoutSpreadDegrees(
+    const PcPauseMissionDossier& d) noexcept
+{
+    if (std::isfinite(d.weapon_spread_deg) && d.weapon_spread_deg > 0.0F)
+        return std::clamp(d.weapon_spread_deg, 0.05F, 45.0F);
+    if (d.weapon_class_label.find("MARKSMAN") != std::string::npos)
+        return 0.35F;
+    if (d.weapon_class_label.find("SMG") != std::string::npos)
+        return 2.40F;
+    return 1.10F;
+}
+
+inline void AppendSpreadDegreesText(ipca_ui::StackText& out,
+    const float spread_deg) noexcept
+{
+    if (!std::isfinite(spread_deg) || spread_deg <= 0.0F)
+    {
+        out.Append("--");
+        return;
+    }
+    const float clamped = std::clamp(spread_deg, 0.01F, 99.99F);
+    const auto centis = static_cast<std::uint32_t>(clamped * 100.0F + 0.5F);
+    out.AppendU32(centis / 100U);
+    out.AppendChar('.');
+    out.AppendTwoDigits(centis % 100U);
+    out.Append(" DEG");
+}
+
 inline void AppendSquadLinkVitalsText(ipca_ui::StackText& out,
     const PcPauseMissionDossier& d, const bool compact_prefix, bool& any_peer_downed) noexcept
 {
@@ -414,16 +459,31 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
     }
     else if (active_tab == 2U)
     {
-        // Tab 2: LOADOUT
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "TACTICAL LOADOUT", rx, 73.0F, 9.6F,
-            ps2_ice, true, {0U, 0U, 0U, 0U}, rw - 64.0F);
+        // Tab 2: LOADOUT (EQSETUP / EQMODIFY + read-only Q/E slot preview)
+        float badge_right = rx_end;
         if (d.weapon_curve_from_gun)
         {
-            FillRoundedRectAa(s, rx_end - 44.0F, 71.0F, 44.0F, 14.0F, 2.0F,
+            const float gx = badge_right - 44.0F;
+            FillRoundedRectAa(s, gx, 71.0F, 44.0F, 14.0F, 2.0F,
                 Rgba8{14U, 46U, 72U, 232U}, ps2_ice, 1.0F);
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ".GUN", rx_end - 37.0F, 74.0F, 8.0F,
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ".GUN", gx + 7.0F, 74.0F, 8.0F,
                 ps2_gold, true, {0U, 0U, 0U, 0U}, 36.0F);
+            badge_right = gx - 4.0F;
         }
+        if (d.is_slot_preview)
+        {
+            constexpr float kPreviewW = 68.0F;
+            const float px = badge_right - kPreviewW;
+            FillRoundedRectAa(s, px, 71.0F, kPreviewW, 14.0F, 2.0F,
+                Rgba8{46U, 34U, 10U, 236U}, ps2_gold, 1.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "[PREVIEW]", px + 4.0F, 74.0F, 7.6F,
+                ps2_gold, true, {0U, 0U, 0U, 0U}, kPreviewW - 8.0F);
+            badge_right = px - 4.0F;
+        }
+        const float hdr_max_w = std::max(80.0F, badge_right - rx - 2.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            d.loadout_modify_subview ? "LOADOUT MODIFY" : "TACTICAL LOADOUT",
+            rx, 73.0F, 9.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, hdr_max_w);
 
         StackText wpn_txt;
         wpn_txt.Append(d.active_slot_label.empty()
@@ -438,91 +498,196 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, wpn_txt.View(), val_x, 96.0F, 8.8F,
             ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
 
-        StackText ammo_txt;
-        ammo_txt.AppendU32(d.ammo_in_magazine);
-        ammo_txt.Append(" / ");
-        ammo_txt.AppendU32(d.ammo_reserve);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "MAG / RES:", rx + 8.0F, 119.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ammo_txt.View(), val_x, 119.0F, 8.8F,
-            d.ammo_in_magazine == 0U ? ps2_life : ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
-
-        StackText rpm_txt;
-        if (d.weapon_rpm > 0U) rpm_txt.AppendU32(d.weapon_rpm); else rpm_txt.Append("--");
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "FIRE RATE:", rx + 8.0F, 142.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rpm_txt.View(), val_x, 142.0F, 8.8F,
-            ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
-
-        StackText dmg_txt;
-        if (d.weapon_damage > 0U) dmg_txt.AppendU32(d.weapon_damage); else dmg_txt.Append("--");
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "BASE DAMAGE:", rx + 8.0F, 165.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, dmg_txt.View(), val_x, 165.0F, 8.8F,
-            ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
-
-        StackText rng_txt;
-        if (d.weapon_range_m > 0U)
+        if (d.loadout_modify_subview)
         {
-            rng_txt.AppendU32(d.weapon_range_m);
-            rng_txt.AppendChar('M');
+            StackText mag_rpm;
+            mag_rpm.AppendU32(d.ammo_in_magazine);
+            mag_rpm.Append(" / ");
+            mag_rpm.AppendU32(d.ammo_reserve);
+            mag_rpm.Append("   RPM ");
+            if (d.weapon_rpm > 0U) mag_rpm.AppendU32(d.weapon_rpm); else mag_rpm.Append("--");
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "MAG / RPM:", rx + 8.0F, 118.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, mag_rpm.View(), val_x, 118.0F, 8.6F,
+                d.ammo_in_magazine == 0U ? ps2_life : ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+
+            StackText dmg_rng;
+            dmg_rng.Append("DMG ");
+            if (d.weapon_damage > 0U) dmg_rng.AppendU32(d.weapon_damage); else dmg_rng.Append("--");
+            dmg_rng.Append("   RNG ");
+            if (d.weapon_range_m > 0U)
+            {
+                dmg_rng.AppendU32(d.weapon_range_m);
+                dmg_rng.AppendChar('M');
+            }
+            else
+            {
+                dmg_rng.Append("--");
+            }
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "DMG / RNG:", rx + 8.0F, 140.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, dmg_rng.View(), val_x, 140.0F, 8.6F,
+                ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+            StackText rel_txt;
+            AppendReloadDurationText(rel_txt, d.weapon_reload_ms);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RELOAD:", rx + 8.0F, 162.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rel_txt.View(), val_x, 162.0F, 8.8F,
+                ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+
+            DrawLineAa(s, rx, 183.0F, rx_end, 183.0F, 0.9F, ps2_hairline);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "BALLISTICS TUNING", rx, 191.0F, 8.8F,
+                ps2_gold, true, {0U, 0U, 0U, 0U}, rw);
+
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "BARREL:", rx + 8.0F, 212.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ResolveLoadoutBarrelLabel(d),
+                val_x, 212.0F, 8.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+
+            StackText spread_txt;
+            AppendSpreadDegreesText(spread_txt, ResolveLoadoutSpreadDegrees(d));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SPREAD:", rx + 8.0F, 234.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, spread_txt.View(), val_x, 234.0F, 8.8F,
+                ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+            const std::string_view curve_lbl =
+                d.weapon_curve_from_gun ? "RETAIL .GUN" : "DEFAULT";
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CURVE:", rx + 8.0F, 256.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, curve_lbl, val_x, 256.0F, 8.8F,
+                d.weapon_curve_from_gun ? ps2_gold : ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+
+            DrawLineAa(s, rx, 279.0F, rx_end, 279.0F, 0.9F, ps2_hairline);
+            const std::uint32_t var_count = std::max<std::uint32_t>(1U, d.agent_variant_count);
+            const std::uint32_t body_var =
+                std::clamp<std::uint32_t>(d.agent_body_variant, 1U, var_count);
+            const std::uint32_t head_var =
+                std::clamp<std::uint32_t>(d.agent_head_variant, 1U, var_count);
+            StackText op_txt;
+            op_txt.Append("BODY ");
+            op_txt.AppendU32(body_var);
+            op_txt.AppendChar('/');
+            op_txt.AppendU32(var_count);
+            op_txt.Append(" // HEAD ");
+            op_txt.AppendU32(head_var);
+            op_txt.AppendChar('/');
+            op_txt.AppendU32(var_count);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATIVE:", rx + 8.0F, 290.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, op_txt.View(), val_x, 290.0F, 8.8F,
+                ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+            const std::uint32_t armor_pct = std::min(d.armor_percent, 100U);
+            const std::uint32_t health_pct = std::min(d.health_percent, 100U);
+            const float half_w = std::max(72.0F, (val_w - 14.0F) * 0.5F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "VITALS:", rx + 8.0F, 316.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            FillRoundedRectAa(s, val_x, 321.0F, half_w, 6.0F, 1.0F,
+                Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+            if (armor_pct > 0U)
+            {
+                FillRoundedRectAa(s, val_x + 1.5F, 322.5F,
+                    (half_w - 3.0F) * (static_cast<float>(armor_pct) / 100.0F), 3.0F, 0.5F, ps2_armor);
+            }
+            const float lx = val_x + half_w + 14.0F;
+            FillRoundedRectAa(s, lx, 321.0F, half_w, 6.0F, 1.0F,
+                Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+            if (health_pct > 0U)
+            {
+                FillRoundedRectAa(s, lx + 1.5F, 322.5F,
+                    (half_w - 3.0F) * (static_cast<float>(health_pct) / 100.0F), 3.0F, 0.5F, ps2_life);
+            }
         }
         else
         {
-            rng_txt.Append("--");
-        }
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "EFF RANGE:", rx + 8.0F, 188.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rng_txt.View(), val_x, 188.0F, 8.8F,
-            ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+            StackText ammo_txt;
+            ammo_txt.AppendU32(d.ammo_in_magazine);
+            ammo_txt.Append(" / ");
+            ammo_txt.AppendU32(d.ammo_reserve);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "MAG / RES:", rx + 8.0F, 119.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ammo_txt.View(), val_x, 119.0F, 8.8F,
+                d.ammo_in_magazine == 0U ? ps2_life : ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
 
-        StackText rel_txt;
-        rel_txt.Append("RELOAD: ");
-        AppendReloadDurationText(rel_txt, d.weapon_reload_ms);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RELOAD TIME:", rx + 8.0F, 211.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rel_txt.View(), val_x, 211.0F, 8.8F,
-            ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+            StackText rpm_txt;
+            if (d.weapon_rpm > 0U) rpm_txt.AppendU32(d.weapon_rpm); else rpm_txt.Append("--");
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "FIRE RATE:", rx + 8.0F, 142.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rpm_txt.View(), val_x, 142.0F, 8.8F,
+                ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
 
-        DrawLineAa(s, rx, 236.0F, rx_end, 236.0F, 0.9F, ps2_hairline);
-        const std::uint32_t var_count = std::max<std::uint32_t>(1U, d.agent_variant_count);
-        const std::uint32_t body_var =
-            std::clamp<std::uint32_t>(d.agent_body_variant, 1U, var_count);
-        const std::uint32_t head_var =
-            std::clamp<std::uint32_t>(d.agent_head_variant, 1U, var_count);
-        StackText op_txt;
-        op_txt.Append("BODY ");
-        op_txt.AppendU32(body_var);
-        op_txt.AppendChar('/');
-        op_txt.AppendU32(var_count);
-        op_txt.Append(" // HEAD ");
-        op_txt.AppendU32(head_var);
-        op_txt.AppendChar('/');
-        op_txt.AppendU32(var_count);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATIVE:", rx + 8.0F, 248.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, op_txt.View(), val_x, 248.0F, 8.8F,
-            ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+            StackText dmg_txt;
+            if (d.weapon_damage > 0U) dmg_txt.AppendU32(d.weapon_damage); else dmg_txt.Append("--");
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "BASE DAMAGE:", rx + 8.0F, 165.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, dmg_txt.View(), val_x, 165.0F, 8.8F,
+                ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
 
-        const std::uint32_t armor_pct = std::min(d.armor_percent, 100U);
-        const std::uint32_t health_pct = std::min(d.health_percent, 100U);
-        const float half_w = std::max(72.0F, (val_w - 14.0F) * 0.5F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "VITALS:", rx + 8.0F, 276.0F, 8.6F,
-            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
-        FillRoundedRectAa(s, val_x, 281.0F, half_w, 6.0F, 1.0F,
-            Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
-        if (armor_pct > 0U)
-        {
-            FillRoundedRectAa(s, val_x + 1.5F, 282.5F,
-                (half_w - 3.0F) * (static_cast<float>(armor_pct) / 100.0F), 3.0F, 0.5F, ps2_armor);
-        }
-        const float lx = val_x + half_w + 14.0F;
-        FillRoundedRectAa(s, lx, 281.0F, half_w, 6.0F, 1.0F,
-            Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
-        if (health_pct > 0U)
-        {
-            FillRoundedRectAa(s, lx + 1.5F, 282.5F,
-                (half_w - 3.0F) * (static_cast<float>(health_pct) / 100.0F), 3.0F, 0.5F, ps2_life);
+            StackText rng_txt;
+            if (d.weapon_range_m > 0U)
+            {
+                rng_txt.AppendU32(d.weapon_range_m);
+                rng_txt.AppendChar('M');
+            }
+            else
+            {
+                rng_txt.Append("--");
+            }
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "EFF RANGE:", rx + 8.0F, 188.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rng_txt.View(), val_x, 188.0F, 8.8F,
+                ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+
+            StackText rel_txt;
+            rel_txt.Append("RELOAD: ");
+            AppendReloadDurationText(rel_txt, d.weapon_reload_ms);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RELOAD TIME:", rx + 8.0F, 211.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rel_txt.View(), val_x, 211.0F, 8.8F,
+                ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+
+            DrawLineAa(s, rx, 236.0F, rx_end, 236.0F, 0.9F, ps2_hairline);
+            const std::uint32_t var_count = std::max<std::uint32_t>(1U, d.agent_variant_count);
+            const std::uint32_t body_var =
+                std::clamp<std::uint32_t>(d.agent_body_variant, 1U, var_count);
+            const std::uint32_t head_var =
+                std::clamp<std::uint32_t>(d.agent_head_variant, 1U, var_count);
+            StackText op_txt;
+            op_txt.Append("BODY ");
+            op_txt.AppendU32(body_var);
+            op_txt.AppendChar('/');
+            op_txt.AppendU32(var_count);
+            op_txt.Append(" // HEAD ");
+            op_txt.AppendU32(head_var);
+            op_txt.AppendChar('/');
+            op_txt.AppendU32(var_count);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATIVE:", rx + 8.0F, 248.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, op_txt.View(), val_x, 248.0F, 8.8F,
+                ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+            const std::uint32_t armor_pct = std::min(d.armor_percent, 100U);
+            const std::uint32_t health_pct = std::min(d.health_percent, 100U);
+            const float half_w = std::max(72.0F, (val_w - 14.0F) * 0.5F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "VITALS:", rx + 8.0F, 276.0F, 8.6F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+            FillRoundedRectAa(s, val_x, 281.0F, half_w, 6.0F, 1.0F,
+                Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+            if (armor_pct > 0U)
+            {
+                FillRoundedRectAa(s, val_x + 1.5F, 282.5F,
+                    (half_w - 3.0F) * (static_cast<float>(armor_pct) / 100.0F), 3.0F, 0.5F, ps2_armor);
+            }
+            const float lx = val_x + half_w + 14.0F;
+            FillRoundedRectAa(s, lx, 281.0F, half_w, 6.0F, 1.0F,
+                Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+            if (health_pct > 0U)
+            {
+                FillRoundedRectAa(s, lx + 1.5F, 282.5F,
+                    (half_w - 3.0F) * (static_cast<float>(health_pct) / 100.0F), 3.0F, 0.5F, ps2_life);
+            }
         }
     }
     else
@@ -594,10 +759,21 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
             coop_col, true, {0U, 0U, 0U, 0U}, val_w);
     }
 
-    // Bottom footer inside right pane with [ / ] TAB affordance.
+    // Bottom footer inside right pane with [ / ] TAB affordance (Tab 2 adds Q/E & R hints).
     DrawLineAa(s, rx, 369.0F, rx_end, 369.0F, 0.9F, ps2_hairline);
-    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "[ / ] TAB    IPCA TACTICAL DOSSIER",
-        rx, 377.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+    if (active_tab == 2U)
+    {
+        const std::string_view tab2_footer = d.loadout_modify_subview
+            ? "[ / ] TAB  Q/E: SLOT  R: SETUP"
+            : "[ / ] TAB  Q/E: SLOT  R: MODIFY";
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab2_footer,
+            rx, 377.0F, 8.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+    }
+    else
+    {
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "[ / ] TAB    IPCA TACTICAL DOSSIER",
+            rx, 377.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+    }
 }
 
 inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
@@ -1452,19 +1628,35 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         }
         else if (active_tab == 2U)
         {
-            // Tab 2: LOADOUT
-            DrawIpcaTextFitted(s, "02 // TACTICAL LOADOUT", ix, dy + 32.0F, 7.2F, eyebrow_col,
-                iw - 50.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
+            // Tab 2: LOADOUT (EQSETUP / EQMODIFY + read-only Q/E slot preview)
+            float badge_right = ir;
             if (dossier.weapon_curve_from_gun)
             {
                 const float gw = MeasureIpcaTextWidth(".GUN", 7.2F, 0.12F);
                 const float pw = gw + 12.0F;
-                FillRoundedRectAa(s, ir - pw, dy + 29.5F, pw, 14.0F, 2.5F,
+                FillRoundedRectAa(s, badge_right - pw, dy + 29.5F, pw, 14.0F, 2.5F,
                     high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{14U, 46U, 72U, 228U},
                     accent_fg, 1.0F);
-                DrawIpcaTextFitted(s, ".GUN", ir - pw + 6.0F, dy + 32.8F, 7.2F, gold_col,
+                DrawIpcaTextFitted(s, ".GUN", badge_right - pw + 6.0F, dy + 32.8F, 7.2F, gold_col,
                     gw + 2.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.6F);
+                badge_right -= pw + 5.0F;
             }
+            if (dossier.is_slot_preview)
+            {
+                const float prw = MeasureIpcaTextWidth("[PREVIEW]", 6.8F, 0.11F);
+                const float ppw = prw + 10.0F;
+                FillRoundedRectAa(s, badge_right - ppw, dy + 29.5F, ppw, 14.0F, 2.5F,
+                    high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{54U, 40U, 10U, 236U},
+                    high_contrast ? primary_ink : gold_col, 1.0F);
+                DrawIpcaTextFitted(s, "[PREVIEW]", badge_right - ppw + 5.0F, dy + 33.0F, 6.8F,
+                    high_contrast ? Rgba8{0U, 0U, 0U, 255U} : gold_col, prw + 2.0F, 0.11F, false,
+                    {0U, 0U, 0U, 0U}, 5.2F);
+                badge_right -= ppw + 5.0F;
+            }
+            DrawIpcaTextFitted(s,
+                dossier.loadout_modify_subview ? "02 // LOADOUT MODIFY" : "02 // TACTICAL LOADOUT",
+                ix, dy + 32.0F, 7.2F, eyebrow_col, std::max(80.0F, badge_right - ix - 2.0F),
+                0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
 
             FillRoundedRectAa(s, ix, dy + 47.0F, iw, 34.0F, 3.0F, tile_bg,
                 WithAlpha(border_col, 160U), 1.0F);
@@ -1490,7 +1682,7 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             DrawIpcaTextFitted(s, ammo_txt.View(), ir - ammo_w - 8.0F, dy + 59.0F, 8.4F, ammo_col,
                 ammo_w + 4.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.0F);
 
-            // 2x2 Ballistics grid: RPM, BASE DAMAGE, EFFECTIVE RANGE, RELOAD.
+            // 2x2 Ballistics grid: EQSETUP (RPM/DMG/RANGE/RELOAD) or EQMODIFY (BARREL/SPREAD/RELOAD/CURVE).
             const float cell_w = (iw - 8.0F) * 0.5F;
             constexpr float kCellH = 38.0F;
             const auto draw_stat = [&](const float cx, const float cy,
@@ -1501,75 +1693,161 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
                 DrawIpcaTextFitted(s, lbl, cx + 8.0F, cy + 5.5F, 6.8F, p.muted,
                     cell_w - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.5F);
                 DrawIpcaTextFitted(s, val, cx + 8.0F, cy + 19.0F, 10.2F, vcol,
-                    cell_w - 16.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.6F);
+                    cell_w - 16.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.2F);
             };
-            StackText rpm_txt;
-            if (dossier.weapon_rpm > 0U) rpm_txt.AppendU32(dossier.weapon_rpm); else rpm_txt.Append("--");
-            StackText dmg_txt;
-            if (dossier.weapon_damage > 0U) dmg_txt.AppendU32(dossier.weapon_damage); else dmg_txt.Append("--");
-            StackText rng_txt;
-            if (dossier.weapon_range_m > 0U)
+
+            if (dossier.loadout_modify_subview)
             {
-                rng_txt.AppendU32(dossier.weapon_range_m);
-                rng_txt.AppendChar('M');
+                StackText spread_txt;
+                AppendSpreadDegreesText(spread_txt, ResolveLoadoutSpreadDegrees(dossier));
+                StackText rel_txt;
+                AppendReloadDurationText(rel_txt, dossier.weapon_reload_ms);
+                const std::string_view curve_lbl =
+                    dossier.weapon_curve_from_gun ? "RETAIL .GUN" : "DEFAULT";
+
+                draw_stat(ix, dy + 89.0F, "BARREL", ResolveLoadoutBarrelLabel(dossier), accent_fg);
+                draw_stat(ix + cell_w + 8.0F, dy + 89.0F, "SPREAD", spread_txt.View(), primary_ink);
+                draw_stat(ix, dy + 134.0F, "RELOAD", rel_txt.View(), gold_col);
+                draw_stat(ix + cell_w + 8.0F, dy + 134.0F, "CURVE SOURCE", curve_lbl,
+                    dossier.weapon_curve_from_gun ? gold_col : (high_contrast ? primary_ink : p.muted));
+
+                FillRoundedRectAa(s, ix, dy + 178.0F, iw, 22.0F, 3.0F, tile_bg,
+                    WithAlpha(border_col, 150U), 1.0F);
+                StackText base_ballistics;
+                base_ballistics.Append("RPM ");
+                if (dossier.weapon_rpm > 0U) base_ballistics.AppendU32(dossier.weapon_rpm);
+                else base_ballistics.Append("--");
+                base_ballistics.Append("  //  DMG ");
+                if (dossier.weapon_damage > 0U) base_ballistics.AppendU32(dossier.weapon_damage);
+                else base_ballistics.Append("--");
+                base_ballistics.Append("  //  RNG ");
+                if (dossier.weapon_range_m > 0U)
+                {
+                    base_ballistics.AppendU32(dossier.weapon_range_m);
+                    base_ballistics.AppendChar('M');
+                }
+                else
+                {
+                    base_ballistics.Append("--");
+                }
+                DrawIpcaTextFitted(s, base_ballistics.View(), ix + 8.0F, dy + 185.0F, 7.8F,
+                    primary_ink, iw - 16.0F, 0.11F, false, {0U, 0U, 0U, 0U}, 5.6F);
+
+                DrawLineAa(s, ix, dy + 206.0F, ir, dy + 206.0F, 1.0F, div_col);
+                DrawIpcaTextFitted(s, "OPERATIVE APPEARANCE & VITALS", ix, dy + 212.0F, 7.0F,
+                    eyebrow_col, iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
+
+                const std::uint32_t var_count = std::max<std::uint32_t>(1U, dossier.agent_variant_count);
+                const std::uint32_t body_var =
+                    std::clamp<std::uint32_t>(dossier.agent_body_variant, 1U, var_count);
+                const std::uint32_t head_var =
+                    std::clamp<std::uint32_t>(dossier.agent_head_variant, 1U, var_count);
+                FillRoundedRectAa(s, ix, dy + 224.0F, iw, 22.0F, 3.0F, tile_bg,
+                    WithAlpha(border_col, 155U), 1.0F);
+                StackText op_txt;
+                op_txt.Append("BODY ");
+                op_txt.AppendU32(body_var);
+                op_txt.AppendChar('/');
+                op_txt.AppendU32(var_count);
+                op_txt.Append("  //  HEAD ");
+                op_txt.AppendU32(head_var);
+                op_txt.AppendChar('/');
+                op_txt.AppendU32(var_count);
+                DrawIpcaTextFitted(s, op_txt.View(), ix + 8.0F, dy + 231.0F, 8.2F, primary_ink,
+                    iw - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.8F);
+
+                const std::uint32_t armor_pct = std::min(dossier.armor_percent, 100U);
+                const std::uint32_t health_pct = std::min(dossier.health_percent, 100U);
+                const float half_w = (iw - 8.0F) * 0.5F;
+                StackText av;
+                av.Append("ARMOR ");
+                av.AppendU32(armor_pct);
+                av.AppendChar('%');
+                StackText hv;
+                hv.Append("HEALTH ");
+                hv.AppendU32(health_pct);
+                hv.AppendChar('%');
+                DrawIpcaTextFitted(s, av.View(), ix, dy + 253.0F, 7.2F, armor_col, half_w, 0.11F,
+                    false, {0U, 0U, 0U, 0U}, 5.6F);
+                DrawAngledParallelogramBarAa(s, ix, dy + 264.0F, half_w - 8.0F, 8.5F, 5.0F,
+                    static_cast<float>(armor_pct) / 100.0F, armor_col, track_col,
+                    WithAlpha(accent_line, 195U));
+                DrawIpcaTextFitted(s, hv.View(), ix + half_w + 8.0F, dy + 253.0F, 7.2F, health_col,
+                    half_w, 0.11F, false, {0U, 0U, 0U, 0U}, 5.6F);
+                DrawAngledParallelogramBarAa(s, ix + half_w + 8.0F, dy + 264.0F, half_w - 8.0F, 8.5F,
+                    5.0F, static_cast<float>(health_pct) / 100.0F, health_col, track_col,
+                    WithAlpha(accent_line, 195U));
             }
             else
             {
-                rng_txt.Append("--");
+                StackText rpm_txt;
+                if (dossier.weapon_rpm > 0U) rpm_txt.AppendU32(dossier.weapon_rpm); else rpm_txt.Append("--");
+                StackText dmg_txt;
+                if (dossier.weapon_damage > 0U) dmg_txt.AppendU32(dossier.weapon_damage); else dmg_txt.Append("--");
+                StackText rng_txt;
+                if (dossier.weapon_range_m > 0U)
+                {
+                    rng_txt.AppendU32(dossier.weapon_range_m);
+                    rng_txt.AppendChar('M');
+                }
+                else
+                {
+                    rng_txt.Append("--");
+                }
+                StackText rel_txt;
+                rel_txt.Append("RELOAD: ");
+                AppendReloadDurationText(rel_txt, dossier.weapon_reload_ms);
+
+                draw_stat(ix, dy + 89.0F, "FIRE RATE (RPM)", rpm_txt.View(), accent_fg);
+                draw_stat(ix + cell_w + 8.0F, dy + 89.0F, "BASE DAMAGE", dmg_txt.View(), primary_ink);
+                draw_stat(ix, dy + 134.0F, "EFFECTIVE RANGE", rng_txt.View(), primary_ink);
+                draw_stat(ix + cell_w + 8.0F, dy + 134.0F, "RELOAD CURVE", rel_txt.View(), gold_col);
+
+                DrawLineAa(s, ix, dy + 181.0F, ir, dy + 181.0F, 1.0F, div_col);
+                DrawIpcaTextFitted(s, "OPERATIVE APPEARANCE & VITALS", ix, dy + 188.0F, 7.2F,
+                    eyebrow_col, iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
+
+                const std::uint32_t var_count = std::max<std::uint32_t>(1U, dossier.agent_variant_count);
+                const std::uint32_t body_var =
+                    std::clamp<std::uint32_t>(dossier.agent_body_variant, 1U, var_count);
+                const std::uint32_t head_var =
+                    std::clamp<std::uint32_t>(dossier.agent_head_variant, 1U, var_count);
+                FillRoundedRectAa(s, ix, dy + 202.0F, iw, 26.0F, 3.0F, tile_bg,
+                    WithAlpha(border_col, 155U), 1.0F);
+                StackText op_txt;
+                op_txt.Append("BODY ");
+                op_txt.AppendU32(body_var);
+                op_txt.AppendChar('/');
+                op_txt.AppendU32(var_count);
+                op_txt.Append("  //  HEAD ");
+                op_txt.AppendU32(head_var);
+                op_txt.AppendChar('/');
+                op_txt.AppendU32(var_count);
+                DrawIpcaTextFitted(s, op_txt.View(), ix + 8.0F, dy + 210.5F, 8.6F, primary_ink,
+                    iw - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 6.2F);
+
+                const std::uint32_t armor_pct = std::min(dossier.armor_percent, 100U);
+                const std::uint32_t health_pct = std::min(dossier.health_percent, 100U);
+                const float half_w = (iw - 8.0F) * 0.5F;
+                StackText av;
+                av.Append("ARMOR ");
+                av.AppendU32(armor_pct);
+                av.AppendChar('%');
+                StackText hv;
+                hv.Append("HEALTH ");
+                hv.AppendU32(health_pct);
+                hv.AppendChar('%');
+                DrawIpcaTextFitted(s, av.View(), ix, dy + 238.0F, 7.4F, armor_col, half_w, 0.11F,
+                    false, {0U, 0U, 0U, 0U}, 5.8F);
+                DrawAngledParallelogramBarAa(s, ix, dy + 250.0F, half_w - 8.0F, 9.0F, 5.0F,
+                    static_cast<float>(armor_pct) / 100.0F, armor_col, track_col,
+                    WithAlpha(accent_line, 195U));
+                DrawIpcaTextFitted(s, hv.View(), ix + half_w + 8.0F, dy + 238.0F, 7.4F, health_col,
+                    half_w, 0.11F, false, {0U, 0U, 0U, 0U}, 5.8F);
+                DrawAngledParallelogramBarAa(s, ix + half_w + 8.0F, dy + 250.0F, half_w - 8.0F, 9.0F,
+                    5.0F, static_cast<float>(health_pct) / 100.0F, health_col, track_col,
+                    WithAlpha(accent_line, 195U));
             }
-            StackText rel_txt;
-            rel_txt.Append("RELOAD: ");
-            AppendReloadDurationText(rel_txt, dossier.weapon_reload_ms);
-
-            draw_stat(ix, dy + 89.0F, "FIRE RATE (RPM)", rpm_txt.View(), accent_fg);
-            draw_stat(ix + cell_w + 8.0F, dy + 89.0F, "BASE DAMAGE", dmg_txt.View(), primary_ink);
-            draw_stat(ix, dy + 134.0F, "EFFECTIVE RANGE", rng_txt.View(), primary_ink);
-            draw_stat(ix + cell_w + 8.0F, dy + 134.0F, "RELOAD CURVE", rel_txt.View(), gold_col);
-
-            DrawLineAa(s, ix, dy + 181.0F, ir, dy + 181.0F, 1.0F, div_col);
-            DrawIpcaTextFitted(s, "OPERATIVE APPEARANCE & VITALS", ix, dy + 188.0F, 7.2F,
-                eyebrow_col, iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
-
-            const std::uint32_t var_count = std::max<std::uint32_t>(1U, dossier.agent_variant_count);
-            const std::uint32_t body_var =
-                std::clamp<std::uint32_t>(dossier.agent_body_variant, 1U, var_count);
-            const std::uint32_t head_var =
-                std::clamp<std::uint32_t>(dossier.agent_head_variant, 1U, var_count);
-            FillRoundedRectAa(s, ix, dy + 202.0F, iw, 26.0F, 3.0F, tile_bg,
-                WithAlpha(border_col, 155U), 1.0F);
-            StackText op_txt;
-            op_txt.Append("BODY ");
-            op_txt.AppendU32(body_var);
-            op_txt.AppendChar('/');
-            op_txt.AppendU32(var_count);
-            op_txt.Append("  //  HEAD ");
-            op_txt.AppendU32(head_var);
-            op_txt.AppendChar('/');
-            op_txt.AppendU32(var_count);
-            DrawIpcaTextFitted(s, op_txt.View(), ix + 8.0F, dy + 210.5F, 8.6F, primary_ink,
-                iw - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 6.2F);
-
-            const std::uint32_t armor_pct = std::min(dossier.armor_percent, 100U);
-            const std::uint32_t health_pct = std::min(dossier.health_percent, 100U);
-            const float half_w = (iw - 8.0F) * 0.5F;
-            StackText av;
-            av.Append("ARMOR ");
-            av.AppendU32(armor_pct);
-            av.AppendChar('%');
-            StackText hv;
-            hv.Append("HEALTH ");
-            hv.AppendU32(health_pct);
-            hv.AppendChar('%');
-            DrawIpcaTextFitted(s, av.View(), ix, dy + 238.0F, 7.4F, armor_col, half_w, 0.11F,
-                false, {0U, 0U, 0U, 0U}, 5.8F);
-            DrawAngledParallelogramBarAa(s, ix, dy + 250.0F, half_w - 8.0F, 9.0F, 5.0F,
-                static_cast<float>(armor_pct) / 100.0F, armor_col, track_col,
-                WithAlpha(accent_line, 195U));
-            DrawIpcaTextFitted(s, hv.View(), ix + half_w + 8.0F, dy + 238.0F, 7.4F, health_col,
-                half_w, 0.11F, false, {0U, 0U, 0U, 0U}, 5.8F);
-            DrawAngledParallelogramBarAa(s, ix + half_w + 8.0F, dy + 250.0F, half_w - 8.0F, 9.0F,
-                5.0F, static_cast<float>(health_pct) / 100.0F, health_col, track_col,
-                WithAlpha(accent_line, 195U));
         }
         else
         {
@@ -1663,13 +1941,24 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
                 {0U, 0U, 0U, 0U}, 5.6F);
         }
 
-        // Crisp dossier footer showing [ / ] TAB affordance.
+        // Crisp dossier footer showing [ / ] TAB affordance (Tab 2 adds Q/E & R hints).
         const float foot_y = dy + dh - 17.5F;
         DrawLineAa(s, ix, foot_y - 4.0F, ir, foot_y - 4.0F, 1.0F, div_col);
-        DrawIpcaTextFitted(s, "[ / ] TAB", ix, foot_y + 1.0F, 7.2F, gold_col, 72.0F, 0.12F,
-            false, {0U, 0U, 0U, 0U}, 5.6F);
-        DrawIpcaTextFitted(s, "IPCA TACTICAL DOSSIER", ir - 140.0F, foot_y + 1.0F, 7.0F,
-            high_contrast ? primary_ink : p.muted, 140.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.4F);
+        if (active_tab == 2U)
+        {
+            const std::string_view tab2_hint = dossier.loadout_modify_subview
+                ? "[ / ] TAB  Q/E: SLOT  R: SETUP"
+                : "[ / ] TAB  Q/E: SLOT  R: MODIFY";
+            DrawIpcaTextFitted(s, tab2_hint, ix, foot_y + 1.0F, 7.0F, gold_col, iw, 0.10F,
+                false, {0U, 0U, 0U, 0U}, 5.2F);
+        }
+        else
+        {
+            DrawIpcaTextFitted(s, "[ / ] TAB", ix, foot_y + 1.0F, 7.2F, gold_col, 72.0F, 0.12F,
+                false, {0U, 0U, 0U, 0U}, 5.6F);
+            DrawIpcaTextFitted(s, "IPCA TACTICAL DOSSIER", ir - 140.0F, foot_y + 1.0F, 7.0F,
+                high_contrast ? primary_ink : p.muted, 140.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.4F);
+        }
         return;
     }
 

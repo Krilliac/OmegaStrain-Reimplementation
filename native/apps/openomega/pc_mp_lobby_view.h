@@ -187,6 +187,28 @@ inline constexpr Rect kLeaveButton{432U, 332U, 184U, 30U};
     }
     return "MULTIPLAYER MENU";
 }
+
+inline void DrawIpcaTextFittedLobby(const ipca_ui::Rgba8Surface s,
+    const std::string_view text, const float x, const float y,
+    const float pixel_height, const ipca_ui::Rgba8 color,
+    const float max_width, const float tracking = 0.14F,
+    const bool drop_shadow = true,
+    const ipca_ui::Rgba8 glow_color = {0U, 0U, 0U, 0U},
+    const float min_height = 7.0F) noexcept
+{
+    if (!s.valid() || text.empty() || max_width <= 0.0F || pixel_height <= 0.0F)
+        return;
+    const float measured = ipca_ui::MeasureIpcaTextWidth(text, pixel_height, tracking);
+    float eff_h = pixel_height;
+    float eff_y = y;
+    if (measured > max_width && measured > 1.0e-3F)
+    {
+        eff_h = std::max(min_height, pixel_height * (max_width / measured));
+        eff_y = y + (pixel_height - eff_h) * 0.5F;
+    }
+    ipca_ui::DrawIpcaTextRgba8(
+        s, text, x, eff_y, eff_h, color, tracking, drop_shadow, glow_color, max_width);
+}
 } // namespace pc_mp_lobby_detail
 
 // [any thread; reentrant] Half-open hit testing over the 640x448 MP lobby layout.
@@ -243,10 +265,14 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
     const bool hc = data.high_contrast;
     if (data.vanilla_disc_style && !hc)
     {
+        const bool has_disc_backdrop =
+            data.disc_backdrop_rgba8 != nullptr &&
+            data.disc_backdrop_width > 0U && data.disc_backdrop_height > 0U;
         vanilla_fnt_detail::DrawPs2DiscModalBackdropRgba8(s, data.disc_backdrop_rgba8,
             data.disc_backdrop_width, data.disc_backdrop_height, 255U, false);
         vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 11.5F);
-        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 436.5F);
+        if (!has_disc_backdrop)
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 436.5F);
         vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 71.0F);
 
         const Rgba8 ps2_white{238U, 246U, 255U, 255U};
@@ -423,18 +449,18 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                 }
             }
 
-            vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 374.0F);
+            vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 364.5F);
             const std::string_view footer_status = !data.status_line.empty()
                 ? data.status_line
                 : (data.menu.editing ? "EDITING TEXT  ENTER DONE  ESC CANCEL"
                                      : "CLEAN-ROOM UDP LOBBY  NO RETAIL ONLINE PROTOCOL");
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, footer_status,
-                28.0F, 384.0F, 8.8F,
+                28.0F, 371.0F, 8.2F,
                 !data.status_line.empty() || data.menu.editing ? ps2_gold : ps2_ice,
                 true, {0U, 0U, 0U, 0U}, 584.0F);
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
                 "[UP/DN] SELECT    [ENTER] CONFIRM    [ESC] BACK",
-                28.0F, 410.0F, 8.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+                28.0F, 384.0F, 7.8F, ps2_silver, false, {0U, 0U, 0U, 0U}, 584.0F);
             return;
         }
 
@@ -509,7 +535,7 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
         draw_vbtn(kStartButton, PcMpLobbyRegion::StartButton, "START [F5]", ps2_gold, start_enabled);
         draw_vbtn(kLeaveButton, PcMpLobbyRegion::LeaveButton, "LEAVE [DEL]", ps2_white, true);
 
-        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 374.0F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 364.5F);
         std::string_view footer = data.status_line;
         if (footer.empty())
         {
@@ -527,11 +553,11 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                                       data.lobby.last_disconnect_reason.has_value() ||
                                       data.lobby.last_error_code.has_value();
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, footer,
-            28.0F, 384.0F, 8.8F, highlight_status ? ps2_gold : ps2_ice, true,
+            28.0F, 371.0F, 8.2F, highlight_status ? ps2_gold : ps2_ice, true,
             {0U, 0U, 0U, 0U}, 584.0F);
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
             "[R] READY    [F5] START MATCH    [DEL] LEAVE",
-            28.0F, 410.0F, 8.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+            28.0F, 384.0F, 7.8F, ps2_silver, false, {0U, 0U, 0U, 0U}, 584.0F);
         return;
     }
     const IpcaPalette p = IpcaPalette::Make(hc);
@@ -691,9 +717,9 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                 break;
             }
             const Rgba8 txt_col = editing_row ? amber_edit : (focused ? p.gold : p.ink);
-            DrawIpcaTextRgba8(s, label.View(), static_cast<float>(rect.x) + 18.0F,
-                static_cast<float>(rect.y) + 12.5F, 13.0F, txt_col, 0.15F, true,
-                focused ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U}, 556.0F);
+            DrawIpcaTextFittedLobby(s, label.View(), static_cast<float>(rect.x) + 18.0F,
+                static_cast<float>(rect.y) + 12.5F, 13.0F, txt_col, 556.0F, 0.15F, true,
+                focused ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U}, 7.0F);
         }
 
         if (screen == multiplayer::MpScreen::ServerList && !data.discovered_servers.empty())
@@ -720,8 +746,8 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                 line.AppendChar('/');
                 line.AppendU32(entry.max_players);
                 line.Append(entry.in_match ? "  MATCH" : "  LOBBY");
-                DrawIpcaTextRgba8(s, line.View(), 34.0F, sy + 6.0F, 9.5F,
-                    is_sel ? p.gold : p.ink, 0.13F, false, {0U, 0U, 0U, 0U}, 572.0F);
+                DrawIpcaTextFittedLobby(s, line.View(), 34.0F, sy + 6.0F, 9.5F,
+                    is_sel ? p.gold : p.ink, 572.0F, 0.13F, false, {0U, 0U, 0U, 0U}, 7.0F);
             }
         }
 
@@ -794,10 +820,10 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
         {
             row_text.Append("OPEN SLOT");
         }
-        DrawIpcaTextRgba8(s, row_text.View(), static_cast<float>(rect.x) + 18.0F,
+        DrawIpcaTextFittedLobby(s, row_text.View(), static_cast<float>(rect.x) + 18.0F,
             static_cast<float>(rect.y) + 12.5F, 12.5F,
-            is_local ? p.gold : (slot.occupied ? p.ink : p.muted), 0.14F, true,
-            {0U, 0U, 0U, 0U}, 450.0F);
+            is_local ? p.gold : (slot.occupied ? p.ink : p.muted), 450.0F, 0.14F, true,
+            {0U, 0U, 0U, 0U}, 7.0F);
 
         if (slot.occupied)
         {
@@ -811,20 +837,30 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
     const bool start_enabled = data.is_host && data.lobby.can_start_match &&
                                data.lobby.state == multiplayer::MpSessionState::Lobby;
 
+    const auto draw_centered_btn_label = [&](const Rect rect, const std::string_view txt,
+                                             const Rgba8 fg) noexcept {
+        const float max_w = static_cast<float>(rect.width) - 12.0F;
+        const float measured = MeasureIpcaTextWidth(txt, 11.5F, 0.14F);
+        const float eff_h = (measured > max_w && measured > 1.0e-3F)
+            ? std::max(7.5F, 11.5F * (max_w / measured))
+            : 11.5F;
+        const float eff_w = std::min(max_w, MeasureIpcaTextWidth(txt, eff_h, 0.14F));
+        const float tx =
+            static_cast<float>(rect.x) + (static_cast<float>(rect.width) - eff_w) * 0.5F;
+        const float ty =
+            static_cast<float>(rect.y) + (static_cast<float>(rect.height) - eff_h) * 0.5F;
+        DrawIpcaTextRgba8(s, txt, tx, ty, eff_h, fg, 0.14F, true, {0U, 0U, 0U, 0U}, max_w);
+    };
+
     draw_button(kReadyButton, PcMpLobbyRegion::ReadyButton, btn_primary, ready_enabled);
-    DrawIpcaTextRgba8(s, local_ready ? "UNREADY [R]" : "READY [R]",
-        static_cast<float>(kReadyButton.x) + 28.0F, static_cast<float>(kReadyButton.y) + 9.0F,
-        11.5F, ready_enabled ? p.cyan_bright : p.muted, 0.14F, true);
+    draw_centered_btn_label(kReadyButton, local_ready ? "UNREADY [R]" : "READY [R]",
+        ready_enabled ? p.cyan_bright : p.muted);
 
     draw_button(kStartButton, PcMpLobbyRegion::StartButton, btn_primary, start_enabled);
-    DrawIpcaTextRgba8(s, "START [F5]",
-        static_cast<float>(kStartButton.x) + 38.0F, static_cast<float>(kStartButton.y) + 9.0F,
-        11.5F, start_enabled ? p.gold : p.muted, 0.14F, true);
+    draw_centered_btn_label(kStartButton, "START [F5]", start_enabled ? p.gold : p.muted);
 
     draw_button(kLeaveButton, PcMpLobbyRegion::LeaveButton, btn_secondary, true);
-    DrawIpcaTextRgba8(s, "LEAVE [DEL]",
-        static_cast<float>(kLeaveButton.x) + 34.0F, static_cast<float>(kLeaveButton.y) + 9.0F,
-        11.5F, p.ink, 0.14F, true);
+    draw_centered_btn_label(kLeaveButton, "LEAVE [DEL]", p.ink);
 
     DrawLineAa(s, 24.0F, 374.0F, 616.0F, 374.0F, 1.2F, p.electric_blue, p.electric_glow, 1.8F);
     std::string_view footer = data.status_line;

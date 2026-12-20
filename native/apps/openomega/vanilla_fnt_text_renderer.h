@@ -775,6 +775,10 @@ struct VanillaCommandCenterViewData
     std::uint32_t completed_mission_mask = 0U;
     std::string_view agency_medals_line{};
     std::string_view sub_view_tab_hint{};
+    std::string_view sub_view_heading{};
+    std::string_view sub_view_subheading{};
+    std::array<std::string_view, 10U> sub_view_lines{};
+    std::size_t sub_view_line_count = 0U;
 };
 
 inline constexpr std::uint32_t kVanillaCommandCenterWidth = 640U;
@@ -964,7 +968,89 @@ inline void RasterizeVanillaCommandCenterRgba8(
         }
     }
 
-    // 3. Centered 6-row bracketed Command Center menu (manual_n27.jpg).
+    // 3. Centered 6-row bracketed Command Center menu (Hub) or structured sub-view card.
+    const bool has_sub_view =
+        !data.sub_view_heading.empty() || data.sub_view_line_count > 0U;
+    if (has_sub_view)
+    {
+        const float card_x = 22.0F;
+        const float card_y = 112.0F;
+        const float card_w = std::max(160.0F, fw - 44.0F);
+        const float card_h = std::max(120.0F, std::min(276.0F, fh - 172.0F));
+        FillRoundedRectAa(s, card_x, card_y, card_w, card_h, 3.0F,
+            Rgba8{6U, 15U, 28U, 232U}, Rgba8{118U, 196U, 246U, 210U}, 1.1F);
+        FillRectBlend(s, static_cast<int>(card_x + 2.0F), static_cast<int>(card_y + 8.0F),
+            3, static_cast<int>(card_h - 16.0F), ps2_ice);
+
+        const std::string_view heading = data.sub_view_heading.empty()
+            ? std::string_view{"COMMAND CENTER INTEL"}
+            : data.sub_view_heading;
+        const float hdr_max_w = data.sub_view_subheading.empty()
+            ? std::max(100.0F, card_w - 28.0F)
+            : std::max(100.0F, (card_w - 32.0F) * 0.56F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, heading,
+            card_x + 14.0F, card_y + 9.0F, 10.2F, ps2_amber, true, ps2_glow, hdr_max_w);
+
+        if (!data.sub_view_subheading.empty())
+        {
+            const float sub_max_w = std::max(80.0F, (card_w - 32.0F) * 0.42F);
+            const float sub_w = std::min(sub_max_w, measure_txt(data.sub_view_subheading, 8.2F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.sub_view_subheading,
+                card_x + card_w - 14.0F - sub_w, card_y + 10.5F, 8.2F, ps2_ice, true,
+                {0U, 0U, 0U, 0U}, sub_max_w);
+        }
+        DrawLineAa(s, card_x + 12.0F, card_y + 26.0F, card_x + card_w - 12.0F, card_y + 26.0F,
+            0.9F, Rgba8{118U, 174U, 214U, 175U});
+
+        const std::size_t line_n =
+            std::min<std::size_t>(data.sub_view_line_count, data.sub_view_lines.size());
+        const float body_y0 = card_y + 32.0F;
+        const float body_h = std::max(40.0F, card_h - 40.0F);
+        const float stride = line_n <= 7U
+            ? std::min(28.0F, body_h / static_cast<float>(std::max<std::size_t>(line_n, 1U)))
+            : std::min(23.0F, body_h / static_cast<float>(line_n));
+        const float text_h = line_n <= 7U ? 9.0F : 8.0F;
+        const float row_h = std::max(12.0F, stride - 3.0F);
+        const float text_max_w = std::max(100.0F, card_w - 38.0F);
+
+        for (std::size_t i = 0U; i < line_n; ++i)
+        {
+            const float ry = body_y0 + static_cast<float>(i) * stride;
+            const std::string_view line = data.sub_view_lines[i];
+            const bool highlight_row =
+                (!line.empty() && line.front() == '>') ||
+                line.find("[CURRENT]") != std::string_view::npos ||
+                line.find("[ACTIVE]") != std::string_view::npos;
+            const bool earned_row =
+                line.find("[EARNED]") != std::string_view::npos ||
+                line.find("CLEARED") != std::string_view::npos;
+            const bool locked_row =
+                line.find("[LOCKED]") != std::string_view::npos;
+            if (highlight_row)
+            {
+                FillRoundedRectAa(s, card_x + 12.0F, ry, card_w - 24.0F, row_h, 2.0F,
+                    Rgba8{18U, 48U, 82U, 216U}, Rgba8{244U, 206U, 96U, 220U}, 0.9F);
+            }
+            else if ((i % 2U) == 0U)
+            {
+                FillRoundedRectAa(s, card_x + 12.0F, ry, card_w - 24.0F, row_h, 2.0F,
+                    Rgba8{12U, 28U, 48U, 138U});
+            }
+            const Rgba8 dot_col = highlight_row
+                ? ps2_amber
+                : (earned_row ? Rgba8{92U, 218U, 148U, 255U}
+                              : (locked_row ? ps2_muted : ps2_ice));
+            DrawFilledCircleAa(s, card_x + 20.0F, ry + row_h * 0.5F, 2.0F, dot_col);
+            const Rgba8 row_col = highlight_row
+                ? ps2_amber
+                : (earned_row ? Rgba8{118U, 238U, 168U, 255U}
+                              : (locked_row ? ps2_muted : ps2_white));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, line,
+                card_x + 27.0F, ry + (row_h - text_h) * 0.5F, text_h, row_col, true,
+                highlight_row ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, text_max_w);
+        }
+    }
+    else
     {
         constexpr std::size_t kMenuCount = 6U;
         const std::array<std::string_view, kMenuCount> labels{{

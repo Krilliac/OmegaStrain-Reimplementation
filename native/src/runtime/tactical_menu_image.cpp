@@ -883,6 +883,29 @@ void DrawCenteredFittedText(DebugImage &image, const std::string_view text,
     DrawCenteredText(image, clipped, center_x, eff_y, fitted);
 }
 
+void DrawLeftFittedText(DebugImage &image, const std::string_view text,
+                        const float x, const float y, const float max_width,
+                        const TextStyle &base,
+                        const float min_height = 7.0F) noexcept {
+  if (text.empty() || max_width <= 0.0F || base.height <= 0.0F)
+    return;
+  TextStyle fitted = base;
+  float eff_y = y;
+  const float measured = MeasureText(text, base);
+  if (measured > max_width && measured > 1.0e-3F) {
+    const float eff_h = std::max(min_height, base.height * (max_width / measured));
+    fitted.stroke_radius =
+        std::max(0.46F, base.stroke_radius * (eff_h / base.height));
+    fitted.height = eff_h;
+    eff_y = y + (base.height - eff_h) * 0.5F;
+  }
+  std::string_view clipped = text;
+  while (!clipped.empty() && MeasureText(clipped, fitted) > max_width)
+    clipped.remove_suffix(1U);
+  if (!clipped.empty())
+    DrawText(image, clipped, x, eff_y, fitted);
+}
+
 void DrawChrome(DebugImage &image, const std::string_view section,
                 const std::string_view index) noexcept {
   // Outer IPCA frame corner brackets.
@@ -1166,37 +1189,307 @@ void DrawLoadAgentScreen(DebugImage &image,
 
 void DrawBriefingScreen(DebugImage &image,
                         const TacticalMenuImageModel &model) noexcept {
-  DrawChrome(image, "OPERATIONS ROOM", "04 / 04");
+  const bool has_sub_view =
+      !model.sub_view_heading.empty() || model.sub_view_line_count > 0U;
+  const bool hc = model.high_contrast;
+
+  if (!hc && !has_sub_view) {
+    DrawChrome(image, "OPERATIONS ROOM", "04 / 04");
+    DrawText(image, "MISSION BRIEFING", 76.0F, 122.0F,
+             TextStyle{.height = 30.0F,
+                       .stroke_radius = 1.3F,
+                       .tracking = 0.14F,
+                       .color = kInk,
+                       .shadow = true});
+    DrawText(image, "DEPLOYMENT TERMINAL // INTEL ACTIVE", 78.0F, 162.0F,
+             TextStyle{.height = 11.5F,
+                       .stroke_radius = 0.62F,
+                       .tracking = 0.16F,
+                       .color = kCyanBright});
+
+    DrawIpcaGlassPanel(image, 76.0F, 194.0F, 808.0F, 154.0F, true);
+    FillRect(image, 78, 206, 4, 130, kCyanBright);
+
+    DrawText(image, "CURRENT ASSIGNMENT", 106.0F, 214.0F,
+             TextStyle{.height = 11.5F,
+                       .stroke_radius = 0.62F,
+                       .tracking = 0.17F,
+                       .color = kCyanBright});
+    const bool has_mission = !model.mission_label.empty();
+    FillRoundedRect(image, 106.0F, 240.0F, 598.0F, 56.0F, 4.0F, kPanelInset,
+                    has_mission ? kElectricBlue : kPanelEdge, 1.1F);
+    DrawText(image, has_mission ? model.mission_label : "NO MISSION SELECTED",
+             126.0F, 257.0F,
+             TextStyle{.height = 22.0F,
+                       .stroke_radius = 0.96F,
+                       .tracking = 0.13F,
+                       .color = has_mission ? kInk : kIceDim,
+                       .shadow = has_mission});
+    DrawText(image,
+             has_mission ? "STATUS: BRIEFING READY // COMMS ENCRYPTED"
+                         : "STATUS: AWAITING SECTOR SELECTION",
+             106.0F, 314.0F,
+             TextStyle{.height = 10.5F,
+                       .stroke_radius = 0.6F,
+                       .tracking = 0.14F,
+                       .color = has_mission ? kGreenOk : kAmber});
+
+    // Right-side tactical target radar reticle inside briefing card.
+    DrawTacticalGlobeRadar(image, 792.0F, 271.0F, 52.0F, false);
+
+    DrawMenuRow(image, "ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
+    DrawMenuRow(image, "RETURN", 506, 382, 232, model.selected_row == 1U);
+    DrawHelp(image, "ENTER / CLICK  SELECT     ESC  RETURN");
+
+    constexpr Color kTelemetryBg{6U, 13U, 24U, 242U};
+    if (!model.agency_rank_label.empty()) {
+      FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F, kTelemetryBg,
+                      WithAlpha(kAmber, 225U), 1.2F);
+      DrawCenteredFittedText(image, model.agency_rank_label, 704.0F, 124.0F,
+                             336.0F,
+                             TextStyle{.height = 12.0F,
+                                       .stroke_radius = 0.68F,
+                                       .tracking = 0.14F,
+                                       .color = kAmber,
+                                       .shadow = true});
+    }
+    if (!model.sub_view_tab_hint.empty()) {
+      FillRoundedRect(image, 524.0F, 150.0F, 360.0F, 26.0F, 4.0F, kTelemetryBg,
+                      WithAlpha(kCyanBright, 220U), 1.1F);
+      DrawCenteredFittedText(image, model.sub_view_tab_hint, 704.0F, 157.5F,
+                             336.0F,
+                             TextStyle{.height = 11.0F,
+                                       .stroke_radius = 0.62F,
+                                       .tracking = 0.13F,
+                                       .color = kCyanBright,
+                                       .shadow = true});
+    }
+    if (!model.campaign_stats_line.empty()) {
+      FillRoundedRect(image, 332.0F, 208.0F, 372.0F, 24.0F, 3.5F, kTelemetryBg,
+                      WithAlpha(kElectricBlue, 215U), 1.1F);
+      DrawCenteredFittedText(image, model.campaign_stats_line, 518.0F, 215.0F,
+                             352.0F,
+                             TextStyle{.height = 10.5F,
+                                       .stroke_radius = 0.60F,
+                                       .tracking = 0.12F,
+                                       .color = kInk,
+                                       .shadow = true});
+    }
+    if (!model.agency_medals_line.empty()) {
+      FillRoundedRect(image, 76.0F, 432.0F, 808.0F, 34.0F, 4.0F, kTelemetryBg,
+                      WithAlpha(kAmber, 220U), 1.2F);
+      FillRect(image, 78, 437, 3, 24, kAmber);
+      DrawCenteredFittedText(image, model.agency_medals_line, 482.0F, 443.0F,
+                             772.0F,
+                             TextStyle{.height = 11.5F,
+                                       .stroke_radius = 0.64F,
+                                       .tracking = 0.10F,
+                                       .color = kAmber,
+                                       .shadow = true});
+    }
+    return;
+  }
+
+  // Palette unified across CustomIpca and WCAG AAA high_contrast modes.
+  const Color c_ink = hc ? Color{255U, 255U, 255U, 255U} : kInk;
+  const Color c_accent = hc ? Color{255U, 255U, 0U, 255U} : kCyanBright;
+  const Color c_blue = hc ? Color{255U, 255U, 0U, 255U} : kElectricBlue;
+  const Color c_glow = hc ? Color{255U, 255U, 0U, 110U} : kElectricGlow;
+  const Color c_gold = hc ? Color{255U, 255U, 0U, 255U} : kAmber;
+  const Color c_muted = hc ? Color{224U, 224U, 224U, 255U} : kIceDim;
+  const Color c_ok = hc ? Color{0U, 255U, 128U, 255U} : kGreenOk;
+  const Color c_panel = hc ? Color{0U, 0U, 0U, 255U} : kPanelGlass;
+  const Color c_inset = hc ? Color{12U, 12U, 12U, 255U} : kPanelInset;
+  const Color c_row_alt = hc ? Color{18U, 18U, 18U, 255U} : Color{14U, 30U, 52U, 175U};
+  const Color c_edge = hc ? Color{255U, 255U, 0U, 255U} : kPanelEdge;
+  const Color c_telem_bg = hc ? Color{0U, 0U, 0U, 255U} : Color{6U, 13U, 24U, 242U};
+
+  if (hc) {
+    DrawCornerBrackets(image, 36.0F, 30.0F, 888.0F, 480.0F, 28.0F,
+                       c_accent, c_glow, 1.8F);
+    FillRect(image, 48, 38, 864, 60, Color{0U, 0U, 0U, 255U});
+    DrawGlowingLine(image, 48.0F, 39.0F, 912.0F, 39.0F, 1.6F, c_blue, c_glow, 1.8F);
+    DrawGlowingLine(image, 48.0F, 97.5F, 912.0F, 97.5F, 1.6F, c_blue, c_glow, 1.8F);
+    DrawGlowingLine(image, 62.0F, 48.0F, 62.0F, 88.0F, 3.2F, c_accent, c_glow, 1.8F);
+    DrawText(image, "IPCA // SECURE OPERATIONS TERMINAL", 76.0F, 50.0F,
+             TextStyle{.height = 11.5F,
+                       .stroke_radius = 0.64F,
+                       .tracking = 0.16F,
+                       .color = c_accent});
+    DrawText(image, "OPERATIONS ROOM", 76.0F, 72.0F,
+             TextStyle{.height = 13.0F,
+                       .stroke_radius = 0.72F,
+                       .tracking = 0.14F,
+                       .color = c_ink});
+    FillRoundedRect(image, 796.0F, 52.0F, 100.0F, 32.0F, 4.0F, c_inset, c_edge, 1.4F);
+    DrawCenteredText(image, "04 / 04", 846.0F, 61.5F,
+                     TextStyle{.height = 12.5F,
+                               .stroke_radius = 0.72F,
+                               .tracking = 0.14F,
+                               .color = c_gold});
+    DrawGlowingLine(image, 48.0F, 474.0F, 912.0F, 474.0F, 1.4F, c_blue, c_glow, 1.4F);
+  } else {
+    DrawChrome(image, "OPERATIONS ROOM", "04 / 04");
+  }
+
   DrawText(image, "MISSION BRIEFING", 76.0F, 122.0F,
            TextStyle{.height = 30.0F,
                      .stroke_radius = 1.3F,
                      .tracking = 0.14F,
-                     .color = kInk,
-                     .shadow = true});
+                     .color = c_ink,
+                     .shadow = !hc});
   DrawText(image, "DEPLOYMENT TERMINAL // INTEL ACTIVE", 78.0F, 162.0F,
            TextStyle{.height = 11.5F,
                      .stroke_radius = 0.62F,
                      .tracking = 0.16F,
-                     .color = kCyanBright});
+                     .color = c_accent});
 
-  DrawIpcaGlassPanel(image, 76.0F, 194.0F, 808.0F, 154.0F, true);
-  FillRect(image, 78, 206, 4, 130, kCyanBright);
+  // Top-right Rank + Sub-View Tab Hint pills (y=116..176, strictly above y=186 card).
+  if (!model.agency_rank_label.empty()) {
+    FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F, c_telem_bg,
+                    hc ? c_gold : WithAlpha(kAmber, 225U), hc ? 1.4F : 1.2F);
+    DrawCenteredFittedText(image, model.agency_rank_label, 704.0F, 124.0F,
+                           336.0F,
+                           TextStyle{.height = 12.0F,
+                                     .stroke_radius = 0.68F,
+                                     .tracking = 0.14F,
+                                     .color = c_gold,
+                                     .shadow = !hc});
+  }
+  if (!model.sub_view_tab_hint.empty()) {
+    FillRoundedRect(image, 524.0F, 150.0F, 360.0F, 26.0F, 4.0F, c_telem_bg,
+                    hc ? c_accent : WithAlpha(kCyanBright, 220U), hc ? 1.4F : 1.1F);
+    DrawCenteredFittedText(image, model.sub_view_tab_hint, 704.0F, 157.5F,
+                           336.0F,
+                           TextStyle{.height = 11.0F,
+                                     .stroke_radius = 0.62F,
+                                     .tracking = 0.13F,
+                                     .color = c_accent,
+                                     .shadow = !hc});
+  }
+
+  if (has_sub_view) {
+    // Structured IPCA sub-view card (x=76..884, y=186..422) for BRIEFING, MEDALS, RANKS, DOSSIER.
+    if (hc) {
+      FillRoundedRect(image, 76.0F, 186.0F, 808.0F, 236.0F, 5.0F, c_panel, c_edge, 1.5F);
+      DrawCornerBrackets(image, 74.5F, 184.5F, 811.0F, 239.0F, 14.0F,
+                         c_accent, c_glow, 1.6F);
+    } else {
+      DrawIpcaGlassPanel(image, 76.0F, 186.0F, 808.0F, 236.0F, true);
+    }
+    FillRect(image, 78, 196, 4, 216, c_accent);
+
+    const std::string_view heading = model.sub_view_heading.empty()
+        ? std::string_view{"COMMAND CENTER INTEL"}
+        : model.sub_view_heading;
+    const std::string_view subheading = !model.sub_view_subheading.empty()
+        ? model.sub_view_subheading
+        : model.campaign_stats_line;
+
+    DrawLeftFittedText(image, heading, 98.0F, 197.0F,
+                       subheading.empty() ? 764.0F : 430.0F,
+                       TextStyle{.height = 15.0F,
+                                 .stroke_radius = 0.78F,
+                                 .tracking = 0.13F,
+                                 .color = c_gold,
+                                 .shadow = !hc},
+                       8.5F);
+    if (!subheading.empty()) {
+      FillRoundedRect(image, 540.0F, 194.0F, 328.0F, 22.0F, 3.5F, c_inset,
+                      hc ? c_edge : WithAlpha(kElectricBlue, 200U), 1.1F);
+      DrawCenteredFittedText(image, subheading, 704.0F, 200.0F, 312.0F,
+                             TextStyle{.height = 10.5F,
+                                       .stroke_radius = 0.60F,
+                                       .tracking = 0.11F,
+                                       .color = c_accent,
+                                       .shadow = !hc},
+                             7.0F);
+    }
+    DrawGlowingLine(image, 96.0F, 222.0F, 868.0F, 222.0F, 1.1F,
+                    hc ? c_edge : WithAlpha(kElectricBlue, 185U));
+
+    const std::size_t line_n =
+        std::min(model.sub_view_line_count, model.sub_view_lines.size());
+    const float stride = line_n <= 7U ? 25.0F : 18.6F;
+    const float text_h = line_n <= 7U ? 11.5F : 10.0F;
+    const float row_h = stride - 2.5F;
+    for (std::size_t i = 0U; i < line_n; ++i) {
+      const float ry = 229.0F + static_cast<float>(i) * stride;
+      const std::string_view line = model.sub_view_lines[i];
+      const bool highlight_row =
+          (!line.empty() && line.front() == '>') ||
+          line.find("[CURRENT]") != std::string_view::npos ||
+          line.find("[ACTIVE]") != std::string_view::npos;
+      const bool earned_row =
+          line.find("[EARNED]") != std::string_view::npos ||
+          line.find("CLEARED") != std::string_view::npos;
+      const bool locked_row =
+          line.find("[LOCKED]") != std::string_view::npos;
+      if (highlight_row) {
+        FillRoundedRect(image, 96.0F, ry, 772.0F, row_h, 3.0F,
+                        hc ? Color{36U, 36U, 0U, 255U} : kRowSelected,
+                        c_gold, 1.1F);
+      } else if ((i % 2U) == 0U) {
+        FillRoundedRect(image, 96.0F, ry, 772.0F, row_h, 2.5F, c_row_alt);
+      }
+      const Color pip_col = highlight_row
+          ? c_gold
+          : (earned_row ? c_ok : (locked_row ? c_muted : c_accent));
+      DrawFilledCircle(image, 105.0F, ry + row_h * 0.5F, 2.4F, pip_col);
+      const Color line_col = highlight_row
+          ? c_gold
+          : (earned_row ? c_ok : (locked_row ? c_muted : c_ink));
+      DrawLeftFittedText(image, line, 116.0F, ry + (row_h - text_h) * 0.5F,
+                         744.0F,
+                         TextStyle{.height = text_h,
+                                   .stroke_radius = line_n <= 7U ? 0.64F : 0.58F,
+                                   .tracking = 0.11F,
+                                   .color = line_col,
+                                   .shadow = !hc},
+                         7.0F);
+    }
+
+    if (!model.agency_medals_line.empty()) {
+      FillRoundedRect(image, 76.0F, 432.0F, 808.0F, 34.0F, 4.0F, c_telem_bg,
+                      hc ? c_gold : WithAlpha(kAmber, 220U), hc ? 1.4F : 1.2F);
+      FillRect(image, 78, 437, 3, 24, c_gold);
+      DrawCenteredFittedText(image, model.agency_medals_line, 482.0F, 443.0F,
+                             772.0F,
+                             TextStyle{.height = 11.5F,
+                                       .stroke_radius = 0.64F,
+                                       .tracking = 0.10F,
+                                       .color = c_gold,
+                                       .shadow = !hc});
+    }
+    DrawCenteredText(image, "A / D OR TAB  SWITCH VIEW     R  RANKS     ESC  RETURN",
+                     480.0F, 488.0F,
+                     TextStyle{.height = 11.5F,
+                               .stroke_radius = 0.62F,
+                               .tracking = 0.13F,
+                               .color = hc ? c_ink : kIceDim});
+    return;
+  }
+
+  // High-contrast Hub presentation (hc == true && !has_sub_view).
+  FillRoundedRect(image, 76.0F, 194.0F, 808.0F, 154.0F, 5.0F, c_panel, c_edge, 1.5F);
+  DrawCornerBrackets(image, 74.5F, 192.5F, 811.0F, 157.0F, 14.0F,
+                     c_accent, c_glow, 1.6F);
+  FillRect(image, 78, 206, 4, 130, c_accent);
 
   DrawText(image, "CURRENT ASSIGNMENT", 106.0F, 214.0F,
            TextStyle{.height = 11.5F,
                      .stroke_radius = 0.62F,
                      .tracking = 0.17F,
-                     .color = kCyanBright});
+                     .color = c_accent});
   const bool has_mission = !model.mission_label.empty();
-  FillRoundedRect(image, 106.0F, 240.0F, 598.0F, 56.0F, 4.0F, kPanelInset,
-                  has_mission ? kElectricBlue : kPanelEdge, 1.1F);
+  FillRoundedRect(image, 106.0F, 240.0F, 598.0F, 56.0F, 4.0F, c_inset,
+                  c_edge, 1.4F);
   DrawText(image, has_mission ? model.mission_label : "NO MISSION SELECTED",
            126.0F, 257.0F,
            TextStyle{.height = 22.0F,
                      .stroke_radius = 0.96F,
                      .tracking = 0.13F,
-                     .color = has_mission ? kInk : kIceDim,
-                     .shadow = has_mission});
+                     .color = has_mission ? c_ink : c_muted});
   DrawText(image,
            has_mission ? "STATUS: BRIEFING READY // COMMS ENCRYPTED"
                        : "STATUS: AWAITING SECTOR SELECTION",
@@ -1204,61 +1497,56 @@ void DrawBriefingScreen(DebugImage &image,
            TextStyle{.height = 10.5F,
                      .stroke_radius = 0.6F,
                      .tracking = 0.14F,
-                     .color = has_mission ? kGreenOk : kAmber});
+                     .color = has_mission ? c_ok : c_gold});
 
-  // Right-side tactical target radar reticle inside briefing card.
-  DrawTacticalGlobeRadar(image, 792.0F, 271.0F, 52.0F, false);
+  DrawCircleRing(image, 792.0F, 271.0F, 52.0F, 2.0F, c_accent, c_glow, 2.4F);
+  DrawCircleRing(image, 792.0F, 271.0F, 34.0F, 1.1F, c_ink);
+  DrawFilledCircle(image, 792.0F, 271.0F, 3.0F, c_gold);
 
-  DrawMenuRow(image, "ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
-  DrawMenuRow(image, "RETURN", 506, 382, 232, model.selected_row == 1U);
-  DrawHelp(image, "ENTER / CLICK  SELECT     ESC  RETURN");
+  const auto draw_hc_btn = [&](const std::string_view label, const int bx,
+                               const int by, const int bw, const bool sel) {
+    FillRoundedRect(image, static_cast<float>(bx), static_cast<float>(by),
+                    static_cast<float>(bw), 42.0F, 3.5F,
+                    sel ? Color{36U, 36U, 0U, 255U} : c_inset, c_edge,
+                    sel ? 1.8F : 1.2F);
+    if (sel)
+      FillRect(image, bx + 2, by + 4, 4, 34, c_gold);
+    DrawText(image, label, static_cast<float>(bx + 22), static_cast<float>(by + 11),
+             TextStyle{.height = 19.0F,
+                       .stroke_radius = 0.92F,
+                       .tracking = 0.12F,
+                       .color = sel ? c_gold : c_ink});
+  };
+  draw_hc_btn("ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
+  draw_hc_btn("RETURN", 506, 382, 232, model.selected_row == 1U);
 
-  constexpr Color kTelemetryBg{6U, 13U, 24U, 242U};
-  if (!model.agency_rank_label.empty()) {
-    FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F, kTelemetryBg,
-                    WithAlpha(kAmber, 225U), 1.2F);
-    DrawCenteredFittedText(image, model.agency_rank_label, 704.0F, 124.0F,
-                           336.0F,
-                           TextStyle{.height = 12.0F,
-                                     .stroke_radius = 0.68F,
-                                     .tracking = 0.14F,
-                                     .color = kAmber,
-                                     .shadow = true});
-  }
-  if (!model.sub_view_tab_hint.empty()) {
-    FillRoundedRect(image, 524.0F, 150.0F, 360.0F, 26.0F, 4.0F, kTelemetryBg,
-                    WithAlpha(kCyanBright, 220U), 1.1F);
-    DrawCenteredFittedText(image, model.sub_view_tab_hint, 704.0F, 157.5F,
-                           336.0F,
-                           TextStyle{.height = 11.0F,
-                                     .stroke_radius = 0.62F,
-                                     .tracking = 0.13F,
-                                     .color = kCyanBright,
-                                     .shadow = true});
-  }
   if (!model.campaign_stats_line.empty()) {
-    FillRoundedRect(image, 332.0F, 208.0F, 372.0F, 24.0F, 3.5F, kTelemetryBg,
-                    WithAlpha(kElectricBlue, 215U), 1.1F);
+    FillRoundedRect(image, 332.0F, 208.0F, 372.0F, 24.0F, 3.5F, c_telem_bg,
+                    c_edge, 1.3F);
     DrawCenteredFittedText(image, model.campaign_stats_line, 518.0F, 215.0F,
                            352.0F,
                            TextStyle{.height = 10.5F,
                                      .stroke_radius = 0.60F,
                                      .tracking = 0.12F,
-                                     .color = kInk,
-                                     .shadow = true});
+                                     .color = c_ink});
   }
   if (!model.agency_medals_line.empty()) {
-    FillRoundedRect(image, 76.0F, 432.0F, 808.0F, 34.0F, 4.0F, kTelemetryBg,
-                    WithAlpha(kAmber, 220U), 1.2F);
-    FillRect(image, 78, 437, 3, 24, kAmber);
+    FillRoundedRect(image, 76.0F, 432.0F, 808.0F, 34.0F, 4.0F, c_telem_bg,
+                    c_gold, 1.4F);
+    FillRect(image, 78, 437, 3, 24, c_gold);
     DrawCenteredFittedText(image, model.agency_medals_line, 482.0F, 443.0F,
                            772.0F,
                            TextStyle{.height = 11.5F,
                                      .stroke_radius = 0.64F,
                                      .tracking = 0.10F,
-                                     .color = kAmber,
-                                     .shadow = true});
+                                     .color = c_gold});
   }
+  DrawCenteredText(image, "ENTER / CLICK  SELECT     ESC  RETURN", 480.0F,
+                   488.0F,
+                   TextStyle{.height = 11.5F,
+                             .stroke_radius = 0.62F,
+                             .tracking = 0.13F,
+                             .color = c_ink});
 }
 
 constexpr std::size_t kMaximumBriefingTelemetryBytes = 256U;
@@ -1342,8 +1630,27 @@ ValidateModel(const TacticalMenuImageModel &model) {
             model.agency_medals_line, "agency medals line");
         !validated)
       return validated;
-    return ValidateOptionalTelemetryLine(model.sub_view_tab_hint,
-                                         "sub-view tab hint");
+    if (auto validated = ValidateOptionalTelemetryLine(
+            model.sub_view_tab_hint, "sub-view tab hint");
+        !validated)
+      return validated;
+    if (model.sub_view_line_count > model.sub_view_lines.size())
+      return std::unexpected("sub-view line count exceeds ten entries");
+    if (auto validated = ValidateOptionalTelemetryLine(
+            model.sub_view_heading, "sub-view heading");
+        !validated)
+      return validated;
+    if (auto validated = ValidateOptionalTelemetryLine(
+            model.sub_view_subheading, "sub-view subheading");
+        !validated)
+      return validated;
+    for (std::size_t i = 0U; i < model.sub_view_line_count; ++i) {
+      if (auto validated = ValidateOptionalTelemetryLine(
+              model.sub_view_lines[i], "sub-view line");
+          !validated)
+        return validated;
+    }
+    return {};
   default:
     return std::unexpected("tactical menu screen is invalid");
   }
@@ -1366,7 +1673,14 @@ BuildTacticalMenuImage(const TacticalMenuImageModel &model) {
       .height = kTacticalMenuImageHeight,
       .rgba8_pixels = std::vector<std::byte>(kMenuImageBytes),
   };
-  FillBackground(image);
+  if (model.high_contrast) {
+    for (std::uint32_t y = 0U; y < image.height; ++y) {
+      for (std::uint32_t x = 0U; x < image.width; ++x)
+        SetOpaquePixel(image, x, y, Color{0U, 0U, 0U, 255U});
+    }
+  } else {
+    FillBackground(image);
+  }
   switch (model.screen) {
   case TacticalMenuScreen::Title:
     DrawTitleScreen(image, model);

@@ -350,6 +350,284 @@ struct OmegaAppTestAccess final
         app.ClearMovieSubtitles();
     }
 
+    [[nodiscard]] static bool InstallSyntheticWave59ActorsAndPoseSlots(
+        OmegaApp& app) noexcept
+    {
+        if (app.host_ == nullptr || !app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return false;
+        }
+        try
+        {
+            auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+            content::LoadedSkinnedActorBundle bundle{};
+            bundle.model.mesh.positions = {
+                asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
+                asset::Float3IR{.x = 0.5F, .y = 0.0F, .z = 0.0F},
+                asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.8F},
+            };
+            bundle.model.mesh.triangle_indices = {0U, 1U, 2U};
+            bundle.part_uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {0.0F, 1.0F}};
+            bundle.part_ranges = {
+                content::LoadedActorPartRange{
+                    .first_index = 0U,
+                    .index_count = 3U,
+                    .texture_index = static_cast<std::size_t>(-1),
+                },
+            };
+            asset::SkeletonIR skel{};
+            skel.joints.push_back(asset::JointIR{.name = "root"});
+            bundle.model.skeleton = std::move(skel);
+            asset::SkinInfluenceIR inf{};
+            inf.joint_indices[0U] = 0U;
+            inf.weights[0U] = 1.0F;
+            inf.used_influences = 1U;
+            bundle.model.skin_influences = std::vector<asset::SkinInfluenceIR>(3U, inf);
+            bundle.has_skeleton = true;
+            bundle.decoded_part_count = 1U;
+            bundle.total_triangles = 1U;
+
+            static constexpr std::array<std::string_view, 8U> kClipNames{
+                "stand", "walk", "crouch", "aim",
+                "run_aim", "reload", "crouch_reload", "dead",
+            };
+            for (const std::string_view cname : kClipNames)
+            {
+                asset::CookedAnimationClipIR clip{};
+                clip.clip_name.assign(cname);
+                clip.duration_seconds = 1.0F;
+                clip.looping = true;
+                clip.joint_count = 1U;
+                bundle.clips.push_back(std::move(clip));
+            }
+
+            const auto upload_single_mesh = [&]() -> std::optional<OmegaApp::UploadedIsoActorGpu> {
+                auto uploaded = app.host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+                    .positions = bundle.model.mesh.positions,
+                    .triangle_indices = bundle.model.mesh.triangle_indices,
+                });
+                if (!uploaded)
+                    return std::nullopt;
+                OmegaApp::UploadedIsoActorGpu gpu{};
+                gpu.parts.push_back(OmegaApp::UploadedIsoActorPart{.mesh = *uploaded});
+                gpu.total_triangles = 1U;
+                return gpu;
+            };
+
+            auto player_gpu = upload_single_mesh();
+            auto npc_base = upload_single_mesh();
+            auto npc_ex0 = upload_single_mesh();
+            auto npc_ex1 = upload_single_mesh();
+            auto npc_ex2 = upload_single_mesh();
+            if (!player_gpu || !npc_base || !npc_ex0 || !npc_ex1 || !npc_ex2)
+            {
+                auto release_opt = [&](std::optional<OmegaApp::UploadedIsoActorGpu>& g) {
+                    if (!g)
+                        return;
+                    for (const auto& p : g->parts)
+                    {
+                        if (p.mesh.valid())
+                            static_cast<void>(app.host_->ReleaseRenderMesh(p.mesh));
+                    }
+                    g.reset();
+                };
+                release_opt(npc_ex2);
+                release_opt(npc_ex1);
+                release_opt(npc_ex0);
+                release_opt(npc_base);
+                release_opt(player_gpu);
+                return false;
+            }
+
+            sb.iso_actor_bundle = bundle;
+            sb.iso_player_gpu = std::move(*player_gpu);
+            sb.iso_player_pose_blend = {};
+            sb.active_player_clip_index = 0U;
+
+            auto& var = sb.npc_actor_variants[0U];
+            var.model_stem = "SYNTH_GUARD";
+            var.bundle = bundle;
+            var.actor_gpu = std::move(*npc_base);
+            var.extra_pose_gpus[0U] = std::move(*npc_ex0);
+            var.extra_pose_gpus[1U] = std::move(*npc_ex1);
+            var.extra_pose_gpus[2U] = std::move(*npc_ex2);
+            var.pose_slot_count = 4U;
+            var.bucket_to_slot = {0U, 1U, 0U, 0U, 0U, 0U};
+            var.slot_clip_indices = {0U, 0U, 0U, 0U};
+            var.slot_eval_times = {-1.0F, -1.0F, -1.0F, -1.0F};
+            var.slot_pose_blends.fill({});
+            sb.npc_actor_variant_count = 1U;
+
+            if (sb.npc_count < 2U)
+            {
+                sb.npcs[1U] = sb.npcs[0U];
+                sb.npcs[1U].character.position.x += 4.0F;
+                sb.npc_count = 2U;
+            }
+            sb.npcs[0U].health.alive = true;
+            sb.npcs[0U].health.hitpoints = 100.0F;
+            sb.npcs[0U].awareness.state = gameplay::NpcState::Patrol;
+            sb.npcs[1U].health.alive = false;
+            sb.npcs[1U].health.hitpoints = 0.0F;
+            sb.npc_variant_indices.fill(
+                static_cast<std::uint8_t>(OmegaApp::Sandbox3DState::kMaxSandboxNpcActorVariants));
+            sb.npc_variant_indices[0U] = 0U;
+            sb.npc_variant_indices[1U] = 0U;
+            sb.player_skin_dirty = true;
+            sb.npc_skin_dirty = true;
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    [[nodiscard]] static std::size_t SandboxActivePlayerClipIndex(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return 0U;
+        return app.diagnostic_scene_presentation_->sandbox->active_player_clip_index;
+    }
+
+    [[nodiscard]] static std::uint8_t SandboxNpcVariantBucketSlot(
+        const OmegaApp& app, const std::size_t variant_idx, const std::size_t bucket) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return 0U;
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (variant_idx >= sb.npc_actor_variant_count || bucket >= 6U)
+            return 0U;
+        return sb.npc_actor_variants[variant_idx].bucket_to_slot[bucket];
+    }
+
+    [[nodiscard]] static std::size_t SandboxNpcVariantSlotClipIndex(
+        const OmegaApp& app, const std::size_t variant_idx, const std::size_t slot_idx) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return 0U;
+        const auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (variant_idx >= sb.npc_actor_variant_count || slot_idx >= 4U)
+            return 0U;
+        return sb.npc_actor_variants[variant_idx].slot_clip_indices[slot_idx];
+    }
+
+    static bool SetSandboxNpcVisualReloadRemainingForTest(
+        OmegaApp& app, const std::size_t npc_idx, const float sec) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (npc_idx >= sb.npc_visual_reload_states.size())
+            return false;
+        sb.npc_visual_reload_states[npc_idx].reload_remaining_seconds = sec;
+        sb.npc_skin_dirty = true;
+        return true;
+    }
+
+    [[nodiscard]] static bool SandboxNpcSkinDirty(const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        return app.diagnostic_scene_presentation_->sandbox->npc_skin_dirty;
+    }
+
+    static void SeedSandboxSidecarGunCurveForTest(OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        sb.weapon_curves_loaded = true;
+        sb.sidecar_slot_weapon_archetypes[0U] = content::WeaponMeshArchetype::Marksman;
+        sb.sidecar_slot_weapon_from_gun[0U] = true;
+        sb.sidecar_slot_weapon_reload_durations[0U] = 1.65F;
+        sb.sidecar_slot_weapon_spread_radians[0U] = 0.015F;
+        sb.sidecar_slot_weapon_recoil_kick_radians[0U] = 0.045F;
+        sb.sidecar_slot_weapon_effective_range[0U] = 450.0F;
+        sb.sidecar_slot_weapon_base_damage[0U] = 55.0F;
+        sb.sidecar_slot_weapon_fire_interval[0U] = 0.25F;
+    }
+
+    [[nodiscard]] static SandboxCheckpoint SnapshotSandboxCheckpointForTest(
+        const OmegaApp& app)
+    {
+        return OmegaApp::SnapshotCheckpoint(*app.diagnostic_scene_presentation_->sandbox);
+    }
+
+    [[nodiscard]] static std::expected<void, std::string> ApplySandboxCheckpointForTest(
+        OmegaApp& app, const SandboxCheckpoint& checkpoint)
+    {
+        return app.ApplySandboxCheckpoint(
+            *app.diagnostic_scene_presentation_->sandbox, checkpoint);
+    }
+
+    [[nodiscard]] static gameplay::WeaponParams SandboxPlayerWeaponParams(
+        const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_->sandbox->player_weapon_params;
+    }
+
+    [[nodiscard]] static gameplay::RecoilKickState SandboxRecoilKickState(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return {};
+        return app.diagnostic_scene_presentation_->sandbox->recoil_kick_state;
+    }
+
+    [[nodiscard]] static float SandboxPlayerReloadAnimRemaining(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return 0.0F;
+        return app.diagnostic_scene_presentation_->sandbox->player_reload_anim_remaining_seconds;
+    }
+
+    [[nodiscard]] static float SandboxMuzzleFlashRemaining(const OmegaApp& app) noexcept
+    {
+        return app.muzzle_flash_remaining_seconds_;
+    }
+
+    static void ClearSandboxMuzzleFlashForTest(OmegaApp& app) noexcept
+    {
+        app.muzzle_flash_remaining_seconds_ = 0.0F;
+    }
+
+    [[nodiscard]] static std::expected<void, std::string> StepSandboxSimOnlyForTest(
+        OmegaApp& app, const Sandbox3DInput& input, const float dt)
+    {
+        return app.StepSandbox3DSimulationOnly(input, dt);
+    }
+
+    [[nodiscard]] static bool SeedSandboxCameraForwardSpatialEmitterForTest(
+        OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (!sb.realtime_audio_attached || !sb.realtime_audio_stream || sb.rt_fire_cue_clip.IsNull())
+            return false;
+        sb.player_yaw = 0.0F; // Player faces North (+Y)
+        sb.camera_mode = Sandbox3DCameraMode::FreeFly;
+        sb.free_fly_pose.position = sb.player_state.position;
+        sb.free_fly_pose.yaw = -1.5707963F; // FreeFly forward = (-sin(-pi/2), cos(-pi/2)) = (+1, 0) East
+        sb.free_fly_pose.pitch = 0.0F;
+        sb.ambient_emitters.clear();
+        sb.ambient_emitters.push_back(OmegaApp::Sandbox3DState::SpatialAmbientEmitter{
+            .position = asset::Float3IR{
+                .x = sb.player_state.position.x,
+                .y = sb.player_state.position.y - 6.0F, // South (-Y): RIGHT of East-facing camera!
+                .z = sb.player_state.position.z + 0.9F,
+            },
+            .mixer_clip = sb.fire_cue_clip,
+            .rt_clip = sb.rt_fire_cue_clip,
+            .cooldown_remaining_seconds = 0.0F,
+        });
+        return true;
+    }
+
     static void ReleaseSandboxOpeningMovie(OmegaApp& app) noexcept
     {
         app.ReleaseOpeningMovieForFrontEnd();
@@ -14350,6 +14628,273 @@ void TestWave58SandboxPauseDossierAndNpcReloadParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 58 --3d-sandbox Pause Dossier + NPC reload test tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    constexpr float kDt = 1.0F / 60.0F;
+
+    // Part A: 4-slot sandbox NPC pose buckets (downed isolation + reload-exit dirty fix),
+    // sidecar .GUN curves + RecoilKickState + Pause EQMODIFY + checkpoint determinism,
+    // player .SKA SelectActorClipIndex (crouch_reload / reload / run_aim), NPC muzzle flash,
+    // and camera-forward ambient_emitters spatial audio.
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "Wave 59 sandbox Part A config parses");
+        if (!cfg)
+            return;
+
+        omega::runtime::RuntimeSettings sb_settings = settings;
+        sb_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        sb_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+        sb_settings.accessibility.audio_cue_captions = true;
+        auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+        Check(created.has_value(), "Wave 59 --3d-sandbox Part A boots cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 59 --3d-sandbox enters DiagnosticPlay cleanly");
+
+        Check(Access::InstallSyntheticWave59ActorsAndPoseSlots(app),
+            "Wave 59 --3d-sandbox installs synthetic 8-clip player + 4-slot NPC variant cleanly");
+
+        // 1. 4-slot NPC pose buckets: alive NPC 0 (bucket 0) and downed NPC 1 (bucket 4) isolate cleanly.
+        Check(app.StepSandbox3D({}, kDt).has_value(),
+            "Wave 59 --3d-sandbox steps 4-slot NPC pose buckets cleanly");
+        const std::uint8_t alive_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 0U);
+        const std::uint8_t downed_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 4U);
+        Check(alive_slot != downed_slot &&
+                  Access::SandboxNpcVariantSlotClipIndex(app, 0U, downed_slot) == 7U && // "dead"
+                  Access::SandboxNpcVariantSlotClipIndex(app, 0U, alive_slot) != 7U,
+            "Wave 59 --3d-sandbox isolates downed NPC into dedicated Downed pose slot without squashing alive sibling");
+
+        // 2. Reload-exit dirty bug fix: finishing visual reload while stationary MUST mark npc_skin_dirty!
+        Check(Access::SetSandboxNpcVisualReloadRemainingForTest(app, 0U, 0.010F) &&
+                  app.StepSandbox3D({}, 0.005F).has_value(),
+            "Wave 59 --3d-sandbox enters NPC visual reload bucket");
+        const std::uint8_t reload_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 5U);
+        Check(Access::SandboxNpcVariantSlotClipIndex(app, 0U, reload_slot) == 5U, // "reload"
+            "Wave 59 --3d-sandbox routes reloading NPC into dedicated reload clip");
+        // Now step simulation-only past reload completion: npc_skin_dirty MUST be raised on exit!
+        Check(Access::StepSandboxSimOnlyForTest(app, {}, 0.020F).has_value() &&
+                  Access::SandboxNpcVisualReloadRemaining(app, 0U) == 0.0F &&
+                  Access::SandboxNpcSkinDirty(app),
+            "Wave 59 --3d-sandbox marks npc_skin_dirty on visual reload exit (was_reloading && !now)");
+        Check(app.StepSandbox3D({}, kDt).has_value() &&
+                  Access::SandboxNpcVariantSlotClipIndex(
+                      app, 0U, Access::SandboxNpcVariantBucketSlot(app, 0U, 0U)) != 5U,
+            "Wave 59 --3d-sandbox transitions stationary NPC out of reload pose after exit");
+
+        // 3. Sidecar .GUN curves do NOT mutate SandboxCheckpoint / loadout / player_weapon_params!
+        const auto chk_before = Access::SnapshotSandboxCheckpointForTest(app);
+        const auto wp_before = Access::SandboxPlayerWeaponParams(app);
+        Access::SeedSandboxSidecarGunCurveForTest(app);
+        const auto chk_after = Access::SnapshotSandboxCheckpointForTest(app);
+        const auto wp_after = Access::SandboxPlayerWeaponParams(app);
+        Check(chk_after.loadout == chk_before.loadout && wp_after == wp_before,
+            "Wave 59 --3d-sandbox sidecar .GUN curves leave SandboxCheckpoint, loadout, and player_weapon_params bit-exact");
+
+        // 4. Local shot triggers RecoilKickState + muzzle flash; reload uses sidecar .GUN duration
+        //    and SelectActorClipIndex picks crouch_reload (6) vs standing reload (5) vs run_aim (4).
+        Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.fire_held = true}, kDt).has_value() &&
+                  Access::SandboxRecoilKickState(app).pitch_radians > 0.0F &&
+                  Access::SandboxMuzzleFlashRemaining(app) > 0.0F,
+            "Wave 59 --3d-sandbox player shot applies sidecar .GUN RecoilKickState and 0.12s muzzle flash");
+        const float peak_pitch = Access::SandboxRecoilKickState(app).pitch_radians;
+        Check(app.StepSandbox3D({}, 0.10F).has_value() &&
+                  Access::SandboxRecoilKickState(app).pitch_radians < peak_pitch,
+            "Wave 59 --3d-sandbox RecoilKickState recovers smoothly over time");
+
+        // Ramp crouch blend > 0.5F, then trigger reload -> selects crouch_reload (6).
+        for (int s = 0; s < 5; ++s)
+        {
+            Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.crouch_held = true}, 0.05F)
+                      .has_value(),
+                "Wave 59 --3d-sandbox ramps crouch blend before reload");
+        }
+        Check(app.StepSandbox3D(
+                      omega::app::Sandbox3DInput{.reload_pressed = true, .crouch_held = true}, kDt)
+                      .has_value() &&
+                  Access::SandboxPlayerReloadAnimRemaining(app) > 1.50F &&
+                  Access::SandboxActivePlayerClipIndex(app) == 6U, // "crouch_reload"
+            "Wave 59 --3d-sandbox crouched reload uses sidecar .GUN duration and selects crouch_reload clip");
+        // Release crouch while still reloading -> ramp crouch blend < 0.5F -> standing reload (5)!
+        for (int s = 0; s < 6; ++s)
+        {
+            Check(app.StepSandbox3D({}, 0.05F).has_value(),
+                "Wave 59 --3d-sandbox stands up during active reload");
+        }
+        Check(Access::SandboxPlayerReloadAnimRemaining(app) > 0.0F &&
+                  Access::SandboxActivePlayerClipIndex(app) == 5U, // "reload"
+            "Wave 59 --3d-sandbox standing reload selects standing reload clip over crouch_reload");
+        // Wait out reload, then ramp move + aim -> selects moving-aim clip ("run_aim" = 4)!
+        for (int s = 0; s < 12; ++s)
+            static_cast<void>(app.StepSandbox3D({}, 0.20F));
+        for (int s = 0; s < 6; ++s)
+        {
+            Check(app.StepSandbox3D(
+                         omega::app::Sandbox3DInput{.move_forward = 1.0F, .aim_held = true}, 0.05F)
+                      .has_value(),
+                "Wave 59 --3d-sandbox ramps moving-aim stance");
+        }
+        Check(Access::SandboxPlayerReloadAnimRemaining(app) == 0.0F &&
+                  Access::SandboxActivePlayerClipIndex(app) == 4U, // "run_aim"
+            "Wave 59 --3d-sandbox moving + aiming selects moving-aim clip (run_aim)");
+
+        // 5. Pause 3:LOADOUT EQMODIFY reflects sidecar .GUN telemetry in --3d-sandbox!
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto tap_zero_sim = [&](const SDL_Scancode code) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+            return app.Run(1).has_value();
+        };
+        Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+                  tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  Access::SandboxPauseDossierTab(app) == 2U,
+            "Wave 59 --3d-sandbox opens Pause Menu on Tab 2 (Loadout)");
+        const auto px_sb_setup = [&]() {
+            const auto sp = Access::SandboxPcPauseMenuPixels(app);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        }();
+        Check(tap_zero_sim(SDL_SCANCODE_R) && Access::SandboxPauseLoadoutModifySubview(app),
+            "Wave 59 --3d-sandbox toggles Pause EQMODIFY with sidecar .GUN telemetry");
+        const auto px_sb_mod = [&]() {
+            const auto sp = Access::SandboxPcPauseMenuPixels(app);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        }();
+        Check(!px_sb_setup.empty() && px_sb_mod != px_sb_setup &&
+                  tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+            "Wave 59 --3d-sandbox Pause EQMODIFY renders distinct .GUN ballistics and closes cleanly");
+
+        // 6. NPC return-fire emits 0.12s muzzle flash when local flash is inactive.
+        Access::ClearSandboxMuzzleFlashForTest(app);
+        Check(Access::PrepareSandboxNpcForReloadTest(app),
+            "Wave 59 --3d-sandbox prepares NPC 0 for return-fire muzzle flash");
+        bool saw_npc_flash = false;
+        for (int s = 0; s < 30; ++s)
+        {
+            Check(app.StepSandbox3D({}, kDt).has_value(),
+                "Wave 59 --3d-sandbox NPC return-fire step succeeds");
+            if (Access::SandboxMuzzleFlashRemaining(app) > 0.0F)
+            {
+                saw_npc_flash = true;
+                break;
+            }
+        }
+        Check(saw_npc_flash,
+            "Wave 59 --3d-sandbox NPC return-fire triggers 0.12s muzzle flash");
+
+        // 7. ApplySandboxCheckpoint resets transient recoil, reload anim, and muzzle flash cleanly.
+        Check(Access::ApplySandboxCheckpointForTest(app, chk_before).has_value() &&
+                  Access::SandboxRecoilKickState(app).pitch_radians == 0.0F &&
+                  Access::SandboxPlayerReloadAnimRemaining(app) == 0.0F &&
+                  Access::SandboxMuzzleFlashRemaining(app) == 0.0F,
+            "Wave 59 --3d-sandbox checkpoint restore resets transient recoil, reload anim, and muzzle flash");
+
+        // 8. Camera-forward ambient_emitters spatial audio (FreeFly East vs player North, emitter South -> pan > 0.5).
+        const bool seeded_emitter = Access::SeedSandboxCameraForwardSpatialEmitterForTest(app);
+        Check(seeded_emitter,
+            "Wave 59 --3d-sandbox seeds camera-forward ambient emitter cleanly");
+        if (seeded_emitter)
+        {
+            Check(app.StepSandbox3D({}, kDt).has_value(),
+                "Wave 59 --3d-sandbox steps camera-forward ambient emitter cleanly");
+            const auto em = Access::SandboxAmbientEmitterTelemetry(app, 0U);
+            Check(em.has_value() && em->gain > 0.0F && em->pan > 0.5F,
+                "Wave 59 --3d-sandbox ambient_emitters pans using active camera horizontal forward");
+        }
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::SandboxHasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 59 --3d-sandbox Part A tears down with 0 GPU mesh or caption leaks");
+    }
+
+    // Part B: Remote Co-Op WeaponShot emits 0.12s muzzle flash in --3d-sandbox.
+    {
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(cfg.has_value(), "Wave 59 sandbox Part B config parses");
+        if (!cfg)
+            return;
+        auto created = Access::CreateSandbox(std::move(*cfg), settings,
+            omega::runtime::ContentStartupState{}, false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            false, std::nullopt, std::nullopt, std::nullopt, nullptr,
+            std::uint16_t{0U}, std::nullopt, std::nullopt, std::string{"W59Host"});
+        Check(created.has_value(), "Wave 59 sandbox co-op host creates cleanly");
+        if (!created)
+            return;
+        auto host_app = std::move(*created);
+        Access::SetFrontEndMode(host_app, omega::app::FrontEndMode::DiagnosticPlay);
+        const auto snap = host_app.sandbox_3d_snapshot();
+        Check(snap.has_value() && snap->mp_bound_port != 0U,
+            "Wave 59 sandbox co-op host binds ephemeral UDP port");
+        if (!snap || snap->mp_bound_port == 0U)
+            return;
+
+        omega::multiplayer_net::MpSessionRunner client;
+        const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+            .host_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(snap->mp_bound_port),
+            .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+            .player_name = "W59Peer",
+            .client_nonce = 5901U,
+            .auto_ready = true,
+            .interpolation_delay_ms = 0U,
+        };
+        Check(client.StartClient(client_cfg, 0U).has_value() && client.IsRunning(),
+            "Wave 59 sandbox loopback client starts cleanly");
+
+        std::uint32_t tick = 0U;
+        bool sent_shot = false;
+        bool saw_remote_flash = false;
+        Access::ClearSandboxMuzzleFlashForTest(host_app);
+        for (int step = 0; step < 60; ++step)
+        {
+            const omega::multiplayer::SandboxActorPoseFrame pose{
+                .peer_slot = 1U,
+                .tick = ++tick,
+                .pos = {4.0F, 8.0F, 1.6F},
+                .yaw_radians = 0.0F,
+                .anim_phase = static_cast<float>(step) * kDt,
+                .hp = 100.0F,
+                .flags = omega::multiplayer::kSandboxPoseFlagFiring,
+                .objective_mask = 0U,
+            };
+            if (!sent_shot &&
+                client.ViewModel().state == omega::multiplayer::MpSessionState::InMatch)
+            {
+                sent_shot = client.QueueLocalCoopEvent(omega::multiplayer::CoopGameplayEvent{
+                    .kind = omega::multiplayer::CoopEventKind::WeaponShot,
+                    .weapon_item_id = 1U,
+                    .vec_a = {4.0F, 8.0F, 1.6F},
+                    .vec_b = {0.0F, 1.0F, 0.0F},
+                }).has_value();
+            }
+            static_cast<void>(client.Step(static_cast<double>(kDt), pose));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            static_cast<void>(host_app.StepSandbox3D({}, kDt));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            if (sent_shot && Access::SandboxMuzzleFlashRemaining(host_app) > 0.0F)
+            {
+                saw_remote_flash = true;
+                break;
+            }
+        }
+        client.Stop(client.current_time_ms());
+        Check(sent_shot && saw_remote_flash,
+            "Wave 59 --3d-sandbox remote Co-Op WeaponShot triggers 0.12s muzzle flash");
+
+        Access::ReleaseDiagnosticScene(host_app);
+        Check(Access::HostMeshSnapshot(host_app).resident_slots == 0U,
+            "Wave 59 --3d-sandbox Part B tears down with 0 GPU mesh leaks");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -14424,6 +14969,7 @@ int main(int argc, char** argv)
     TestWave56SandboxSpatialSndOcclusionAndMovieSubtitlesParity(settings);
     TestWave57SandboxThrowableBounceCueParity(settings);
     TestWave58SandboxPauseDossierAndNpcReloadParity(settings);
+    TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(settings);
 
     if (failures != 0)
     {

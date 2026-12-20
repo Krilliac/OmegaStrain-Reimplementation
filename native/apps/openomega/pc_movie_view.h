@@ -112,7 +112,7 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
             vanilla_style.disc_backdrop_width, vanilla_style.disc_backdrop_height, 255U, false);
         vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 5.5F);
         vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 70.5F);
-        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 372.0F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 365.5F);
 
         const Rgba8 ps2_white{238U, 246U, 255U, 255U};
         const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
@@ -288,7 +288,7 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
             : status.substr(0U, 44U);
         TraceGlyphText(status_shown, 44U, glyph);
         DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, status_shown,
-            28.0F, 383.0F, 9.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, 584.0F);
+            28.0F, 368.5F, 7.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, 584.0F);
 
         if (pad_enabled)
         {
@@ -296,10 +296,10 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
             TraceGlyphText("SKIP WITH SOUTH / ENTER / SPACE", 98U, glyph);
             DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
                 "[D-PAD] SELECT/PAGE   [SOUTH] PLAY   [EAST] BACK",
-                28.0F, 409.0F, 8.5F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+                28.0F, 377.5F, 6.8F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
             DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
                 "SKIP WITH SOUTH / ENTER / SPACE",
-                28.0F, 426.0F, 8.2F, ps2_muted, true, {0U, 0U, 0U, 0U}, 584.0F);
+                28.0F, 385.5F, 6.4F, ps2_muted, false, {0U, 0U, 0U, 0U}, 584.0F);
         }
         else
         {
@@ -308,10 +308,10 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
             TraceGlyphText("SKIP WITH ENTER / ESC / SPACE", 98U, glyph);
             DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
                 "[UP/DN] SELECT   [L/R] PAGE   [ENTER] PLAY   [ESC] BACK",
-                28.0F, 409.0F, 8.5F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+                28.0F, 377.5F, 6.8F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
             DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font,
                 "CLICK ROW TO SELECT   //   SKIP WITH ENTER / ESC / SPACE",
-                28.0F, 426.0F, 8.2F, ps2_muted, true, {0U, 0U, 0U, 0U}, 584.0F);
+                28.0F, 385.5F, 6.4F, ps2_muted, false, {0U, 0U, 0U, 0U}, 584.0F);
         }
         return;
     }
@@ -431,11 +431,17 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
         shown_label.Append(label.substr(0U, prefix));
         if (label.size() > limit)
             shown_label.Append("...");
-        const float lbl_h = label.size() <= 37U ? 10.5F : 7.8F;
+        const float base_h = label.size() <= 37U ? 10.5F : 7.8F;
+        const float lbl_track = label.size() <= 37U ? 0.13F : 0.08F;
+        constexpr float kMaxLblW = 452.0F;
+        const float measured_w = MeasureIpcaTextWidth(shown_label.View(), base_h, lbl_track);
+        const float lbl_h = (measured_w > kMaxLblW && measured_w > 1.0e-3F)
+            ? std::max(7.0F, base_h * (kMaxLblW / measured_w))
+            : base_h;
         const float lbl_y = static_cast<float>(rect.y) + (static_cast<float>(rect.height) - lbl_h) * 0.5F;
         DrawIpcaTextRgba8(s, shown_label.View(), 82.0F, lbl_y, lbl_h,
-            focused ? p.gold : (hovered ? p.ink : p.muted), label.size() <= 37U ? 0.13F : 0.08F,
-            focused, focused ? WithAlpha(p.electric_blue, 70U) : Rgba8{0U, 0U, 0U, 0U}, 452.0F);
+            focused ? p.gold : (hovered ? p.ink : p.muted), lbl_track,
+            focused, focused ? WithAlpha(p.electric_blue, 70U) : Rgba8{0U, 0U, 0U, 0U}, kMaxLblW);
 
         auto size = rows[row].byte_size;
         constexpr std::array<std::string_view, 7U> units{"B", "KB", "MB", "GB", "TB", "PB", "EB"};
@@ -549,16 +555,16 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
     DrawIpcaTextRgba8(s, status_shown, 36.0F, 385.5F, 10.0F, p.cyan_bright, 0.13F, false,
         {0U, 0U, 0U, 0U}, 568.0F);
 
-    // Footer IPCA key-badge pills (y = 408..444).
+    // Footer IPCA key-badge pills (y = 405..434, cleanly clear of y=440 bottom bracket).
     if (pad_enabled)
     {
         TraceGlyphText("D-PAD SELECT / PAGE  SOUTH PLAY  EAST BACK", 98U, glyph);
         TraceGlyphText("SKIP WITH SOUTH / ENTER / SPACE", 98U, glyph);
         float kx = 24.0F;
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "D-PAD", "SELECT/PAGE", high_contrast);
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "SOUTH", "PLAY", high_contrast);
-        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "EAST", "BACK", high_contrast);
-        DrawIpcaTextRgba8(s, "SKIP WITH SOUTH / ENTER / SPACE", 24.0F, 429.0F, 8.0F,
+        kx = DrawIpcaKeyLegendPill(s, kx, 405.0F, "D-PAD", "SELECT/PAGE", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 405.0F, "SOUTH", "PLAY", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 405.0F, "EAST", "BACK", high_contrast);
+        DrawIpcaTextRgba8(s, "SKIP WITH SOUTH / ENTER / SPACE", 24.0F, 425.0F, 8.0F,
             p.muted, 0.12F, false);
     }
     else
@@ -567,12 +573,12 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
         TraceGlyphText("CLICK ROW TO SELECT  CLICK PLAY TO WATCH", 98U, glyph);
         TraceGlyphText("SKIP WITH ENTER / ESC / SPACE", 98U, glyph);
         float kx = 24.0F;
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "UP/DN", "SELECT", high_contrast);
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "L/R", "PAGE", high_contrast);
-        kx = DrawIpcaKeyLegendPill(s, kx, 408.0F, "ENTER", "PLAY", high_contrast);
-        (void)DrawIpcaKeyLegendPill(s, kx, 408.0F, "ESC", "BACK", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 405.0F, "UP/DN", "SELECT", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 405.0F, "L/R", "PAGE", high_contrast);
+        kx = DrawIpcaKeyLegendPill(s, kx, 405.0F, "ENTER", "PLAY", high_contrast);
+        (void)DrawIpcaKeyLegendPill(s, kx, 405.0F, "ESC", "BACK", high_contrast);
         DrawIpcaTextRgba8(s, "CLICK ROW TO SELECT  //  SKIP WITH ENTER / ESC / SPACE",
-            24.0F, 429.0F, 8.0F, p.muted, 0.12F, false);
+            24.0F, 425.0F, 8.0F, p.muted, 0.12F, false);
     }
 }
 } // namespace omega::app

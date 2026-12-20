@@ -14,6 +14,7 @@ inline constexpr std::uint32_t kTacticalMenuImageWidth = 960U;
 inline constexpr std::uint32_t kTacticalMenuImageHeight = 540U;
 inline constexpr std::size_t kTacticalMenuMaximumSavedAgents = 3U;
 inline constexpr std::size_t kTacticalMenuMaximumLabelBytes = 24U;
+inline constexpr std::size_t kTacticalMenuMaximumSubViewLines = 10U;
 
 enum class TacticalMenuScreen : std::uint8_t {
   Title,
@@ -45,6 +46,12 @@ struct TacticalMenuImageModel {
   std::string_view campaign_stats_line{};
   std::string_view agency_medals_line{};
   std::string_view sub_view_tab_hint{};
+  bool high_contrast = false;
+  std::string_view sub_view_heading{};
+  std::string_view sub_view_subheading{};
+  std::array<std::string_view, kTacticalMenuMaximumSubViewLines>
+      sub_view_lines{};
+  std::size_t sub_view_line_count = 0U;
 };
 
 // [any worker thread; reentrant] Builds one opaque, renderer-neutral RGBA8

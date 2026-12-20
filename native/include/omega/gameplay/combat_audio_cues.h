@@ -245,8 +245,9 @@ struct SpatialAudioMixParams final
         return {};
 
     const float horiz = std::hypot(dx, dy);
-    const float pan = (std::isfinite(horiz) && horiz > 1.0e-4F)
-        ? std::clamp((dx * right_x + dy * right_y) / horiz, -1.0F, 1.0F)
+    const float pan_denom = (dz == 0.0F) ? horiz : std::hypot(horiz, std::fabs(dz) * 0.5F);
+    const float pan = (std::isfinite(pan_denom) && pan_denom > 1.0e-4F)
+        ? std::clamp((dx * right_x + dy * right_y) / pan_denom, -1.0F, 1.0F)
         : 0.0F;
 
     return SpatialAudioMixParams{
@@ -481,5 +482,46 @@ inline constexpr std::size_t kLoadoutPreviewSlotCount = 3U;
     default:
         return "PRIMARY";
     }
+}
+
+inline constexpr float kGunCompactBarrelMaxRangeMeters = 260.0F;
+inline constexpr float kGunMatchLongBarrelMinRangeMeters = 420.0F;
+inline constexpr float kMinPositiveGunSpreadDegrees = 0.05F;
+inline constexpr float kMaxGunSpreadDegrees = 45.0F;
+
+// [any thread; reentrant; zero-alloc] Maps a weapon's effective range (meters)
+// from retail `.GUN` ballistics or default loadout curves to a shared barrel
+// length label matching VanillaDisc and CustomIpca/EQMODIFY telemetry.
+// Non-positive or non-finite ranges fail safe to `"TACTICAL"`.
+[[nodiscard]] inline constexpr std::string_view FormatGunBarrelLengthLabel(
+    const float effective_range_meters) noexcept
+{
+    constexpr float kMaxFinite = std::numeric_limits<float>::max();
+    if (!(effective_range_meters > 0.0F && effective_range_meters <= kMaxFinite))
+        return "TACTICAL";
+    if (effective_range_meters >= kGunMatchLongBarrelMinRangeMeters)
+        return "MATCH LONG";
+    if (effective_range_meters < kGunCompactBarrelMaxRangeMeters)
+        return "COMPACT";
+    return "TACTICAL";
+}
+
+// [any thread; reentrant; zero-alloc] Converts a weapon's accuracy spread from
+// radians to clamped non-negative degrees in `[0.0F, 45.0F]`, clamping positive
+// finite values to `[0.05F, 45.0F]` to match VanillaDisc EQMODIFY display and
+// returning `0.0F` on zero, negative, or non-finite inputs.
+[[nodiscard]] inline float ComputeGunSpreadDegrees(
+    const float accuracy_spread_radians) noexcept
+{
+    if (!std::isfinite(accuracy_spread_radians) || !(accuracy_spread_radians > 0.0F))
+        return 0.0F;
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+    const double deg = static_cast<double>(accuracy_spread_radians) * kRadToDeg;
+    if (!std::isfinite(deg))
+        return kMaxGunSpreadDegrees;
+    return static_cast<float>(std::clamp(
+        deg,
+        static_cast<double>(kMinPositiveGunSpreadDegrees),
+        static_cast<double>(kMaxGunSpreadDegrees)));
 }
 } // namespace omega::gameplay
