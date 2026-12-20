@@ -74,6 +74,24 @@ three fixed-step Release views above matched the post-radar baseline from
 
 ### Automatic appearance selection
 
+**Original disc check, 2026-12-20.** PCSX2 v2.7.485 booted the mounted disc
+with a separate data directory, both card slots disabled and no save state.
+Choosing Yes at the missing-card prompt continued offline. Load Agent was
+disabled. New Agent opened on the first gender preset, with an uncovered
+head, dark long-sleeved shirt, belt and strapped gray-brown trousers. The
+second preset showed similar clothes. On that preset, Body offered Body Shape
+and Skin Tone, while Head offered Face, Face Shape, Hairstyle, Hair Color,
+Eye Color and Makeup. No clothing selector was visible in those menus. This
+observation does not establish later unlocks or the content mapping. Both
+the private memory-card and save-state directories were empty after exit.
+
+**Native control check.** Nine isolated MINSK captures kept camera, yaw,
+position and simulation steps fixed within each sequence. Changing the
+zero-based pair from `0:2` to `0:3` changed 12,258 RGB pixels at rows 430
+and below in 1280×896 output. The coat and sleeves changed visibly. A menu
+selection number therefore cannot certify independent geometry. The initial
+white outfit and this coupling remain open. No starting preset was replaced.
+
 Twelve fixed-step MINSK captures at head zero produced 12 different frames.
 Selection `11:0` had a visible gap from boots to torso with approximately 48%
 of vertical extent uncovered in a 64-band measurement. Its texture bindings
@@ -93,6 +111,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Original-disc verification | Short button presses did not reliably advance the missing-card screen. A stale window binding failed after restarting the emulator. | Rebound to the live window, used temporary controller toggles, chose offline play, verified both previews and exited without a save. |
 | 2026-12-20 | Selection diagnostics | Two new assertions failed before the diagnostic fields were added. A disconnected automatic choice also passed the old full-body checks. | Debug scene and ISO tests passed. Both Release capture modes confirmed selection `11:0` and visual review showed a complete fallback. All 635 Python tests passed. |
 | 2026-12-20 | Agent slot integrity | Seven synthetic assertions failed on the prior build. A full catalog overwrote slot zero, a rejected same-level checkpoint changed the appearance, an unavailable appearance was silently ignored and a rejected cold launch retained a scene. | Initial fix passed the textured scene suite. Slot selection now precedes deployment. Checkpoints are validated against the destination before publishing the scene. |
 | 2026-12-20 | Loaded appearance | Review caught stale geometry after same-scene creation and a summary-only switch publishing before binding. RAM preflight stopped the expanded regression build before compilation. | Follow-up changes track the selection on the live mesh and stage the destination first. Review passed. The expanded textured scene suite passed in Debug and Release with a corrupt catalog, consecutive deployments on the same level, and a menu round trip. Eight related Debug tests also passed. |
