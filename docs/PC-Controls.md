@@ -795,13 +795,15 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   If all eight are full, free a slot before deploying. A full or unreadable
   catalog blocks creation and logs a warning. Explicit save commands still
   use the slot you select.
-  BODY and HEAD are selection numbers. With HEAD 1, BODY 1 and BODY 2
-  use the two starting outfits in the mounted front-end data. Existing
-  saves with those numbers also display the corrected outfits. If a preset
-  is incomplete, the previous level and shared model selection takes over.
-  Higher HEAD values use compatible sets of parts, and changing HEAD can
-  also change clothing. These controls do not represent the original game's
-  Body Shape and Skin Tone options. The selector keeps shared shoulder
+  BODY and HEAD are selection numbers. For BODY 1 and BODY 2, HEAD 1
+  uses the mounted creation preset. Higher HEAD values cycle face textures
+  while retaining that preset’s clothes, hair and mesh. If an alternate
+  texture fails to decode or has incompatible dimensions, the original
+  face stays in place. Existing saves use the same mapping on reload.
+  Other bodies and mounts without a compatible creation preset use the
+  level and shared catalog, where changing HEAD can also change clothing.
+  These controls do not represent the original game's Body Shape and Skin
+  Tone options. In the shared catalog, the selector keeps shared shoulder
   pieces on the body when a separate head is available. The first position
   for each distinct head in the original rotation stays in place. A position
   that repeated a head or wrapped around the list can now show a different

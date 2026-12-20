@@ -523,9 +523,9 @@ public:
 
     // [any worker thread after Open(); thread-safe]
     // Decodes mounted actor data (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8 .SKA clips).
-    // Empty model_stem selects a player variant. Base selections 0:0 and 1:0 prefer
-    // complete front-end presets. Other selections, fallback and explicit names
-    // resolve against level and shared data.
+    // Empty model_stem selects a player variant. Bodies 0 and 1 prefer complete
+    // front-end presets with numbered face materials for alternate heads.
+    // Other bodies, fallback and explicit names resolve against level and shared data.
     [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
     LoadSkinnedActorBundle(std::string_view level_code,
                            std::string_view model_stem = {},

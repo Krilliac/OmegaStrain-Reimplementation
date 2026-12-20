@@ -20,6 +20,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -242,6 +243,49 @@ struct MaterialCoverage
     return a.model.mesh.positions != b.model.mesh.positions ||
            a.model.mesh.triangle_indices != b.model.mesh.triangle_indices;
 }
+// A numbered face is a material change, never a different body. Compare
+// the resolved textures and require every exposed choice to be distinct.
+[[nodiscard]] bool CheckCreationFaces(const content::GameDataService& service,
+    const std::string_view level, const std::uint32_t body)
+{
+    const auto base = service.LoadSkinnedActorBundle(
+        level, {}, content::PackAgentVariant(body, 0U));
+    if (!base || !ValidateActorBundle(*base, true))
+        return false;
+    std::optional<std::size_t> changed_part;
+    std::vector<content::OwnedRgba8Texture> faces;
+    for (std::uint32_t head = 1U; head < content::kMaxAgentHeadVariants; ++head)
+    {
+        auto pick = service.LoadSkinnedActorBundle(
+            level, {}, content::PackAgentVariant(body, head));
+        if (!pick || !ValidateActorBundle(*pick, true) || base->model != pick->model ||
+            base->part_uvs != pick->part_uvs || base->part_normals != pick->part_normals ||
+            base->part_ranges != pick->part_ranges)
+            return false;
+        std::optional<std::size_t> difference;
+        for (std::size_t i = 0; i < base->part_ranges.size(); ++i)
+        {
+            const auto slot = base->part_ranges[i].texture_index;
+            if (slot >= base->part_textures.size() || slot >= pick->part_textures.size())
+                return false;
+            if (base->part_textures[slot] != pick->part_textures[slot])
+            {
+                if (difference)
+                    return false;
+                difference = i;
+            }
+        }
+        if (!difference || (changed_part && difference != changed_part))
+            return false;
+        changed_part = difference;
+        const auto slot = pick->part_ranges[*difference].texture_index;
+        auto& face = pick->part_textures[slot];
+        if (std::find(faces.begin(), faces.end(), face) != faces.end())
+            return false;
+        faces.push_back(std::move(face));
+    }
+    return changed_part.has_value();
+}
 } // namespace
 
 int main()
@@ -305,19 +349,21 @@ int main()
                 if (!selection || !ValidateActorBundle(*selection) || !HasContinuousFigure(*selection))
                     ++errors;
             }
-            const auto mod_0_1 = service->LoadSkinnedActorBundle(
-                info.level_code, {}, content::PackAgentVariant(0U, 1U));
-            const auto mod_1_2 = service->LoadSkinnedActorBundle(
-                info.level_code, {}, content::PackAgentVariant(1U, 2U));
-            if (!mod_0_1 || !mod_1_2 ||
-                !ValidateActorBundle(*mod_0_1, true) ||
-                !ValidateActorBundle(*mod_1_2, true) ||
-                !HasDistinctMeshGeometry(*bundle, *mod_0_1) ||
-                !HasDistinctMeshGeometry(*bundle, *mod_1_2) ||
-                !HasDistinctMeshGeometry(*mod_0_1, *mod_1_2))
-            {
+            if (!CheckCreationFaces(*service, info.level_code, 0U) ||
+                !CheckCreationFaces(*service, info.level_code, 1U))
                 ++errors;
-            }
+
+            // Continue checking actual geometry swaps in the shared catalog.
+            const auto first = service->LoadSkinnedActorBundle(
+                info.level_code, {}, content::PackAgentVariant(2U, 1U));
+            const auto second = service->LoadSkinnedActorBundle(
+                info.level_code, {}, content::PackAgentVariant(3U, 2U));
+            if (!first || !second || !ValidateActorBundle(*first, true) ||
+                !ValidateActorBundle(*second, true) ||
+                !HasDistinctMeshGeometry(*bundle, *first) ||
+                !HasDistinctMeshGeometry(*bundle, *second) ||
+                !HasDistinctMeshGeometry(*first, *second))
+                ++errors;
         }
 
         ++loaded_count;

@@ -48,9 +48,22 @@ establish identical face, hair, shading or unlock behavior.
 The resolver reads the loose preset manifest and matching skeleton, meshes
 and textures only from the mounted front-end scope. Gameplay clips come
 from the normal level and shared scopes. Incomplete assemblies retry the
-old lookup with fresh indexes. Named actors and positive head selections
-retain their prior routing. Existing saves contain numbers only. The two
-affected numbers will render the new presets on reload without save edits.
+old lookup with fresh indexes. Named actors and bodies 2–11 retain their
+prior routing. Existing saves contain numbers only. The affected numbers
+resolve through the new mapping on load without modifying the slot.
+
+**Head selection for creation bodies.** Each observed preset references a
+head material with 20 alternatives including the original, distinguished
+by the first two digits of a three-digit suffix. The native 12-position
+control leaves the original at zero. Higher settings advance in ascending
+order from that material, wrapping and skipping the original. The prefix
+and final digit stay fixed. This ordering is inferred, with no claim of
+matching the original menu order. Both sets of 12 selected texture files
+were distinct and had consistent dimensions within each preset. This is a
+read-only metadata and payload comparison, separate from decoded rendering.
+The opt-in actor check requires the same model, UVs, normals and part ranges,
+with a single changed material on the same part throughout each rotation.
+Separate shared-model checks still require distinct geometry.
 
 With `OPENOMEGA_AGENT_VARIANT` cleared and a temporary profile, the
 Enhanced PC MINSK frame (fixed step, 1280×896, frame 5 of 6) matched explicit
@@ -240,6 +253,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Face rotation | The previous selector routed all alternate heads to the shared outfit catalog. Initial test build stopped before compilation at 1.2 GiB free RAM. | After memory recovered, Debug core and mounted actor tests passed. All 24 choices across the two creation presets kept their respective model, UVs, normals and range bindings while changing only the selected face material. |
 | 2026-12-20 | Front-end preset | The first lookup assumed a loose skeleton and still selected the white coat. | Kept the loose manifest requirement and accepted its matching archived rig. Both presets rendered in Release. Debug core, textured-scene and actor checks passed. |
 | 2026-12-20 | New Agent selection | Two synthetic navigation assertions failed. A previous selection entered New Agent unchanged and an abandoned edit persisted after Back. | Save the previous selection only when navigation succeeds, restore it on cancellation and clear the snapshot on deployment. The same navigation and deployment tests passed. |
 | 2026-12-20 | SKM scale | Two dedicated decoder assertions failed with the previous divisor. The first core-only run did not include that test. Review flagged that endpoint frequency alone could not verify retail units. | Ran the dedicated test, compared real bound renders and separated raw endpoint counts from normalized spans. The scale remains an inference. |

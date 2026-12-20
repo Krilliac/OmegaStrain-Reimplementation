@@ -4530,6 +4530,49 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                 "named actors and alternate heads stay in level and shared scopes");
         }
     }
+    // A numbered front-end head binding uses alternatives from the same
+    // family. Reverse directory order and include misleading near matches.
+    creation_parts.push_back({"1HEAD_SYN.SKM", build_quad_skm(14U, 0.0F, 1.6F, 2.10F)});
+    creation_parts.push_back({"1HEAD_SK1AB050.TDX", Bytes("malformed")});
+    creation_parts.push_back({"1HEAD_SK1AB040.TDX", MakeDirect24Tdx(0x30U)});
+    creation_parts.push_back({"1HEAD_SK1AB031.TDX", MakeDirect24Tdx(0x80U)});
+    creation_parts.push_back({"1HEAD_SK2AB040.TDX", MakeDirect24Tdx(0x90U)});
+    creation_parts.push_back({"2HEAD_SK1AB040.TDX", MakeDirect24Tdx(0xA0U)});
+    creation_parts.push_back({"1HEAD_SK1AB030.TDX", MakeDirect24Tdx(0x10U)});
+    creation_parts.push_back({"1HEAD_SK1AB020.TDX", MakeDirect24Tdx(0x50U)});
+    const auto face_preset = build_skl_manifest("MALE.SKEL", {
+        {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"}, {"SA_SHL", "TEX1"},
+        {"SA_SHR", "TEX1"}, {"SA_ARML", "TEX2"}, {"SA_ARMR", "TEX2"},
+        {"SA_LEGL", "TEX3"}, {"SA_LEGR", "TEX3"}, {"1HEAD_SYN", "1HEAD_SK1AB030"},
+    });
+    const bool faces_ready = WriteBytes(frontend / "MALE.SKL", face_preset) &&
+        WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
+    {
+        auto faces = omega::content::GameDataService::Open({.root = root});
+        Check(faces_ready && faces, "numbered front-end face fixture mounts");
+        if (faces_ready && faces)
+        {
+            const auto base = faces->LoadSkinnedActorBundle("MINSK");
+            const auto check_face = [&](std::uint32_t head, std::size_t expected) {
+                const auto pick = faces->LoadSkinnedActorBundle(
+                    "MINSK", {}, omega::content::PackAgentVariant(0U, head));
+                if (!base || !pick || base->model != pick->model ||
+                    base->part_ranges != pick->part_ranges || base->part_uvs != pick->part_uvs ||
+                    base->part_normals != pick->part_normals || base->part_ranges.size() != 9U ||
+                    base->part_textures.size() != 5U || pick->part_textures.size() != 5U)
+                    return false;
+                // Known seed colors in TEX0, TEX1 and TEX2 are reference swatches.
+                return base->part_ranges.back().texture_index == 4U &&
+                    std::equal(base->part_textures.begin(), base->part_textures.begin() + 4,
+                        pick->part_textures.begin()) &&
+                    pick->part_textures[4] == base->part_textures[expected];
+            };
+            Check(check_face(1U, 1U), "head control changes only the matching face material");
+            Check(check_face(2U, 0U), "unreadable alternative keeps the complete creation preset");
+            Check(check_face(3U, 2U), "face ordering wraps before the original material");
+        }
+    }
+
     // Omit a required part which is still available under the same shared name.
     std::erase_if(creation_parts, [](const auto& part) { return part.name == "SA_SHR.SKM"; });
     const bool incomplete = WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));

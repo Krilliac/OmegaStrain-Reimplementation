@@ -5272,12 +5272,14 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     if (!normalized_level)
         return std::unexpected(normalized_level.error());
 
-    // The front-end supplies two complete starting outfits. Only the
-    // automatic base selections use them. Keep named actors and alternate
-    // heads on their existing paths, with a clean retry for older mounts.
-    if (model_stem.empty() && agent_variant_index <= 1U)
+    // Use the complete starting outfits for both automatic creation bodies.
+    // Named actors and other bodies retain the shared catalog.
+    const auto body = UnpackAgentBodyVariant(agent_variant_index);
+    const auto head = UnpackAgentHeadVariant(agent_variant_index);
+    if (model_stem.empty() && body <= 1U && head < kMaxAgentHeadVariants &&
+        agent_variant_index == PackAgentVariant(body, head))
     {
-        const auto preset = agent_variant_index == 0U ? "MALE" : "FEMALE";
+        const auto preset = body == 0U ? "MALE" : "FEMALE";
         auto actor = impl_->LoadActorFromScopes(
             *normalized_level, model_stem, agent_variant_index, preset);
         if (actor || actor.error().code != GameDataErrorCode::MissingRequiredFile)
@@ -6154,6 +6156,66 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             return has_head && has_torso && has_arms && has_feet;
         };
 
+        // The observed face family varies two digits in a three-digit
+        // suffix. Keep the complete prefix (including skin group) and
+        // final digit fixed. The rotation is native, not a retail menu ID.
+        auto select_creation_face = [&](const retail::SklManifestIR& manifest,
+                                        LoadedSkinnedActorBundle& actor) {
+            const auto head = UnpackAgentHeadVariant(agent_variant_index);
+            if (head == 0U)
+                return true;
+            const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+            for (std::size_t i = 0U; i < manifest.parts.size(); ++i)
+            {
+                std::string mesh, material, ext;
+                extract_stem_and_ext(manifest.parts[i].skm_name, mesh, ext);
+                if (mesh.size() < 6U || !digit(mesh[0]) || mesh.compare(1U, 5U, "HEAD_") != 0)
+                    continue;
+                extract_stem_and_ext(manifest.parts[i].tdx_name, material, ext);
+                if (material.size() < 9U || material.compare(0U, 6U, mesh, 0U, 6U) != 0 ||
+                    !std::all_of(material.end() - 3, material.end(), digit))
+                    continue;
+
+                // Never recolor a slot used by the body or another binding.
+                const auto slot = actor.part_ranges[i].texture_index;
+                if (std::count_if(actor.part_ranges.begin(), actor.part_ranges.end(),
+                        [slot](const auto& part) { return part.texture_index == slot; }) != 1)
+                    return true;
+
+                const std::size_t field = material.size() - 3U;
+                const std::string_view prefix{material.data(), field};
+                std::vector<std::string_view> alternatives;
+                for (const auto& entry : tdx_by_stem)
+                {
+                    const auto& stem = entry.first;
+                    if (stem.size() == material.size() && stem.starts_with(prefix) &&
+                        stem.back() == material.back() && digit(stem[field]) &&
+                        digit(stem[field + 1U]) && stem != material)
+                        alternatives.push_back(stem);
+                }
+                if (alternatives.empty())
+                    return true;
+                std::sort(alternatives.begin(), alternatives.end());
+                const auto start = std::upper_bound(
+                    alternatives.begin(), alternatives.end(), std::string_view{material});
+                const auto offset = static_cast<std::size_t>(start - alternatives.begin());
+                const auto choice = (offset + head - 1U) % alternatives.size();
+                auto texture = try_decode_tdx(alternatives[choice]);
+                auto& original = actor.part_textures[slot];
+                // A broken choice keeps the original face and outfit together.
+                if (texture && texture->width == original.width && texture->height == original.height)
+                {
+                    original = std::move(*texture);
+                    if (slot == 0U)
+                        actor.texture = original;
+                }
+                return true;
+            }
+            // Older fixtures and mounts without a numbered head use the
+            // existing modular selection when an alternate was requested.
+            return false;
+        };
+
         auto try_assemble_skl = [&](const MemberRef& skl_ref,
                                     const bool require_full_multipart)
             -> std::optional<LoadedSkinnedActorBundle> {
@@ -6212,10 +6274,12 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                 if (!creation_preset.empty() &&
                     (!assembled->model.skeleton || assembled->model.skeleton->joints.size() < 21U ||
                         assembled->decoded_part_count != manifest->parts.size() ||
+                        assembled->part_ranges.size() != manifest->parts.size() ||
                         std::any_of(assembled->part_ranges.begin(), assembled->part_ranges.end(),
                             [&](const auto& part) {
                                 return part.texture_index >= assembled->part_textures.size();
-                            })))
+                            }) ||
+                        !select_creation_face(*manifest, *assembled)))
                     return std::nullopt;
                 if (!require_full_multipart ||
                     (assembled->decoded_part_count >= 9U && assembled->part_textures.size() >= 4U &&
