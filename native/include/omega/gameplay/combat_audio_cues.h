@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -289,5 +290,145 @@ struct SpatialAudioMixParams final
     if (emitter_id != 0U)
         return static_cast<std::size_t>(emitter_id) % pool_size;
     return fallback_ordinal % pool_size;
+}
+
+inline constexpr float kMinNpcVisualReloadSeconds = 0.20F;
+inline constexpr float kMaxNpcVisualReloadSeconds = 5.00F;
+
+struct NpcReloadCycleSpec final
+{
+    std::uint32_t burst_shots_before_reload = 3U;
+    float default_reload_seconds = 1.20F;
+
+    [[nodiscard]] friend constexpr bool operator==(
+        const NpcReloadCycleSpec&, const NpcReloadCycleSpec&) noexcept = default;
+};
+
+// [any thread; reentrant; zero-alloc] Returns deterministic clean-room NPC
+// visual burst-before-reload and reload pose duration for raw WeaponMeshArchetype
+// IDs (0=Unknown, 1=Carbine, 2=Smg, 3=Marksman, 4=Sidearm, 5=Gadget) without
+// introducing an omega_content header dependency.
+[[nodiscard]] constexpr NpcReloadCycleSpec NpcReloadCycleSpecForArchetype(
+    const std::uint8_t archetype_id) noexcept
+{
+    switch (archetype_id)
+    {
+    case 1U: // Carbine / assault rifle
+        return NpcReloadCycleSpec{
+            .burst_shots_before_reload = 5U,
+            .default_reload_seconds = 1.45F,
+        };
+    case 2U: // SMG / rapid close-quarters
+        return NpcReloadCycleSpec{
+            .burst_shots_before_reload = 6U,
+            .default_reload_seconds = 1.25F,
+        };
+    case 3U: // Marksman / sniper / heavy rifle
+        return NpcReloadCycleSpec{
+            .burst_shots_before_reload = 2U,
+            .default_reload_seconds = 1.75F,
+        };
+    case 4U: // Sidearm / pistol
+        return NpcReloadCycleSpec{
+            .burst_shots_before_reload = 4U,
+            .default_reload_seconds = 1.05F,
+        };
+    case 5U: // Tactical gadget / single-use equipment
+        return NpcReloadCycleSpec{
+            .burst_shots_before_reload = 1U,
+            .default_reload_seconds = 0.95F,
+        };
+    case 0U: // Unknown / unarmed fallback
+    default:
+        return NpcReloadCycleSpec{
+            .burst_shots_before_reload = 3U,
+            .default_reload_seconds = 1.20F,
+        };
+    }
+}
+
+struct NpcVisualReloadState final
+{
+    std::uint32_t shots_since_reload = 0U;
+    float reload_remaining_seconds = 0.0F;
+    bool was_firing = false;
+    std::uint32_t reload_transitions = 0U;
+
+    constexpr void Reset() noexcept
+    {
+        shots_since_reload = 0U;
+        reload_remaining_seconds = 0.0F;
+        was_firing = false;
+        reload_transitions = 0U;
+    }
+
+    [[nodiscard]] friend constexpr bool operator==(
+        const NpcVisualReloadState&, const NpcVisualReloadState&) noexcept = default;
+};
+
+// [any thread; reentrant; zero-alloc] Steps pure visual NPC reload pose state
+// outside TacticalWorldSnapshot. Counts rising-edge firing pulses
+// (!state.was_firing && firing_this_step), transitions into reload once
+// `burst_shots_before_reload` is reached (using clamped positive finite
+// `gun_reload_override_seconds`, else `default_reload_seconds`), and fails safe
+// on negative or non-finite `dt_seconds` / `gun_reload_override_seconds`.
+// Returns true while the NPC is in a visual reload pose.
+[[nodiscard]] constexpr bool AdvanceNpcVisualReloadCycle(
+    NpcVisualReloadState& state,
+    const bool firing_this_step,
+    const float dt_seconds,
+    const std::uint8_t archetype_id,
+    const float gun_reload_override_seconds = 0.0F) noexcept
+{
+    constexpr float kMaxFinite = std::numeric_limits<float>::max();
+    if (!(state.reload_remaining_seconds > 0.0F &&
+          state.reload_remaining_seconds <= kMaxFinite))
+    {
+        state.reload_remaining_seconds = 0.0F;
+    }
+
+    const float safe_dt =
+        (dt_seconds > 0.0F && dt_seconds <= kMaxFinite) ? dt_seconds : 0.0F;
+
+    if (state.reload_remaining_seconds > 0.0F)
+    {
+        if (safe_dt < state.reload_remaining_seconds)
+        {
+            state.reload_remaining_seconds -= safe_dt;
+            state.was_firing = firing_this_step;
+            return true;
+        }
+        state.reload_remaining_seconds = 0.0F;
+    }
+
+    const bool rising_edge = (!state.was_firing && firing_this_step);
+    state.was_firing = firing_this_step;
+
+    if (rising_edge)
+    {
+        const NpcReloadCycleSpec spec = NpcReloadCycleSpecForArchetype(archetype_id);
+        const std::uint32_t threshold =
+            (spec.burst_shots_before_reload > 0U) ? spec.burst_shots_before_reload : 1U;
+        if (state.shots_since_reload < std::numeric_limits<std::uint32_t>::max())
+            ++state.shots_since_reload;
+        if (state.shots_since_reload >= threshold)
+        {
+            const float raw_duration =
+                (gun_reload_override_seconds > 0.0F &&
+                 gun_reload_override_seconds <= kMaxFinite)
+                    ? std::clamp(
+                          gun_reload_override_seconds,
+                          kMinNpcVisualReloadSeconds,
+                          kMaxNpcVisualReloadSeconds)
+                    : spec.default_reload_seconds;
+            state.shots_since_reload = 0U;
+            state.reload_remaining_seconds = raw_duration;
+            if (state.reload_transitions < std::numeric_limits<std::uint32_t>::max())
+                ++state.reload_transitions;
+            return true;
+        }
+    }
+
+    return false;
 }
 } // namespace omega::gameplay

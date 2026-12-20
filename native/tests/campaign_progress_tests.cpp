@@ -622,13 +622,71 @@ void TestCampaignSummaryUnlockQueriesAndBriefLine() {
               AgencyMedalDisplayName(AgencyMedalBit::SeniorOperative) == "SENIOR AGENT" &&
               AgencyMedalDisplayName(AgencyMedalBit::CampaignClear) == "CAMPAIGN CLEAR" &&
               AgencyMedalDisplayName(AgencyMedalBit::Sharpshooter) == "SHARPSHOOTER" &&
-              AgencyMedalDisplayName(AgencyMedalBit::GhostProtocol) == "GHOST PROTOCOL",
-          "AgencyMedalDisplayName returns exact uppercase labels");
+              AgencyMedalDisplayName(AgencyMedalBit::GhostProtocol) == "GHOST PROTOCOL" &&
+              AgencyMedalDisplayName(static_cast<AgencyMedalBit>(0U)) == "UNKNOWN",
+          "AgencyMedalDisplayName returns exact uppercase labels and UNKNOWN fallback");
+    Check(all_earned.earned_mask == 0x3FU &&
+              all_earned.Has(AgencyMedalBit::FirstDeployment) &&
+              all_earned.Has(AgencyMedalBit::FieldVeteran) &&
+              all_earned.Has(AgencyMedalBit::SeniorOperative) &&
+              all_earned.Has(AgencyMedalBit::CampaignClear) &&
+              all_earned.Has(AgencyMedalBit::Sharpshooter) &&
+              all_earned.Has(AgencyMedalBit::GhostProtocol),
+          "all 6 earned medals populate exact 6-bit earned_mask 0x3F");
     Check(FormatAgencyMedalsSummaryLine(all_earned) ==
               "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
           "FormatAgencyMedalsSummaryLine lists all 6 earned medals in bit order");
 
-    // Clamping: completed_missions > total_campaign_missions must clamp to total_campaign_missions.
+    // Formatting and evaluation across 3, 4, and 5 earned medals.
+    CampaignSummary three_medal_sum{};
+    three_medal_sum.completed_missions = 1U;
+    const AgencyMedalSummary three_earned = EvaluateAgencyMedals(
+        three_medal_sum, 18U, 5U, 3U, 0U, 1U, 0U);
+    Check(three_earned.earned_count == 3U &&
+              FormatAgencyMedalsSummaryLine(three_earned) ==
+                  "MEDALS: 3/6  [FIRST DEPLOY, SHARPSHOOTER, GHOST PROTOCOL]",
+          "3 earned medals format in deterministic bit order");
+    Check(FormatAgencyMedalsSummaryLine(vet) ==
+              "MEDALS: 4/6  [FIRST DEPLOY, FIELD VETERAN, SHARPSHOOTER, GHOST PROTOCOL]" &&
+              FormatAgencyMedalsSummaryLine(senior) ==
+                  "MEDALS: 4/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, GHOST PROTOCOL]",
+          "4 earned medals format exact earned subsets in deterministic bit order");
+
+    CampaignSummary five_medal_sum{};
+    five_medal_sum.completed_missions = 12U;
+    const AgencyMedalSummary five_earned = EvaluateAgencyMedals(
+        five_medal_sum, 18U, 10U, 6U, 15U, 2U, 1U);
+    Check(five_earned.earned_count == 5U &&
+              !five_earned.Has(AgencyMedalBit::CampaignClear) &&
+              five_earned.Has(AgencyMedalBit::Sharpshooter) &&
+              five_earned.Has(AgencyMedalBit::GhostProtocol) &&
+              FormatAgencyMedalsSummaryLine(five_earned) ==
+                  "MEDALS: 5/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, SHARPSHOOTER, GHOST PROTOCOL]",
+          "5 earned medals format exact 5/6 summary line without CampaignClear");
+
+    // Clamping & zero-total edge cases:
+    // (a) 0 completed with total_campaign_missions == 0 must not trigger 0 >= 0 CampaignClear.
+    const AgencyMedalSummary zero_both =
+        EvaluateAgencyMedals(CampaignSummary{}, 0U);
+    Check(zero_both.earned_mask == 0U && zero_both.earned_count == 0U &&
+              !zero_both.Has(AgencyMedalBit::CampaignClear),
+          "0 completed and 0 campaign total earns 0 medals without 0>=0 CampaignClear");
+
+    // (b) High completed count with total_campaign_missions == 0 keeps tier medals but omits CampaignClear.
+    CampaignSummary zero_total_veteran_sum{};
+    zero_total_veteran_sum.completed_missions = 15U;
+    const AgencyMedalSummary zero_total_five = EvaluateAgencyMedals(
+        zero_total_veteran_sum, 0U, 8U, 6U, 0U, 2U, 0U);
+    Check(zero_total_five.earned_count == 5U &&
+              zero_total_five.Has(AgencyMedalBit::FirstDeployment) &&
+              zero_total_five.Has(AgencyMedalBit::FieldVeteran) &&
+              zero_total_five.Has(AgencyMedalBit::SeniorOperative) &&
+              !zero_total_five.Has(AgencyMedalBit::CampaignClear) &&
+              zero_total_five.Has(AgencyMedalBit::Sharpshooter) &&
+              zero_total_five.Has(AgencyMedalBit::GhostProtocol),
+          "total_campaign_missions == 0 preserves progression medals while suppressing CampaignClear");
+
+    // (c) completed_missions > total_campaign_missions clamps before tier thresholds (2 -> blocks >=5, 8 -> allows >=5 but blocks >=12, 30/18 -> 6/6).
     CampaignSummary clamped_sum{};
     clamped_sum.completed_missions = 5U;
     const AgencyMedalSummary clamped_medals =
@@ -637,7 +695,36 @@ void TestCampaignSummaryUnlockQueriesAndBriefLine() {
               clamped_medals.Has(AgencyMedalBit::CampaignClear) &&
               !clamped_medals.Has(AgencyMedalBit::FieldVeteran) &&
               clamped_medals.earned_count == 2U,
-          "EvaluateAgencyMedals clamps completed_missions to total_campaign_missions when > 0");
+          "EvaluateAgencyMedals clamps completed_missions to total_campaign_missions=2");
+
+    CampaignSummary clamped_mid_sum{};
+    clamped_mid_sum.completed_missions = 25U;
+    const AgencyMedalSummary clamped_mid =
+        EvaluateAgencyMedals(clamped_mid_sum, 8U);
+    Check(clamped_mid.earned_count == 3U &&
+              clamped_mid.Has(AgencyMedalBit::FirstDeployment) &&
+              clamped_mid.Has(AgencyMedalBit::FieldVeteran) &&
+              clamped_mid.Has(AgencyMedalBit::CampaignClear) &&
+              !clamped_mid.Has(AgencyMedalBit::SeniorOperative) &&
+              FormatAgencyMedalsSummaryLine(clamped_mid) ==
+                  "MEDALS: 3/6  [FIRST DEPLOY, FIELD VETERAN, CAMPAIGN CLEAR]",
+          "EvaluateAgencyMedals clamps completed_missions=25 to total=8 (earns FieldVeteran + CampaignClear, blocks SeniorOperative)");
+
+    CampaignSummary over_full_sum{};
+    over_full_sum.completed_missions = 30U;
+    const AgencyMedalSummary clamped_all = EvaluateAgencyMedals(
+        over_full_sum, 18U, 12U, 9U, 0U, 4U, 1U);
+    Check(clamped_all.earned_count == 6U &&
+              clamped_all.earned_mask == 0x3FU &&
+              FormatAgencyMedalsSummaryLine(clamped_all) ==
+                  "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
+          "completed_missions > 18 clamps cleanly to 18/18 and formats all 6 earned medals");
+
+    AgencyMedalSummary zero_total_field = three_earned;
+    zero_total_field.total_count = 0U;
+    Check(FormatAgencyMedalsSummaryLine(zero_total_field) ==
+              "MEDALS: 3/6  [FIRST DEPLOY, SHARPSHOOTER, GHOST PROTOCOL]",
+          "FormatAgencyMedalsSummaryLine falls back to kAgencyMedalCount when total_count is 0");
   }
 }
 } // namespace

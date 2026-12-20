@@ -6085,6 +6085,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::optional<runtime::RenderClearColorRgba8> pop_clear_color{};
     std::vector<retail::PopCameraPlacement> pop_cameras;
     std::vector<retail::PopPointLight> pop_point_lights;
+    std::vector<retail::PopSoundEmitter> pop_sound_emitters;
     std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle;
     std::string active_level_code;
 };
@@ -6175,6 +6176,19 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         result->pop_clear_color = BuildPopSceneClearColor(&*pop);
                         CopyBoundedPopCameras(*pop, result->pop_cameras);
                         CopyBoundedPopPointLights(*pop, result->pop_point_lights);
+                        constexpr std::size_t kMaxRetainedSoundEmitters = 12U;
+                        for (const retail::PopSoundEmitter& emitter : pop->sound_emitters)
+                        {
+                            if (result->pop_sound_emitters.size() >= kMaxRetainedSoundEmitters)
+                                break;
+                            if (!std::isfinite(emitter.position.x) ||
+                                !std::isfinite(emitter.position.y) ||
+                                !std::isfinite(emitter.position.z))
+                            {
+                                continue;
+                            }
+                            result->pop_sound_emitters.push_back(emitter);
+                        }
                     }
                     if (auto actor_bundle = game_data->LoadSkinnedActorBundle(
                             level_code, {}, agent_variant_index))
@@ -8148,6 +8162,13 @@ OmegaApp::BuildSandbox3DScenePresentation(
             AdoptLevelAudioIndex(sandbox.audio_index, sandbox.audio_preview,
                 loaded_assets->audio_index);
 
+        std::vector<std::pair<runtime::AudioClipHandle, runtime::AudioClipHandle>>
+            ambient_clip_pool{};
+        constexpr std::size_t kMaxSandboxAmbientClips = 4U;
+        const bool want_sandbox_ambient =
+            cooked_scene == nullptr && loaded_assets != nullptr &&
+            !loaded_assets->pop_sound_emitters.empty();
+
         if (cooked_scene != nullptr && !cooked_scene->audio_clips.empty())
         {
             const asset::MonoPcm16IR& cooked_fire = cooked_scene->audio_clips.front();
@@ -8185,6 +8206,11 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         sandbox.rt_fire_cue_clip = loaded->second;
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
+                        if (want_sandbox_ambient &&
+                            ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                        {
+                            ambient_clip_pool.push_back(*loaded);
+                        }
                     }
                     else
                     {
@@ -8199,11 +8225,22 @@ OmegaApp::BuildSandbox3DScenePresentation(
                         sandbox.rt_objective_cue_clip = loaded->second;
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
+                        if (want_sandbox_ambient &&
+                            ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                        {
+                            ambient_clip_pool.push_back(*loaded);
+                        }
                     }
                     else
                     {
                         ++skipped_budget_clips;
                     }
+                }
+                else if (want_sandbox_ambient &&
+                         ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                {
+                    if (auto loaded = try_load_into_both(clip, 0ULL))
+                        ambient_clip_pool.push_back(*loaded);
                 }
             }
             if (!sandbox.uses_loaded_level_audio && log != nullptr)
@@ -8269,6 +8306,39 @@ OmegaApp::BuildSandbox3DScenePresentation(
             }
             sandbox.fire_cue_clip = *loaded_fire;
             sandbox.rt_fire_cue_clip = *rt_fire;
+        }
+        if (want_sandbox_ambient)
+        {
+            if (ambient_clip_pool.empty())
+            {
+                if (auto loaded_amb = try_load_into_both(
+                        BuildSandboxProceduralAudioClip(48000U, 2000U, 180.0F, 3500.0F), 0ULL))
+                {
+                    ambient_clip_pool.push_back(*loaded_amb);
+                }
+                else if (!sandbox.objective_cue_clip.IsNull() &&
+                         !sandbox.rt_objective_cue_clip.IsNull())
+                {
+                    ambient_clip_pool.emplace_back(
+                        sandbox.objective_cue_clip, sandbox.rt_objective_cue_clip);
+                }
+            }
+            if (!ambient_clip_pool.empty())
+            {
+                sandbox.ambient_emitters.reserve(loaded_assets->pop_sound_emitters.size());
+                for (std::size_t e = 0U; e < loaded_assets->pop_sound_emitters.size(); ++e)
+                {
+                    const retail::PopSoundEmitter& raw = loaded_assets->pop_sound_emitters[e];
+                    const std::size_t clip_idx = gameplay::SelectSpatialEmitterClipIndex(
+                        raw.name, raw.id, e, ambient_clip_pool.size());
+                    sandbox.ambient_emitters.push_back(Sandbox3DState::SpatialAmbientEmitter{
+                        .position = raw.position,
+                        .mixer_clip = ambient_clip_pool[clip_idx].first,
+                        .rt_clip = ambient_clip_pool[clip_idx].second,
+                        .cooldown_remaining_seconds = 0.0F,
+                    });
+                }
+            }
         }
     }
 
@@ -11610,8 +11680,6 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(telemetry_and_panel_state));
     app.accessibility_settings_ = settings.accessibility;
     app.graphics_settings_ = settings.graphics;
-    if (opening_movie_path.has_value() && app.opening_movie_player_ != nullptr)
-        app.LoadMovieSubtitlesForStem(opening_movie_path->stem().string());
     if (presentation_mode == runtime::FrontEndPresentationMode::DeveloperDiagnostics)
     {
 #if defined(_MSC_VER)
@@ -11641,6 +11709,21 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     if (!adopted)
     {
         return std::unexpected(std::move(adopted.error()));
+    }
+    if (app.opening_movie_player_ != nullptr)
+    {
+        if (opening_movie_path.has_value())
+        {
+            app.LoadMovieSubtitlesForStem(opening_movie_path->stem().string());
+        }
+        else if (app.config_ != nullptr)
+        {
+            if (const auto member = app.config_->GetString("content.opening_movie_member");
+                member.has_value() && !member->empty())
+            {
+                app.LoadMovieSubtitlesForStem(*member);
+            }
+        }
     }
 
     app.log_->Info("startup", "runtime services ready with " +
@@ -11884,6 +11967,8 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
     {
         telemetry_and_panel_state_->ps2_classic_enhanced_hud_enabled = false;
         telemetry_and_panel_state_->pause_preview_opened = false;
+        telemetry_and_panel_state_->command_center_sub_view_tab =
+            gameplay::CommandCenterSubViewTab::Hub;
     }
     ReleaseCaptionStrip();
     if (telemetry_and_panel_state_ != nullptr)
@@ -13672,6 +13757,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     SelectPreviousBriefingScene();
                 else if (input_snapshot.WasPressed(kSandboxBriefingNextAction))
                     SelectNextBriefingScene();
+                if (input_snapshot.WasPressed(kDebugMoveLeftAction))
+                    StepCommandCenterSubViewTabLive(-1);
+                else if (input_snapshot.WasPressed(kDebugMoveRightAction) ||
+                         input_snapshot.WasPressed(kSandboxToggleCameraAction))
+                    StepCommandCenterSubViewTabLive(1);
             }
         }
 
@@ -14173,7 +14263,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
             const bool was_diagnostic_play =
                 (front_end_state_.mode == FrontEndMode::DiagnosticPlay);
+            const bool was_briefing_room =
+                (front_end_state_.mode == FrontEndMode::BriefingRoom);
             front_end_state_ = front_end.state;
+            if (was_briefing_room && front_end_state_.mode != FrontEndMode::BriefingRoom)
+                ResetCommandCenterSubViewTab();
             ConsumeProjectDiagnosticLaunchIfInactive();
             if (front_end_state_.mode != FrontEndMode::DiagnosticPlay)
             {
@@ -15652,6 +15746,53 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             }
                         }
                     }
+                    if (rt.mission_world != nullptr)
+                    {
+                        const auto& npcs = rt.mission_world->npcs();
+                        const std::size_t tracked =
+                            std::min<std::size_t>(npcs.size(), kMaxMissionNpcs);
+                        if (rt.npc_visual_reload_states.size() != tracked)
+                        {
+                            rt.npc_visual_reload_states.assign(
+                                tracked, gameplay::NpcVisualReloadState{});
+                            rt.npc_last_weapon_cooldowns.assign(tracked, 0.0F);
+                        }
+                        for (std::size_t ni = 0U; ni < tracked; ++ni)
+                        {
+                            const MissionNpcEntry& npc = npcs[ni];
+                            auto& rstate = rt.npc_visual_reload_states[ni];
+                            if (!npc.is_alive())
+                            {
+                                rstate.Reset();
+                                rt.npc_last_weapon_cooldowns[ni] = 0.0F;
+                                continue;
+                            }
+                            const float cur_cd = std::isfinite(npc.weapon.cooldown_seconds)
+                                ? npc.weapon.cooldown_seconds
+                                : 0.0F;
+                            const float prev_cd = rt.npc_last_weapon_cooldowns[ni];
+                            const bool shot_pulse = (cur_cd > prev_cd + 1.0e-4F);
+                            rt.npc_last_weapon_cooldowns[ni] = cur_cd;
+                            const std::size_t npc_slot = gameplay::SelectNpcHeldWeaponSlotIndex(
+                                ni, diagnostic_scene_presentation_->player_weapon_count,
+                                npc.in_cover);
+                            const std::size_t safe_slot =
+                                (npc_slot < rt.slot_weapon_archetypes.size()) ? npc_slot : 0U;
+                            const auto archetype_id =
+                                static_cast<std::uint8_t>(rt.slot_weapon_archetypes[safe_slot]);
+                            const float gun_reload = rt.slot_weapon_reload_durations[safe_slot];
+                            const std::uint32_t prior_transitions = rstate.reload_transitions;
+                            if (shot_pulse)
+                                rstate.was_firing = false;
+                            static_cast<void>(gameplay::AdvanceNpcVisualReloadCycle(
+                                rstate, shot_pulse, dt_seconds, archetype_id, gun_reload));
+                            if (rstate.reload_transitions > prior_transitions)
+                            {
+                                rt.npc_reload_pose_transitions +=
+                                    (rstate.reload_transitions - prior_transitions);
+                            }
+                        }
+                    }
                     if (rt.npc_actor_variant_count > 0U && host_ != nullptr)
                     {
                         for (std::size_t v = 0U; v < rt.npc_actor_variant_count; ++v)
@@ -15663,9 +15804,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             if (variant.bundle->clips.empty())
                                 continue;
 
-                            std::array<bool, 5U> bucket_used{false, false, false, false, false};
-                            std::array<bool, 5U> bucket_moving{false, false, false, false, false};
-                            std::array<std::size_t, 5U> bucket_weapon_slot{0U, 0U, 0U, 0U, 0U};
+                            std::array<bool, 6U> bucket_used{
+                                false, false, false, false, false, false};
+                            std::array<bool, 6U> bucket_moving{
+                                false, false, false, false, false, false};
+                            std::array<std::size_t, 6U> bucket_weapon_slot{
+                                0U, 0U, 0U, 0U, 0U, 0U};
                             if (rt.mission_world != nullptr)
                             {
                                 const auto& npcs = rt.mission_world->npcs();
@@ -15674,8 +15818,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 {
                                     if (rt.npc_variant_indices[ni] != v)
                                         continue;
-                                    const std::uint8_t b =
+                                    std::uint8_t b =
                                         ClassifyMissionNpcAnimBucketIndex(npcs[ni], ni);
+                                    if (npcs[ni].is_alive() &&
+                                        ni < rt.npc_visual_reload_states.size() &&
+                                        rt.npc_visual_reload_states[ni].reload_remaining_seconds >
+                                            0.0F)
+                                    {
+                                        b = 5U;
+                                    }
                                     if (!bucket_used[b])
                                     {
                                         const std::size_t npc_slot =
@@ -15689,12 +15840,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                                 : 0U;
                                     }
                                     bucket_used[b] = true;
-                                    if (npcs[ni].is_alive() && npcs[ni].is_moving())
+                                    if (b != 5U && npcs[ni].is_alive() && npcs[ni].is_moving())
                                         bucket_moving[b] = true;
                                 }
                             }
                             if (!bucket_used[0U] && !bucket_used[1U] && !bucket_used[2U] &&
-                                !bucket_used[3U] && !bucket_used[4U])
+                                !bucket_used[3U] && !bucket_used[4U] && !bucket_used[5U])
                             {
                                 bucket_used[0U] = true;
                             }
@@ -15705,7 +15856,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                          IsoNpcModelVariant::kMaxExtraPoseSlots);
                             const bool any_alive_bucket =
                                 bucket_used[0U] || bucket_used[1U] || bucket_used[2U] ||
-                                bucket_used[3U];
+                                bucket_used[3U] || bucket_used[5U];
                             const bool reserve_downed_slot =
                                 bucket_used[4U] && any_alive_bucket && (max_slots >= 2U);
                             const std::size_t alive_slot_cap =
@@ -15713,12 +15864,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
 
                             std::array<std::uint8_t, 4U> slot_primary_bucket{0U, 0U, 0U, 0U};
                             std::size_t slots_allocated = 0U;
-                            variant.bucket_to_slot = {0U, 0U, 0U, 0U, 0U};
+                            variant.bucket_to_slot = {0U, 0U, 0U, 0U, 0U, 0U};
 
                             // Allocate dedicated pose slots to active alive buckets first
-                            // (PeekAim, CrouchCover, PatrolPhaseA, PatrolPhaseB) so alive NPCs
-                            // never share or freeze onto the Downed pose slot.
-                            constexpr std::array<std::uint8_t, 4U> kAlivePriority{3U, 2U, 0U, 1U};
+                            // (Reloading, PeekAim, CrouchCover, PatrolPhaseA, PatrolPhaseB) so
+                            // alive NPCs never share or freeze onto the Downed pose slot (b==4U).
+                            constexpr std::array<std::uint8_t, 5U> kAlivePriority{
+                                5U, 3U, 2U, 0U, 1U};
                             for (const std::uint8_t b : kAlivePriority)
                             {
                                 if (!bucket_used[b])
@@ -15742,9 +15894,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     continue;
                                 }
                                 std::uint8_t fallback_slot = 0U;
-                                if (b == 1U && bucket_used[0U])
+                                if (b == 1U && bucket_used[0U] &&
+                                    variant.bucket_to_slot[0U] < alive_slot_cap)
                                     fallback_slot = variant.bucket_to_slot[0U];
-                                else if (b == 2U && bucket_used[3U])
+                                else if (b == 2U && bucket_used[3U] &&
+                                         variant.bucket_to_slot[3U] < alive_slot_cap)
                                     fallback_slot = variant.bucket_to_slot[3U];
                                 variant.bucket_to_slot[b] = fallback_slot;
                             }
@@ -15777,16 +15931,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             {
                                 const std::uint8_t b = slot_primary_bucket[s];
                                 const bool b_downed = (b == 4U);
+                                const bool b_reloading = (b == 5U);
                                 const bool b_aiming = (b == 3U);
                                 const bool b_crouching = (b == 2U);
-                                const bool b_moving = bucket_moving[b];
+                                const bool b_moving = b_reloading ? false : bucket_moving[b];
                                 const std::size_t clip_idx = gameplay::SelectActorClipIndex(
                                     variant.bundle->clips,
                                     gameplay::ActorClipQuery{
                                         .moving = b_moving,
                                         .crouching = b_crouching,
                                         .aiming_or_firing = b_aiming,
-                                        .reloading = false,
+                                        .reloading = b_reloading,
                                         .downed = b_downed,
                                         .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
                                             static_cast<std::uint8_t>(
@@ -16639,6 +16794,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         }
         if (!movie_is_active)
         {
+            if (front_end_state_.mode != FrontEndMode::BriefingRoom &&
+                telemetry_and_panel_state_ != nullptr &&
+                telemetry_and_panel_state_->ipca_preview_mode !=
+                    IpcaPreviewViewMode::TacticalBriefing)
+            {
+                telemetry_and_panel_state_->command_center_sub_view_tab =
+                    gameplay::CommandCenterSubViewTab::Hub;
+            }
             static_cast<void>(RefreshIpcaPreviewPanel());
             static_cast<void>(RefreshVanillaCommandCenterPanel());
             if (front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
@@ -19168,7 +19331,13 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         const auto& variant = rt.npc_actor_variants[v];
                         npc_textures = variant.actor_gpu.textures;
                         npc_gpu = &variant.actor_gpu;
-                        const std::uint8_t b = ClassifyMissionNpcAnimBucketIndex(npc, npc_idx);
+                        std::uint8_t b = ClassifyMissionNpcAnimBucketIndex(npc, npc_idx);
+                        if (npc.is_alive() &&
+                            npc_idx < rt.npc_visual_reload_states.size() &&
+                            rt.npc_visual_reload_states[npc_idx].reload_remaining_seconds > 0.0F)
+                        {
+                            b = 5U;
+                        }
                         const std::uint8_t pose_slot = variant.bucket_to_slot[b];
                         if (pose_slot > 0U &&
                             static_cast<std::size_t>(pose_slot - 1U) <
@@ -20674,7 +20843,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     var.slot_clip_indices[0U] = var.active_clip_index;
                     var.slot_eval_times[0U] = 0.0F;
                     var.pose_slot_count = 1U;
-                    var.bucket_to_slot = {0U, 0U, 0U, 0U, 0U};
+                    var.bucket_to_slot = {0U, 0U, 0U, 0U, 0U, 0U};
                     if (!var.bundle.has_value() || !var.actor_gpu.valid() ||
                         var.bundle->clips.empty())
                     {
@@ -21064,7 +21233,11 @@ void OmegaApp::CommitSwappedNonSandboxPresentation(
     muzzle_flash_remaining_seconds_ = 0.0F;
     hit_marker_remaining_seconds_ = 0.0F;
     if (telemetry_and_panel_state_ != nullptr)
+    {
         telemetry_and_panel_state_->subtitle_queue.Clear();
+        telemetry_and_panel_state_->command_center_sub_view_tab =
+            gameplay::CommandCenterSubViewTab::Hub;
+    }
     AttachNonSandboxRealtimeAudio();
 }
 
@@ -23596,6 +23769,79 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
     if (objectives_progressed)
         TryPersistSandboxCampaignProgress();
 
+    // Spatialized stereo-panned .POP SND: proximity ambient emitters with .COL BVH wall occlusion.
+    if (!sandbox.ambient_emitters.empty() && sandbox.realtime_audio_attached &&
+        sandbox.realtime_audio_stream)
+    {
+        const asset::Float3IR& player_pos = sandbox.player_state.position;
+        const asset::Float3IR ear_pos{
+            .x = player_pos.x,
+            .y = player_pos.y,
+            .z = player_pos.z + 0.9F,
+        };
+        const std::array<float, 3U> listener_xyz{ear_pos.x, ear_pos.y, ear_pos.z};
+        const asset::Float3IR player_fwd = SandboxPlayerForward(sandbox.player_yaw);
+        const std::array<float, 2U> listener_fwd_xy{player_fwd.x, player_fwd.y};
+        constexpr float kHearingRadius = 28.0F;
+        constexpr float kEmitterCooldownSeconds = 1.5F;
+        const bool has_bvh = !sandbox.collision_bvh.empty();
+        for (auto& emitter : sandbox.ambient_emitters)
+        {
+            emitter.cooldown_remaining_seconds = std::max(
+                0.0F, emitter.cooldown_remaining_seconds - dt);
+            if (emitter.cooldown_remaining_seconds > 0.0F || emitter.rt_clip.IsNull())
+                continue;
+            const float dx = emitter.position.x - ear_pos.x;
+            const float dy = emitter.position.y - ear_pos.y;
+            const float dz = emitter.position.z - ear_pos.z;
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!std::isfinite(dist) || dist > kHearingRadius)
+                continue;
+            bool occluded = false;
+            if (has_bvh && dist > 0.25F)
+            {
+                const asset::Float3IR unit_dir{
+                    .x = dx / dist,
+                    .y = dy / dist,
+                    .z = dz / dist,
+                };
+                const asset::Float3IR ray_origin{
+                    .x = ear_pos.x + unit_dir.x * 0.05F,
+                    .y = ear_pos.y + unit_dir.y * 0.05F,
+                    .z = ear_pos.z + unit_dir.z * 0.05F,
+                };
+                occluded = sandbox.collision_bvh
+                               .Raycast(ray_origin, unit_dir, dist - 0.20F)
+                               .has_value();
+            }
+            const gameplay::SpatialAudioMixParams mix = gameplay::ComputeSpatialAudioMix(
+                listener_xyz, listener_fwd_xy,
+                {emitter.position.x, emitter.position.y, emitter.position.z},
+                kHearingRadius, occluded, 0.45F);
+            if (!mix.audible)
+                continue;
+            if (enqueue_rt_cue(emitter.rt_clip, mix.gain, mix.pan))
+            {
+                if (sandbox.audio_mixer && !emitter.mixer_clip.IsNull())
+                {
+                    if (sandbox.audio_mixer->Play(
+                            emitter.mixer_clip,
+                            runtime::AudioPlayParams{.gain = mix.gain, .pan = mix.pan}))
+                    {
+                        ++sandbox.audio_voices_triggered;
+                    }
+                }
+                ++sandbox.spatial_emitter_triggers;
+                if (occluded)
+                    ++sandbox.spatial_emitter_occluded_triggers;
+                emitter.last_gain = mix.gain;
+                emitter.last_pan = mix.pan;
+                emitter.last_occluded = occluded;
+                emitter.cooldown_remaining_seconds = kEmitterCooldownSeconds;
+            }
+        }
+    }
+
     ++sandbox.completed_steps;
     return {};
 }
@@ -26037,8 +26283,14 @@ std::expected<std::string, std::string> OmegaApp::DeployBriefingTarget(
                 std::string{"selected briefing scene does not match any mounted level"});
         }
         if (AsciiEqualIgnoreCase(matched_level_code, rt.active_level_code))
+        {
+            ResetCommandCenterSubViewTab();
             return rt.active_level_code;
-        return SwitchNonSandboxTexturedLevel(matched_level_code);
+        }
+        auto switched = SwitchNonSandboxTexturedLevel(matched_level_code);
+        if (switched)
+            ResetCommandCenterSubViewTab();
+        return switched;
     }
     const Sandbox3DState& sandbox = *diagnostic_scene_presentation_->sandbox;
     if (cooked_sandbox_path_.has_value() || sandbox.uses_cooked_package_geometry)
@@ -26066,8 +26318,14 @@ std::expected<std::string, std::string> OmegaApp::DeployBriefingTarget(
             std::string{"selected briefing scene does not match any mounted level"});
     }
     if (AsciiEqualIgnoreCase(matched_level_code, sandbox.active_level_code))
+    {
+        ResetCommandCenterSubViewTab();
         return sandbox.active_level_code;
-    return SwitchSandboxLevel(matched_level_code, require_mounted_view);
+    }
+    auto switched = SwitchSandboxLevel(matched_level_code, require_mounted_view);
+    if (switched)
+        ResetCommandCenterSubViewTab();
+    return switched;
 }
 
 void OmegaApp::SyncBriefingRoomSelectionToLevelCode(
@@ -26245,6 +26503,8 @@ void OmegaApp::FinalizeNonSandboxCheckpointRestore(
     ++rt.checkpoint_restores;
     rt.recoil_kick_state = {};
     rt.player_reload_anim_remaining_seconds = 0.0F;
+    rt.npc_visual_reload_states.clear();
+    rt.npc_last_weapon_cooldowns.clear();
     rt.tracer_count = 0U;
     rt.visual_throwable_count = 0U;
     muzzle_flash_remaining_seconds_ = 0.0F;
@@ -29596,6 +29856,39 @@ bool OmegaApp::vanilla_command_center_active() const noexcept
         !telemetry_and_panel_state_->vanilla_command_center->draw_list.empty();
 }
 
+gameplay::CommandCenterSubViewTab OmegaApp::command_center_sub_view_tab() const noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return gameplay::CommandCenterSubViewTab::Hub;
+    return telemetry_and_panel_state_->command_center_sub_view_tab;
+}
+
+void OmegaApp::StepCommandCenterSubViewTabLive(const int delta) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    telemetry_and_panel_state_->command_center_sub_view_tab =
+        gameplay::StepCommandCenterSubViewTab(
+            telemetry_and_panel_state_->command_center_sub_view_tab, delta);
+    static_cast<void>(RefreshVanillaCommandCenterPanel());
+    static_cast<void>(RefreshIpcaPreviewPanel());
+}
+
+void OmegaApp::ResetCommandCenterSubViewTab() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    if (telemetry_and_panel_state_->command_center_sub_view_tab ==
+        gameplay::CommandCenterSubViewTab::Hub)
+    {
+        return;
+    }
+    telemetry_and_panel_state_->command_center_sub_view_tab =
+        gameplay::CommandCenterSubViewTab::Hub;
+    static_cast<void>(RefreshVanillaCommandCenterPanel());
+    static_cast<void>(RefreshIpcaPreviewPanel());
+}
+
 std::uint32_t OmegaApp::NonSandboxBnkAudioCuesLoaded() const noexcept
 {
     if (!textured_level_scene_active() ||
@@ -31493,7 +31786,112 @@ namespace
     }
     return mask;
 }
+[[nodiscard]] std::string FormatCommandCenterSubViewTabHint(
+    const gameplay::CommandCenterSubViewTab active_tab)
+{
+    std::string out = "TAB: ";
+    constexpr std::array<gameplay::CommandCenterSubViewTab,
+        gameplay::kCommandCenterSubViewTabCount>
+        kTabs{
+            gameplay::CommandCenterSubViewTab::Hub,
+            gameplay::CommandCenterSubViewTab::Briefing,
+            gameplay::CommandCenterSubViewTab::Medals,
+            gameplay::CommandCenterSubViewTab::Dossier,
+        };
+    for (std::size_t i = 0U; i < kTabs.size(); ++i)
+    {
+        if (i > 0U)
+            out.push_back(' ');
+        const std::string_view label = gameplay::CommandCenterSubViewTabLabel(kTabs[i]);
+        if (kTabs[i] == active_tab)
+        {
+            out.push_back('[');
+            out.append(label);
+            out.push_back(']');
+        }
+        else
+        {
+            out.append(label);
+        }
+    }
+    out += " (A/D)";
+    return out;
+}
 } // namespace
+
+void OmegaApp::LazyLoadVanillaCommandCenterSubViewBundle(
+    const gameplay::CommandCenterSubViewTab active_tab) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr ||
+        telemetry_and_panel_state_->vanilla_disc_ui == nullptr ||
+        content_ == nullptr || !content_->game_data.has_value() ||
+        active_tab == gameplay::CommandCenterSubViewTab::Hub)
+    {
+        return;
+    }
+    auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+    const content::GameDataService& game_data = *content_->game_data;
+    try
+    {
+        if (!ui_cache.in_game_base)
+        {
+            if (auto b = game_data.LoadRetailUiScreen(
+                    content::RetailUiScreenKey::InGameBaseShell))
+            {
+                ui_cache.in_game_base.emplace(std::move(*b));
+            }
+        }
+        if (active_tab == gameplay::CommandCenterSubViewTab::Briefing)
+        {
+            if (!ui_cache.briefing_screen && !ui_cache.briefing_load_attempted)
+            {
+                ui_cache.briefing_load_attempted = true;
+                if (auto b = game_data.LoadRetailUiScreen(
+                        content::RetailUiScreenKey::Briefing))
+                {
+                    ui_cache.briefing_screen.emplace(std::move(*b));
+                }
+            }
+        }
+        else if (active_tab == gameplay::CommandCenterSubViewTab::Medals)
+        {
+            if (!ui_cache.medals_screen && !ui_cache.medals_load_attempted)
+            {
+                ui_cache.medals_load_attempted = true;
+                if (auto b = game_data.LoadRetailUiScreen(
+                        content::RetailUiScreenKey::Medals))
+                {
+                    ui_cache.medals_screen.emplace(std::move(*b));
+                }
+            }
+            if (!ui_cache.medals_screen && !ui_cache.ranks_screen &&
+                !ui_cache.ranks_load_attempted)
+            {
+                ui_cache.ranks_load_attempted = true;
+                if (auto b = game_data.LoadRetailUiScreen(
+                        content::RetailUiScreenKey::Ranks))
+                {
+                    ui_cache.ranks_screen.emplace(std::move(*b));
+                }
+            }
+        }
+        else if (active_tab == gameplay::CommandCenterSubViewTab::Dossier)
+        {
+            if (!ui_cache.dossiers_screen && !ui_cache.dossiers_load_attempted)
+            {
+                ui_cache.dossiers_load_attempted = true;
+                if (auto b = game_data.LoadRetailUiScreen(
+                        content::RetailUiScreenKey::Dossiers))
+                {
+                    ui_cache.dossiers_screen.emplace(std::move(*b));
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+    }
+}
 
 VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
     const std::string_view fallback_level_code,
@@ -31501,7 +31899,9 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
     std::string& out_code_storage,
     std::string& out_label_storage,
     std::string* const out_rank_storage,
-    std::string* const out_stats_storage) const
+    std::string* const out_stats_storage,
+    std::string* const out_medals_storage,
+    std::string* const out_tab_hint_storage) const
 {
     const BriefingRoomSession& session = briefing_room_session();
     const BriefingSceneEntry* const selected = session.selected_scene();
@@ -31554,6 +31954,8 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
     const std::uint32_t total_campaign = zones_total > 0U ? zones_total : 18U;
     const profiles::CampaignAgencyRankInfo rank_info =
         profiles::ComputeCampaignAgencyRank(session.summary(), total_campaign);
+    const profiles::AgencyMedalSummary medals_summary =
+        profiles::EvaluateAgencyMedals(session.summary(), total_campaign);
 
     VanillaCommandCenterViewData data{};
     data.active_zone_code = out_code_storage;
@@ -31583,8 +31985,176 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
             profiles::FormatCampaignStatsLine(session.summary(), total_campaign);
         data.campaign_stats_line = *out_stats_storage;
     }
+    if (out_medals_storage != nullptr)
+    {
+        *out_medals_storage = profiles::FormatAgencyMedalsSummaryLine(medals_summary);
+        data.agency_medals_line = *out_medals_storage;
+    }
+    if (out_tab_hint_storage != nullptr)
+    {
+        *out_tab_hint_storage = FormatCommandCenterSubViewTabHint(command_center_sub_view_tab());
+        data.sub_view_tab_hint = *out_tab_hint_storage;
+    }
     data.completed_mission_mask = ComputeCommandCenterCompletedMissionMask(session);
     return data;
+}
+
+bool OmegaApp::TryComposeVanillaCommandCenterSubView(
+    const gameplay::CommandCenterSubViewTab active_tab,
+    const VanillaCommandCenterViewData& data,
+    const profiles::CampaignAgencyRankInfo& rank_info,
+    const profiles::AgencyMedalSummary& medals_summary,
+    const std::string_view callsign,
+    const std::size_t mission_index,
+    const std::size_t mission_count,
+    std::vector<std::uint8_t>& out_rgba) noexcept
+{
+    if (active_tab == gameplay::CommandCenterSubViewTab::Hub ||
+        telemetry_and_panel_state_ == nullptr)
+    {
+        return false;
+    }
+    try
+    {
+        if (!telemetry_and_panel_state_->vanilla_disc_ui)
+        {
+            telemetry_and_panel_state_->vanilla_disc_ui =
+                std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+        }
+        auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
+        LazyLoadVanillaCommandCenterSubViewBundle(active_tab);
+
+        const content::FrontEndScreenBundle* tab_bundle = nullptr;
+        if (active_tab == gameplay::CommandCenterSubViewTab::Briefing)
+        {
+            if (ui_cache.briefing_screen)
+                tab_bundle = &*ui_cache.briefing_screen;
+        }
+        else if (active_tab == gameplay::CommandCenterSubViewTab::Medals)
+        {
+            if (ui_cache.medals_screen)
+                tab_bundle = &*ui_cache.medals_screen;
+            else if (ui_cache.ranks_screen)
+                tab_bundle = &*ui_cache.ranks_screen;
+        }
+        else if (active_tab == gameplay::CommandCenterSubViewTab::Dossier)
+        {
+            if (ui_cache.dossiers_screen)
+                tab_bundle = &*ui_cache.dossiers_screen;
+        }
+
+        if (tab_bundle == nullptr)
+            return false;
+
+        std::string heading(gameplay::CommandCenterSubViewTabLabel(active_tab));
+        std::string subheading;
+        std::vector<std::string> body_owned;
+        body_owned.reserve(12U);
+        auto push_line = [&](std::string line) {
+            if (body_owned.size() < 12U && !line.empty())
+                body_owned.push_back(std::move(line));
+        };
+        std::array<char, 96U> fmt_buf{};
+        if (active_tab == gameplay::CommandCenterSubViewTab::Briefing)
+        {
+            heading = "MISSION BRIEFING";
+            subheading = std::string(data.active_zone_code) + " - " +
+                std::string(data.active_zone_label);
+            std::snprintf(fmt_buf.data(), fmt_buf.size(), "SECTOR %u / %u: %.*s%s",
+                static_cast<unsigned>(mission_index + 1U),
+                static_cast<unsigned>(std::max<std::size_t>(1U, mission_count)),
+                static_cast<int>(data.active_zone_code.size()), data.active_zone_code.data(),
+                data.selected_zone_locked ? " [LOCKED]" : " [READY]");
+            push_line(fmt_buf.data());
+            std::snprintf(fmt_buf.data(), fmt_buf.size(), "CAMPAIGN ZONES CLEARED: %u / %u",
+                data.zones_completed, data.zones_total);
+            push_line(fmt_buf.data());
+            if (!data.campaign_stats_line.empty())
+                push_line(std::string(data.campaign_stats_line));
+            if (!data.agency_medals_line.empty())
+                push_line(std::string(data.agency_medals_line));
+            push_line("ZONE SELECT: [ / ]   DEPLOY: ENTER OR F4");
+        }
+        else if (active_tab == gameplay::CommandCenterSubViewTab::Medals)
+        {
+            heading = "AGENCY MEDALS & RANKS";
+            subheading = std::string(rank_info.rank_code) + " - " +
+                std::string(rank_info.rank_title);
+            if (!data.agency_rank_label.empty())
+                push_line("RANK TIER: " + std::string(data.agency_rank_label));
+            if (!data.campaign_stats_line.empty())
+                push_line(std::string(data.campaign_stats_line));
+            if (!data.agency_medals_line.empty())
+                push_line(std::string(data.agency_medals_line));
+            constexpr std::array<profiles::AgencyMedalBit, profiles::kAgencyMedalCount>
+                kAllMedalBits{{
+                    profiles::AgencyMedalBit::FirstDeployment,
+                    profiles::AgencyMedalBit::FieldVeteran,
+                    profiles::AgencyMedalBit::SeniorOperative,
+                    profiles::AgencyMedalBit::CampaignClear,
+                    profiles::AgencyMedalBit::Sharpshooter,
+                    profiles::AgencyMedalBit::GhostProtocol,
+                }};
+            for (const profiles::AgencyMedalBit bit : kAllMedalBits)
+            {
+                if (medals_summary.Has(bit))
+                    push_line("  * " + std::string(profiles::AgencyMedalDisplayName(bit)));
+            }
+        }
+        else
+        {
+            heading = "OPERATIVE DOSSIER";
+            subheading = "AGENT: " + std::string(callsign.empty() ? "OPERATIVE" : callsign);
+            push_line("CALLSIGN: " + std::string(callsign.empty() ? "OPERATIVE" : callsign));
+            if (!data.agency_rank_label.empty())
+                push_line("AGENCY RANK: " + std::string(data.agency_rank_label));
+            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                "UNIFORM VARIANT: BODY %u/%u   HEAD %u/%u",
+                data.agent_body_variant, data.agent_variant_count,
+                data.agent_head_variant, data.agent_variant_count);
+            push_line(fmt_buf.data());
+            push_line("ACTIVE SECTOR: " + std::string(data.active_zone_code) + " - " +
+                std::string(data.active_zone_label));
+            if (!data.campaign_stats_line.empty())
+                push_line(std::string(data.campaign_stats_line));
+            if (!data.agency_medals_line.empty())
+                push_line(std::string(data.agency_medals_line));
+        }
+
+        std::vector<std::string_view> body_views;
+        body_views.reserve(body_owned.size());
+        for (const std::string& line : body_owned)
+            body_views.push_back(line);
+        const frontend::presentation::RetailSubViewFrameParams sparams{
+            .heading = heading,
+            .subheading = subheading,
+            .body_lines = body_views,
+            .footer_prompt = data.sub_view_tab_hint.empty()
+                ? std::string_view{"A / D OR TAB: SWITCH VIEW   [ / ]: SECTOR"}
+                : data.sub_view_tab_hint,
+            .adapt_ps2_text_for_pc = true,
+            .suppress_static_gui_text = true,
+        };
+        constexpr std::size_t kBytes =
+            static_cast<std::size_t>(kVanillaCommandCenterWidth) *
+            static_cast<std::size_t>(kVanillaCommandCenterHeight) * 4U;
+        if (auto composed = frontend::presentation::ComposeRetailSubViewFrame(
+                *tab_bundle,
+                ui_cache.in_game_base ? &*ui_cache.in_game_base : nullptr,
+                sparams);
+            composed && composed->width == kVanillaCommandCenterWidth &&
+            composed->height == kVanillaCommandCenterHeight &&
+            composed->pixels.size() == kBytes)
+        {
+            out_rgba = std::move(composed->pixels);
+            return true;
+        }
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
@@ -31619,16 +32189,22 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
                 std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
         }
         auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
-        if (!ui_cache.command_center && !ui_cache.disk_load_attempted &&
-            content_ != nullptr && content_->game_data.has_value())
+        const gameplay::CommandCenterSubViewTab active_tab = command_center_sub_view_tab();
+        const content::GameDataService* const game_data =
+            (content_ != nullptr && content_->game_data.has_value())
+                ? &*content_->game_data
+                : nullptr;
+        if (!ui_cache.command_center && !ui_cache.disk_load_attempted && game_data != nullptr)
         {
             ui_cache.disk_load_attempted = true;
-            if (auto loaded = content_->game_data->LoadRetailUiScreen(
+            if (auto loaded = game_data->LoadRetailUiScreen(
                     content::RetailUiScreenKey::CommandCenter))
             {
                 ui_cache.command_center.emplace(std::move(*loaded));
             }
         }
+        LazyLoadVanillaCommandCenterSubViewBundle(active_tab);
+
         const FrontEndView view = BuildFrontEndView(
             front_end_state_, content_stage_, front_end_startup_model_,
             active_profile_id_, front_end_character_startup_model_,
@@ -31638,8 +32214,11 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
         std::string label_storage;
         std::string rank_storage;
         std::string stats_storage;
+        std::string medals_storage;
+        std::string tab_hint_storage;
         const VanillaCommandCenterViewData data = BuildVanillaCommandCenterViewData(
-            {}, selected_row, code_storage, label_storage, &rank_storage, &stats_storage);
+            {}, selected_row, code_storage, label_storage,
+            &rank_storage, &stats_storage, &medals_storage, &tab_hint_storage);
         const std::size_t cc_mission_index =
             ResolveCommandCenterMissionIndex(briefing_room_session(), data.active_zone_code);
         const std::size_t cc_mission_count = std::max<std::size_t>(
@@ -31650,6 +32229,30 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
             profiles::ComputeCampaignAgencyRank(
                 briefing_room_session().summary(),
                 static_cast<std::uint32_t>(cc_mission_count));
+        const profiles::AgencyMedalSummary cc_medals_summary =
+            profiles::EvaluateAgencyMedals(
+                briefing_room_session().summary(),
+                static_cast<std::uint32_t>(cc_mission_count));
+
+        std::string callsign{"OPERATIVE"};
+        if (view.active_character_slot.has_value() &&
+            static_cast<std::size_t>(*view.active_character_slot) <
+                view.characters.characters.size())
+        {
+            const auto& lbl = view.characters
+                .characters[static_cast<std::size_t>(*view.active_character_slot)].label;
+            if (lbl.length > 0U && lbl.length <= lbl.cells.size())
+                callsign.assign(lbl.cells.data(), lbl.length);
+        }
+        else if (view.active_profile_slot.has_value() &&
+            static_cast<std::size_t>(*view.active_profile_slot) <
+                view.profiles.profiles.size())
+        {
+            const auto& lbl = view.profiles
+                .profiles[static_cast<std::size_t>(*view.active_profile_slot)].label;
+            if (lbl.length > 0U && lbl.length <= lbl.cells.size())
+                callsign.assign(lbl.cells.data(), lbl.length);
+        }
 
         std::uint64_t hash = 14695981039346656037ULL;
         auto mix = [&](const std::uint64_t v) noexcept {
@@ -31669,14 +32272,30 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
         mix(data.completed_mission_mask);
         for (const char ch : data.agency_rank_label)
             mix(static_cast<std::uint8_t>(ch));
+        mix(0xFEU);
         for (const char ch : data.campaign_stats_line)
             mix(static_cast<std::uint8_t>(ch));
+        mix(0xFDU);
+        for (const char ch : data.agency_medals_line)
+            mix(static_cast<std::uint8_t>(ch));
+        mix(0xFCU);
+        for (const char ch : data.sub_view_tab_hint)
+            mix(static_cast<std::uint8_t>(ch));
+        mix(0xFBU);
+        for (const char ch : callsign)
+            mix(static_cast<std::uint8_t>(ch));
+        mix(static_cast<std::uint64_t>(active_tab));
         mix(data.agent_body_variant);
         mix(data.agent_head_variant);
         mix(data.agent_variant_count);
         mix(static_cast<std::uint64_t>(data.selected_zone_locked ? 1U : 0U) |
             (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 1U) |
-            (static_cast<std::uint64_t>(ui_cache.command_center.has_value() ? 1U : 0U) << 2U));
+            (static_cast<std::uint64_t>(ui_cache.command_center.has_value() ? 1U : 0U) << 2U) |
+            (static_cast<std::uint64_t>(ui_cache.briefing_screen.has_value() ? 1U : 0U) << 3U) |
+            (static_cast<std::uint64_t>(ui_cache.medals_screen.has_value() ? 1U : 0U) << 4U) |
+            (static_cast<std::uint64_t>(ui_cache.ranks_screen.has_value() ? 1U : 0U) << 5U) |
+            (static_cast<std::uint64_t>(ui_cache.dossiers_screen.has_value() ? 1U : 0U) << 6U) |
+            (static_cast<std::uint64_t>(ui_cache.in_game_base.has_value() ? 1U : 0U) << 7U));
         if (data.vanilla_font.valid())
         {
             mix(data.vanilla_font.glyphs.size());
@@ -31700,32 +32319,19 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
             slot->pixels.assign(kBytes, std::uint8_t{0U});
 
         bool used_disc_bundle = false;
-        if (ui_cache.command_center.has_value())
+        if (active_tab != gameplay::CommandCenterSubViewTab::Hub)
+        {
+            used_disc_bundle = TryComposeVanillaCommandCenterSubView(
+                active_tab, data, cc_rank_info, cc_medals_summary, callsign,
+                cc_mission_index, cc_mission_count, slot->pixels);
+        }
+        else if (ui_cache.command_center.has_value())
         {
             std::array<char, 64U> stage_sub{};
             std::snprintf(stage_sub.data(), stage_sub.size(), "%.*s  (%u/%u CLEARED)%s",
                 static_cast<int>(data.active_zone_code.size()), data.active_zone_code.data(),
                 data.zones_completed, data.zones_total,
                 data.selected_zone_locked ? " [LOCKED]" : "");
-            std::string callsign{"OPERATIVE"};
-            if (view.active_character_slot.has_value() &&
-                static_cast<std::size_t>(*view.active_character_slot) <
-                    view.characters.characters.size())
-            {
-                const auto& lbl = view.characters
-                    .characters[static_cast<std::size_t>(*view.active_character_slot)].label;
-                if (lbl.length > 0U && lbl.length <= lbl.cells.size())
-                    callsign.assign(lbl.cells.data(), lbl.length);
-            }
-            else if (view.active_profile_slot.has_value() &&
-                static_cast<std::size_t>(*view.active_profile_slot) <
-                    view.profiles.profiles.size())
-            {
-                const auto& lbl = view.profiles
-                    .profiles[static_cast<std::size_t>(*view.active_profile_slot)].label;
-                if (lbl.length > 0U && lbl.length <= lbl.cells.size())
-                    callsign.assign(lbl.cells.data(), lbl.length);
-            }
             const frontend::presentation::RetailCommandCenterFrameParams cc_params{
                 .level_code = data.active_zone_code,
                 .agent_callsign = callsign,
@@ -31739,6 +32345,7 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
                 .campaign_stats_line = data.campaign_stats_line,
                 .agency_rank_label = data.agency_rank_label,
                 .completed_mission_mask = data.completed_mission_mask,
+                .agency_medals_line = data.agency_medals_line,
             };
             if (auto composed = frontend::presentation::ComposeRetailCommandCenterFrame(
                     *ui_cache.command_center, cc_params);
@@ -31870,6 +32477,7 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             mode == IpcaPreviewViewMode::TacticalBriefing &&
             cur_ui_style == runtime::UiThemeStyle::VanillaDisc &&
             !cur_high_contrast;
+        const gameplay::CommandCenterSubViewTab cur_cc_tab = command_center_sub_view_tab();
         if (use_vanilla_command_center)
         {
             EnsureVanillaUiFontLoaded();
@@ -31879,16 +32487,20 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                     std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
             }
             auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
-            if (!ui_cache.command_center && !ui_cache.disk_load_attempted &&
-                content_ != nullptr && content_->game_data.has_value())
+            const content::GameDataService* const game_data =
+                (content_ != nullptr && content_->game_data.has_value())
+                    ? &*content_->game_data
+                    : nullptr;
+            if (!ui_cache.command_center && !ui_cache.disk_load_attempted && game_data != nullptr)
             {
                 ui_cache.disk_load_attempted = true;
-                if (auto loaded = content_->game_data->LoadRetailUiScreen(
+                if (auto loaded = game_data->LoadRetailUiScreen(
                         content::RetailUiScreenKey::CommandCenter))
                 {
                     ui_cache.command_center.emplace(std::move(*loaded));
                 }
             }
+            LazyLoadVanillaCommandCenterSubViewBundle(cur_cc_tab);
         }
         const bool cur_vanilla_disc_cc_loaded =
             use_vanilla_command_center &&
@@ -31907,11 +32519,42 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         const profiles::CampaignSummary& cur_camp_summary = briefing_room_session().summary();
         const std::uint32_t cur_completed_mask =
             ComputeCommandCenterCompletedMissionMask(briefing_room_session());
-        const std::uint64_t cur_campaign_hash =
-            (static_cast<std::uint64_t>(cur_camp_summary.completed_missions) << 40U) ^
-            (static_cast<std::uint64_t>(cur_completed_mask) << 20U) ^
-            (cur_camp_summary.total_best_score << 16U) ^
-            cur_camp_summary.total_play_milliseconds;
+        const std::uint32_t cur_total_missions = static_cast<std::uint32_t>(
+            std::max<std::size_t>(1U, briefing_room_session().scenes().empty()
+                                          ? 18U
+                                          : briefing_room_session().scenes().size()));
+        const profiles::AgencyMedalSummary cur_medals_summary =
+            profiles::EvaluateAgencyMedals(cur_camp_summary, cur_total_missions);
+        const std::string cur_medals_line =
+            profiles::FormatAgencyMedalsSummaryLine(cur_medals_summary);
+        const std::string cur_tab_hint = FormatCommandCenterSubViewTabHint(cur_cc_tab);
+        std::uint64_t cur_campaign_hash = 14695981039346656037ULL;
+        auto mix_preview = [&](const std::uint64_t v) noexcept {
+            cur_campaign_hash ^= v;
+            cur_campaign_hash *= 1099511628211ULL;
+        };
+        mix_preview(cur_camp_summary.completed_missions);
+        mix_preview(cur_completed_mask);
+        mix_preview(cur_camp_summary.total_best_score);
+        mix_preview(cur_camp_summary.total_play_milliseconds);
+        mix_preview(cur_medals_summary.earned_mask);
+        for (const char ch : cur_medals_line)
+            mix_preview(static_cast<std::uint8_t>(ch));
+        mix_preview(0xFDU);
+        for (const char ch : cur_tab_hint)
+            mix_preview(static_cast<std::uint8_t>(ch));
+        mix_preview(static_cast<std::uint64_t>(cur_cc_tab));
+        if (telemetry_and_panel_state_->vanilla_disc_ui != nullptr)
+        {
+            const auto& uc = *telemetry_and_panel_state_->vanilla_disc_ui;
+            mix_preview(
+                (static_cast<std::uint64_t>(uc.command_center.has_value() ? 1U : 0U) << 0U) |
+                (static_cast<std::uint64_t>(uc.briefing_screen.has_value() ? 1U : 0U) << 1U) |
+                (static_cast<std::uint64_t>(uc.medals_screen.has_value() ? 1U : 0U) << 2U) |
+                (static_cast<std::uint64_t>(uc.ranks_screen.has_value() ? 1U : 0U) << 3U) |
+                (static_cast<std::uint64_t>(uc.dossiers_screen.has_value() ? 1U : 0U) << 4U) |
+                (static_cast<std::uint64_t>(uc.in_game_base.has_value() ? 1U : 0U) << 5U));
+        }
 
         auto& slot = telemetry_and_panel_state_->ipca_preview;
         if (slot != nullptr && slot->texture.valid() && !slot->draw_list.empty() &&
@@ -31920,7 +32563,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             slot->built_high_contrast == cur_high_contrast &&
             slot->built_vanilla_font_valid == cur_vanilla_font_valid &&
             slot->built_selected_mission_index == cur_selected_mission_index &&
-            slot->built_campaign_hash == cur_campaign_hash)
+            slot->built_campaign_hash == cur_campaign_hash &&
+            slot->built_command_center_tab == cur_cc_tab)
         {
             return true;
         }
@@ -31941,10 +32585,12 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             std::string label_storage;
             std::string rank_storage;
             std::string stats_storage;
+            std::string medals_storage;
+            std::string tab_hint_storage;
             const VanillaCommandCenterViewData cc_data =
                 BuildVanillaCommandCenterViewData(
                     active_level, 0U, code_storage, label_storage,
-                    &rank_storage, &stats_storage);
+                    &rank_storage, &stats_storage, &medals_storage, &tab_hint_storage);
             const std::size_t cc_mission_count = std::max<std::size_t>(
                 1U, briefing_room_session().scenes().empty()
                         ? 18U
@@ -31953,7 +32599,13 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                 profiles::ComputeCampaignAgencyRank(
                     cur_camp_summary, static_cast<std::uint32_t>(cc_mission_count));
             bool used_disc_cc = false;
-            if (cur_vanilla_disc_cc_loaded)
+            if (cur_cc_tab != gameplay::CommandCenterSubViewTab::Hub)
+            {
+                used_disc_cc = TryComposeVanillaCommandCenterSubView(
+                    cur_cc_tab, cc_data, cc_rank_info, cur_medals_summary, "OPERATIVE",
+                    cur_selected_mission_index, cc_mission_count, cc_rgba);
+            }
+            else if (cur_vanilla_disc_cc_loaded)
             {
                 std::array<char, 64U> stage_sub{};
                 std::snprintf(stage_sub.data(), stage_sub.size(), "%.*s  (%u/%u CLEARED)",
@@ -31973,6 +32625,7 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                     .campaign_stats_line = cc_data.campaign_stats_line,
                     .agency_rank_label = cc_data.agency_rank_label,
                     .completed_mission_mask = cc_data.completed_mission_mask,
+                    .agency_medals_line = cc_data.agency_medals_line,
                 };
                 if (auto composed = frontend::presentation::ComposeRetailCommandCenterFrame(
                         *telemetry_and_panel_state_->vanilla_disc_ui->command_center, cc_params);
@@ -31996,6 +32649,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         {
             runtime::TacticalMenuImageModel model{};
             std::string sanitized_mission;
+            std::string briefing_rank_storage;
+            std::string briefing_stats_storage;
             if (mode == IpcaPreviewViewMode::TacticalTitle)
             {
                 model.screen = runtime::TacticalMenuScreen::Title;
@@ -32021,6 +32676,16 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                 if (sanitized_mission.empty())
                     sanitized_mission = "SECTOR 01 // READY";
                 model.mission_label = sanitized_mission;
+                const profiles::CampaignAgencyRankInfo rank_info =
+                    profiles::ComputeCampaignAgencyRank(cur_camp_summary, cur_total_missions);
+                briefing_rank_storage =
+                    std::string(rank_info.rank_code) + " " + std::string(rank_info.rank_title);
+                briefing_stats_storage =
+                    profiles::FormatCampaignStatsLine(cur_camp_summary, cur_total_missions);
+                model.agency_rank_label = briefing_rank_storage;
+                model.campaign_stats_line = briefing_stats_storage;
+                model.agency_medals_line = cur_medals_line;
+                model.sub_view_tab_hint = cur_tab_hint;
             }
             auto built = runtime::BuildTacticalMenuImage(model);
             if (!built || built->width == 0U || built->height == 0U ||
@@ -32264,6 +32929,7 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         slot->built_vanilla_font_valid = cur_vanilla_font_valid;
         slot->built_selected_mission_index = cur_selected_mission_index;
         slot->built_campaign_hash = cur_campaign_hash;
+        slot->built_command_center_tab = cur_cc_tab;
         return true;
     }
     catch (...)
@@ -32302,7 +32968,11 @@ void OmegaApp::ResetTransientGameplayUiOnFrontEndExit() noexcept
     muzzle_flash_remaining_seconds_ = 0.0F;
     hit_marker_remaining_seconds_ = 0.0F;
     if (telemetry_and_panel_state_ != nullptr)
+    {
         telemetry_and_panel_state_->subtitle_queue.Clear();
+        telemetry_and_panel_state_->command_center_sub_view_tab =
+            gameplay::CommandCenterSubViewTab::Hub;
+    }
     ReleaseCaptionStrip();
     ReleaseEnhancedTacticalHud();
 }

@@ -773,6 +773,8 @@ struct VanillaCommandCenterViewData
     std::string_view agency_rank_label{};
     std::string_view campaign_stats_line{};
     std::uint32_t completed_mission_mask = 0U;
+    std::string_view agency_medals_line{};
+    std::string_view sub_view_tab_hint{};
 };
 
 inline constexpr std::uint32_t kVanillaCommandCenterWidth = 640U;
@@ -945,6 +947,20 @@ inline void RasterizeVanillaCommandCenterRgba8(
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.campaign_stats_line,
                     fw - 22.0F - csw, 79.5F, 7.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 260.0F);
             }
+        }
+
+        if (!data.sub_view_tab_hint.empty())
+        {
+            const float max_th_w = std::max(80.0F, fw * 0.45F - 24.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.sub_view_tab_hint,
+                kLblX, 93.5F, 7.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, max_th_w);
+        }
+        if (!data.agency_medals_line.empty() && fw >= 320.0F)
+        {
+            const float max_med_w = std::min(300.0F, std::max(100.0F, fw * 0.50F - 20.0F));
+            const float mw = std::min(max_med_w, measure_txt(data.agency_medals_line, 7.4F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.agency_medals_line,
+                fw - 22.0F - mw, 93.0F, 7.4F, ps2_amber, true, {0U, 0U, 0U, 0U}, max_med_w);
         }
     }
 

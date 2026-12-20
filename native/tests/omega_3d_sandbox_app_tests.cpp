@@ -1,6 +1,7 @@
 #include "front_end.h"
 #include "native_persistence.h"
 #include "omega_app.h"
+#include "opening_movie_player.h"
 #include "run_replay_session.h"
 #include "sandbox_start_view.h"
 #include "screenshot_capture.h"
@@ -100,6 +101,136 @@ struct OmegaAppTestAccess final
             std::move(content), nullptr, debug_device, texture_config,
             std::nullopt, presentation_mode, false, std::nullopt, true,
             std::move(cooked_scene), std::move(cooked_path));
+    }
+
+    [[nodiscard]] static std::expected<OmegaApp, std::string>
+    CreateSandboxWithOpeningMoviePlayback(
+        runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
+        runtime::ContentStartupState content, const bool debug_device,
+        std::unique_ptr<OpeningMoviePlayback> playback,
+        const runtime::FrontEndPresentationMode presentation_mode =
+            runtime::FrontEndPresentationMode::DeveloperDiagnostics)
+    {
+        return OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
+            std::move(config), settings, std::move(content), nullptr, debug_device, {},
+            std::nullopt, std::nullopt, std::move(playback), presentation_mode, false,
+            std::nullopt, true);
+    }
+
+    struct SandboxSpatialEmitterTelemetry final
+    {
+        float gain = 0.0F;
+        float pan = 0.0F;
+        bool occluded = false;
+    };
+
+    [[nodiscard]] static std::size_t SandboxAmbientEmitterCount(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->ambient_emitters.size();
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxSpatialEmitterTriggers(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->spatial_emitter_triggers;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxSpatialEmitterOccludedTriggers(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->spatial_emitter_occluded_triggers;
+    }
+
+    [[nodiscard]] static std::optional<SandboxSpatialEmitterTelemetry>
+    SandboxAmbientEmitterTelemetry(const OmegaApp& app, const std::size_t idx) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return std::nullopt;
+        }
+        const auto& emitters =
+            app.diagnostic_scene_presentation_->sandbox->ambient_emitters;
+        if (idx >= emitters.size())
+            return std::nullopt;
+        return SandboxSpatialEmitterTelemetry{
+            .gain = emitters[idx].last_gain,
+            .pan = emitters[idx].last_pan,
+            .occluded = emitters[idx].last_occluded,
+        };
+    }
+
+    [[nodiscard]] static std::size_t SandboxMovieSubtitleCount(
+        const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr
+            ? app.telemetry_and_panel_state_->movie_subtitles.size()
+            : 0U;
+    }
+
+    [[nodiscard]] static bool SandboxHasCaptionStripTexture(
+        const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr &&
+            app.telemetry_and_panel_state_->caption_strip != nullptr &&
+            app.telemetry_and_panel_state_->caption_strip->texture.valid();
+    }
+
+    [[nodiscard]] static std::string_view SandboxCaptionStripLastLine(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->caption_strip == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->caption_strip->last_line;
+    }
+
+    [[nodiscard]] static std::size_t SandboxCaptionOverlayDrawListSize(
+        const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr
+            ? app.telemetry_and_panel_state_->caption_overlay_draw_list.size()
+            : 0U;
+    }
+
+    static void LoadSandboxMovieSubtitlesForStem(
+        OmegaApp& app, const std::string_view stem) noexcept
+    {
+        app.LoadMovieSubtitlesForStem(stem);
+    }
+
+    static void AdvanceSandboxMovieSubtitles(
+        OmegaApp& app, const std::uint64_t delta_ms) noexcept
+    {
+        app.AdvanceMovieSubtitles(delta_ms);
+    }
+
+    static void ClearSandboxMovieSubtitles(OmegaApp& app) noexcept
+    {
+        app.ClearMovieSubtitles();
+    }
+
+    static void ReleaseSandboxOpeningMovie(OmegaApp& app) noexcept
+    {
+        app.ReleaseOpeningMovieForFrontEnd();
     }
 
     [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t>
@@ -13586,6 +13717,328 @@ void TestWave40SandboxCoopWeaponSlotSync(const omega::runtime::RuntimeSettings& 
     Check(Access::HostMeshSnapshot(host_app).resident_slots == 0U,
         "Wave 40 sandbox co-op weapon slot sync tears down with 0 GPU mesh leaks");
 }
+
+void TestWave56SandboxSpatialSndOcclusionAndMovieSubtitlesParity(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w56-sandbox-snd-sub-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "Wave 56 sandbox temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    auto build_pop_with_snd = [&](const float floor_z, const bool include_snd)
+        -> std::vector<std::byte> {
+        std::vector<std::byte> bytes;
+        AppendIsoU32(bytes, 70U);
+        AppendIsoText(bytes, "TER:");
+        AppendIsoU32(bytes, 1U);
+        AppendIsoU32(bytes, 4U);
+        AppendIsoU32(bytes, 10U);
+        AppendIsoText(bytes, "CELL0.VUM");
+        bytes.push_back(std::byte{0U});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0U});
+        AppendIsoText(bytes, "GOB:");
+        AppendIsoText(bytes, "SND:");
+        if (include_snd)
+        {
+            AppendIsoU32(bytes, 2U);
+            auto append_snd = [&](const std::uint32_t uid, const std::string_view name,
+                                  const float x, const float y, const float z) {
+                AppendIsoU32(bytes, 1U);
+                AppendIsoU32(bytes, 1U);
+                AppendIsoU32(bytes, uid);
+                const std::size_t name_start = bytes.size();
+                AppendIsoText(bytes, name);
+                bytes.push_back(std::byte{0U});
+                while (((bytes.size() - name_start) % 4U) != 0U)
+                    bytes.push_back(std::byte{0U});
+                AppendIsoU32(bytes, 0xFFFFFF00U);
+                AppendIsoF32(bytes, x);
+                AppendIsoF32(bytes, y);
+                AppendIsoF32(bytes, z);
+                constexpr std::array<float, 9U> kId3{
+                    1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+                for (const float v : kId3)
+                    AppendIsoF32(bytes, v);
+                AppendIsoU32(bytes, 0U);
+                AppendIsoU32(bytes, 0U);
+                AppendIsoU32(bytes, 0U);
+            };
+            // [0] Open emitter 8.0m to +X at ear height (z=2.5, unoccluded above z=0 floor).
+            append_snd(901U, "open_hum", 8.0F, 0.0F, floor_z + 2.5F);
+            // [1] Occluded emitter below z=0 .COL floor (dist ~8.06m, ray hits floor BVH).
+            append_snd(902U, "buried_hum", 0.0F, 7.0F, floor_z - 1.5F);
+        }
+        else
+        {
+            AppendIsoU32(bytes, 0U);
+        }
+        AppendIsoText(bytes, "INL:");
+        AppendIsoU32(bytes, 0U);
+        AppendIsoText(bytes, "NPC:");
+        AppendIsoU32(bytes, 0U);
+        AppendIsoText(bytes, "WPN:");
+        AppendIsoU32(bytes, 0U);
+        AppendIsoText(bytes, "NOD:");
+        AppendIsoU32(bytes, 0U);
+        AppendIsoText(bytes, "GEN:");
+        AppendIsoU32(bytes, 0U);
+        AppendIsoText(bytes, "BOX:");
+        AppendIsoU32(bytes, 0U);
+        return bytes;
+    };
+
+    auto build_level = [&](const std::string_view code, const float floor_z,
+                           const bool include_snd) -> SyntheticIsoDir {
+        const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, floor_z);
+        const std::vector<std::byte> vum0 =
+            MakeIsoVumMaterialMatchedUsn1("TEX_A.TGA", -40.0F, 40.0F, -40.0F, 40.0F);
+        const std::array<IsoHogMember, 2U> cell0_members{
+            IsoHogMember{.name = "CELL0.VUM", .payload = vum0},
+            IsoHogMember{.name = "FLOOR0.COL", .payload = col_floor},
+        };
+        const std::vector<std::byte> cell0_hog = MakeIsoMultiMemberHog(cell0_members, 11U);
+        const std::array<IsoHogMember, 1U> data_members{
+            IsoHogMember{.name = "CELL0.HOG", .payload = cell0_hog},
+        };
+        const std::array<IsoHogMember, 1U> tex_members{
+            IsoHogMember{.name = "TEX_A.TDX", .payload = MakeIsoSwizzledIndexed8Tdx32x32()},
+        };
+        const std::array<IsoHogMember, 2U> sfx_members{
+            IsoHogMember{.name = "AMB_A.VAG", .payload = MakeIsoSyntheticVag(0x00U, 0x31U)},
+            IsoHogMember{.name = "AMB_B.VAG", .payload = MakeIsoSyntheticVag(0x02U, 0x52U)},
+        };
+        return SyntheticIsoDir{
+            .name = std::string(code),
+            .files = {
+                SyntheticIsoFile{.name = "DATA.POP", .payload = build_pop_with_snd(floor_z, include_snd)},
+                SyntheticIsoFile{.name = "DATA.HOG", .payload = MakeIsoMultiMemberHog(data_members)},
+                SyntheticIsoFile{.name = "TEX.HOG", .payload = MakeIsoMultiMemberHog(tex_members)},
+                SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = MakeIsoMultiMemberHog({})},
+                SyntheticIsoFile{.name = "SFX.HOG", .payload = MakeIsoMultiMemberHog(sfx_members)},
+            },
+            .subdirs = {},
+        };
+    };
+
+    const std::string movie_sub_text =
+        "# synthetic wave 56 sandbox movie subtitle fixture\n"
+        "0:01:00 0:03:50 [OP_CTRL]\n"
+        "Sandbox link established.\n";
+    std::vector<std::byte> sub_bytes;
+    sub_bytes.reserve(movie_sub_text.size());
+    for (const char ch : movie_sub_text)
+        sub_bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    const std::array<IsoHogMember, 2U> zmovie_members{
+        IsoHogMember{.name = "INTRO_W56.PSS", .payload = {std::byte{0x00}, std::byte{0x01}}},
+        IsoHogMember{.name = "INTRO_W56.SUB", .payload = sub_bytes},
+    };
+    const SyntheticIsoDir iso_root{
+        .name = "",
+        .files = {
+            SyntheticIsoFile{
+                .name = "SYSTEM.CNF",
+                .payload = IsoBytes(
+                    "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+            },
+            SyntheticIsoFile{
+                .name = "SCUS_972.64",
+                .payload = IsoBytes("synthetic boot placeholder"),
+            },
+        },
+        .subdirs = {
+            SyntheticIsoDir{
+                .name = "GAMEDATA",
+                .files = {},
+                .subdirs = {
+                    build_level("ALPHA", 0.0F, true),
+                    build_level("BETA", 0.0F, false),
+                },
+            },
+            SyntheticIsoDir{
+                .name = "ZMEDIA",
+                .files = {
+                    SyntheticIsoFile{
+                        .name = "ZMOVIES.HOG",
+                        .payload = MakeIsoMultiMemberHog(zmovie_members),
+                    },
+                },
+                .subdirs = {},
+            },
+        },
+    };
+
+    const std::filesystem::path iso_path = work_dir / "w56-sandbox.iso";
+    Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+        "Wave 56 sandbox ISO fixture writes cleanly");
+
+    // Part A: --3d-sandbox Spatial .SND BVH Wall Occlusion + Level Switch Reset + 0 Leaks.
+    {
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = iso_path;
+        opts.level_code = "ALPHA";
+        auto content = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("");
+        Check(content.has_value() && cfg.has_value(),
+            "Wave 56 sandbox Part A mounts ALPHA cleanly");
+        if (content && cfg)
+        {
+            omega::runtime::RuntimeSettings sb_settings = settings;
+            sb_settings.accessibility.audio_cue_captions = true;
+            auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+                std::move(*content), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(), "Wave 56 sandbox Part A creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(Access::SandboxAmbientEmitterCount(app) == 2U,
+                    "Wave 56 --3d-sandbox loads both .POP SND: ambient emitters");
+
+                // Stand on z=0 floor (player radius 1.6 -> ear z=2.5) at (0, 0, 1.6).
+                Access::SetSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.6F});
+                const omega::app::Sandbox3DInput idle_input{};
+                Check(app.StepSandbox3D(idle_input, 1.0F / 60.0F).has_value(),
+                    "Wave 56 --3d-sandbox steps spatial .SND emitters cleanly");
+                const auto e0 = Access::SandboxAmbientEmitterTelemetry(app, 0U);
+                const auto e1 = Access::SandboxAmbientEmitterTelemetry(app, 1U);
+                Check(Access::SandboxSpatialEmitterTriggers(app) >= 2U &&
+                          Access::SandboxSpatialEmitterOccludedTriggers(app) >= 1U &&
+                          e0.has_value() && e1.has_value() &&
+                          !e0->occluded && e1->occluded &&
+                          e0->gain > e1->gain && e1->gain > 0.0F,
+                    "Wave 56 --3d-sandbox .COL BVH raycast occludes buried emitter and attenuates gain vs open emitter");
+
+                // Level switch to BETA resets spatial emitter counters & list cleanly with 0 leaks.
+                const auto switched = app.CycleSandbox3DLevel(1);
+                Check(switched.has_value() && *switched == "BETA" &&
+                          Access::SandboxAmbientEmitterCount(app) == 0U &&
+                          Access::SandboxSpatialEmitterTriggers(app) == 0U &&
+                          Access::SandboxSpatialEmitterOccludedTriggers(app) == 0U,
+                    "Wave 56 --3d-sandbox level switch cleanly resets ambient emitters and occlusion counters");
+
+                // In-sandbox PcMovieBrowser-style LoadMovieSubtitlesForStem + Advance + Clear.
+                Access::LoadSandboxMovieSubtitlesForStem(app, "INTRO_W56.PSS");
+                Check(Access::SandboxMovieSubtitleCount(app) == 1U &&
+                          !Access::SandboxHasCaptionStripTexture(app),
+                    "Wave 56 --3d-sandbox loads paired INTRO_W56.SUB from ZMOVIES.HOG");
+                Access::AdvanceSandboxMovieSubtitles(app, 1200U);
+                Check(Access::SandboxHasCaptionStripTexture(app) &&
+                          Access::SandboxCaptionOverlayDrawListSize(app) >= 1U &&
+                          Access::SandboxCaptionStripLastLine(app).find("Sandbox link established.") !=
+                              std::string_view::npos &&
+                          Access::SandboxCaptionStripLastLine(app).find("[[") ==
+                              std::string_view::npos,
+                    "Wave 56 --3d-sandbox AdvanceMovieSubtitles renders caption_strip with trimmed speaker brackets");
+                Access::ClearSandboxMovieSubtitles(app);
+                Check(!Access::SandboxHasCaptionStripTexture(app) &&
+                          Access::SandboxMovieSubtitleCount(app) == 0U,
+                    "Wave 56 --3d-sandbox ClearMovieSubtitles releases caption strip with 0 leaks");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::SandboxHasCaptionStripTexture(app) &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 56 --3d-sandbox Part A tears down with 0 GPU mesh or caption leaks");
+            }
+        }
+    }
+
+    // Part B: --3d-sandbox Opening Movie startup .SUB load AFTER AdoptLevelContent + clean skip/teardown.
+    {
+        class StubOpeningMoviePlayback final : public omega::app::OpeningMoviePlayback
+        {
+        public:
+            StubOpeningMoviePlayback()
+            {
+                frame_.width = 16U;
+                frame_.height = 16U;
+                frame_.pixels.assign(16U * 16U * 4U, std::byte{0x40U});
+            }
+
+            std::expected<omega::app::OpeningMoviePlayerUpdate,
+                omega::app::OpeningMoviePlayerError>
+            Advance(const std::chrono::nanoseconds) override
+            {
+                return omega::app::OpeningMoviePlayerUpdate{
+                    .status = omega::app::OpeningMoviePlayerStatus::Ready,
+                    .frame_updated = true,
+                    .current_frame = &frame_,
+                };
+            }
+
+            std::expected<std::uint64_t, omega::app::OpeningMoviePlayerError>
+            ReadAudioFrames(std::span<std::int16_t>) override
+            {
+                return 0ULL;
+            }
+
+            bool audio_finished() const noexcept override { return false; }
+            std::uint32_t width() const noexcept override { return frame_.width; }
+            std::uint32_t height() const noexcept override { return frame_.height; }
+            std::uint64_t safety_duration_ticks() const noexcept override { return 10'000'000ULL; }
+
+        private:
+            omega::media::Rgba8VideoFrame frame_{};
+        };
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = iso_path;
+        opts.level_code = "ALPHA";
+        auto content = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText(
+            "content.opening_movie_member=INTRO_W56.PSS\n");
+        Check(content.has_value() && cfg.has_value(),
+            "Wave 56 sandbox Part B mounts ALPHA cleanly");
+        if (content && cfg)
+        {
+            omega::runtime::RuntimeSettings movie_settings = settings;
+            movie_settings.accessibility.audio_cue_captions = true;
+            auto created = Access::CreateSandboxWithOpeningMoviePlayback(
+                std::move(*cfg), movie_settings, std::move(*content), false,
+                std::make_unique<StubOpeningMoviePlayback>(),
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+            Check(created.has_value(),
+                "Wave 56 --3d-sandbox with opening movie playback creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(Access::SandboxMovieSubtitleCount(app) == 1U,
+                    "Wave 56 --3d-sandbox startup loads opening_movie_member .SUB AFTER AdoptLevelContent");
+                Access::AdvanceSandboxMovieSubtitles(app, 1200U);
+                Check(Access::SandboxHasCaptionStripTexture(app) &&
+                          Access::SandboxCaptionOverlayDrawListSize(app) >= 2U &&
+                          Access::SandboxCaptionStripLastLine(app).find("[OP_CTRL] ") !=
+                              std::string_view::npos &&
+                          Access::SandboxCaptionStripLastLine(app).find(
+                              "Sandbox link established.") != std::string_view::npos &&
+                          Access::SandboxCaptionStripLastLine(app).find("[[") ==
+                              std::string_view::npos &&
+                          Access::SandboxCaptionStripLastLine(app).find("]]") ==
+                              std::string_view::npos,
+                    "Wave 56 --3d-sandbox opening movie composites caption_strip over movie draw list");
+                Access::ReleaseSandboxOpeningMovie(app);
+                Check(!Access::SandboxHasCaptionStripTexture(app) &&
+                          Access::SandboxMovieSubtitleCount(app) == 0U,
+                    "Wave 56 --3d-sandbox opening movie exit clears subtitles and caption strip");
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::SandboxHasCaptionStripTexture(app) &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 56 --3d-sandbox Part B tears down with 0 GPU mesh or caption leaks");
+            }
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove_all(work_dir, rm_ec);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -13657,6 +14110,7 @@ int main(int argc, char** argv)
     TestWave17LevelSwitcherAudioAndStancePolish(settings);
     TestWave18AtmosphereBriefingAndCombatFeel(settings);
     TestWave40SandboxCoopWeaponSlotSync(settings);
+    TestWave56SandboxSpatialSndOcclusionAndMovieSubtitlesParity(settings);
 
     if (failures != 0)
     {

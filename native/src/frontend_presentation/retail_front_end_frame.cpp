@@ -2563,6 +2563,7 @@ RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
             params.adapt_ps2_text_for_pc, budget, triangles);
 
         if (!params.campaign_stats_line.empty() ||
+            !params.agency_medals_line.empty() ||
             (!effective_rank.empty() && FindWidgetConst(root_widget, "value_rank") == nullptr))
         {
             const retail::FntV3IR* const font = command_center_bundle.ResolveFont("");
@@ -2570,10 +2571,10 @@ RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
                 font != nullptr ? command_center_bundle.ResolveFontAtlas(*font) : nullptr;
             if (!params.campaign_stats_line.empty())
             {
-                // Place campaign stats in the wide-open left column below Rank: (screen x=22..182,
-                // y=120..164) so it never overlaps top-right primary_title / secondary_title.
+                // Place campaign stats in the left column below Rank: (screen x=22..166,
+                // y=120..176) clear of Marker 11's halo and top-right mission titles.
                 (void)AppendFontTextInRect(font, atlas, params.campaign_stats_line,
-                    {.left = -298.0F, .top = 104.0F, .width = 160.0F, .height = 44.0F},
+                    {.left = -298.0F, .top = 104.0F, .width = 144.0F, .height = 44.0F},
                     frontend::HorizontalTextAlignment::Left,
                     frontend::VerticalTextAlignment::Top,
                     frontend::TextWrapMode::SpacesAndExplicitNewlines,
@@ -2586,6 +2587,32 @@ RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
                     frontend::HorizontalTextAlignment::Left,
                     frontend::VerticalTextAlignment::Top,
                     frontend::TextWrapMode::SpacesAndExplicitNewlines,
+                    RgbaF{0.96F, 0.86F, 0.44F, 1.0F}, budget, triangles);
+            }
+            if (!params.agency_medals_line.empty())
+            {
+                // Render earned agency medals in the wide-open lower-left strip (screen x=22..182,
+                // y=348..394), strictly below Marker 6 (y<=347), left of Marker 4 (x>=212), and
+                // above the bottom-left [L1 R1] rotate arrows (y>=398).
+                std::string two_line_medals;
+                std::string_view medals_text = params.agency_medals_line;
+                if (medals_text.find('\n') == std::string_view::npos)
+                {
+                    if (const std::size_t split = medals_text.find("  [");
+                        split != std::string_view::npos)
+                    {
+                        two_line_medals.reserve(medals_text.size());
+                        two_line_medals.append(medals_text.substr(0U, split));
+                        two_line_medals.push_back('\n');
+                        two_line_medals.append(medals_text.substr(split + 2U));
+                        medals_text = two_line_medals;
+                    }
+                }
+                (void)AppendFontTextInRect(font, atlas, medals_text,
+                    {.left = -298.0F, .top = -124.0F, .width = 160.0F, .height = 46.0F},
+                    frontend::HorizontalTextAlignment::Left,
+                    frontend::VerticalTextAlignment::Top,
+                    frontend::TextWrapMode::ExplicitNewlinesOnly,
                     RgbaF{0.96F, 0.86F, 0.44F, 1.0F}, budget, triangles);
             }
         }
@@ -3507,10 +3534,11 @@ RetailFrontEndFrameResult ComposeRetailSubViewFrame(
 
             if (font != nullptr && atlas != nullptr)
             {
-                // Title-safe bounds: screen x = 40..600 -> gui left = -280, width = 560;
-                // screen y = 32..416 -> gui top = +192 down to bottom = -192.
-                constexpr float kSafeLeft = -280.0F;
-                constexpr float kSafeWidth = 560.0F;
+                // Title-safe bounds: screen x = 36..612 -> gui left = -284, width = 576;
+                // footer lifted to screen y = 368..392 (gui top = -144) to stay cleanly above
+                // the y>=400 retail D-pad and button legend icons across all shell backdrops.
+                constexpr float kSafeLeft = -284.0F;
+                constexpr float kSafeWidth = 576.0F;
                 constexpr std::size_t kMaxBodyLines = 12U;
 
                 if (!params.heading.empty())
@@ -3548,7 +3576,7 @@ RetailFrontEndFrameResult ComposeRetailSubViewFrame(
                     const std::string_view line = params.body_lines[row];
                     if (line.empty())
                         continue;
-                    const float row_top = 136.0F - static_cast<float>(row) * 24.0F;
+                    const float row_top = 136.0F - static_cast<float>(row) * 22.0F;
                     const bool highlighted = line.starts_with("> ");
                     const RgbaF row_color = highlighted
                         ? kRetailSelectionHighlightColor
@@ -3568,7 +3596,7 @@ RetailFrontEndFrameResult ComposeRetailSubViewFrame(
                 if (!params.footer_prompt.empty())
                 {
                     if (!AppendFontTextInRect(font, atlas, params.footer_prompt,
-                            {.left = kSafeLeft, .top = -168.0F, .width = kSafeWidth, .height = 24.0F},
+                            {.left = kSafeLeft, .top = -144.0F, .width = kSafeWidth, .height = 24.0F},
                             frontend::HorizontalTextAlignment::Left,
                             frontend::VerticalTextAlignment::Center,
                             frontend::TextWrapMode::ExplicitNewlinesOnly,

@@ -1557,9 +1557,13 @@ Current keys are
 `input.max_events_per_frame`, `input.gamepad_enabled`, `content.data_root`,
 `content.level_code`, `content.opening_movie_member`, `accessibility.ui_scale_percent` (`100`–`200`,
 default `100`), `accessibility.high_contrast_hud`, `accessibility.toggle_aim`,
-`accessibility.toggle_crouch`, `accessibility.toggle_sprint`, and
-`accessibility.audio_cue_captions`. The gamepad and boolean accessibility keys are exact booleans and
-default to `false`. The content root plus
+`accessibility.toggle_crouch`, `accessibility.toggle_sprint`,
+`accessibility.audio_cue_captions`, `graphics.preset` (`ps2-classic` default or `enhanced-pc`),
+`graphics.internal_scale_percent` (`100`–`200`, default `100`), `graphics.enhanced_lighting`,
+`graphics.actor_contact_shadows`, `graphics.anisotropic_filtering`, `graphics.filmic_tonemap`,
+`graphics.pc_adapted_text` (default `true`), and `graphics.ui_style` (`custom-ipca` default or
+`vanilla-disc`). The gamepad, boolean accessibility, and boolean graphics-enhancement keys are
+exact booleans (`graphics.pc_adapted_text` defaults to `true`; the others default to `false`). The content root plus
 optional level form one profile; direct `--data-root`/`--level` options override that profile as one
 pair. Frame defaults are synthetic host-shell engineering values, not claims about the retail tick
 rate. A local root-level `openomega.cfg` is ignored by version control because it may contain a
@@ -1571,6 +1575,65 @@ Architecture, completion criteria, and the compatibility-first engine/SDK direct
 [`docs/07-Engine-and-SDK-Roadmap.md`](docs/07-Engine-and-SDK-Roadmap.md) and its accepted decision in
 [`ADR 0004`](docs/adr/0004-compatibility-first-engine-sdk.md). Research confidence is tracked in
 `analysis/evidence/ledger.jsonl`.
+
+## Developer-diagnostics mounted play & UI parity (Waves 36–55)
+
+When launched with `--developer-diagnostics` and an owner-supplied NTSC-U ISO or extracted disc
+root (`--data-root` / `content.data_root`), the native runtime composes the mounted tactical,
+overlay, progression, and LAN co-op features documented in [`docs/PC-Controls.md`](docs/PC-Controls.md).
+Normal `RetailRequired` launches remain unconditionally fail-closed regardless of
+`graphics.ui_style`, zero retail assets or strings are embedded in the repository or binaries, and
+retail `.SO` modules remain passive structural descriptors that are never interpreted or executed.
+
+- **Three-way UI theme & WCAG accessibility (`graphics.ui_style`, `accessibility.*`)**: Live
+  bidirectional switching (**Home**, Pause Menu **Tab**/**Home**, **F2** Controls Page 4 Row 8,
+  `openomega_launcher.exe`, or `graphics.ui_style=custom-ipca|vanilla-disc`) toggles between the
+  project-authored **Custom IPCA** vector UI (`custom-ipca`, default) and **Vanilla Disc**
+  (`vanilla-disc`), while `accessibility.high_contrast_hud=true` and
+  `accessibility.ui_scale_percent` (`100`–`200`) apply WCAG high-contrast palettes across the
+  tactical HUD, Pause Menu, Debrief, Controls, Save Slots, Co-Op LAN Lobby, and Movie Browser.
+  With mounted disc data under `vanilla-disc`, CPU `.FNT` glyph rasterization and decoded
+  `.GUI`/`.IE`/`.TDX`/`.STRINGS` compositions cover all **17/17 verified retail UI screens**
+  (`CommandCenter`, `InGameBaseShell`, `InGamePauseMenu`, `MissionSummary`, `IARCADEN` HUD with
+  dynamic `dangermeter` track and `target_lockswitch` reticle, and 12 `NTSC.HOG` modal/sub-view
+  routes), suppressing baked PS2 static chrome text on repurposed PC modals while preserving strict
+  `LoadFrontEndScreen` validation.
+- **Pause Menu (`P`) & 4-Tab Mission Dossier**: Pressing **P** during mounted play freezes active
+  simulation and combat VFX timers (reload, recoil, muzzle flash, hit marker, tracers) and opens
+  **Resume**, **Mission Select**, **Save / Load** (`F8`), **Controls & Graphics** (`F2`, 4 pages),
+  **Movies**, **Co-Op LAN** (`Shift+F2`), **Return to Title**, and **Quit**. Pressing **`[` / `]`**
+  or **Left / Right** (**A / D**) cycles **`1:OBJ`** (objectives), **`2:BRIEF`** (sector briefing),
+  **`3:LOADOUT`** (active weapon `.GUN` reload duration, RPM, damage, and range), and
+  **`4:AGENCY`** (persistent Agency Rank, campaign progress/best time, clean-room Agency Medals,
+  and live Co-Op peer vitals). Returning to Title, switching levels, or restarting deterministically
+  clears transient combat VFX, HUD overlays, and stale captions with zero GPU texture leaks.
+- **Post-Mission Debrief, Clean-Room Agency Rank & Medals**: Post-mission Debrief toggles between
+  **`01 COMPLETED`** and **`02 FAILED`** objective tabs (**`[` / `]`**, **Left / Right**, or
+  **Tab**), advances (**Enter** / **F4**), replays (**R**), or returns to the briefing hub (**Esc**
+  / **Backspace**). Persistent project-owned `OOCAMP01` progression (`SaveDatabase`) drives clean-room
+  **Agency Ranks** (`R1`–`R8`), 18-mission Command Center completion ring markers, campaign stats
+  (`NN/MM CLEARED  BEST MM:SS  SCORE N`), and 6 clean-room **Agency Medals** (`FIRST DEPLOY`,
+  `FIELD VETERAN`, `SENIOR AGENT`, `CAMPAIGN CLEAR`, `SHARPSHOOTER`, `GHOST PROTOCOL`) across Pause
+  `4:AGENCY` and Mission Debrief (`CustomIpca` and `VanillaDisc`).
+- **Tactical Combat, Checkpoints (`F6`/`F7`/`F8`), Modular Agents & Throwables (`G`)**: Mounted
+  tactical sessions wire arcing **G** throwables (`BallisticProjectilePool` with `.COL` wall-bounce
+  distraction noise, bounce audio/`"GRENADE BOUNCE"` caption cues, `1.25s` fuse splash detonation,
+  and checkpoint-restore clear), `.GUN`-derived reload timing and stance-matched reload/recoil
+  poses, dynamic NPC weapon-archetype stances and held-slot selection, `.COL` BVH wall-occluded
+  `.POP SND:` spatial emitters, rate-limited combat audio (`CombatAudioCooldownGate`), prioritized
+  `"STAGE N/M"` and `"SUPPLY ACQUIRED"` HUD captions, and archive-backed movie `.SUB` subtitles
+  with trimmed speaker tags. **F6**/**F7** checkpoints and **F8** (**Shift+F8** in `--3d-sandbox`)
+  8-slot `PcSaveSlotsPanel` (`OOSLOT02` / `OOTAC01`) preserve bit-exact 18/18 level replay
+  (including armor, danger level, `Gadget` slot, and `CreateAgent` modular body/head `1–12`
+  variants) while clearing transient combat VFX and post-checkpoint captions on load.
+- **Co-Op LAN Synchronization (`Shift+F2`)**: OpenOmega's clean-room UDP replacement protocols
+  (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01` upper-nibble `LoadoutSlot`
+  sync, `OODISC01` LAN discovery) replicate remote peer 3D weapon slot switching, multi-clip `.SKA`
+  skeletal poses (non-sandbox and `--3d-sandbox`), shared NPC damage and objective masks,
+  `ThrowableToss` projectiles, rate-limited remote combat audio cues, and the top-right HUD squad
+  status strip (`P<N> <HP>%` / `DOWN`).
+  All ranks, medals, save formats, controls, and network protocols are original OpenOmega designs
+  and make no claim of PS2 save-byte, campaign-table, or PS2 online wire equivalence.
 
 ## Layout
 

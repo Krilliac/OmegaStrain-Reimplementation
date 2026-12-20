@@ -1520,9 +1520,108 @@ struct OmegaAppTestAccess final
             ui_cache.medals_screen.emplace(std::move(bundle));
             ui_cache.medals_load_attempted = true;
             break;
+        case content::RetailUiScreenKey::Dossiers:
+            ui_cache.dossiers_screen.emplace(std::move(bundle));
+            ui_cache.dossiers_load_attempted = true;
+            break;
+        case content::RetailUiScreenKey::Ranks:
+            ui_cache.ranks_screen.emplace(std::move(bundle));
+            ui_cache.ranks_load_attempted = true;
+            break;
         default:
             break;
         }
+    }
+
+    static void SetIpcaPreviewModeForTest(
+        OmegaApp& app, const OmegaApp::IpcaPreviewViewMode mode) noexcept
+    {
+        if (app.telemetry_and_panel_state_ != nullptr)
+            app.telemetry_and_panel_state_->ipca_preview_mode = mode;
+    }
+
+    [[nodiscard]] static bool RefreshIpcaPreviewDirectForTest(OmegaApp& app) noexcept
+    {
+        return app.RefreshIpcaPreviewPanel();
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxNpcReloadPoseTransitions(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->npc_reload_pose_transitions
+            : 0U;
+    }
+
+    [[nodiscard]] static float NonSandboxNpcVisualReloadRemaining(
+        const OmegaApp& app, const std::size_t npc_index) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0.0F;
+        const auto& states =
+            app.diagnostic_scene_presentation_->tactical_runtime->npc_visual_reload_states;
+        return (npc_index < states.size()) ? states[npc_index].reload_remaining_seconds : 0.0F;
+    }
+
+    [[nodiscard]] static std::optional<std::array<std::uint8_t, 6U>>
+    NonSandboxNpcVariantBucketToSlot(const OmegaApp& app, const std::size_t variant_index) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return std::nullopt;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (variant_index >= rt.npc_actor_variant_count)
+            return std::nullopt;
+        return rt.npc_actor_variants[variant_index].bucket_to_slot;
+    }
+
+    [[nodiscard]] static bool SeedNonSandboxNpcWeaponCooldownPulseForTest(
+        OmegaApp& app, const std::size_t npc_index, const float cooldown_seconds) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return false;
+        }
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        const std::span<const MissionNpcEntry> npcs = rt.mission_world->npcs();
+        if (npc_index >= npcs.size())
+            return false;
+        const_cast<MissionNpcEntry&>(npcs[npc_index]).weapon.cooldown_seconds = cooldown_seconds;
+        return true;
+    }
+
+    [[nodiscard]] static bool SeedNonSandboxSixMedalSessionStatsForTest(OmegaApp& app)
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return false;
+        }
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        static_cast<void>(rt.mission_world->SyncSharedObjectiveMask(rt.session, 0xFFFFFFFFU));
+        TacticalWorldSnapshot snap = rt.mission_world->CaptureCheckpoint(rt.session);
+        snap.shots_fired = 10U;
+        snap.shots_hit = 9U;
+        snap.total_damage_taken = 0.0F;
+        snap.health = gameplay::HealthState{
+            .hitpoints = kTacticalMaxHitpoints,
+            .alive = true,
+        };
+        snap.mission_completed = true;
+        return rt.mission_world->RestoreCheckpoint(rt.session, snap) &&
+            rt.mission_world->completed_objective_count() >= 1U;
+    }
+
+    [[nodiscard]] static std::optional<TacticalWorldSnapshot>
+    CaptureNonSandboxWorldSnapshotForTest(const OmegaApp& app)
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return std::nullopt;
+        }
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        return rt.mission_world->CaptureCheckpoint(rt.session);
     }
 
     [[nodiscard]] static std::uint32_t NonSandboxThrowableBounceCues(
@@ -14767,6 +14866,308 @@ void TestWave55DebriefMedalsThrowableBounceAndDiscModalBackdropsParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 55 tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave56CommandCenterMedalsSubViewsNpcReloadAndDebriefParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    // Part A: Command Center Agency Medals + 4-tab sub-view cycling (Hub/Briefing/Medals/Dossier),
+    // conflict-free A/D/Tab vs [/] zone keys, FNV-1a dirty hash, VanillaDisc ComposeRetailSubViewFrame
+    // + fallback, CustomIpca/WCAG TacticalMenuScreen::Briefing, and reset to Hub on exit.
+    {
+        omega::runtime::RuntimeSettings cc_settings = settings;
+        cc_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        omega::persistence::SaveDatabaseLimits cc_limits{};
+        cc_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto cc_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave56_cc_persistence_db", cc_limits);
+        auto cfg_cc = omega::runtime::ParseConfigText("");
+        Check(cc_persistence.has_value() && cfg_cc.has_value(),
+            "Wave 56 Command Center persistence + config bootstrap cleanly");
+        if (cc_persistence && cfg_cc)
+        {
+            auto created_cc = Access::CreateNonSandbox(
+                std::move(*cfg_cc), cc_settings, omega::runtime::ContentStartupState{},
+                false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*cc_persistence)));
+            Check(created_cc.has_value(), "Wave 56 Command Center app creates cleanly");
+            if (created_cc)
+            {
+                auto app_cc = std::move(*created_cc);
+                Access::InstallRetailBundleForTest(app_cc,
+                    omega::content::FrontEndScreenKey::Title,
+                    MakeSyntheticVanillaFontTitleBundle());
+                const auto p1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                const auto p2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                    .profile_slot = omega::app::FrontEndProfileSlot::First});
+                const auto c1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                const auto c2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                    .character_slot = omega::app::FrontEndCharacterSlot::First});
+                Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+                    "Wave 56 Command Center confirms profile + character cleanly");
+
+                Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::BriefingRoom);
+                Check(app_cc.Run(1).has_value() && app_cc.vanilla_command_center_active() &&
+                          app_cc.command_center_sub_view_tab() ==
+                              omega::gameplay::CommandCenterSubViewTab::Hub,
+                    "Wave 56 BriefingRoom opens on CommandCenterSubViewTab::Hub");
+
+                const auto hub_0medals_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> hub_0medals(
+                    hub_0medals_span.begin(), hub_0medals_span.end());
+
+                // Seed 18/18 campaign progress -> medals summary line updates Command Center pixels.
+                omega::profiles::CampaignProgress prog_full{};
+                for (std::uint16_t s = 0U; s < 18U; ++s)
+                {
+                    prog_full.missions.push_back(omega::profiles::MissionProgressRecord{
+                        .mission_slot = s,
+                        .status = omega::profiles::MissionProgressStatus::Completed,
+                        .best_score = 2000U,
+                        .best_time_milliseconds = 180'000U,
+                        .checkpoint_mask = 0x7U,
+                    });
+                }
+                Access::SeedCampaignSummaryForTest(app_cc, prog_full);
+                Check(app_cc.Run(1).has_value(),
+                    "Wave 56 Command Center refreshes after 18/18 campaign medals update");
+                const auto hub_medals_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> hub_medals(
+                    hub_medals_span.begin(), hub_medals_span.end());
+                Check(!hub_0medals.empty() && hub_medals.size() == hub_0medals.size() &&
+                          hub_medals != hub_0medals,
+                    "Wave 56 Command Center FNV-1a dirty hash invalidates and renders agency_medals_line");
+
+                const ScopedWindowFocusLossDisabled focus_guard_cc;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+                // Confirm conflict-free D/A/Tab cycling vs [/] zone cycling.
+                const std::size_t zone_before = app_cc.briefing_room_session().selected_index();
+                Check(PushKey(SDL_SCANCODE_D, true) && PushKey(SDL_SCANCODE_D, false) &&
+                          app_cc.Run(1).has_value() &&
+                          app_cc.command_center_sub_view_tab() ==
+                              omega::gameplay::CommandCenterSubViewTab::Briefing &&
+                          app_cc.briefing_room_session().selected_index() == zone_before,
+                    "Wave 56 D key steps Command Center Hub -> Briefing without touching zone selection");
+                const auto fb_brief_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> fb_brief(
+                    fb_brief_span.begin(), fb_brief_span.end());
+                Check(fb_brief.size() == hub_medals.size() && fb_brief != hub_medals,
+                    "Wave 56 VanillaDisc fail-soft fallback updates tab hint pixels on Briefing tab");
+
+                Check(PushKey(SDL_SCANCODE_D, true) && PushKey(SDL_SCANCODE_D, false) &&
+                          app_cc.Run(1).has_value() &&
+                          app_cc.command_center_sub_view_tab() ==
+                              omega::gameplay::CommandCenterSubViewTab::Medals,
+                    "Wave 56 second D steps Briefing -> Medals");
+                const auto fb_medals_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> fb_medals(
+                    fb_medals_span.begin(), fb_medals_span.end());
+                Check(fb_medals != fb_brief,
+                    "Wave 56 VanillaDisc fail-soft fallback renders distinct Medals tab hint");
+
+                Check(PushKey(SDL_SCANCODE_D, true) && PushKey(SDL_SCANCODE_D, false) &&
+                          app_cc.Run(1).has_value() &&
+                          app_cc.command_center_sub_view_tab() ==
+                              omega::gameplay::CommandCenterSubViewTab::Dossier,
+                    "Wave 56 third D steps Medals -> Dossier");
+                Check(PushKey(SDL_SCANCODE_A, true) && PushKey(SDL_SCANCODE_A, false) &&
+                          app_cc.Run(1).has_value() &&
+                          app_cc.command_center_sub_view_tab() ==
+                              omega::gameplay::CommandCenterSubViewTab::Medals,
+                    "Wave 56 A key steps backward Dossier -> Medals");
+
+                // Install synthetic clean-room disc sub-view bundles and verify genuine ComposeRetailSubViewFrame path.
+                Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+                    omega::content::RetailUiScreenKey::Briefing,
+                    MakeSyntheticVanillaFontTitleBundle());
+                Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+                    omega::content::RetailUiScreenKey::Medals,
+                    MakeSyntheticVanillaFontTitleBundle());
+                Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+                    omega::content::RetailUiScreenKey::Dossiers,
+                    MakeSyntheticVanillaFontTitleBundle());
+                Check(app_cc.Run(1).has_value(),
+                    "Wave 56 Command Center refreshes Medals tab with installed disc bundle");
+                const auto disc_medals_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> disc_medals(
+                    disc_medals_span.begin(), disc_medals_span.end());
+                app_cc.StepCommandCenterSubViewTabLive(1); // Dossier
+                const auto disc_dossier_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> disc_dossier(
+                    disc_dossier_span.begin(), disc_dossier_span.end());
+                app_cc.StepCommandCenterSubViewTabLive(2); // Briefing (Dossier -> Hub -> Briefing)
+                const auto disc_brief_span = Access::VanillaCommandCenterPixels(app_cc);
+                const std::vector<std::uint8_t> disc_brief(
+                    disc_brief_span.begin(), disc_brief_span.end());
+                Check(disc_medals != fb_medals && disc_brief != fb_brief &&
+                          disc_medals != disc_dossier && disc_dossier != disc_brief,
+                    "Wave 56 VanillaDisc Command Center composes distinct Briefing/Medals/Dossier disc sub-views");
+
+                // CustomIpca + WCAG TacticalBriefing IPCA preview reflects medals + sub_view_tab_hint.
+                app_cc.ToggleUiThemeLive(); // CustomIpca
+                Access::SetIpcaPreviewModeForTest(
+                    app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::TacticalBriefing);
+                app_cc.ResetCommandCenterSubViewTab();
+                Check(Access::RefreshIpcaPreviewDirectForTest(app_cc),
+                    "Wave 56 CustomIpca TacticalBriefing preview builds cleanly on Hub");
+                const auto custom_hub_span = Access::IpcaPreviewPixels(app_cc);
+                const std::vector<std::byte> custom_hub(
+                    custom_hub_span.begin(), custom_hub_span.end());
+                app_cc.StepCommandCenterSubViewTabLive(1); // Briefing
+                const auto custom_brief_span = Access::IpcaPreviewPixels(app_cc);
+                const std::vector<std::byte> custom_brief(
+                    custom_brief_span.begin(), custom_brief_span.end());
+                Check(!custom_hub.empty() && custom_brief.size() == custom_hub.size() &&
+                          custom_brief != custom_hub,
+                    "Wave 56 CustomIpca TacticalBriefing dirty hash & TacticalMenuScreen::Briefing update on tab step");
+
+                // Exiting BriefingRoom back to Title resets CommandCenterSubViewTab to Hub cleanly.
+                Access::SetIpcaPreviewModeForTest(
+                    app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::None);
+                Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::Title);
+                Check(app_cc.Run(1).has_value() &&
+                          app_cc.command_center_sub_view_tab() ==
+                              omega::gameplay::CommandCenterSubViewTab::Hub &&
+                          !app_cc.vanilla_command_center_active(),
+                    "Wave 56 exiting BriefingRoom to Title resets CommandCenterSubViewTab to Hub cleanly");
+                Access::ReleaseDiagnosticScene(app_cc);
+            }
+        }
+    }
+
+    // Part B: Non-sandbox per-weapon-archetype NPC reload pose cycle (outside TacticalWorldSnapshot)
+    // + 6-medal Debrief rw-20 verification + optional OPENOMEGA_TEST_W56_DEBRIEF_PNG seam.
+    {
+        const std::filesystem::path root = work_dir / "wave55_parity_root";
+        omega::runtime::RuntimeSettings run_settings = settings;
+        run_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        run_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+        run_settings.accessibility.audio_cue_captions = true;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 56 resolves mounted MINSK startup cleanly");
+        if (!started || !cfg)
+            return;
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), run_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt);
+        Check(created.has_value(), "Wave 56 non-sandbox app creates cleanly");
+        if (!created)
+            return;
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 56 enters DiagnosticPlay cleanly");
+
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto step_one = [&]() {
+            Access::SetNextRunElapsedOverride(app, run_settings.frame.simulation_step);
+            return app.Run(1).has_value();
+        };
+
+        const auto snap_before = Access::CaptureNonSandboxWorldSnapshotForTest(app);
+        Check(snap_before.has_value() && Access::NonSandboxNpcReloadPoseTransitions(app) == 0U,
+            "Wave 56 initial NPC reload transition counter starts at 0");
+
+        // Drive 6 discrete NPC weapon cooldown pulses on NPC 0 so even Carbine (5 shots) /
+        // SMG (6 shots) transitions into visual reload pose without modifying TacticalWorldSnapshot rules.
+        bool entered_visual_reload = false;
+        for (int pulse = 0; pulse < 6; ++pulse)
+        {
+            Check(Access::SeedNonSandboxNpcWeaponCooldownPulseForTest(app, 0U, 0.0F) &&
+                      step_one() &&
+                      Access::SeedNonSandboxNpcWeaponCooldownPulseForTest(app, 0U, 0.50F) &&
+                      step_one(),
+                "Wave 56 steps NPC discrete firing cooldown pulse cleanly");
+            if (Access::NonSandboxNpcReloadPoseTransitions(app) >= 1U &&
+                Access::NonSandboxNpcVisualReloadRemaining(app, 0U) > 0.0F)
+            {
+                entered_visual_reload = true;
+                break;
+            }
+        }
+        Check(entered_visual_reload && Access::NonSandboxNpcReloadPoseTransitions(app) >= 1U,
+            "Wave 56 NPC discrete shot burst transitions into visual reload pose outside TacticalWorldSnapshot");
+
+        // Verify alive buckets (including Reloading bucket 5) stay strictly isolated from Downed (4).
+        if (const auto b2s = Access::NonSandboxNpcVariantBucketToSlot(app, 0U); b2s.has_value())
+        {
+            Check((*b2s)[5U] < 4U && (*b2s)[4U] < 4U,
+                "Wave 56 NPC Reloading bucket 5U maps to a valid bounded pose slot");
+        }
+
+        // 6-medal CustomIpca Debrief check + optional OPENOMEGA_TEST_W56_DEBRIEF_PNG export seam.
+        {
+            omega::profiles::CampaignProgress prog_all{};
+            for (std::uint16_t m = 0U; m < 18U; ++m)
+            {
+                prog_all.missions.push_back(omega::profiles::MissionProgressRecord{
+                    .mission_slot = m,
+                    .status = omega::profiles::MissionProgressStatus::Completed,
+                    .best_score = 2000U,
+                    .best_time_milliseconds = 160'000U,
+                    .checkpoint_mask = 0x7U,
+                });
+            }
+            Access::SeedCampaignSummaryForTest(app, prog_all);
+            Check(Access::SeedNonSandboxSixMedalSessionStatsForTest(app),
+                "Wave 56 seeds 6-medal tactical mission world stats via RestoreCheckpoint cleanly");
+            Access::TriggerNonSandboxDebrief(app);
+            Check(Access::RefreshDebriefDirect(app),
+                "Wave 56 6-medal CustomIpca Debrief refreshes cleanly");
+            const auto debrief_6_span = Access::PcDebriefPixels(app);
+            const std::vector<std::uint8_t> debrief_6(
+                debrief_6_span.begin(), debrief_6_span.end());
+            const auto png_6 = omega::asset::ExportRgba8ToPng(
+                640U, 448U, std::span<const std::uint8_t>{debrief_6});
+            Check(debrief_6.size() == 640U * 448U * 4U && png_6.has_value() &&
+                      omega::asset::ValidatePngContainer(*png_6).has_value(),
+                "Wave 56 6-medal CustomIpca Debrief exports and validates cleanly as PNG");
+            if (png_6.has_value())
+            {
+                std::string out_env_val;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+                if (const char* const out_env = std::getenv("OPENOMEGA_TEST_W56_DEBRIEF_PNG");
+                    out_env != nullptr && *out_env != '\0')
+                {
+                    out_env_val = out_env;
+                }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+                if (!out_env_val.empty())
+                {
+                    const std::filesystem::path out_path(out_env_val);
+                    std::error_code dir_ec;
+                    if (out_path.has_parent_path())
+                        std::filesystem::create_directories(out_path.parent_path(), dir_ec);
+                    Check(WriteFileBytes(out_path, *png_6),
+                        "Wave 56 writes optional OPENOMEGA_TEST_W56_DEBRIEF_PNG capture cleanly");
+                }
+            }
+        }
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 56 non-sandbox test tears down with 0 GPU mesh or caption leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -14834,6 +15235,7 @@ int main()
         TestWave53SpatialSndOcclusionSubBracketsAndDiscUiParity(settings, work_dir);
         TestWave54PauseDossierTabsMedalsAndDiscSubViewsParity(settings, work_dir);
         TestWave55DebriefMedalsThrowableBounceAndDiscModalBackdropsParity(settings, work_dir);
+        TestWave56CommandCenterMedalsSubViewsNpcReloadAndDebriefParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

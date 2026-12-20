@@ -211,4 +211,52 @@ inline constexpr std::size_t kPauseDossierTabCount = 4U;
     }
     return "OBJECTIVES";
 }
+
+enum class CommandCenterSubViewTab : std::uint8_t
+{
+    Hub = 0U,
+    Briefing = 1U,
+    Medals = 2U,
+    Dossier = 3U,
+};
+
+inline constexpr std::size_t kCommandCenterSubViewTabCount = 4U;
+
+// [any thread; reentrant; zero-alloc] Steps CommandCenterSubViewTab
+// forward/backward modulo kCommandCenterSubViewTabCount, clamping out-of-range
+// enum values to Hub and handling INT_MIN safely via unsigned arithmetic.
+[[nodiscard]] constexpr CommandCenterSubViewTab StepCommandCenterSubViewTab(
+    const CommandCenterSubViewTab current, const int delta) noexcept
+{
+    const std::size_t raw = static_cast<std::size_t>(current);
+    const std::size_t base = (raw < kCommandCenterSubViewTabCount) ? raw : 0U;
+    if (delta >= 0)
+    {
+        const std::size_t step =
+            static_cast<std::size_t>(delta) % kCommandCenterSubViewTabCount;
+        return static_cast<CommandCenterSubViewTab>(
+            (base + step) % kCommandCenterSubViewTabCount);
+    }
+    const std::size_t abs_delta = static_cast<std::size_t>(-(delta + 1)) + 1U;
+    const std::size_t step = abs_delta % kCommandCenterSubViewTabCount;
+    return static_cast<CommandCenterSubViewTab>(
+        (base + kCommandCenterSubViewTabCount - step) % kCommandCenterSubViewTabCount);
+}
+
+[[nodiscard]] constexpr std::string_view CommandCenterSubViewTabLabel(
+    const CommandCenterSubViewTab tab) noexcept
+{
+    switch (tab)
+    {
+    case CommandCenterSubViewTab::Hub:
+        return "HUB";
+    case CommandCenterSubViewTab::Briefing:
+        return "BRIEFING";
+    case CommandCenterSubViewTab::Medals:
+        return "MEDALS";
+    case CommandCenterSubViewTab::Dossier:
+        return "DOSSIER";
+    }
+    return "HUB";
+}
 } // namespace omega::gameplay

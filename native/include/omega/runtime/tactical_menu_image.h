@@ -41,6 +41,10 @@ struct TacticalMenuImageModel {
       saved_agent_labels{};
   std::uint8_t saved_agent_count = 0U;
   std::string_view mission_label;
+  std::string_view agency_rank_label{};
+  std::string_view campaign_stats_line{};
+  std::string_view agency_medals_line{};
+  std::string_view sub_view_tab_hint{};
 };
 
 // [any worker thread; reentrant] Builds one opaque, renderer-neutral RGBA8

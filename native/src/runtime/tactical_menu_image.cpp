@@ -241,6 +241,20 @@ constexpr Stroke kAmpersand[]{
     {0.2F, 0.34F, 0.86F, 1.0F},   {0.86F, 1.0F, 0.7F, 0.74F},
     {0.7F, 0.74F, 0.42F, 1.0F},   {0.42F, 1.0F, 0.18F, 0.82F},
     {0.18F, 0.82F, 0.18F, 0.66F}, {0.18F, 0.66F, 0.86F, 0.23F}};
+constexpr Stroke kPipe[]{{0.5F, 0.0F, 0.5F, 1.0F}};
+constexpr Stroke kLess[]{{0.82F, 0.14F, 0.18F, 0.5F},
+                         {0.18F, 0.5F, 0.82F, 0.86F}};
+constexpr Stroke kGreater[]{{0.18F, 0.14F, 0.82F, 0.5F},
+                            {0.82F, 0.5F, 0.18F, 0.86F}};
+constexpr Stroke kPercent[]{{0.14F, 0.94F, 0.86F, 0.06F},
+                            {0.2F, 0.16F, 0.32F, 0.16F},
+                            {0.32F, 0.16F, 0.32F, 0.3F},
+                            {0.32F, 0.3F, 0.2F, 0.3F},
+                            {0.2F, 0.3F, 0.2F, 0.16F},
+                            {0.68F, 0.7F, 0.8F, 0.7F},
+                            {0.8F, 0.7F, 0.8F, 0.84F},
+                            {0.8F, 0.84F, 0.68F, 0.84F},
+                            {0.68F, 0.84F, 0.68F, 0.7F}};
 
 template <std::size_t Size>
 [[nodiscard]] constexpr Glyph MakeGlyph(const Stroke (&strokes)[Size],
@@ -308,6 +322,10 @@ template <std::size_t Size>
   case ']': return MakeGlyph(kRightBracket, 0.62F);
   case '#': return MakeGlyph(kHash);
   case '&': return MakeGlyph(kAmpersand);
+  case '|': return MakeGlyph(kPipe, 0.56F);
+  case '<': return MakeGlyph(kLess, 0.82F);
+  case '>': return MakeGlyph(kGreater, 0.82F);
+  case '%': return MakeGlyph(kPercent);
   case ' ': return Glyph{.strokes = {}, .advance = 0.72F};
   default: return MakeGlyph(kQuestion);
   }
@@ -842,6 +860,29 @@ void DrawCenteredText(DebugImage &image, const std::string_view text,
   DrawText(image, text, center_x - MeasureText(text, style) * 0.5F, y, style);
 }
 
+void DrawCenteredFittedText(DebugImage &image, const std::string_view text,
+                            const float center_x, const float y,
+                            const float max_width, const TextStyle &base,
+                            const float min_height = 7.5F) noexcept {
+  if (text.empty() || max_width <= 0.0F || base.height <= 0.0F)
+    return;
+  TextStyle fitted = base;
+  float eff_y = y;
+  const float measured = MeasureText(text, base);
+  if (measured > max_width && measured > 1.0e-3F) {
+    const float eff_h = std::max(min_height, base.height * (max_width / measured));
+    fitted.stroke_radius =
+        std::max(0.48F, base.stroke_radius * (eff_h / base.height));
+    fitted.height = eff_h;
+    eff_y = y + (base.height - eff_h) * 0.5F;
+  }
+  std::string_view clipped = text;
+  while (!clipped.empty() && MeasureText(clipped, fitted) > max_width)
+    clipped.remove_suffix(1U);
+  if (!clipped.empty())
+    DrawCenteredText(image, clipped, center_x, eff_y, fitted);
+}
+
 void DrawChrome(DebugImage &image, const std::string_view section,
                 const std::string_view index) noexcept {
   // Outer IPCA frame corner brackets.
@@ -1171,6 +1212,68 @@ void DrawBriefingScreen(DebugImage &image,
   DrawMenuRow(image, "ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
   DrawMenuRow(image, "RETURN", 506, 382, 232, model.selected_row == 1U);
   DrawHelp(image, "ENTER / CLICK  SELECT     ESC  RETURN");
+
+  constexpr Color kTelemetryBg{6U, 13U, 24U, 242U};
+  if (!model.agency_rank_label.empty()) {
+    FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F, kTelemetryBg,
+                    WithAlpha(kAmber, 225U), 1.2F);
+    DrawCenteredFittedText(image, model.agency_rank_label, 704.0F, 124.0F,
+                           336.0F,
+                           TextStyle{.height = 12.0F,
+                                     .stroke_radius = 0.68F,
+                                     .tracking = 0.14F,
+                                     .color = kAmber,
+                                     .shadow = true});
+  }
+  if (!model.sub_view_tab_hint.empty()) {
+    FillRoundedRect(image, 524.0F, 150.0F, 360.0F, 26.0F, 4.0F, kTelemetryBg,
+                    WithAlpha(kCyanBright, 220U), 1.1F);
+    DrawCenteredFittedText(image, model.sub_view_tab_hint, 704.0F, 157.5F,
+                           336.0F,
+                           TextStyle{.height = 11.0F,
+                                     .stroke_radius = 0.62F,
+                                     .tracking = 0.13F,
+                                     .color = kCyanBright,
+                                     .shadow = true});
+  }
+  if (!model.campaign_stats_line.empty()) {
+    FillRoundedRect(image, 332.0F, 208.0F, 372.0F, 24.0F, 3.5F, kTelemetryBg,
+                    WithAlpha(kElectricBlue, 215U), 1.1F);
+    DrawCenteredFittedText(image, model.campaign_stats_line, 518.0F, 215.0F,
+                           352.0F,
+                           TextStyle{.height = 10.5F,
+                                     .stroke_radius = 0.60F,
+                                     .tracking = 0.12F,
+                                     .color = kInk,
+                                     .shadow = true});
+  }
+  if (!model.agency_medals_line.empty()) {
+    FillRoundedRect(image, 76.0F, 432.0F, 808.0F, 34.0F, 4.0F, kTelemetryBg,
+                    WithAlpha(kAmber, 220U), 1.2F);
+    FillRect(image, 78, 437, 3, 24, kAmber);
+    DrawCenteredFittedText(image, model.agency_medals_line, 482.0F, 443.0F,
+                           772.0F,
+                           TextStyle{.height = 11.5F,
+                                     .stroke_radius = 0.64F,
+                                     .tracking = 0.10F,
+                                     .color = kAmber,
+                                     .shadow = true});
+  }
+}
+
+constexpr std::size_t kMaximumBriefingTelemetryBytes = 256U;
+
+[[nodiscard]] std::expected<void, std::string>
+ValidateOptionalTelemetryLine(const std::string_view line,
+                              const std::string_view field) {
+  if (line.size() > kMaximumBriefingTelemetryBytes)
+    return std::unexpected(std::string(field) + " exceeds the 256-byte limit");
+  for (const unsigned char character : line) {
+    if (character < 0x20U || character > 0x7eU)
+      return std::unexpected(std::string(field) +
+                             " must contain printable ASCII");
+  }
+  return {};
 }
 
 [[nodiscard]] std::expected<void, std::string>
@@ -1224,7 +1327,23 @@ ValidateModel(const TacticalMenuImageModel &model) {
   case TacticalMenuScreen::Briefing:
     if (model.selected_row > 1U)
       return std::unexpected("briefing selection is out of range");
-    return ValidateLabel(model.mission_label, "mission label", true);
+    if (auto validated = ValidateLabel(model.mission_label, "mission label", true);
+        !validated)
+      return validated;
+    if (auto validated = ValidateOptionalTelemetryLine(
+            model.agency_rank_label, "agency rank label");
+        !validated)
+      return validated;
+    if (auto validated = ValidateOptionalTelemetryLine(
+            model.campaign_stats_line, "campaign stats line");
+        !validated)
+      return validated;
+    if (auto validated = ValidateOptionalTelemetryLine(
+            model.agency_medals_line, "agency medals line");
+        !validated)
+      return validated;
+    return ValidateOptionalTelemetryLine(model.sub_view_tab_hint,
+                                         "sub-view tab hint");
   default:
     return std::unexpected("tactical menu screen is invalid");
   }

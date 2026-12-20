@@ -2422,6 +2422,93 @@ void CheckExtendedDiscUiCompositors()
                   cc_m0->pixels != cc_m5->pixels && cc_m0->pixels != cc_m17->pixels &&
                   cc_m0->pixels != cc_m0_cleared->pixels,
               "ComposeRetailCommandCenterFrame updates ring cursor node, band texture, and cleared-node mask across 18 levels");
+
+        // Wave 56: Command Center agency_medals_line bit-exact empty baseline and gold left-column delta.
+        FrontEndVisualScope::TextureMap font_cc_tex;
+        font_cc_tex.emplace("TORONTO1.TDX", make_tex(30U, 120U, 210U));
+        font_cc_tex.emplace("IPCACENTER1_UNLOCKED.TDX", make_tex(40U, 90U, 140U));
+        font_cc_tex.emplace("BUTTON.TDX", make_tex(120U, 160U, 200U));
+        font_cc_tex.emplace("BUTTON_HIGHLIGHT.TDX", make_tex(160U, 230U, 255U));
+        font_cc_tex.emplace("IPCA_LOGO.TDX", make_tex(80U, 210U, 255U));
+        font_cc_tex.emplace("MULTI_ICON.TDX", make_tex(255U, 230U, 120U));
+        FrontendVisualNodeIR cmd_font_root{
+            .identifier = "CMDCENTR_root",
+            .transform_values = kIdentityAffineTransform12.column_vectors,
+        };
+        FrontEndScreenBundle::VisualScopeMap font_cc_scopes;
+        font_cc_scopes.emplace("CMDCENTR", FrontEndScreenBundleTestAccess::MakeScope(
+            omega::asset::FrontendVisualDocumentIR{.root = std::move(cmd_font_root)},
+            FrontEndVisualScope::ResourceSet{}, std::move(font_cc_tex)));
+        FrontEndScreenBundle::FontMap cc_fonts;
+        FntV3IR cc_fnt = MakeFont();
+        for (auto& g : cc_fnt.glyphs)
+        {
+            g.u_left = 0.10F;
+            g.u_right = 0.13125F; // 8px glyph width on 256x256 atlas
+            g.v_top = 0.10F;
+            g.v_bottom = 0.1625F; // 16px glyph height matching DEFAULT.FNT row scale
+        }
+        cc_fonts.emplace("DEFAULT.FNT", std::move(cc_fnt));
+        FrontEndScreenBundle::TextureMap cc_atlases;
+        cc_atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+        const auto cmd_font_bundle = FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+            FrontEndScreenKey::Title,
+            omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("ROOT")},
+            "CMDCENTR", std::move(font_cc_scopes), std::move(cc_fonts), std::move(cc_atlases),
+            RetailStringTableIR{},
+            RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+
+        const auto cc_med_base = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+        });
+        const auto cc_med_empty = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "",
+        });
+        const auto cc_med_set = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "MEDALS: 4/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, SHARPSHOOTER]",
+        });
+        Check(cc_med_base.has_value() && cc_med_empty.has_value() && cc_med_set.has_value() &&
+                  cc_med_base->pixels == cc_med_empty->pixels &&
+                  cc_med_set->pixels != cc_med_base->pixels,
+              "ComposeRetailCommandCenterFrame keeps empty agency_medals_line bit-exact and renders non-empty medals");
+        if (cc_med_base && cc_med_set)
+        {
+            std::size_t left_strip_diffs = 0U;
+            std::size_t outside_strip_diffs = 0U;
+            for (std::uint32_t y = 0U; y < 448U; ++y)
+            {
+                for (std::uint32_t x = 0U; x < 640U; ++x)
+                {
+                    if (Pixel(*cc_med_base, x, y) != Pixel(*cc_med_set, x, y))
+                    {
+                        if (x >= 22U && x <= 182U && y >= 348U && y <= 394U)
+                            ++left_strip_diffs;
+                        else
+                            ++outside_strip_diffs;
+                    }
+                }
+            }
+            const auto gold_px = Pixel(*cc_med_set, 26U, 356U);
+            Check(left_strip_diffs > 200U && outside_strip_diffs == 0U &&
+                      gold_px[0U] > 110U && gold_px[1U] > 95U &&
+                      gold_px[2U] < 75U && gold_px[0U] > gold_px[1U] &&
+                      gold_px[1U] > gold_px[2U] && gold_px[3U] == 255U,
+                  "ComposeRetailCommandCenterFrame confines gold agency_medals_line strictly to open lower-left strip (x=22..182, y=348..394)");
+        }
     }
 
     // Wave 36: Mission Summary 01 COMPLETED vs 02 FAILED tab switching.

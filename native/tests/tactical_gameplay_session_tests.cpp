@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -992,6 +993,278 @@ void TestPauseDossierTabSteppingAndLabels()
                   PauseDossierTab::Briefing,
         "StepPauseDossierTab wraps forward/backward, handles INT_MIN, and clamps invalid values");
 }
+
+void TestCommandCenterSubViewTabSteppingAndLabels()
+{
+    using omega::gameplay::CommandCenterSubViewTab;
+    using omega::gameplay::CommandCenterSubViewTabLabel;
+    using omega::gameplay::kCommandCenterSubViewTabCount;
+    using omega::gameplay::StepCommandCenterSubViewTab;
+
+    static_assert(kCommandCenterSubViewTabCount == 4U);
+    static_assert(CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Hub) == "HUB");
+    static_assert(CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Briefing) == "BRIEFING");
+    static_assert(CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Medals) == "MEDALS");
+    static_assert(CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Dossier) == "DOSSIER");
+    static_assert(
+        StepCommandCenterSubViewTab(CommandCenterSubViewTab::Dossier, 1) ==
+        CommandCenterSubViewTab::Hub);
+    static_assert(
+        StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, -1) ==
+        CommandCenterSubViewTab::Dossier);
+
+    Check(kCommandCenterSubViewTabCount == 4U &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Hub) == "HUB" &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Briefing) == "BRIEFING" &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Medals) == "MEDALS" &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Dossier) == "DOSSIER" &&
+              CommandCenterSubViewTabLabel(static_cast<CommandCenterSubViewTab>(4U)) == "HUB" &&
+              CommandCenterSubViewTabLabel(static_cast<CommandCenterSubViewTab>(255U)) == "HUB",
+        "CommandCenterSubViewTabLabel returns canonical labels and clamps out-of-range enum values");
+
+    Check(StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, 0) ==
+                  CommandCenterSubViewTab::Hub &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Briefing, 0) ==
+                  CommandCenterSubViewTab::Briefing &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Medals, 0) ==
+                  CommandCenterSubViewTab::Medals &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Dossier, 0) ==
+                  CommandCenterSubViewTab::Dossier &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, 1) ==
+                  CommandCenterSubViewTab::Briefing &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Briefing, 1) ==
+                  CommandCenterSubViewTab::Medals &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Medals, 1) ==
+                  CommandCenterSubViewTab::Dossier &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Dossier, 1) ==
+                  CommandCenterSubViewTab::Hub &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, -1) ==
+                  CommandCenterSubViewTab::Dossier &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Dossier, -1) ==
+                  CommandCenterSubViewTab::Medals &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Medals, -1) ==
+                  CommandCenterSubViewTab::Briefing &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Briefing, -1) ==
+                  CommandCenterSubViewTab::Hub,
+        "StepCommandCenterSubViewTab cycles forward and backward with wrap-around across all 4 tabs");
+
+    const int int_min = std::numeric_limits<int>::min();
+    const int int_max = std::numeric_limits<int>::max(); // 2147483647 % 4 == 3
+    Check(StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, 5) ==
+                  CommandCenterSubViewTab::Briefing &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, -5) ==
+                  CommandCenterSubViewTab::Dossier &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Briefing, 7) ==
+                  CommandCenterSubViewTab::Hub &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Briefing, -7) ==
+                  CommandCenterSubViewTab::Medals &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, int_max) ==
+                  CommandCenterSubViewTab::Dossier &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Hub, int_min) ==
+                  CommandCenterSubViewTab::Hub &&
+              StepCommandCenterSubViewTab(CommandCenterSubViewTab::Medals, int_min) ==
+                  CommandCenterSubViewTab::Medals &&
+              StepCommandCenterSubViewTab(static_cast<CommandCenterSubViewTab>(4U), 0) ==
+                  CommandCenterSubViewTab::Hub &&
+              StepCommandCenterSubViewTab(static_cast<CommandCenterSubViewTab>(99U), 1) ==
+                  CommandCenterSubViewTab::Briefing &&
+              StepCommandCenterSubViewTab(static_cast<CommandCenterSubViewTab>(99U), -1) ==
+                  CommandCenterSubViewTab::Dossier,
+        "StepCommandCenterSubViewTab handles multi-step wrap, INT_MIN/INT_MAX, and out-of-range enum clamp");
+}
+
+void TestNpcVisualReloadCyclePerArchetypeAndFailSafes()
+{
+    using omega::gameplay::AdvanceNpcVisualReloadCycle;
+    using omega::gameplay::kMaxNpcVisualReloadSeconds;
+    using omega::gameplay::kMinNpcVisualReloadSeconds;
+    using omega::gameplay::NpcReloadCycleSpec;
+    using omega::gameplay::NpcReloadCycleSpecForArchetype;
+    using omega::gameplay::NpcVisualReloadState;
+
+    // Compile-time constexpr verification.
+    constexpr NpcReloadCycleSpec kCarbineSpec = NpcReloadCycleSpecForArchetype(1U);
+    static_assert(kCarbineSpec.burst_shots_before_reload == 5U);
+    constexpr bool kGadgetTriggersOnFirstShot = []() constexpr {
+        NpcVisualReloadState st{};
+        return AdvanceNpcVisualReloadCycle(st, true, 0.016F, 5U) &&
+               st.reload_transitions == 1U && st.shots_since_reload == 0U;
+    }();
+    static_assert(kGadgetTriggersOnFirstShot);
+
+    // 1. Verify all 6 WeaponMeshArchetype IDs (0..5) have distinct realistic specs,
+    // and out-of-range IDs clamp cleanly to Unknown (0).
+    const std::array<NpcReloadCycleSpec, 6U> specs{{
+        NpcReloadCycleSpecForArchetype(0U), // Unknown:  3 shots, 1.20s
+        NpcReloadCycleSpecForArchetype(1U), // Carbine:  5 shots, 1.45s
+        NpcReloadCycleSpecForArchetype(2U), // Smg:      6 shots, 1.25s
+        NpcReloadCycleSpecForArchetype(3U), // Marksman: 2 shots, 1.75s
+        NpcReloadCycleSpecForArchetype(4U), // Sidearm:  4 shots, 1.05s
+        NpcReloadCycleSpecForArchetype(5U), // Gadget:   1 shot,  0.95s
+    }};
+    Check(specs[0U].burst_shots_before_reload == 3U &&
+              std::fabs(specs[0U].default_reload_seconds - 1.20F) <= 1.0e-5F &&
+              specs[1U].burst_shots_before_reload == 5U &&
+              std::fabs(specs[1U].default_reload_seconds - 1.45F) <= 1.0e-5F &&
+              specs[2U].burst_shots_before_reload == 6U &&
+              std::fabs(specs[2U].default_reload_seconds - 1.25F) <= 1.0e-5F &&
+              specs[3U].burst_shots_before_reload == 2U &&
+              std::fabs(specs[3U].default_reload_seconds - 1.75F) <= 1.0e-5F &&
+              specs[4U].burst_shots_before_reload == 4U &&
+              std::fabs(specs[4U].default_reload_seconds - 1.05F) <= 1.0e-5F &&
+              specs[5U].burst_shots_before_reload == 1U &&
+              std::fabs(specs[5U].default_reload_seconds - 0.95F) <= 1.0e-5F &&
+              NpcReloadCycleSpecForArchetype(99U) == specs[0U],
+        "NpcReloadCycleSpecForArchetype maps every WeaponMeshArchetype to distinct burst and reload specs");
+
+    bool all_distinct = true;
+    for (std::size_t i = 0U; i < specs.size(); ++i)
+    {
+        for (std::size_t j = i + 1U; j < specs.size(); ++j)
+        {
+            if (specs[i].burst_shots_before_reload == specs[j].burst_shots_before_reload ||
+                std::fabs(specs[i].default_reload_seconds - specs[j].default_reload_seconds) <=
+                    1.0e-4F)
+            {
+                all_distinct = false;
+            }
+        }
+    }
+    Check(all_distinct, "every WeaponMeshArchetype (0..5) has distinct burst count and reload duration");
+
+    // 2. Full rising-edge burst -> reload -> mid-reload hold -> expiry -> second cycle
+    // across every archetype (0..5).
+    bool archetype_cycles_ok = true;
+    for (std::uint8_t arch = 0U; arch <= 5U; ++arch)
+    {
+        const NpcReloadCycleSpec spec = NpcReloadCycleSpecForArchetype(arch);
+        NpcVisualReloadState st{};
+
+        for (std::uint32_t cycle = 1U; cycle <= 2U; ++cycle)
+        {
+            for (std::uint32_t shot = 1U; shot < spec.burst_shots_before_reload; ++shot)
+            {
+                const bool rel_edge = AdvanceNpcVisualReloadCycle(st, true, 0.016F, arch);
+                // Held `firing_this_step == true` on consecutive ticks must NOT count extra shots.
+                const bool rel_held = AdvanceNpcVisualReloadCycle(st, true, 0.016F, arch);
+                const bool rel_low = AdvanceNpcVisualReloadCycle(st, false, 0.016F, arch);
+                if (rel_edge || rel_held || rel_low || st.shots_since_reload != shot ||
+                    st.reload_remaining_seconds != 0.0F || st.reload_transitions != (cycle - 1U))
+                {
+                    archetype_cycles_ok = false;
+                }
+            }
+
+            // Final shot of burst triggers transition into reload pose.
+            const bool entered_reload = AdvanceNpcVisualReloadCycle(st, true, 0.016F, arch);
+            if (!entered_reload || st.shots_since_reload != 0U ||
+                std::fabs(st.reload_remaining_seconds - spec.default_reload_seconds) > 1.0e-5F ||
+                st.reload_transitions != cycle)
+            {
+                archetype_cycles_ok = false;
+            }
+
+            // Mid-reload: stays reloading, decrements timer, and ignores stray firing pulses.
+            const float half_dur = spec.default_reload_seconds * 0.5F;
+            const bool mid_low = AdvanceNpcVisualReloadCycle(st, false, half_dur * 0.5F, arch);
+            const bool mid_pulse = AdvanceNpcVisualReloadCycle(st, true, half_dur * 0.5F, arch);
+            const bool mid_drop = AdvanceNpcVisualReloadCycle(st, false, 0.0F, arch);
+            if (!mid_low || !mid_pulse || !mid_drop || st.shots_since_reload != 0U ||
+                st.reload_transitions != cycle ||
+                std::fabs(st.reload_remaining_seconds - half_dur) > 1.0e-4F)
+            {
+                archetype_cycles_ok = false;
+            }
+
+            // Cooldown expiry returns cleanly to ready state.
+            const bool expired =
+                AdvanceNpcVisualReloadCycle(st, false, half_dur + 0.01F, arch);
+            if (expired || st.reload_remaining_seconds != 0.0F || st.shots_since_reload != 0U ||
+                st.was_firing || st.reload_transitions != cycle)
+            {
+                archetype_cycles_ok = false;
+            }
+        }
+    }
+    Check(archetype_cycles_ok,
+        "AdvanceNpcVisualReloadCycle counts rising-edge bursts, holds reload pose, expires to ready, and counts transitions for all archetypes");
+
+    // 3. .GUN reload_duration_seconds override + bounds clamping + invalid override fallback.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    {
+        NpcVisualReloadState gun_st{};
+        const bool rel_gun = AdvanceNpcVisualReloadCycle(gun_st, true, 0.016F, 5U, 1.85F);
+        Check(rel_gun && std::fabs(gun_st.reload_remaining_seconds - 1.85F) <= 1.0e-5F &&
+                  gun_st.reload_transitions == 1U,
+            "AdvanceNpcVisualReloadCycle applies positive finite .GUN reload_duration_seconds override");
+
+        NpcVisualReloadState min_clamp_st{};
+        const bool rel_min = AdvanceNpcVisualReloadCycle(min_clamp_st, true, 0.016F, 5U, 0.01F);
+        NpcVisualReloadState max_clamp_st{};
+        const bool rel_max = AdvanceNpcVisualReloadCycle(max_clamp_st, true, 0.016F, 5U, 99.0F);
+        Check(rel_min &&
+                  std::fabs(min_clamp_st.reload_remaining_seconds - kMinNpcVisualReloadSeconds) <=
+                      1.0e-5F &&
+                  rel_max &&
+                  std::fabs(max_clamp_st.reload_remaining_seconds - kMaxNpcVisualReloadSeconds) <=
+                      1.0e-5F,
+            "AdvanceNpcVisualReloadCycle clamps extreme positive .GUN overrides to safe visual bounds");
+
+        const float gadget_default = NpcReloadCycleSpecForArchetype(5U).default_reload_seconds;
+        const std::array<float, 5U> bad_overrides{0.0F, -1.25F, nan, inf, -inf};
+        bool bad_overrides_fallback = true;
+        for (const float bad_override : bad_overrides)
+        {
+            NpcVisualReloadState bad_st{};
+            const bool rel = AdvanceNpcVisualReloadCycle(bad_st, true, 0.016F, 5U, bad_override);
+            if (!rel || std::fabs(bad_st.reload_remaining_seconds - gadget_default) > 1.0e-5F)
+                bad_overrides_fallback = false;
+        }
+        Check(bad_overrides_fallback,
+            "AdvanceNpcVisualReloadCycle falls back to archetype default on zero/negative/NaN/Inf .GUN override");
+    }
+
+    // 4. Negative / NaN / +/-Inf dt_seconds and corrupted state fail-safes + Reset().
+    {
+        NpcVisualReloadState dt_st{};
+        const bool started = AdvanceNpcVisualReloadCycle(dt_st, true, 0.016F, 5U, 1.10F);
+        Check(started && std::fabs(dt_st.reload_remaining_seconds - 1.10F) <= 1.0e-5F,
+            "arm reload state for dt fail-safe checks");
+        const std::array<float, 4U> bad_dts{-0.50F, nan, inf, -inf};
+        for (const float bad_dt : bad_dts)
+        {
+            const bool still_reloading =
+                AdvanceNpcVisualReloadCycle(dt_st, false, bad_dt, 5U, 1.10F);
+            Check(still_reloading && std::isfinite(dt_st.reload_remaining_seconds) &&
+                      std::fabs(dt_st.reload_remaining_seconds - 1.10F) <= 1.0e-5F,
+                "negative/NaN/Inf dt_seconds never corrupts or increases reload_remaining_seconds");
+        }
+
+        NpcVisualReloadState corrupt_st{.shots_since_reload = 2U, .reload_remaining_seconds = nan};
+        Check(!AdvanceNpcVisualReloadCycle(corrupt_st, false, 0.016F, 4U) &&
+                  corrupt_st.reload_remaining_seconds == 0.0F,
+            "non-finite reload_remaining_seconds sanitizes cleanly to 0.0F");
+
+        corrupt_st.Reset();
+        Check(corrupt_st == NpcVisualReloadState{},
+            "NpcVisualReloadState::Reset restores clean default state");
+    }
+
+    // 5. Pure visual state: zero mutation of TacticalMissionWorld / TacticalWorldSnapshot.
+    {
+        TacticalGameplaySession session;
+        session.Initialize();
+        TacticalMissionWorld world;
+        world.ConfigureDefaultMissionGraph({10.0F, 0.0F, 0.0F}, {50.0F, 0.0F, 0.0F});
+        const auto snap_before = world.CaptureCheckpoint(session);
+        NpcVisualReloadState visual_reload{};
+        static_cast<void>(AdvanceNpcVisualReloadCycle(visual_reload, true, 0.016F, 5U, 1.25F));
+        const auto snap_after = world.CaptureCheckpoint(session);
+        Check(snap_before == snap_after && visual_reload.reload_transitions == 1U,
+            "NpcVisualReloadState operates purely outside TacticalWorldSnapshot");
+    }
+}
 } // namespace
 
 int main()
@@ -1007,6 +1280,8 @@ int main()
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
     TestSpatialAudioMixAndEmitterSelection();
     TestPauseDossierTabSteppingAndLabels();
+    TestCommandCenterSubViewTabSteppingAndLabels();
+    TestNpcVisualReloadCyclePerArchetypeAndFailSafes();
 
     if (g_failures != 0)
     {

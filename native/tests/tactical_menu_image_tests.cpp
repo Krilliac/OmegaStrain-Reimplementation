@@ -1124,6 +1124,33 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
               px_c_med != px_hc_med &&
               px_c_med != px_v_med,
           "PcDebriefView renders non-empty agency_medals_line distinctly across CustomIpca, WCAG high_contrast, and VanillaDisc");
+
+    // Wave 56: 6-medal Debrief horizontal padding check staying cleanly inside rw - 20.0F
+    // (x in [448..596], zero bleed into x=440..447 / x=597..604 corner brackets & card borders)
+    // and VanillaDisc kRw - 10.0F (zero bleed into x>=597 right rule).
+    constexpr std::string_view kSixMedalsLine =
+        "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]";
+    PcDebriefSummary deb_c_6med = deb_c_comp;
+    deb_c_6med.agency_medals_line = kSixMedalsLine;
+    PcDebriefSummary deb_hc_6med = deb_hc_base;
+    deb_hc_6med.agency_medals_line = kSixMedalsLine;
+    PcDebriefSummary deb_v_6med = deb_v_comp;
+    deb_v_6med.agency_medals_line = kSixMedalsLine;
+
+    const auto px_c_6med = render_debrief(deb_c_6med);
+    const auto px_hc_6med = render_debrief(deb_hc_6med);
+    const auto px_v_6med = render_debrief(deb_v_6med);
+    Check(px_c_6med != px_c_base && px_c_6med != px_c_med &&
+              px_hc_6med != px_hc_base && px_v_6med != px_v_base &&
+              RegionDifferenceBytes(px_c_base, px_c_6med, kDebW, 450U, 341U, 144U, 7U) > 250U &&
+              RegionDifferenceBytes(px_c_base, px_c_6med, kDebW, 450U, 348U, 144U, 7U) > 250U &&
+              RegionDifferenceBytes(px_c_base, px_c_6med, kDebW, 440U, 332U, 8U, 24U) == 0U &&
+              RegionDifferenceBytes(px_c_base, px_c_6med, kDebW, 597U, 332U, 8U, 24U) == 0U &&
+              RegionDifferenceBytes(px_hc_base, px_hc_6med, kDebW, 440U, 332U, 8U, 24U) == 0U &&
+              RegionDifferenceBytes(px_hc_base, px_hc_6med, kDebW, 597U, 332U, 8U, 24U) == 0U &&
+              RegionDifferenceBytes(px_v_base, px_v_6med, kDebW, 390U, 342U, 204U, 17U) > 300U &&
+              RegionDifferenceBytes(px_v_base, px_v_6med, kDebW, 597U, 330U, 24U, 30U) == 0U,
+          "PcDebriefView 6-medal summary wraps onto 2 centered lines strictly inside rw - 20.0F (and kRw - 10.0F) clear of corner brackets and borders");
   }
 
   // 6e. PcPauseMenuView persistent campaign rank & stats in VanillaDisc and CustomIpca
@@ -1394,6 +1421,49 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
           "across CustomIpca, WCAG high_contrast, and VanillaDisc with clean bounds "
           "and intact disc_composed_rgba8 passthrough");
   }
+
+  // 6h. Wave 56: VanillaCommandCenter agency_medals_line + sub_view_tab_hint
+  //     (bit-exact empty baseline and non-overlapping header-margin placement).
+  {
+    VanillaCommandCenterViewData cc_w56_base = cc_fnt_data;
+    cc_w56_base.agency_rank_label = "R4 SENIOR AGENT";
+    cc_w56_base.campaign_stats_line = "08/18 CLEARED  BEST 16:40  SCORE 6200";
+    const auto cc_w56_def = render_cc(cc_w56_base);
+
+    VanillaCommandCenterViewData cc_w56_empty = cc_w56_base;
+    cc_w56_empty.agency_medals_line = "";
+    cc_w56_empty.sub_view_tab_hint = "";
+    const auto cc_w56_emp = render_cc(cc_w56_empty);
+    Check(cc_w56_emp == cc_w56_def,
+          "RasterizeVanillaCommandCenterRgba8 keeps empty agency_medals_line and sub_view_tab_hint bit-exact");
+
+    VanillaCommandCenterViewData cc_w56_med = cc_w56_base;
+    cc_w56_med.agency_medals_line =
+        "MEDALS: 4/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, SHARPSHOOTER]";
+    const auto cc_med_px = render_cc(cc_w56_med);
+
+    VanillaCommandCenterViewData cc_w56_tab = cc_w56_base;
+    cc_w56_tab.sub_view_tab_hint = "[A/D] VIEW: BRIEFING (2/4)";
+    const auto cc_tab_px = render_cc(cc_w56_tab);
+
+    VanillaCommandCenterViewData cc_w56_both = cc_w56_med;
+    cc_w56_both.sub_view_tab_hint = cc_w56_tab.sub_view_tab_hint;
+    const auto cc_both_px = render_cc(cc_w56_both);
+
+    bool trail_ok = true;
+    for (std::size_t i = kCcBytes; i < kCcBytes + kTrailBytes; ++i) {
+      if (cc_both_px[i] != 0xA5U) {
+        trail_ok = false;
+        break;
+      }
+    }
+    Check(trail_ok && cc_med_px != cc_w56_def && cc_tab_px != cc_w56_def &&
+              cc_both_px != cc_med_px && cc_both_px != cc_tab_px &&
+              RegionDifferenceBytes(cc_w56_def, cc_med_px, kCcW, 316U, 90U, 304U, 16U) > 200U &&
+              RegionDifferenceBytes(cc_w56_def, cc_tab_px, kCcW, 22U, 90U, 270U, 16U) > 150U &&
+              RegionDifferenceBytes(cc_w56_def, cc_both_px, kCcW, 120U, 134U, 400U, 220U) == 0U,
+          "RasterizeVanillaCommandCenterRgba8 renders medals and sub_view_tab_hint cleanly without touching centered 6-row menu");
+  }
 }
 } // namespace
 
@@ -1500,6 +1570,72 @@ int main() {
             CountWarmCoverageTones(*briefing_image) >= 4U,
         "all four IPCA tactical menu screens contain supersampled warm amber "
         "coverage tones");
+
+  // Wave 56: TacticalMenuScreen::Briefing optional rank, stats, 6-medal line, and tab hint
+  // (bit-exact when empty; pairwise distinct and non-overlapping when populated).
+  {
+    TacticalMenuImageModel briefing_empty_ext = briefing;
+    briefing_empty_ext.agency_rank_label = "";
+    briefing_empty_ext.campaign_stats_line = "";
+    briefing_empty_ext.agency_medals_line = "";
+    briefing_empty_ext.sub_view_tab_hint = "";
+    const auto briefing_empty_ext_img = BuildTacticalMenuImage(briefing_empty_ext);
+    Check(briefing_image && briefing_empty_ext_img &&
+              briefing_empty_ext_img->rgba8_pixels == briefing_image->rgba8_pixels,
+          "TacticalMenuScreen::Briefing with empty optional telemetry fields is bit-exact identical to baseline");
+
+    TacticalMenuImageModel b_rank = briefing;
+    b_rank.agency_rank_label = "RANK: R6 LEAD OPERATIVE";
+    TacticalMenuImageModel b_tab = briefing;
+    b_tab.sub_view_tab_hint = "[A/D | TAB] VIEW: MEDALS (3/4)";
+    TacticalMenuImageModel b_stats = briefing;
+    b_stats.campaign_stats_line = "12/18 CLEARED  BEST 22:14  SCORE 14500";
+    TacticalMenuImageModel b_medals = briefing;
+    b_medals.agency_medals_line =
+        "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]";
+    TacticalMenuImageModel b_all = briefing;
+    b_all.agency_rank_label = b_rank.agency_rank_label;
+    b_all.sub_view_tab_hint = b_tab.sub_view_tab_hint;
+    b_all.campaign_stats_line = b_stats.campaign_stats_line;
+    b_all.agency_medals_line = b_medals.agency_medals_line;
+
+    const auto img_rank = BuildTacticalMenuImage(b_rank);
+    const auto img_tab = BuildTacticalMenuImage(b_tab);
+    const auto img_stats = BuildTacticalMenuImage(b_stats);
+    const auto img_medals = BuildTacticalMenuImage(b_medals);
+    const auto img_all = BuildTacticalMenuImage(b_all);
+    Check(img_rank && img_tab && img_stats && img_medals && img_all &&
+              IsFullOpaqueFrame(*img_rank) && IsFullOpaqueFrame(*img_tab) &&
+              IsFullOpaqueFrame(*img_stats) && IsFullOpaqueFrame(*img_medals) &&
+              IsFullOpaqueFrame(*img_all) &&
+              DifferenceCount(*briefing_image, *img_rank) > 400U &&
+              DifferenceCount(*briefing_image, *img_tab) > 400U &&
+              DifferenceCount(*briefing_image, *img_stats) > 400U &&
+              DifferenceCount(*briefing_image, *img_medals) > 800U &&
+              DifferenceCount(*img_rank, *img_tab) > 400U &&
+              DifferenceCount(*img_stats, *img_medals) > 800U &&
+              DifferenceCount(*img_medals, *img_all) > 800U,
+          "TacticalMenuScreen::Briefing renders distinct opaque WCAG-legible rank, stats, 6-medal, and tab-hint overlays");
+    if (briefing_image && img_all) {
+      const auto base_u8 = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(briefing_image->rgba8_pixels.data()),
+          briefing_image->rgba8_pixels.size());
+      const auto all_u8 = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t *>(img_all->rgba8_pixels.data()),
+          img_all->rgba8_pixels.size());
+      Check(RegionDifferenceBytes(base_u8, all_u8, 960U, 106U, 240U, 598U, 56U) == 0U &&
+                RegionDifferenceBytes(base_u8, all_u8, 960U, 214U, 382U, 524U, 42U) == 0U,
+            "TacticalMenuScreen::Briefing telemetry pills keep mission card and action buttons untouched");
+    }
+
+    TacticalMenuImageModel bad_medals = briefing;
+    bad_medals.agency_medals_line = "MEDALS\nNONPRINTABLE";
+    CheckRejected(bad_medals, "briefing rejects non-printable telemetry bytes");
+
+    const std::string overlong_medals(257U, 'M');
+    bad_medals.agency_medals_line = overlong_medals;
+    CheckRejected(bad_medals, "briefing rejects >256-byte telemetry lines");
+  }
 
   TacticalMenuImageModel invalid = title;
   invalid.selected_row = 3U;

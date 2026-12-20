@@ -9,6 +9,7 @@
 
 #include "tactical_mission_world.h"
 
+#include "omega/asset/interchange_exporters.h"
 #include "omega/content/game_data_service.h"
 #include "omega/frontend_presentation/retail_front_end_frame.h"
 #include "omega/retail/pop_game_objects_decoder.h"
@@ -20,10 +21,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -52,6 +56,80 @@ constexpr std::uint64_t kCohortFloor = 32U;
         return std::nullopt;
     return std::filesystem::path(value);
 #endif
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> DiscUiDumpDirPath()
+{
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const wchar_t* const value = _wgetenv(L"OPENOMEGA_DISC_UI_DUMP_DIR");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (value == nullptr || value[0] == L'\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#else
+    const char* const value = std::getenv("OPENOMEGA_DISC_UI_DUMP_DIR");
+    if (value == nullptr || value[0] == '\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#endif
+}
+
+[[nodiscard]] bool DumpDiscUiFrame2xPng(
+    const std::filesystem::path& dump_dir,
+    const std::string_view file_name,
+    const frontend::presentation::OwnedRgba8Frame& frame)
+{
+    if (frame.width == 0U || frame.height == 0U ||
+        frame.pixels.size() !=
+            static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 4U)
+    {
+        return false;
+    }
+    const std::uint32_t out_w = frame.width * 2U;
+    const std::uint32_t out_h = frame.height * 2U;
+    std::vector<std::uint8_t> upscaled(
+        static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h) * 4U, 0U);
+    for (std::uint32_t y = 0U; y < frame.height; ++y)
+    {
+        for (std::uint32_t x = 0U; x < frame.width; ++x)
+        {
+            const std::size_t src =
+                (static_cast<std::size_t>(y) * frame.width + x) * 4U;
+            const std::array<std::uint8_t, 4U> px{
+                frame.pixels[src + 0U], frame.pixels[src + 1U],
+                frame.pixels[src + 2U], frame.pixels[src + 3U]};
+            for (std::uint32_t dy = 0U; dy < 2U; ++dy)
+            {
+                const std::size_t row =
+                    static_cast<std::size_t>(y * 2U + dy) * out_w;
+                for (std::uint32_t dx = 0U; dx < 2U; ++dx)
+                {
+                    const std::size_t dst = (row + (x * 2U + dx)) * 4U;
+                    upscaled[dst + 0U] = px[0U];
+                    upscaled[dst + 1U] = px[1U];
+                    upscaled[dst + 2U] = px[2U];
+                    upscaled[dst + 3U] = px[3U];
+                }
+            }
+        }
+    }
+    const auto png = asset::ExportRgba8ToPng(
+        out_w, out_h, std::span<const std::uint8_t>{upscaled});
+    if (!png.has_value())
+        return false;
+    std::ofstream out(
+        dump_dir / std::filesystem::path(file_name), std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    out.write(reinterpret_cast<const char*>(png->data()),
+        static_cast<std::streamsize>(png->size()));
+    return out.good();
 }
 
 [[nodiscard]] std::string Shown(const std::uint64_t value)
@@ -321,13 +399,47 @@ int main()
               << " errors=" << errors << "\n";
 
     // Verify genuine disc vanilla UI screens & arcade HUD load and compose cleanly on mounted data.
+    const std::optional<std::filesystem::path> dump_dir = DiscUiDumpDirPath();
+    std::uint32_t dumped_pngs = 0U;
+    if (dump_dir.has_value())
+    {
+        std::error_code dir_ec;
+        std::filesystem::create_directories(*dump_dir, dir_ec);
+    }
     std::uint32_t ui_screens_ok = 0U;
-    if (const auto cmd = service->LoadRetailUiScreen(content::RetailUiScreenKey::CommandCenter);
-        cmd.has_value())
+    const auto cmd = service->LoadRetailUiScreen(content::RetailUiScreenKey::CommandCenter);
+    if (cmd.has_value())
     {
         if (const auto frame = frontend::presentation::ComposeRetailCommandCenterFrame(*cmd);
             frame && frame->width == 640U && frame->height == 448U)
+        {
             ++ui_screens_ok;
+        }
+        if (dump_dir.has_value())
+        {
+            const frontend::presentation::RetailCommandCenterFrameParams qa_cc{
+                .level_code = "SECTOR 01",
+                .agent_callsign = "OPERATIVE",
+                .rank_label = "AGENT IV",
+                .primary_title = "SECTOR 01",
+                .secondary_title = "SECTOR 01  (18/18 CLEARED)",
+                .animation_tick = 0U,
+                .adapt_ps2_text_for_pc = true,
+                .selected_mission_index = 0U,
+                .mission_count = 18U,
+                .campaign_stats_line = "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
+                .agency_rank_label = "AGENT IV DIRECTOR",
+                .completed_mission_mask = 0x3FFFFU,
+                .agency_medals_line =
+                    "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP | CAMPAIGN | SHARPSHOOTER | GHOST]",
+            };
+            if (const auto qa_frame =
+                    frontend::presentation::ComposeRetailCommandCenterFrame(*cmd, qa_cc);
+                qa_frame && DumpDiscUiFrame2xPng(*dump_dir, "cmdcentr_hub_1280x896.png", *qa_frame))
+            {
+                ++dumped_pngs;
+            }
+        }
     }
     const auto base = service->LoadRetailUiScreen(content::RetailUiScreenKey::InGameBaseShell);
     const auto pause = service->LoadRetailUiScreen(content::RetailUiScreenKey::InGamePauseMenu);
@@ -337,10 +449,48 @@ int main()
         ++ui_screens_ok; // InGameBaseShell
         if (const auto f_pause = frontend::presentation::ComposeRetailInGamePauseFrame(*pause, *base);
             f_pause && f_pause->width == 640U && f_pause->height == 448U)
+        {
             ++ui_screens_ok;
+            if (dump_dir.has_value() &&
+                DumpDiscUiFrame2xPng(*dump_dir, "pause_main_1280x896.png", *f_pause))
+            {
+                ++dumped_pngs;
+            }
+        }
         if (const auto f_sum = frontend::presentation::ComposeRetailMissionSummaryFrame(*sum, *base);
             f_sum && f_sum->width == 640U && f_sum->height == 448U)
+        {
             ++ui_screens_ok;
+        }
+        if (dump_dir.has_value())
+        {
+            constexpr std::array<std::string_view, 3U> kSumLines{{
+                "PRIMARY OBJECTIVES COMPLETE",
+                "BONUS OBJECTIVES COMPLETE",
+                "ACCURACY: 92%   DAMAGE TAKEN: 0",
+            }};
+            const frontend::presentation::RetailMissionSummaryFrameParams qa_sum{
+                .show_failed_tab = false,
+                .heading_override = "MISSION COMPLETE",
+                .summary_lines = kSumLines,
+                .completed_value = "4 / 4",
+                .time_value = "03:12",
+                .par_value = "05:00",
+                .continue_prompt = "ENTER: CONTINUE   TAB: FAILED TAB",
+                .adapt_ps2_text_for_pc = true,
+                .agency_rank_label = "AGENT IV DIRECTOR",
+                .campaign_progress_line = "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
+                .agency_medals_line =
+                    "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP | CAMPAIGN | SHARPSHOOTER | GHOST]",
+            };
+            if (const auto qa_sum_frame =
+                    frontend::presentation::ComposeRetailMissionSummaryFrame(*sum, *base, qa_sum);
+                qa_sum_frame &&
+                DumpDiscUiFrame2xPng(*dump_dir, "summary_debrief_1280x896.png", *qa_sum_frame))
+            {
+                ++dumped_pngs;
+            }
+        }
     }
     if (const auto hud = service->LoadRetailArcadeHudBundle(); hud.has_value())
     {
@@ -378,9 +528,164 @@ int main()
             {
                 ++ui_screens_ok;
             }
+            if (dump_dir.has_value())
+            {
+                auto dump_sub = [&](const std::string_view fname,
+                                    const content::FrontEndScreenBundle* const shell,
+                                    const std::string_view heading,
+                                    const std::string_view subheading,
+                                    const std::span<const std::string_view> lines,
+                                    const std::string_view footer) {
+                    if (const auto qa = frontend::presentation::ComposeRetailSubViewFrame(
+                            *bundle, shell,
+                            {.heading = heading,
+                             .subheading = subheading,
+                             .body_lines = lines,
+                             .footer_prompt = footer,
+                             .adapt_ps2_text_for_pc = true,
+                             .suppress_static_gui_text = true});
+                        qa && DumpDiscUiFrame2xPng(*dump_dir, fname, *qa))
+                    {
+                        ++dumped_pngs;
+                    }
+                };
+                switch (sub_key)
+                {
+                case content::RetailUiScreenKey::OptionsMenu:
+                {
+                    constexpr std::array<std::string_view, 2U> lines{{
+                        "PC KEYBINDINGS & AUDIO SETTINGS",
+                        "SUPPRESS_STATIC_GUI_TEXT = TRUE",
+                    }};
+                    dump_sub("modal_gameopt_1280x896.png", nullptr,
+                        "OPTIONS", "GAMEOPT BACKDROP", lines, "ESC: BACK");
+                    break;
+                }
+                case content::RetailUiScreenKey::OptionsAdvanced:
+                {
+                    constexpr std::array<std::string_view, 2U> lines{{
+                        "GRAPHICS & ACCESSIBILITY SETTINGS",
+                        "SUPPRESS_STATIC_GUI_TEXT = TRUE",
+                    }};
+                    dump_sub("modal_gameopt2_1280x896.png", nullptr,
+                        "ADVANCED OPTIONS", "GAMEOPT2 BACKDROP", lines, "ESC: BACK");
+                    break;
+                }
+                case content::RetailUiScreenKey::AgentMenu:
+                {
+                    constexpr std::array<std::string_view, 2U> lines{{
+                        "OPERATIVE LOADOUT & UNIFORM VARIANT",
+                        "SUPPRESS_STATIC_GUI_TEXT = TRUE",
+                    }};
+                    dump_sub("modal_agentopn_1280x896.png", nullptr,
+                        "AGENT OPTIONS", "AGENTOPN BACKDROP", lines, "ESC: BACK");
+                    break;
+                }
+                case content::RetailUiScreenKey::ShellModal:
+                {
+                    constexpr std::array<std::string_view, 2U> lines{{
+                        "SAVE SLOTS & PROFILE MANAGEMENT",
+                        "SUPPRESS_STATIC_GUI_TEXT = TRUE",
+                    }};
+                    dump_sub("modal_shell_1280x896.png", nullptr,
+                        "SAVE SLOTS", "SHELL BACKDROP", lines, "ESC: BACK");
+                    break;
+                }
+                case content::RetailUiScreenKey::MpJoinLobby:
+                {
+                    constexpr std::array<std::string_view, 2U> lines{{
+                        "LAN CO-OP LOBBY & SESSION DISCOVERY",
+                        "SUPPRESS_STATIC_GUI_TEXT = TRUE",
+                    }};
+                    dump_sub("modal_joinmis_1280x896.png", nullptr,
+                        "CO-OP LOBBY", "JOINMIS BACKDROP", lines, "ESC: BACK");
+                    break;
+                }
+                case content::RetailUiScreenKey::Briefing:
+                {
+                    constexpr std::array<std::string_view, 3U> lines{{
+                        "SECTOR 1 / 18: SECTOR 01 [READY]",
+                        "CAMPAIGN ZONES CLEARED: 18 / 18",
+                        "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP]",
+                    }};
+                    dump_sub("pause_briefing_1280x896.png", base_ptr,
+                        "BRIEFING", "MISSION BRIEFING", lines, "[ / ] TAB   ESC: RESUME");
+                    dump_sub("cmdcentr_briefing_1280x896.png", base_ptr,
+                        "MISSION BRIEFING", "SECTOR 01", lines,
+                        "TAB: HUB [BRIEFING] MEDALS DOSSIER (A/D)");
+                    break;
+                }
+                case content::RetailUiScreenKey::EquipSetup:
+                {
+                    constexpr std::array<std::string_view, 3U> lines{{
+                        "SLOT: PRIMARY   CLASS: CARBINE [.GUN]",
+                        "MAGAZINE: 30 / 120   RELOAD: 1.45s",
+                        "GADGET: TACTICAL THROWABLE",
+                    }};
+                    dump_sub("pause_eqsetup_1280x896.png", base_ptr,
+                        "LOADOUT", "EQUIPMENT SETUP", lines, "[ / ] TAB   ESC: RESUME");
+                    break;
+                }
+                case content::RetailUiScreenKey::Stats:
+                {
+                    constexpr std::array<std::string_view, 3U> lines{{
+                        "RANK: AGENT IV DIRECTOR",
+                        "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
+                        "SQUAD LINK: SOLO   PEERS: 0",
+                    }};
+                    dump_sub("pause_stats_1280x896.png", base_ptr,
+                        "AGENCY", "CAREER STATS", lines, "[ / ] TAB   ESC: RESUME");
+                    break;
+                }
+                case content::RetailUiScreenKey::Medals:
+                {
+                    constexpr std::array<std::string_view, 4U> lines{{
+                        "RANK TIER: AGENT IV DIRECTOR",
+                        "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
+                        "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP]",
+                        "  * CAMPAIGN CLEAR  * SHARPSHOOTER  * GHOST PROTOCOL",
+                    }};
+                    dump_sub("pause_medals_1280x896.png", base_ptr,
+                        "MEDALS", "AGENCY COMMENDATIONS", lines, "[ / ] TAB   ESC: RESUME");
+                    dump_sub("cmdcentr_medals_1280x896.png", base_ptr,
+                        "AGENCY MEDALS & RANKS", "AGENT IV - DIRECTOR", lines,
+                        "TAB: HUB BRIEFING [MEDALS] DOSSIER (A/D)");
+                    break;
+                }
+                case content::RetailUiScreenKey::Dossiers:
+                {
+                    constexpr std::array<std::string_view, 4U> lines{{
+                        "CALLSIGN: OPERATIVE",
+                        "AGENCY RANK: AGENT IV DIRECTOR",
+                        "UNIFORM VARIANT: BODY 1/4   HEAD 1/4",
+                        "MEDALS: 6/6",
+                    }};
+                    dump_sub("cmdcentr_dossiers_1280x896.png", base_ptr,
+                        "OPERATIVE DOSSIER", "AGENT: OPERATIVE", lines,
+                        "TAB: HUB BRIEFING MEDALS [DOSSIER] (A/D)");
+                    break;
+                }
+                case content::RetailUiScreenKey::Ranks:
+                {
+                    constexpr std::array<std::string_view, 3U> lines{{
+                        "RANK TIER: AGENT IV DIRECTOR",
+                        "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
+                        "MEDALS: 6/6",
+                    }};
+                    dump_sub("cmdcentr_ranks_1280x896.png", base_ptr,
+                        "AGENCY RANKS", "AGENT IV - DIRECTOR", lines,
+                        "TAB: HUB BRIEFING [MEDALS] DOSSIER (A/D)");
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
         }
     }
     std::cout << "  disc_ui_screens=" << ui_screens_ok << "/17\n";
+    if (dump_dir.has_value())
+        std::cout << "  disc_ui_png_dumps=" << dumped_pngs << "\n";
     if (ui_screens_ok != 17U)
     {
         std::cout << "ERROR retail UI disc composition failed\n";

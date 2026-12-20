@@ -710,6 +710,9 @@ public:
     }
     [[nodiscard]] bool vanilla_ui_font_loaded() const noexcept;
     [[nodiscard]] bool vanilla_command_center_active() const noexcept;
+    [[nodiscard]] gameplay::CommandCenterSubViewTab command_center_sub_view_tab() const noexcept;
+    void StepCommandCenterSubViewTabLive(int delta) noexcept;
+    void ResetCommandCenterSubViewTab() noexcept;
     void ToggleUiThemeLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
     [[nodiscard]] bool pc_debrief_panel_active() const noexcept;
@@ -1282,6 +1285,19 @@ private:
         // Directory-only references bound to the mount that made them. Rebuilt with the
         // scene on every level switch; the service rejects a foreign or re-mounted source.
         std::optional<content::LevelAudioIndex> audio_index{};
+        struct SpatialAmbientEmitter final
+        {
+            asset::Float3IR position{};
+            runtime::AudioClipHandle mixer_clip{};
+            runtime::AudioClipHandle rt_clip{};
+            float cooldown_remaining_seconds = 0.0F;
+            float last_gain = 0.0F;
+            float last_pan = 0.0F;
+            bool last_occluded = false;
+        };
+        std::vector<SpatialAmbientEmitter> ambient_emitters{};
+        std::uint32_t spatial_emitter_triggers = 0U;
+        std::uint32_t spatial_emitter_occluded_triggers = 0U;
 
         using ZoneTrigger = SandboxCheckpointTrigger;
         using Checkpoint = SandboxCheckpoint;
@@ -1703,7 +1719,7 @@ private:
                 UploadedIsoActorGpu actor_gpu{};
                 std::array<UploadedIsoActorGpu, kMaxExtraPoseSlots> extra_pose_gpus{};
                 std::size_t pose_slot_count = 1U;
-                std::array<std::uint8_t, 5U> bucket_to_slot{0U, 0U, 0U, 0U, 0U};
+                std::array<std::uint8_t, 6U> bucket_to_slot{0U, 0U, 0U, 0U, 0U, 0U};
                 std::array<std::size_t, 4U> slot_clip_indices{0U, 0U, 0U, 0U};
                 std::array<float, 4U> slot_eval_times{-1.0F, -1.0F, -1.0F, -1.0F};
                 std::array<gameplay::ActorPoseBlendState, 4U> slot_pose_blends{};
@@ -1714,6 +1730,9 @@ private:
             std::array<IsoNpcModelVariant, kMaxNpcActorVariants> npc_actor_variants{};
             std::size_t npc_actor_variant_count = 0U;
             std::vector<std::uint8_t> npc_variant_indices{};
+            std::vector<gameplay::NpcVisualReloadState> npc_visual_reload_states{};
+            std::vector<float> npc_last_weapon_cooldowns{};
+            std::uint32_t npc_reload_pose_transitions = 0U;
             struct SpatialAmbientEmitter
             {
                 asset::Float3IR position{};
@@ -1946,6 +1965,8 @@ private:
         std::string canonical_viewer_hud_last_text{};
         std::vector<std::byte> canonical_viewer_hud_pixels{};
         BriefingRoomSession briefing_room_session{};
+        gameplay::CommandCenterSubViewTab command_center_sub_view_tab =
+            gameplay::CommandCenterSubViewTab::Hub;
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
@@ -1994,6 +2015,8 @@ private:
             bool built_vanilla_font_valid = false;
             std::size_t built_selected_mission_index = 0U;
             std::uint64_t built_campaign_hash = 0ULL;
+            gameplay::CommandCenterSubViewTab built_command_center_tab =
+                gameplay::CommandCenterSubViewTab::Hub;
         };
         std::unique_ptr<IpcaPreviewPanel> ipca_preview;
         struct VanillaCommandCenterPanel final
@@ -2045,6 +2068,8 @@ private:
             std::optional<content::FrontEndScreenBundle> equip_setup_screen{};
             std::optional<content::FrontEndScreenBundle> stats_screen{};
             std::optional<content::FrontEndScreenBundle> medals_screen{};
+            std::optional<content::FrontEndScreenBundle> dossiers_screen{};
+            std::optional<content::FrontEndScreenBundle> ranks_screen{};
             std::vector<std::uint8_t> options_backdrop_rgba8{};
             std::uint32_t options_backdrop_w = 0U;
             std::uint32_t options_backdrop_h = 0U;
@@ -2070,6 +2095,8 @@ private:
             bool equip_setup_load_attempted = false;
             bool stats_load_attempted = false;
             bool medals_load_attempted = false;
+            bool dossiers_load_attempted = false;
+            bool ranks_load_attempted = false;
         };
         std::unique_ptr<CachedVanillaDiscUiBundles> vanilla_disc_ui;
         std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;
@@ -2401,7 +2428,20 @@ private:
         std::string& out_code_storage,
         std::string& out_label_storage,
         std::string* out_rank_storage = nullptr,
-        std::string* out_stats_storage = nullptr) const;
+        std::string* out_stats_storage = nullptr,
+        std::string* out_medals_storage = nullptr,
+        std::string* out_tab_hint_storage = nullptr) const;
+    void LazyLoadVanillaCommandCenterSubViewBundle(
+        gameplay::CommandCenterSubViewTab active_tab) noexcept;
+    [[nodiscard]] bool TryComposeVanillaCommandCenterSubView(
+        gameplay::CommandCenterSubViewTab active_tab,
+        const VanillaCommandCenterViewData& data,
+        const profiles::CampaignAgencyRankInfo& rank_info,
+        const profiles::AgencyMedalSummary& medals_summary,
+        std::string_view callsign,
+        std::size_t mission_index,
+        std::size_t mission_count,
+        std::vector<std::uint8_t>& out_rgba) noexcept;
     [[nodiscard]] bool RefreshVanillaCommandCenterPanel() noexcept;
     void ReleaseVanillaCommandCenterPanel() noexcept;
     [[nodiscard]] static std::optional<content::OwnedRgba8Texture>

@@ -176,6 +176,7 @@ struct RetailCommandCenterFrameParams final
     std::string_view campaign_stats_line{};
     std::string_view agency_rank_label{};
     std::uint32_t completed_mission_mask = 0U;
+    std::string_view agency_medals_line{};
 };
 
 // [any thread; stateless/reentrant] Composes the genuine disc Command Center

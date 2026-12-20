@@ -158,6 +158,71 @@ inline void DrawCenteredIpcaFitted(const ipca_ui::Rgba8Surface s, const std::str
         tracking, false, {0U, 0U, 0U, 0U}, max_width);
 }
 
+struct MedalsLineSplit final
+{
+    std::string_view first{};
+    std::string_view second{};
+};
+
+[[nodiscard]] constexpr MedalsLineSplit SplitMedalsLineTwoRows(
+    const std::string_view text) noexcept
+{
+    if (text.size() <= 1U)
+        return {.first = text, .second = {}};
+    const std::size_t mid = text.size() / 2U;
+    std::size_t best_comma = std::string_view::npos;
+    std::size_t best_comma_dist = text.size();
+    for (std::size_t i = 0U; i + 1U < text.size(); ++i)
+    {
+        if (text[i] == ',')
+        {
+            const std::size_t split = i + 1U;
+            const std::size_t dist = (split > mid) ? (split - mid) : (mid - split);
+            if (dist < best_comma_dist)
+            {
+                best_comma_dist = dist;
+                best_comma = split;
+            }
+        }
+    }
+    if (best_comma != std::string_view::npos)
+    {
+        const std::string_view first = text.substr(0U, best_comma);
+        std::string_view second = text.substr(best_comma);
+        while (!second.empty() && second.front() == ' ')
+            second.remove_prefix(1U);
+        if (!first.empty() && !second.empty())
+            return {.first = first, .second = second};
+    }
+
+    std::size_t best_space = std::string_view::npos;
+    std::size_t best_space_dist = text.size();
+    for (std::size_t i = 1U; i + 1U < text.size(); ++i)
+    {
+        if (text[i] == ' ')
+        {
+            const std::size_t dist = (i > mid) ? (i - mid) : (mid - i);
+            if (dist < best_space_dist)
+            {
+                best_space_dist = dist;
+                best_space = i;
+            }
+        }
+    }
+    if (best_space != std::string_view::npos)
+    {
+        std::string_view first = text.substr(0U, best_space);
+        while (!first.empty() && first.back() == ' ')
+            first.remove_suffix(1U);
+        std::string_view second = text.substr(best_space);
+        while (!second.empty() && second.front() == ' ')
+            second.remove_prefix(1U);
+        if (!first.empty() && !second.empty())
+            return {.first = first, .second = second};
+    }
+    return {.first = text.substr(0U, mid), .second = text.substr(mid)};
+}
+
 inline void DrawDebriefText(const ipca_ui::Rgba8Surface s, const std::string_view text,
     const float x, const float y, const float pixel_height, const ipca_ui::Rgba8 color,
     const float tracking, const bool drop_shadow, const ipca_ui::Rgba8 glow_color,
@@ -548,12 +613,30 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
         const std::string_view clearance_line = !data.campaign_progress_line.empty()
             ? data.campaign_progress_line
             : std::string_view{"CLEARANCE: IPCA VERIFIED"};
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clearance_line, kRx + 2.0F, 336.5F,
-            7.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw);
-        if (!data.agency_medals_line.empty())
+        if (data.agency_medals_line.empty())
         {
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clearance_line, kRx + 2.0F, 336.5F,
+                7.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw);
+        }
+        else if (measure_txt(data.agency_medals_line, 5.5F) <= (kRw - 10.0F))
+        {
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clearance_line, kRx + 2.0F, 336.5F,
+                7.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw);
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.agency_medals_line,
-                kRx + 2.0F, 349.0F, 6.2F, ps2_gold, true, {0U, 0U, 0U, 0U}, kRw - 4.0F);
+                kRx + 2.0F, 349.0F, 6.2F, ps2_gold, true, {0U, 0U, 0U, 0U}, kRw - 10.0F);
+        }
+        else
+        {
+            const MedalsLineSplit split = SplitMedalsLineTwoRows(data.agency_medals_line);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clearance_line, kRx + 2.0F, 331.5F,
+                6.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw - 10.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, split.first,
+                kRx + 2.0F, 342.5F, 5.8F, ps2_gold, true, {0U, 0U, 0U, 0U}, kRw - 10.0F);
+            if (!split.second.empty())
+            {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, split.second,
+                    kRx + 2.0F, 351.5F, 5.8F, ps2_gold, true, {0U, 0U, 0U, 0U}, kRw - 10.0F);
+            }
         }
     }
 
@@ -1102,11 +1185,30 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         }
         else
         {
-            pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 333.5F, 6.5F,
-                !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
-                rw - 14.0F, 0.12F, 4.4F);
-            pc_debrief_detail::DrawCenteredIpcaFitted(s, data.agency_medals_line, mcx, 344.0F,
-                6.2F, ui_gold, rw - 14.0F, 0.10F, 4.2F);
+            constexpr float kMedalsMaxW = rw - 20.0F;
+            if (ipca_ui::MeasureIpcaTextWidth(data.agency_medals_line, 4.2F, 0.10F) <= kMedalsMaxW)
+            {
+                pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 333.5F, 6.5F,
+                    !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
+                    rw - 14.0F, 0.12F, 4.4F);
+                pc_debrief_detail::DrawCenteredIpcaFitted(s, data.agency_medals_line, mcx, 344.0F,
+                    6.2F, ui_gold, kMedalsMaxW, 0.10F, 4.2F);
+            }
+            else
+            {
+                const pc_debrief_detail::MedalsLineSplit split =
+                    pc_debrief_detail::SplitMedalsLineTwoRows(data.agency_medals_line);
+                pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 333.0F, 6.2F,
+                    !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
+                    rw - 14.0F, 0.12F, 4.2F);
+                pc_debrief_detail::DrawCenteredIpcaFitted(s, split.first, mcx, 342.0F,
+                    5.4F, ui_gold, kMedalsMaxW, 0.08F, 3.3F);
+                if (!split.second.empty())
+                {
+                    pc_debrief_detail::DrawCenteredIpcaFitted(s, split.second, mcx, 348.5F,
+                        5.4F, ui_gold, kMedalsMaxW, 0.08F, 3.3F);
+                }
+            }
         }
     }
 
