@@ -2143,7 +2143,8 @@ private:
         runtime::RenderMeshHandle backdrop_mesh{};
         UploadedIsoActorGpu actor_gpu{};
         std::uint32_t loaded_variant = 0xFFFFFFFFU;
-        float yaw_radians = 3.14159265F + 0.25F;
+        asset::Matrix4x4IR preview_projection = asset::kIdentityMatrix4x4IR;
+        float yaw_radians = 3.14159265F - 0.25F;
         float anim_time = 0.0F;
         bool drag_active = false;
         double last_drag_x = 0.0;

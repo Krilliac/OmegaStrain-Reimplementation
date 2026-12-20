@@ -167,6 +167,30 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Create Agent framing
+
+The original no-save views show standing figures roughly 70 to 73 percent
+of the screen height. The earlier native preview was about 53 percent and
+compressed horizontally. The new preview fits the evaluated pose to a
+640 by 448 menu canvas, with an axis at x=448, top clearance below the
+selector and a lower limit of y=404. A single focal length keeps the axes
+at the same scale. The grab region now extends to y=408, exclusive, to
+include the feet. The initial angle faces slightly toward screen right.
+
+For each displayed vertex, the vertical extremes occur at its nearest
+and farthest depths during yaw. The horizontal limit is the tangent to
+the outermost swept circle. Compute the fit on upload and retain it for
+the life of that fixed pose. A future animated preview would need bounds
+over time. The fit does not reproduce the small height difference between
+the two original figures or establish exact console camera parameters.
+
+Local 1280 by 896 comparisons used matching frames 5, 150, 295 and 440
+for both presets. The opening views now span about 71 percent vertically.
+The eight angle pairs, two alternate faces and ten shared models changed
+only in the preview region. Fixed-step MINSK, TRAINING and TORONTO1
+gameplay captures were byte-identical before and after. The rotation
+test covers 360 angles for each of three synthetic poses.
+
 ### Hair transparency on creation presets
 
 A hard 0.5 alpha cutoff exposed isolated patches of scalp. A rear
@@ -367,6 +391,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Create Agent framing | Fixed framing undersized the actor. Comparing different animation frames initially included changes across the backdrop. | Fit the rotated pose and compare matching frame numbers from the earlier install. All 20 pairs stayed inside the drag region. |
 | 2026-12-20 | Hair transparency | Hard cutout exposed scalp. Review caught that a later opaque actor could overwrite blended hair even after reordering the model's own groups. | Defer hair across the live actor and prop interval. The ordering helper matched stable reference order on 87,381 synthetic sequences. Targeted recheck passed. |
 | 2026-12-20 | Grip alignment | Preview centering moved the grip across the wrist. The first distance probe assumed a common axis and the initial captures used variable timing. | Repeated with the runtime eligibility check and fixed steps. Preserved wrist coordinates for 52 eligible slots. Six targeted Release checks passed. |
 | 2026-12-20 | Held item texture | Two synthetic assertions failed. One fixture was below the ten-record minimum and used disallowed dotted part names. Corrected it and verified both declarations independently and together. The old resolver missed 54 unambiguous mounted references. | Resolve exact agreed bindings after selection. All six targeted Release checks passed after correction. The comparison reports 54 textured previews with no slot or geometry changes. |

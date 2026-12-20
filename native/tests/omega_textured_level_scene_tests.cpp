@@ -1,3 +1,4 @@
+#include "create_agent_framing.h"
 #include "ipca_ui_theme.h"
 #include "level_details_view.h"
 #include "level_scene_framing.h"
@@ -626,6 +627,42 @@ struct OmegaAppTestAccess final
         const bool clear_default =
             app.CurrentRenderClearColor() == runtime::kDefaultRenderClearColor;
 
+        // Inspect actual draw commands across a full revolution. The camera
+        // fit and GPU geometry must stay fixed while the actor basis rotates.
+        const bool rotation_ok = [&]() {
+            if (!active_v0 || mesh_count < 2U)
+                return false;
+            const auto first = mesh_cmds[1U];
+            const auto projection =
+                app.telemetry_and_panel_state_->create_agent_turntable->preview_projection;
+            const auto resident = app.host_->MeshSnapshot().resident_slots;
+            for (int quarter = 1; quarter <= 4; ++quarter)
+            {
+                app.UpdateCreateAgentTurntable(0.0F, 1.57079633F);
+                if (!app.CreateAgentTurntableActive() ||
+                    app.telemetry_and_panel_state_->create_agent_turntable->preview_projection != projection ||
+                    app.host_->MeshSnapshot().resident_slots != resident)
+                    return false;
+                const auto draws = app.CurrentFrontEndMeshDrawList().commands();
+                if (draws.size() != mesh_count || draws[1U].mesh != first.mesh)
+                    return false;
+                const auto& matrix = draws[1U].object_to_clip.row_major;
+                if (!(matrix[15] > 0.0F) ||
+                    std::abs(320.0F * (1.0F + matrix[3] / matrix[15]) - 448.0F) > 0.01F)
+                    return false;
+                float delta = 0.0F;
+                for (std::size_t i = 0; i < matrix.size(); ++i)
+                {
+                    if (!std::isfinite(matrix[i]))
+                        return false;
+                    delta = std::max(delta, std::abs(matrix[i] - first.object_to_clip.row_major[i]));
+                }
+                if (quarter < 4 ? delta < 0.1F : delta > 0.001F)
+                    return false;
+            }
+            return true;
+        }();
+
         // Cycle variant and verify turntable stays valid with rotated transform.
         app.active_agent_variant_index_ = 1U;
         app.UpdateCreateAgentTurntable(0.016F, 0.35F);
@@ -647,7 +684,7 @@ struct OmegaAppTestAccess final
         static_cast<void>(app.host_->ReleaseTexture(*uploaded));
 
         return active_v0 && active_v1 && released_clean &&
-            pill_cmd_ok && backdrop_cmd_ok && hair_order_ok && atm_neutral && clear_default;
+            pill_cmd_ok && backdrop_cmd_ok && hair_order_ok && rotation_ok && atm_neutral && clear_default;
     }
 
     [[nodiscard]] static const runtime::RenderDrawList& ActiveFrontEndDrawList(
@@ -9261,6 +9298,66 @@ void TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(
     std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
         std::byte{0xA5U});
     return bytes;
+}
+
+void TestCreateAgentFraming()
+{
+    using Frame = omega::app::CreateAgentFraming;
+    using Point = omega::asset::Float3IR;
+    Frame empty;
+    Check(!empty.Projection(), "empty preview has no projection");
+    Check(!empty.Include(std::array{Point{Frame::kDistance, 0.0F, 1.0F}}),
+        "a pose reaching the eye is rejected");
+    Frame invalid;
+    Check(!invalid.Include(std::array{Point{0.0F, 0.0F, std::numeric_limits<float>::infinity()}}),
+        "nonfinite pose height cannot produce a preview");
+
+    // Exercise tall, short and wide poses with an offset foot and head.
+    for (const auto& pose : std::array{
+             std::array{Point{0.35F, 0.15F, 0.0F}, Point{-0.15F, 0.0F, 5.25F},
+                 Point{0.93F, 0.2F, 2.0F}},
+             std::array{Point{0.3F, 0.1F, 0.0F}, Point{0.1F, -0.12F, 4.15F},
+                 Point{-0.7F, 0.0F, 2.0F}},
+             std::array{Point{0.5F, -0.4F, 0.0F}, Point{0.4F, -0.1F, 4.75F},
+                 Point{-2.8F, 0.5F, 3.0F}}})
+    {
+        Frame fit;
+        Check(fit.Include(std::span{pose}.first(1)) &&
+                  fit.Include(std::span{pose}.subspan(1)), "preview includes multiple groups");
+        const auto projection = fit.Projection();
+        Check(projection.has_value(), "finite preview pose has a projection");
+        if (!projection)
+            continue;
+        const auto& m = projection->row_major;
+        Check(std::abs(320.0F * m[0] - 224.0F * m[5]) < 0.001F,
+            "preview uses square pixels on the menu canvas");
+        bool inside = true;
+        float top = 448.0F;
+        float bottom = 0.0F;
+        float widest = 0.0F;
+        for (int step = 0; step < 360; ++step)
+        {
+            const float angle = static_cast<float>(step) * (3.14159265F / 180.0F);
+            const float c = std::cos(angle);
+            const float s = std::sin(angle);
+            for (const auto& p : pose)
+            {
+                const float x = c * p.x + s * p.y;
+                const float depth = Frame::kDistance - s * p.x + c * p.y;
+                const float px = 320.0F * (1.0F + m[2] + m[0] * x / depth);
+                const float py = 224.0F * (1.0F - m[6] - m[5] * (p.z - Frame::kEyeHeight) / depth);
+                const float clip_z = m[10] + m[11] / depth;
+                inside &= omega::app::OmegaApp::CreateAgentTurntableRectContains(px, py) &&
+                          clip_z > 0.0F && clip_z < 0.999F;
+                top = std::min(top, py);
+                bottom = std::max(bottom, py);
+                widest = std::max(widest, std::abs(px - 448.0F));
+            }
+        }
+        Check(inside && top >= 79.99F && bottom <= 404.01F && bottom >= 403.9F &&
+                  widest <= 96.01F && (top < 80.1F || widest > 95.9F),
+            "full yaw stays clear of labels and footer and uses the available height or width");
+    }
 }
 
 void TestMountedWristAttachment()
@@ -17976,7 +18073,9 @@ void TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(
               !OmegaApp::CreateAgentTurntableRectContains(347.9, 200.0) &&
               !OmegaApp::CreateAgentTurntableRectContains(612.0, 200.0) &&
               !OmegaApp::CreateAgentTurntableRectContains(480.0, 75.9) &&
-              !OmegaApp::CreateAgentTurntableRectContains(480.0, 390.0) &&
+              OmegaApp::CreateAgentTurntableRectContains(480.0, 390.0) &&
+              OmegaApp::CreateAgentTurntableRectContains(480.0, 407.9) &&
+              !OmegaApp::CreateAgentTurntableRectContains(480.0, 408.0) &&
               !OmegaApp::CreateAgentTurntableRectContains(
                   std::numeric_limits<double>::infinity(), 200.0),
         "Wave 64 CreateAgentTurntableRectContains matches half-open preview rect and rejects Inf");
@@ -18884,6 +18983,7 @@ int main()
         TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(settings, work_dir);
         TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(settings, work_dir);
         TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
+        TestCreateAgentFraming();
         TestMountedWristAttachment();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);

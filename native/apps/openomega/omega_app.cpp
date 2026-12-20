@@ -1,4 +1,5 @@
 #include "omega_app.h"
+#include "create_agent_framing.h"
 #include "diagnostic_actor_marker.h"
 #include "enhanced_tactical_hud_view.h"
 #include "inspection_bookmark.h"
@@ -4967,12 +4968,25 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
     SdlGpuHost& host, const content::LoadedSkinnedActorBundle& bundle,
     const asset::CookedAnimationClipIR* const clip, const float time_seconds,
     const float target_height = kIsoActorNativeHeight,
-    asset::Float3IR* const out_sample = nullptr) noexcept
+    asset::Float3IR* const out_sample = nullptr,
+    asset::Matrix4x4IR* const preview_projection = nullptr) noexcept
 {
     auto evaluated = EvaluateIsoSkinnedActorBundleMesh(
         bundle, clip, time_seconds, target_height);
     if (!evaluated || evaluated->parts.empty())
         return std::nullopt;
+
+    if (preview_projection != nullptr)
+    {
+        CreateAgentFraming framing;
+        for (const auto& part : evaluated->parts)
+            if (!framing.Include(part.positions))
+                return std::nullopt;
+        const auto projection = framing.Projection();
+        if (!projection)
+            return std::nullopt;
+        *preview_projection = *projection;
+    }
 
     OmegaApp::UploadedIsoActorGpu gpu{};
     bool committed = false;
@@ -32942,7 +32956,7 @@ int OmegaApp::CreateAgentPillHitAt(const double x, const double y) noexcept
 bool OmegaApp::CreateAgentTurntableRectContains(const double x, const double y) noexcept
 {
     return std::isfinite(x) && std::isfinite(y) &&
-        x >= 348.0 && x < 612.0 && y >= 76.0 && y < 390.0;
+        x >= 348.0 && x < 612.0 && y >= 76.0 && y < 408.0;
 }
 
 OmegaApp::CommandCenterHitResult OmegaApp::CommandCenterHitAt(
@@ -34126,8 +34140,9 @@ void OmegaApp::UpdateCreateAgentTurntable(
                 SelectIsoActorClipIndex(actor_bundle->clips, false, false, false);
             const asset::CookedAnimationClipIR* clip_ptr =
                 !actor_bundle->clips.empty() ? &actor_bundle->clips[init_clip] : nullptr;
+            asset::Matrix4x4IR projection{};
             auto uploaded = UploadIsoActorGpu(
-                *host_, *actor_bundle, clip_ptr, 0.0F, kIsoActorNativeHeight);
+                *host_, *actor_bundle, clip_ptr, 0.0F, kIsoActorNativeHeight, nullptr, &projection);
             if (!uploaded)
             {
                 if (!slot->actor_gpu.valid())
@@ -34137,6 +34152,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
             slot->mesh_draw_list = {};
             ReleaseIsoActorGpu(host_.get(), slot->actor_gpu);
             slot->actor_gpu = std::move(*uploaded);
+            slot->preview_projection = projection;
             slot->bundle = std::move(*actor_bundle);
             slot->loaded_variant = active_agent_variant_index_;
             slot->anim_time = 0.0F;
@@ -34146,32 +34162,17 @@ void OmegaApp::UpdateCreateAgentTurntable(
         slot->yaw_radians += safe_dt * 0.65F + SanitizeFiniteOrZero(manual_yaw_delta);
         slot->anim_time += safe_dt;
 
-        // Project the upright 5.26-unit agent seamlessly into CreateAgent's right-hand
-        // spotlight above the full-screen retail backdrop quad (z = 0.999).
-        const auto proj = runtime::PerspectiveProjection(0.72F, 256.0F / 288.0F, 0.5F, 40.0F);
         const auto view = runtime::LookAtViewMatrix(
-            asset::Float3IR{.x = 0.0F, .y = -9.2F, .z = 3.0F},
-            asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 2.65F},
-            asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
-        if (!proj || !view)
+            asset::Float3IR{0.0F, -CreateAgentFraming::kDistance, CreateAgentFraming::kEyeHeight},
+            asset::Float3IR{0.0F, 0.0F, CreateAgentFraming::kEyeHeight},
+            asset::Float3IR{0.0F, 0.0F, 1.0F});
+        if (!view)
         {
             ReleaseCreateAgentTurntable();
             return;
         }
-        asset::SceneCameraIR cam{.world_to_view = *view, .view_to_clip = *proj};
-        cam = OrientMountedZUpCamera(cam);
-        constexpr float kSx = 0.38F;
-        constexpr float kCx = 0.455F;
-        constexpr float kSy = 0.68F;
-        constexpr float kCy = 0.05F;
-        for (std::size_t col = 0U; col < 4U; ++col)
-        {
-            const float w = cam.view_to_clip.row_major[12U + col];
-            cam.view_to_clip.row_major[0U + col] =
-                cam.view_to_clip.row_major[0U + col] * kSx + kCx * w;
-            cam.view_to_clip.row_major[4U + col] =
-                cam.view_to_clip.row_major[4U + col] * kSy + kCy * w;
-        }
+        const auto cam = OrientMountedZUpCamera(asset::SceneCameraIR{
+            .world_to_view = *view, .view_to_clip = slot->preview_projection});
         const auto actor_clip = runtime::ComposeObjectToClip(
             cam, MakeIsoActorYawScaleTransform({}, slot->yaw_radians, 1.0F, 1.0F));
         if (!actor_clip)

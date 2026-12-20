@@ -787,7 +787,9 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   **Q/E** step the body, **H** advances the head and **F4** saves and deploys.
   These keys work before the first level loads. Click either half of the
   top-right BODY / HEAD control to advance its value, or drag the character
-  with the left mouse button to rotate. With tactical bindings installed,
+  with the left mouse button to rotate. The drag area includes the boots
+  and ends above the footer. The preview keeps the same zoom through
+  each turn. With tactical bindings installed,
   **R** and **F** also advance the head, and gamepad **LB/RB** advance the
   body and head respectively. On
   non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
