@@ -18486,6 +18486,27 @@ const content::FrontEndScreenBundle* OmegaApp::LoadRetailBundleForScreen(
     }
 }
 
+void OmegaApp::CommitPublishedRetailNavigation(
+    const frontend::presentation::RetailFrontEndNavState& next) noexcept
+{
+    using Screen = content::FrontEndScreenKey;
+    // Start a draft only when leaving a live Title. Direct diagnostic
+    // startup and re-publishing the editor keep their requested appearance.
+    if (next.screen == Screen::CreateAgent && retail_composed_nav_ &&
+        retail_nav_.screen == Screen::Title && !variant_before_new_agent_)
+    {
+        variant_before_new_agent_ = active_agent_variant_index_;
+        active_agent_variant_index_ = 0U;
+    }
+    else if (next.screen != Screen::CreateAgent && variant_before_new_agent_)
+    {
+        active_agent_variant_index_ = *variant_before_new_agent_;
+        variant_before_new_agent_.reset();
+    }
+    retail_nav_ = next;
+    retail_composed_nav_ = next;
+}
+
 bool OmegaApp::TryAdoptRetailScreen(
     const content::FrontEndScreenKey screen) noexcept
 {
@@ -18523,8 +18544,7 @@ bool OmegaApp::TryAdoptRetailScreen(
         retail_animation_tick_ = candidate_tick;
         retail_animation_remainder_ = {};
         retail_screen_has_animation_ = candidate_has_animation;
-        retail_nav_ = candidate;
-        retail_composed_nav_ = candidate;
+        CommitPublishedRetailNavigation(candidate);
         return true;
     }
     catch (...)
@@ -19041,8 +19061,7 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
             retail_animation_remainder_ = candidate_has_animation
                 ? remainder : std::chrono::nanoseconds{};
             retail_screen_has_animation_ = candidate_has_animation;
-            retail_nav_ = commit.nav;
-            retail_composed_nav_ = commit.nav;
+            CommitPublishedRetailNavigation(commit.nav);
             if (commit.nav.screen != content::FrontEndScreenKey::LoadAgent)
             {
                 pc_agent_menu_ = {};
@@ -39670,6 +39689,7 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
             }
         }
 
+        variant_before_new_agent_.reset();
         ReleaseCreateAgentTurntable();
         retail_front_end_ready_ = false;
         retail_composed_nav_.reset();

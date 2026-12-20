@@ -709,9 +709,11 @@ struct OmegaAppTestAccess final
     [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(
         OmegaApp& app, const std::uint32_t selected = 2U) noexcept
     {
-        app.active_agent_variant_index_ = selected;
-        app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
+        app.retail_nav_ = {.screen = content::FrontEndScreenKey::Title, .selected = 0U};
         app.retail_composed_nav_ = app.retail_nav_;
+        app.CommitPublishedRetailNavigation(
+            {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U});
+        app.active_agent_variant_index_ = selected;
         app.retail_front_end_ready_ = true;
         app.front_end_state_.mode = FrontEndMode::Title;
         if (!app.TryCreateAndDeployAgentFromCreateScreen())
@@ -719,6 +721,7 @@ struct OmegaAppTestAccess final
         return !app.RetailPreviewActive() &&
             app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
             app.active_agent_variant_index() == selected &&
+            !app.variant_before_new_agent_.has_value() &&
             app.textured_level_scene_active();
     }
 

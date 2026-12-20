@@ -1160,6 +1160,8 @@ private:
     // [game/main thread; no concurrent use] Startup-only transactional adoption:
     // load, compose, and publish first; commit navigation/tick/animation only
     // after the complete operation succeeds.
+    void CommitPublishedRetailNavigation(
+        const frontend::presentation::RetailFrontEndNavState& next) noexcept;
     [[nodiscard]] bool TryAdoptRetailScreen(
         content::FrontEndScreenKey screen) noexcept;
     // [game/main thread; no concurrent use] Stages an optional resolved startup
@@ -2940,6 +2942,7 @@ private:
     runtime::AccessibilitySettings accessibility_settings_{};
     runtime::GraphicsSettings graphics_settings_{};
     std::uint32_t active_agent_variant_index_ = 0U;
+    std::optional<std::uint32_t> variant_before_new_agent_;
     bool flashlight_enabled_ = false;
     float muzzle_flash_remaining_seconds_ = 0.0F;
     asset::Float3IR muzzle_flash_world_pos_{};

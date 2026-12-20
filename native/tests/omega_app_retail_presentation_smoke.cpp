@@ -118,6 +118,11 @@ struct OmegaAppTestAccess final
         app.UpdateRetailFrontEndPresentation(input, pointer, elapsed);
     }
 
+    static void SelectVariant(OmegaApp& app, const std::uint32_t variant) noexcept
+    {
+        app.active_agent_variant_index_ = variant;
+    }
+
     [[nodiscard]] static frontend::presentation::RetailFrontEndNavState RetailNav(
         const OmegaApp& app) noexcept
     {
@@ -1411,6 +1416,9 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
     const auto title_command = title_commands.empty()
         ? omega::runtime::RenderTextureBlitCommand{}
         : title_commands.front();
+    const auto previous = omega::content::PackAgentVariant(1U, 3U);
+    const auto edited = omega::content::PackAgentVariant(4U, 2U);
+    OmegaAppTestAccess::SelectVariant(*app, previous);
 
     OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
         *app, RetailFrontEndNavInput{.accept = true});
@@ -1426,6 +1434,8 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
           after_refused.front() == title_command &&
           OmegaAppTestAccess::RetailPreviewActive(*app),
         "an uncomposable destination preserves the Title pixels and navigation");
+    Check(app->active_agent_variant_index() == previous,
+        "a refused New Agent request preserves the previous selection");
 
     OmegaAppTestAccess::InstallRetailBundle(
         *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true));
@@ -1438,6 +1448,12 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
               OmegaAppTestAccess::RetailNav(*app) &&
           OmegaAppTestAccess::RetailPreviewActive(*app),
         "the same destination commits once its pixels publish");
+    Check(app->active_agent_variant_index() == 0U,
+        "New Agent starts with a fresh appearance after a previous selection");
+    OmegaAppTestAccess::SelectVariant(*app, edited);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, RetailFrontEndNavInput{});
+    Check(app->active_agent_variant_index() == edited,
+        "remaining in Create Agent keeps the edited appearance");
 
     OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
         *app, RetailFrontEndNavInput{.back = true});
@@ -1445,6 +1461,8 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
               FrontEndScreenKey::Title &&
           OmegaAppTestAccess::RetailPreviewActive(*app),
         "Back commits only with the republished Title");
+    Check(app->active_agent_variant_index() == previous,
+        "Back discards the draft and restores the selection active before New Agent");
 
     OmegaAppTestAccess::ClearRetailBundle(
         *app, FrontEndScreenKey::CreateAgent);

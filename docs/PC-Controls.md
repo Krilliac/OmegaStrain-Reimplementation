@@ -788,6 +788,9 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   for smooth turntable rotation, and press **F4** to create and deploy. On
   non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
   across all 8 PC save slots (`1–3`, `4–6`, `7–8`).
+  Entering New Agent from the title screen starts with the same body and
+  head selection as a fresh launch. Back discards the edits and restores
+  the previous selection. Deploy keeps the chosen appearance.
   With native persistence enabled, Create Agent uses the first free slot.
   If all eight are full, free a slot before deploying. A full or unreadable
   catalog blocks creation and logs a warning. Explicit save commands still

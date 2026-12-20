@@ -134,6 +134,23 @@ vertex processor or a matched original draw.
   Neither run bound weapons to textures, so the mounted check cannot establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### New Agent appearance isolation
+
+After successful navigation from the title into Create Agent, begin with
+the native default selection. A refused screen change leaves the previous
+selection intact. Repainting the editor preserves edits, Back restores the
+selection held before entry, and successful deployment keeps the chosen
+appearance. This does not change the native default or the save format.
+The Debug `omega_app_retail_presentation_smoke` and
+`omega_textured_level_scene_tests` checks cover these transitions.
+
+An isolated MINSK catalog check examined the training-labelled shared
+model and nine complete-height body assemblies without qualifying heads.
+The former wore a vest and pale trousers. The nine assemblies produced
+five distinct rear frames. None established the no-card Create Agent
+outfit. Temporary diagnostic indices are unrelated to saved selection
+numbers. The diagnostic routing was removed before the normal build.
+
 ### Automatic appearance selection
 
 **Original disc check, 2026-12-20.** PCSX2 v2.7.485 booted the mounted disc
@@ -203,6 +220,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | New Agent selection | Two synthetic navigation assertions failed. A previous selection entered New Agent unchanged and an abandoned edit persisted after Back. | Save the previous selection only when navigation succeeds, restore it on cancellation and clear the snapshot on deployment. The same navigation and deployment tests passed. |
 | 2026-12-20 | SKM scale | Two dedicated decoder assertions failed with the previous divisor. The first core-only run did not include that test. Review flagged that endpoint frequency alone could not verify retail units. | Ran the dedicated test, compared real bound renders and separated raw endpoint counts from normalized spans. The scale remains an inference. |
 | 2026-12-20 | UV trial | After the diagnostic source change was reversed, preflight stopped the normal Release rebuild at 1.8 GiB free RAM. | Waited for RAM recovery, rebuilt with the normal scale and verified the fixed-step default frame against the earlier build. |
 | 2026-12-20 | Sandbox actor fallback | The untextured pose draw assertion failed with the HUD atlas bound. The textured control passed. | Both draw paths now leave an unresolved actor material unbound. The standard Debug sandbox suite passed with the new checks and the existing procedural palette tests. |
