@@ -98,6 +98,8 @@ struct InputPumpResult
     // Fresh physical primary-pad West, only while Gameplay inspection panel collection
     // is armed. Consumes that press independently of the active binding profile.
     bool level_browser_view_pressed = false;
+    // Fresh primary-pad West on an interactive preview, only if unbound.
+    bool preview_west_pressed = false;
     ControlsCommand controls_command = ControlsCommand::None;
     CheckpointCommand checkpoint_command = CheckpointCommand::None;
     AgentNameInput agent_name{};

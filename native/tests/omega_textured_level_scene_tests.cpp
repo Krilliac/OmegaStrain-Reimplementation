@@ -513,6 +513,14 @@ struct OmegaAppTestAccess final
         app.ReleaseDiagnosticScenePresentation();
     }
 
+    static void ClickNextMission(OmegaApp& app) noexcept
+    {
+        app.HandleNonSandboxDebriefMouseClick(PreviewPointerSample{
+            .position = {.x = 160U * runtime::kNormalizedInputExtent / 640U,
+                         .y = 390U * runtime::kNormalizedInputExtent / 448U},
+            .width_pixels = 640U, .height_pixels = 448U, .pressed = true});
+    }
+
     static void TriggerNonSandboxDebrief(OmegaApp& app) noexcept
     {
         if (app.diagnostic_scene_presentation_ != nullptr &&
@@ -801,13 +809,15 @@ struct OmegaAppTestAccess final
     }
 
     [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(
-        OmegaApp& app, const std::uint32_t selected = 2U) noexcept
+        OmegaApp& app, const std::uint32_t selected = 2U,
+        const CreationStart start = CreationStart::Closed) noexcept
     {
         app.retail_nav_ = {.screen = content::FrontEndScreenKey::Title, .selected = 0U};
         app.retail_composed_nav_ = app.retail_nav_;
         app.CommitPublishedRetailNavigation(
             {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U});
         app.active_agent_variant_index_ = selected;
+        app.creation_start_ = start;
         app.retail_front_end_ready_ = true;
         app.front_end_state_.mode = FrontEndMode::Title;
         if (!app.TryCreateAndDeployAgentFromCreateScreen())
@@ -12759,6 +12769,17 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
         if (slot_copy_ec)
             return;
 
+        // Add a training stage and a campaign opening to this synthetic
+        // mount. An unrelated later entry catches alphabetical advancement.
+        for (const auto* code : {"TRAINING", "TORONTO1", "UKRAINE"})
+        {
+            std::filesystem::copy(slot_src / "GAMEDATA/MINSK", slot_root / "GAMEDATA" / code,
+                std::filesystem::copy_options::recursive, slot_copy_ec);
+            Check(!slot_copy_ec, "synthetic starting levels are available");
+            if (slot_copy_ec)
+                return;
+        }
+
         const std::uint32_t packed_1_3 = omega::content::PackAgentVariant(1U, 3U);
         omega::persistence::SaveDatabaseLimits wide_limits{};
         wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
@@ -12861,14 +12882,14 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                                       app2.active_agent_variant_index() == packed_1_3 &&
                                       app2.NonSandboxIsoActorTriangles() != default_tris,
                                 "Load Agent restores saved appearance after a rejected launch");
-                            Check(Access::ExerciseCreateAgentSaveAndDeploy(app2, 0U) &&
+                            Check(Access::ExerciseCreateAgentSaveAndDeploy(app2, 0U, omega::app::CreationStart::Training) &&
                                       app2.NonSandboxIsoActorTriangles() == default_tris,
-                                "Create Agent deploys the default selection to the first available level");
+                                "Create Agent deploys the default selection to the chosen training level");
                             // The first deployment can switch levels. Only the second one is
                             // guaranteed to reuse the scene, so it must replace the mesh itself.
                             const auto deployed_level = Access::NonSandboxActiveLevelCode(app2);
-                            Check(!deployed_level.empty() &&
-                                      Access::ExerciseCreateAgentSaveAndDeploy(app2, packed_1_3) &&
+                            Check(deployed_level == "TRAINING" &&
+                                      Access::ExerciseCreateAgentSaveAndDeploy(app2, packed_1_3, omega::app::CreationStart::Training) &&
                                       Access::NonSandboxActiveLevelCode(app2) == deployed_level &&
                                       app2.NonSandboxIsoActorTriangles() != default_tris,
                                 "same-scene Create Agent replaces the live mesh with the selected variant");
@@ -12892,6 +12913,48 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                         "Wave 41 Part A lifetime 2 tears down with 0 GPU mesh leaks");
                 }
             }
+        }
+
+        // A cold PC slot must survive the next reducer tick without ever
+        // confirming a profile. Compare both debrief command paths.
+        for (bool mouse : {false, true})
+        {
+            auto db = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = slot_root;
+            opts.level_code = "MINSK";
+            auto content = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("");
+            Check(db && content && cfg, "start-route cold fixture opens");
+            if (!db || !content || !cfg)
+                continue;
+            auto setup = settings;
+            setup.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            setup.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+            auto app = Access::CreateNonSandbox(std::move(*cfg), setup, std::move(*content), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+                std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*db)));
+            Check(app && Access::LaunchSavedAgent(*app, 0U), "cold training slot loads");
+            if (!app || !app->textured_level_scene_active())
+                continue;
+            const auto before = Access::NonSandboxMissionElapsedMs(*app);
+            Access::SetNextRunElapsedOverride(*app, std::chrono::milliseconds{50});
+            Check(app->Run(1) && Access::NonSandboxActiveLevelCode(*app) == "TRAINING" &&
+                      !Access::ActiveProfileConfirmed(*app) &&
+                      Access::NonSandboxMissionElapsedMs(*app) > before,
+                "cold training resume advances without creating a campaign owner");
+            Access::TriggerNonSandboxDebrief(*app);
+            if (mouse)
+                Access::ClickNextMission(*app);
+            else
+                Check(PushKey(SDL_SCANCODE_RETURN, true) && app->Run(1) &&
+                          PushKey(SDL_SCANCODE_RETURN, false) && app->Run(1),
+                    "keyboard Next Mission input completes");
+            Check(Access::NonSandboxActiveLevelCode(*app) == "TORONTO1" &&
+                      !app->non_sandbox_debrief_open(),
+                "both training debrief paths select the campaign opening");
+            Access::ReleaseDiagnosticScene(*app);
         }
     }
 

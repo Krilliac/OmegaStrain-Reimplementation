@@ -1441,6 +1441,11 @@ InputPumpResult SdlInputService::PumpEvents(
                 consumed = false;
             if (event.gbutton.button == SDL_GAMEPAD_BUTTON_WEST)
             {
+                if (fresh_button && collect_preview_pointer && mode == ControlsInputMode::Disabled &&
+                    !preview_disarmed && !suppress &&
+                    !FindControlInProfile(impl_->binding_profile,
+                        runtime::NeutralControlBinding::Gamepad(runtime::NeutralGamepadButton::West)))
+                    result.preview_west_pressed = true;
                 if (fresh_button && browser_collection && !suppress && !browser_view_disarmed &&
                     !result.window_focus_lost && !result.quit_requested)
                 {
@@ -1498,6 +1503,7 @@ InputPumpResult SdlInputService::PumpEvents(
             disarmed = true;
             suppress = true;
             pending_count = 0U;
+            result.preview_west_pressed = false;
             result.controls_command = mode == ControlsInputMode::Capturing
                 ? ControlsCommand::Cancel : ControlsCommand::None;
             result.lobby_command = LobbyCommand::None;

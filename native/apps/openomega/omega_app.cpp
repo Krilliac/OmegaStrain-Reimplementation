@@ -5950,6 +5950,17 @@ constexpr std::size_t kMaximumSandboxAvailableLevels = 128U;
     }
     return 0U;
 }
+
+// Return an owned code because switching destroys the current roster.
+[[nodiscard]] std::string NextDebriefLevel(
+    const std::vector<std::string>& levels, const std::string_view active)
+{
+    if (levels.empty())
+        return {};
+    if (active == kTrainingStart && HasStartLevel(levels, kCampaignStart))
+        return std::string{kCampaignStart};
+    return levels[(FindSandboxLevelCodeIndex(levels, active) + 1U) % levels.size()];
+}
 } // namespace
 
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
@@ -13790,10 +13801,10 @@ std::expected<void, std::string> OmegaApp::PrepareRunStart(
 
 void OmegaApp::ConsumeProjectDiagnosticLaunchIfInactive() noexcept
 {
-    if (project_diagnostic_play_active_ &&
-        front_end_state_.mode != FrontEndMode::DiagnosticPlay)
+    if (front_end_state_.mode != FrontEndMode::DiagnosticPlay)
     {
         project_diagnostic_play_active_ = false;
+        standalone_slot_play_active_ = false;
     }
 }
 
@@ -13893,6 +13904,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             telemetry_and_panel_state_->pc_controls != nullptr;
         const bool lobby_panel_open = local_controls &&
             telemetry_and_panel_state_->pc_mp_lobby != nullptr;
+        const bool start_modal = RetailPreviewActive() &&
+            retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
+            creation_start_ != CreationStart::Closed;
         const bool name_modal = local_controls && !title_panel_open && !lobby_panel_open &&
             RetailPreviewActive() && retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
             creation_name_.open;
@@ -14026,7 +14040,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             controls_mode == ControlsInputMode::LobbyMenu ||
             controls_mode == ControlsInputMode::LobbyTextEdit ||
             events.lobby_command == LobbyCommand::TogglePanel;
-        bool controls_modal = name_modal || checkpoint_modal || lobby_modal ||
+        bool controls_modal = start_modal || name_modal || checkpoint_modal || lobby_modal ||
             save_slots_panel_open() || non_sandbox_level_details_open() ||
             controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::MovieBrowser ||
@@ -14842,6 +14856,31 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             // Consume the entire modal pump, including the closing edge.
             // Keep the last successfully published title and its clock intact.
         }
+        else if (start_modal)
+        {
+            if (!events.window_focus_lost && !events.quit_requested && !fixed_capture_step)
+            {
+                std::optional<CreationStart> hit;
+                if (events.preview_pointer && events.preview_pointer->pressed)
+                    if (const auto pt = MapPanelPointer(*events.preview_pointer, 640U, 448U))
+                        hit = CreationStartHit(pt->x, pt->y);
+                const bool previous = input_snapshot.WasPressed(kFrontEndPreviousAction);
+                const bool next = input_snapshot.WasPressed(kFrontEndNextAction);
+                if (input_snapshot.WasPressed(kFrontEndCancelAction) || hit == CreationStart::Closed)
+                    PublishCreationStart(CreationStart::Closed);
+                else if (hit && *hit != creation_start_)
+                    PublishCreationStart(*hit);
+                else if (previous || next)
+                {
+                    if (previous != next)
+                        PublishCreationStart(previous ? CreationStart::Training : CreationStart::Campaign);
+                }
+                else if (hit || input_snapshot.WasPressed(kFrontEndPrimaryAction) ||
+                         input_snapshot.WasPressed(kSandboxBriefingDeployAction) ||
+                         events.preview_west_pressed)
+                    static_cast<void>(TryCreateAndDeployAgentFromCreateScreen());
+            }
+        }
         else if (name_modal)
         {
             // Consume the closing frame too. No queued key may also deploy,
@@ -15011,7 +15050,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 !input_snapshot.WasPressed(kSandboxCameraUpAction) &&
                 !input_snapshot.WasPressed(kSandboxReloadAction) &&
                 !input_snapshot.WasPressed(kToggleFlashlightAction) &&
-                !input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+                !input_snapshot.WasPressed(kSandboxBriefingDeployAction) && !events.preview_west_pressed)
             {
                 creation_step = static_cast<int>(input_snapshot.WasPressed(kSandboxPadNextLevelAction)) -
                     static_cast<int>(input_snapshot.WasPressed(kSandboxPadPreviousLevelAction));
@@ -15056,7 +15095,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         telemetry_and_panel_state_->create_agent_turntable->pill_hover_half = -1;
                     }
-                    if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+                    if (creating && creation_start_ == CreationStart::Closed &&
+                        !command.accept && !command.back && !mouse_press &&
+                        (input_snapshot.WasPressed(kSandboxBriefingDeployAction) ||
+                            events.preview_west_pressed))
                     {
                         static_cast<void>(TryCreateAndDeployAgentFromCreateScreen());
                     }
@@ -17576,18 +17618,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     PlayNonSandboxUiSwitchAudio();
                     if (rt_debrief.available_level_codes.size() > 1U)
                     {
-                        std::size_t cur_idx = 0U;
-                        for (std::size_t i = 0U; i < rt_debrief.available_level_codes.size(); ++i)
-                        {
-                            if (rt_debrief.available_level_codes[i] == rt_debrief.active_level_code)
-                            {
-                                cur_idx = i;
-                                break;
-                            }
-                        }
-                        const std::string next_code =
-                            rt_debrief.available_level_codes[
-                                (cur_idx + 1U) % rt_debrief.available_level_codes.size()];
+                        const auto next_code = NextDebriefLevel(
+                            rt_debrief.available_level_codes, rt_debrief.active_level_code);
                         rt_debrief.mission_debrief_open = false;
                         ReleasePcDebriefPanel();
                         static_cast<void>(SwitchNonSandboxTexturedLevel(next_code));
@@ -18389,7 +18421,11 @@ std::expected<void, std::string> OmegaApp::CreateFirstCharacter()
 
 FrontEndCapabilities OmegaApp::CurrentFrontEndCapabilities() const noexcept
 {
-    if (project_diagnostic_play_active_ &&
+    const bool standalone = standalone_slot_play_active_ &&
+        presentation_mode_ == runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+        !active_profile_id_ && !active_character_id_ &&
+        (textured_level_scene_active() || sandbox_3d_active());
+    if ((project_diagnostic_play_active_ || standalone) &&
         front_end_state_.mode == FrontEndMode::DiagnosticPlay)
     {
         return FrontEndCapabilities{
@@ -18612,7 +18648,10 @@ void OmegaApp::CommitPublishedRetailNavigation(
         variant_before_new_agent_.reset();
     }
     if (next.screen != Screen::CreateAgent || retail_nav_.screen != Screen::CreateAgent)
+    {
         creation_name_ = {};
+        creation_start_ = CreationStart::Closed;
+    }
     retail_nav_ = next;
     retail_composed_nav_ = next;
 }
@@ -19233,7 +19272,8 @@ OmegaApp::ComposeRetailScreenPresentation(
     const content::FrontEndScreenBundle& bundle,
     const std::string_view selected_identifier,
     const std::uint32_t animation_tick, bool& out_has_animation,
-    const PcAgentMenu* const candidate_page, const AgentNameEditor* const name) noexcept
+    const PcAgentMenu* const candidate_page, const AgentNameEditor* const name,
+    const CreationStart start) noexcept
 {
     if (!host_)
         return frontend::presentation::RetailFrontEndPresentOutcome::PublishFailed;
@@ -19414,7 +19454,9 @@ OmegaApp::ComposeRetailScreenPresentation(
     // also have produced on-canvas glyph geometry in this candidate frame.
     if (choices.count && diagnostics.pc_labels_emitted != choices.count)
         return frontend::presentation::RetailFrontEndPresentOutcome::ComposeFailed;
-    if (name && (name->open || name->accepted.size))
+    if (start != CreationStart::Closed)
+        DrawCreationStart(frame->pixels, start, accessibility_settings_.high_contrast_hud);
+    else if (name && (name->open || name->accepted.size))
         DrawAgentName(frame->pixels, *name, accessibility_settings_.high_contrast_hud);
     const runtime::Rgba8TextureUploadView upload{
         .width = frame->width,
@@ -34989,17 +35031,7 @@ void OmegaApp::HandleNonSandboxDebriefMouseClick(
             if (rt.available_level_codes.size() > 1U)
             {
                 PlayNonSandboxUiSwitchAudio();
-                std::size_t cur_idx = 0U;
-                for (std::size_t i = 0U; i < rt.available_level_codes.size(); ++i)
-                {
-                    if (rt.available_level_codes[i] == rt.active_level_code)
-                    {
-                        cur_idx = i;
-                        break;
-                    }
-                }
-                const std::string next_code =
-                    rt.available_level_codes[(cur_idx + 1U) % rt.available_level_codes.size()];
+                const auto next_code = NextDebriefLevel(rt.available_level_codes, rt.active_level_code);
                 rt.mission_debrief_open = false;
                 ReleasePcDebriefPanel();
                 static_cast<void>(SwitchNonSandboxTexturedLevel(next_code));
@@ -39769,6 +39801,49 @@ bool OmegaApp::BootTexturedLevelSceneIfNeeded(const std::string_view level_code,
     }
 }
 
+void OmegaApp::FinishAgentDeployment(const FrontEndMainRow row) noexcept
+{
+    ReleaseCreateAgentTurntable();
+    retail_front_end_ready_ = false;
+    retail_composed_nav_.reset();
+    front_end_state_.selected_main_row = row;
+    front_end_state_.mode = FrontEndMode::DiagnosticPlay;
+    // An offline PC slot does not confirm a campaign profile or character.
+    // Keep its mounted simulation live without adopting a persisted owner.
+    standalone_slot_play_active_ = !active_profile_id_ && !active_character_id_;
+    RefreshEnhancedTacticalHud();
+    if (sdl_input_)
+        sdl_input_->RequestControlReset();
+}
+
+bool OmegaApp::PublishCreationStart(const CreationStart start) noexcept
+{
+    if (!RetailPreviewActive() || retail_nav_.screen != content::FrontEndScreenKey::CreateAgent)
+        return false;
+    try
+    {
+        const auto* bundle = CachedRetailBundleForScreen(retail_nav_.screen);
+        if (!bundle)
+            return false;
+        const auto buttons = RetailScreenSelectableButtons(*bundle);
+        std::string_view selected;
+        if (retail_nav_.selected < buttons.size())
+            selected = buttons[retail_nav_.selected].identifier;
+        bool animated = false;
+        if (ComposeRetailScreenPresentation(*bundle, selected, retail_animation_tick_,
+                animated, nullptr, &creation_name_, start) !=
+            frontend::presentation::RetailFrontEndPresentOutcome::Published)
+            return false;
+        creation_start_ = start;
+        retail_screen_has_animation_ = animated;
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
 {
     if (presentation_mode_ != runtime::FrontEndPresentationMode::DeveloperDiagnostics ||
@@ -39822,7 +39897,16 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
         }
         if (levels.empty())
             return false;
-        const std::string target_level = levels.front();
+        if (creation_start_ == CreationStart::Closed &&
+            HasStartLevel(levels, kTrainingStart) && HasStartLevel(levels, kCampaignStart))
+        {
+            // Opening the choice never creates a save or changes the live scene.
+            PublishCreationStart(CreationStart::Training);
+            return false;
+        }
+        const std::string target_level{NewAgentLevel(levels, creation_start_)};
+        if (target_level.empty())
+            return false;
 
         if (!textured_level_scene_active() && !sandbox_3d_active())
         {
@@ -39872,14 +39956,9 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
 
         active_pc_agent_name_ = creation_name_.accepted;
         creation_name_ = {};
+        creation_start_ = CreationStart::Closed;
         variant_before_new_agent_.reset();
-        ReleaseCreateAgentTurntable();
-        retail_front_end_ready_ = false;
-        retail_composed_nav_.reset();
-        front_end_state_.mode = FrontEndMode::DiagnosticPlay;
-        RefreshEnhancedTacticalHud();
-        if (sdl_input_ != nullptr)
-            sdl_input_->RequestControlReset();
+        FinishAgentDeployment(FrontEndMainRow::CreateAgent);
         return true;
     }
     catch (...)
@@ -39955,13 +40034,7 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
                 return false;
         }
         active_pc_agent_name_.Assign(rec.summary.agent_name);
-        ReleaseCreateAgentTurntable();
-        retail_front_end_ready_ = false;
-        retail_composed_nav_.reset();
-        front_end_state_.mode = FrontEndMode::DiagnosticPlay;
-        RefreshEnhancedTacticalHud();
-        if (sdl_input_ != nullptr)
-            sdl_input_->RequestControlReset();
+        FinishAgentDeployment(FrontEndMainRow::LoadAgent);
         return true;
     }
     catch (...)

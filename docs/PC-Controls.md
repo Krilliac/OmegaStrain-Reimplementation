@@ -784,7 +784,7 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   Press **Enter** on **Gender** to switch between BODY 1 and BODY 2 while
   keeping the HEAD number. From a shared model, the first press returns
   to BODY 1. Hold **A/D** or **Left/Right** to rotate without moving the selection.
-  **Q/E** step the body, **H** advances the head and **F4** saves and deploys.
+  **Q/E** step the body, **H** advances the head and **F4** starts deployment.
   These keys work before the first level loads. Click either half of the
   top-right BODY / HEAD control to advance its value, or drag the character
   with the left mouse button to rotate. The drag area includes the boots
@@ -807,9 +807,17 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   and Apply are also available. The editor accepts up to 24 uppercase
   ASCII letters, digits, spaces, periods, hyphens and underscores using
   physical key positions. Leading and trailing spaces are trimmed.
-  Applying the name returns to creation. **F4** deploys and, when native
-  persistence is enabled, creates a slot with the callsign as its initial
-  label and agent name. Later checkpoints may have their own labels.
+  Applying the name returns to creation. On a full mount, press **F4**
+  or the unbound west face button to choose **Training** (initial focus)
+  or **First Mission**. Use Up/Down, then Enter, south or F4 to deploy.
+  Clicking an unselected row highlights it. Clicking the highlighted row
+  deploys it. Esc, east or Back to Agent returns to the draft without
+  writing a slot. If only one starting level is available it launches
+  directly. A partial mount without either uses its first complete level.
+  The training debrief's Next Mission leads to the campaign opening when
+  available. Explicit level launches and saved destinations stay independent.
+  With native persistence, deployment creates a slot with the callsign as
+  its initial label and agent name. Later checkpoints may have their own labels.
   An empty name keeps the generated slot label and existing profile
   fallback. Editing an agent never renames a profile.
   On non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page

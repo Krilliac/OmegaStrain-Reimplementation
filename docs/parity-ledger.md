@@ -167,6 +167,34 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Offline starting mission
+
+Discovery sorts complete mounted levels by code. That put BELARUS1 first
+on a full mount. New agents now get a native choice between TRAINING and
+the first campaign stage (TORONTO1) when both exist. Training has initial
+focus. Opening or cancelling the choice keeps the draft and writes no
+slot. Partial mounts prefer the available start before falling back to
+their first complete level. An explicit selection that disappears fails
+without redirecting. The two debrief input paths share the training exit.
+Other debrief transitions and level browsing retain their current order.
+
+The [off-line walkthrough](https://gamefaqs.gamespot.com/ps2/914829-syphon-filter-the-omega-strain/faqs/49608)
+describes a Command Center after creation. [The PCSX2 reproduction steps](https://github.com/PCSX2/pcsx2/issues/8871)
+distinguish training from the first campaign mission. This compact selector
+is an OpenOmega policy, not a claim about original menu ordering or unlocks.
+
+On a clean temporary database, selecting the correct level was insufficient.
+The following frame rejected the standalone PC slot as a profile-backed
+campaign and returned to Title. Successful creation and slot launches now
+keep standalone play active only in the mounted diagnostic scene without
+adopting a profile or character. The ownership requirements for campaign
+writes are unchanged. Two mounted tests each cancelled without saving,
+deployed, reopened the saved checkpoint in a second process, and saved
+again. On each route, five controlled frames advanced the mission clock
+from 0 to 160 ms after both deployment and reload. Each pair of resulting
+screenshots matched byte for byte. Training initially faces a nearby wall.
+The tutorial and the rest of the campaign progression remain open.
+
 ### Native callsign entry
 
 Accepting Name previously left the editor unchanged. The native overlay
@@ -451,6 +479,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | New agent destination | Alphabetical start, title fallback after valid load, and a review finding that keyboard Next used a different order from mouse Next. | Added starting choice, guarded standalone simulation and one training exit rule. Rechecked both routes across process restarts. |
 | 2026-12-20 | Agent name | Name had no action. First overlay kept inactive footer prompts visible. The temporary restart harness used an invalid database key limit. The dependency gate caught SDL importing the editor. Moved only input events into the SDL interface. | Added modal entry, replaced hints while open and verified clicks. Retested the restart with the supported campaign key limit. Seven Release tests passed. |
 | 2026-12-20 | Create Agent shoulder actions | The old mapping failed 14 checks in a stateful virtual-pad sequence starting with RB on Gender. Subsequent assertions inherited the wrong selection. | Route remapped edges through the focused control. Six Release checks passed, including both gameplay suites. Expanded controller and menu smoke checks passed again. |
 | 2026-12-20 | Creation controller focus | Unbound markers overlapped Randomize and active markers fell off-screen. | Use the selected button center and skip unused templates. Six Release checks passed, with the three compositor checks repeated after adding invalid-coordinate and hidden-child coverage. |

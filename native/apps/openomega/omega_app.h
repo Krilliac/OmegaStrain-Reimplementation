@@ -22,6 +22,7 @@
 #include "sdl_audio_service.h"
 #include "sdl_gpu_host.h"
 #include "agent_name.h"
+#include "creation_start.h"
 #include "sdl_input_service.h"
 #include "sdl_platform_service.h"
 #include "tactical_gameplay_session.h"
@@ -1192,7 +1193,8 @@ private:
         const content::FrontEndScreenBundle& bundle,
         std::string_view selected_identifier, std::uint32_t animation_tick,
         bool& out_has_animation, const PcAgentMenu* candidate_page = nullptr,
-        const AgentNameEditor* name = nullptr) noexcept;
+        const AgentNameEditor* name = nullptr,
+        CreationStart start = CreationStart::Closed) noexcept;
     // Separate PC commands are available only in the opt-in offline viewer.
     // The decoded navigation reducer stays independent of native persistence.
     [[nodiscard]] bool HandlePcAgentInput(
@@ -2913,6 +2915,9 @@ private:
     // published and is cleared on the same frame that returns to any menu.
     bool project_diagnostic_launch_consumed_ = false;
     bool project_diagnostic_play_active_ = false;
+    // A successfully deployed standalone PC slot is separate from an
+    // identified campaign session and grants no profile progress access.
+    bool standalone_slot_play_active_ = false;
     // Explicit per-launch activation only. The corresponding confirmation is
     // persisted before this value is published, but startup never copies a durable
     // confirmation into session state or selects a profile implicitly. This value
@@ -2961,6 +2966,9 @@ private:
     std::uint32_t active_agent_variant_index_ = 0U;
     std::optional<std::uint32_t> variant_before_new_agent_;
     AgentNameEditor creation_name_{};
+    CreationStart creation_start_ = CreationStart::Closed;
+    bool PublishCreationStart(CreationStart start) noexcept;
+    void FinishAgentDeployment(FrontEndMainRow row) noexcept;
     AgentName active_pc_agent_name_{};
     [[nodiscard]] std::expected<void, std::string> SavePcSlotWithName(
         std::uint8_t slot, std::string_view label, const AgentName& name);

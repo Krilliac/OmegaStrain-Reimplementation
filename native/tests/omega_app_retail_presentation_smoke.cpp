@@ -125,6 +125,16 @@ struct OmegaAppTestAccess final
         app.retail_screen_has_animation_ = true;
     }
 
+    static bool OpenStartChoice(OmegaApp& app)
+    {
+        return app.PublishCreationStart(CreationStart::Training);
+    }
+
+    static CreationStart StartChoice(const OmegaApp& app)
+    {
+        return app.creation_start_;
+    }
+
     static const AgentNameEditor& NameEditor(const OmegaApp& app) noexcept
     {
         return app.creation_name_;
@@ -1447,6 +1457,30 @@ void CheckNamePointerAndContrast()
         "contrast mode changes the editor but leaves the preview clear");
 }
 
+void CheckStartingLevels()
+{
+    using namespace omega::app;
+    using Choice = CreationStart;
+    const std::array<std::string, 4U> levels{"BELARUS1", "MINSK", "TORONTO1", "TRAINING"};
+    const auto all = std::span{levels};
+    Check(NewAgentLevel(all, Choice::Closed) == "TRAINING" &&
+              NewAgentLevel(all, Choice::Training) == "TRAINING" &&
+              NewAgentLevel(all, Choice::Campaign) == "TORONTO1",
+        "new-agent choices are independent of alphabetical discovery order");
+    Check(NewAgentLevel(all.first(3), Choice::Closed) == "TORONTO1" &&
+              NewAgentLevel(all.last(1), Choice::Closed) == "TRAINING" &&
+              NewAgentLevel(all.first(2), Choice::Closed) == "BELARUS1" &&
+              NewAgentLevel({}, Choice::Closed).empty() &&
+              NewAgentLevel(all.first(3), Choice::Training).empty() &&
+              NewAgentLevel(all.last(1), Choice::Campaign).empty(),
+        "partial mounts have a fallback but explicit choices never redirect");
+    Check(CreationStartHit(28, 159) == Choice::Training &&
+              CreationStartHit(315, 278) == Choice::Campaign &&
+              CreationStartHit(50, 320) == Choice::Closed &&
+              !CreationStartHit(315, 213) && !CreationStartHit(316, 278),
+        "offline choice hit boxes match the three displayed rows");
+}
+
 void CheckCreationGamepad(const bool keyboard_legend)
 {
     using omega::content::FrontEndScreenKey;
@@ -1595,6 +1629,31 @@ void CheckCreationGamepad(const bool keyboard_legend)
     Check(!name.open && name.accepted.View() == "ECHO-4" &&
               OmegaAppTestAccess::RetailFrontEndTexture(*app) == before_name,
         "controller cancel preserves the name and reuses the preview texture");
+    using Choice = omega::app::CreationStart;
+    Check(OmegaAppTestAccess::OpenStartChoice(*app) &&
+              OmegaAppTestAccess::StartChoice(*app) == Choice::Training,
+        "offline start opens on Training");
+    tap(down);
+    tap(lb);
+    keys({SDL_SCANCODE_Q, SDL_SCANCODE_H});
+    Check(at(4, 0, 0) && OmegaAppTestAccess::StartChoice(*app) == Choice::Campaign &&
+              name.accepted.View() == "ECHO-4",
+        "mission selection does not edit the underlying agent");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(false, false, true, false, true));
+    tap(up);
+    Check(OmegaAppTestAccess::StartChoice(*app) == Choice::Campaign,
+        "a rejected selection frame preserves the published mission");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(true, false, true, false, true));
+    tap(up);
+    Check(OmegaAppTestAccess::StartChoice(*app) == Choice::Training,
+        "D-pad Up returns to Training");
+    tap(SDL_GAMEPAD_BUTTON_EAST);
+    Check(at(4, 0, 0) && name.accepted.View() == "ECHO-4" &&
+              OmegaAppTestAccess::StartChoice(*app) == Choice::Closed &&
+              OmegaAppTestAccess::RetailFrontEndTexture(*app) == before_name,
+        "Back restores the same draft and reuses the menu texture");
     tap(up);
     tap(up);
     Check(at(2, 0, 0), "D-pad navigation returns to Body");
@@ -2312,6 +2371,7 @@ int main(int argc, char** argv)
         CheckRetailNavigationCommitsOnlyAfterPublication();
         CheckCreationKeysBeforeDeployment();
         CheckNamePointerAndContrast();
+        CheckStartingLevels();
         CheckCreationGamepad(false);
         CheckCreationGamepad(true);
         CheckRetailPointerNavigation();
