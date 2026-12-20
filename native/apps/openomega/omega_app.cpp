@@ -10346,7 +10346,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 tex_span[part.texture_index].valid();
             const runtime::RenderTextureHandle part_tex =
                 has_part_tex ? tex_span[part.texture_index]
-                             : sandbox.hud_texture_handle;
+                             : runtime::RenderTextureHandle{};
             commands.push_back(runtime::RenderMeshDrawCommand{
                 .mesh = part.mesh,
                 .object_to_clip = clip,
@@ -27154,7 +27154,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 tex_span[part.texture_index].valid();
             const runtime::RenderTextureHandle part_tex =
                 has_part_tex ? tex_span[part.texture_index]
-                             : sandbox.hud_texture_handle;
+                             : runtime::RenderTextureHandle{};
             commands.push_back(runtime::RenderMeshDrawCommand{
                 .mesh = part.mesh,
                 .object_to_clip = clip,

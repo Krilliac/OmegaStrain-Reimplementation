@@ -510,6 +510,26 @@ struct OmegaAppTestAccess final
         return true;
     }
 
+    [[nodiscard]] static bool PlayerDrawUsesExpectedTexture(
+        const OmegaApp& app, const bool textured) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        const auto& gpu = app.diagnostic_scene_presentation_->sandbox->iso_player_gpu;
+        if (gpu.parts.size() != 1U || !gpu.parts.front().mesh.valid())
+            return false;
+        for (const auto& draw : ActiveMeshDrawList(app).commands())
+        {
+            if (draw.mesh != gpu.parts.front().mesh)
+                continue;
+            return textured
+                ? gpu.textures.size() == 1U && gpu.textures.front().valid() &&
+                      draw.texture == gpu.textures.front()
+                : !draw.texture.valid();
+        }
+        return false;
+    }
+
     [[nodiscard]] static bool PlayerUsesSingleTexture(const OmegaApp& app) noexcept
     {
         if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
@@ -14815,6 +14835,8 @@ void TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(
             "Wave 59 --3d-sandbox steps 4-slot NPC pose buckets cleanly");
         Check(Access::PlayerUsesSingleTexture(app),
             "pose replacement retains texture zero for an explicit single-texture range");
+        Check(Access::PlayerDrawUsesExpectedTexture(app, true),
+            "the actor draw uses the resident texture after pose replacement");
         const std::uint8_t alive_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 0U);
         const std::uint8_t downed_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 4U);
         Check(alive_slot != downed_slot &&
@@ -15079,6 +15101,8 @@ void TestWave62SandboxBindPoseCrouchGuardAndHudParity(
     Check(app.StepSandbox3D({}, kDt).has_value() &&
               !Access::SandboxPlayerActiveClipIsCrouch(app),
         "Wave 62 --3d-sandbox standing clip sets active_clip_is_crouch=false");
+    Check(Access::PlayerDrawUsesExpectedTexture(app, false),
+        "an untextured actor draw stays flat instead of sampling the HUD atlas");
 
     // Spend one round so ReloadActiveWeapon accepts reload_pressed and enters crouch_reload.
     Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.fire_held = true}, kDt).has_value(),

@@ -72,6 +72,40 @@ texture uploads and range lookup. After unifying their slot numbering, the
 three fixed-step Release views above matched the post-radar baseline from
 `1d5c670` pixel for pixel. The native outfit mismatch is still open.
 
+### Actor material checks on 2026-12-20
+
+In the sandbox, a synthetic actor with no material used the HUD atlas at
+its own mesh UVs. Initial and refreshed ISO part draws now select the flat
+tint pipeline for invalid bindings. The synthetic draw test checks both a
+missing texture and a real resident handle after a pose update. The
+procedural actor palette and neutral environment sampling remain separate.
+
+The coat in the normal MINSK `0:0` view **does** receive texture samples.
+For a local D3D12 diagnostic only, classify each actor texel in memory
+before upload. Preserve alpha. Mark RGB channel spreads over five magenta.
+For the remaining texels mark minima below 140 red, 140–224 green and
+225–255 blue. Use Enhanced PC fixed-step frame 5 of 6 at 1280×896. In
+the half-open rectangle [630,665) × [453,494), all 1,435 pixels at `0:0`
+were green-dominant (green over each other channel by more than 100).
+All 1,435 at `4:0` were magenta-dominant (both red and blue over green by
+more than 100). Removing the probe restored both frames pixel for pixel.
+This does not prove a specific garment, texture lookup or coordinate scale.
+
+For all 12 body settings at heads zero and one, measure each bound part
+using its indexed vertices. The larger of U span times width and V span
+times height was at most two texels for 94 of 149 observations at head
+zero and 83 of 139 at head one. Repeated parts count each time. All 12
+head-one captures agreed with requested and loaded indices. The rear
+views of `8:1` and `9:1` were byte-identical. This cannot establish that
+the front views match. The starting outfit mapping remains open.
+
+**UV scale hypothesis.** With the same fixed-step settings, temporarily
+multiplying the decoded actor U and V by 16 at mesh evaluation made a belt
+and folds visible on `0:0`, camouflage visible on `6:1` and denim detail
+visible on `10:1`. The coat remained white. Feet on `10:1` changed from
+white to skin-colored. Neither the appropriate scale across all parts nor
+the starter mapping follows from these images. The trial was reversed.
+
 ### Automatic appearance selection
 
 **Original disc check, 2026-12-20.** PCSX2 v2.7.485 booted the mounted disc
@@ -141,6 +175,8 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | UV trial | After the diagnostic source change was reversed, preflight stopped the normal Release rebuild at 1.8 GiB free RAM. | Waited for RAM recovery, rebuilt with the normal scale and verified the fixed-step default frame against the earlier build. |
+| 2026-12-20 | Sandbox actor fallback | The untextured pose draw assertion failed with the HUD atlas bound. The textured control passed. | Both draw paths now leave an unresolved actor material unbound. The standard Debug sandbox suite passed with the new checks and the existing procedural palette tests. |
 | 2026-12-20 | Release install check | For `b9787ac`, passing the CMake install prefix to the clean-machine verifier found no executable and ran zero checks. | Passed the versioned directory containing the executable to `--install-tree`. All six cases passed, including GPU smoke. This checks an unpacked install, without verifying a ZIP digest. |
 | 2026-12-20 | Numeric head order | Inserting a material before a distinct face broke five checks on `12ccb3e`. An additional wraparound test initially compared texture indices local to two different actors. | Preserved the first occurrence of each original choice. The wraparound check now compares the resolved synthetic texture. Debug core passed and the mounted actor check loaded 18 of 18 levels. |
 | 2026-12-20 | Neck seam | Three synthetic checks failed when one shoulder vertex followed the head. The first weighting experiment removed a doubled sleeve but collapsed the observed 1:0, 1:1 and 1:2 images. Review also found a risk of reclassifying one-piece models as headless. | The revised rule preserves catalog signatures and keeps the original grouping unless a separate head meets the height gate. Reviewed, Debug core and ISO bundle checks passed after memory recovered from a preflight stop. A rear-only comparison was inconclusive under the hood. With the revised binding key and a temporary front view, 1:0, 1:1 and 1:2 differ within the face only. The diagnostic rotation was removed. |
