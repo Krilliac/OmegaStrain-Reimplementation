@@ -192,8 +192,23 @@ writes are unchanged. Two mounted tests each cancelled without saving,
 deployed, reopened the saved checkpoint in a second process, and saved
 again. On each route, five controlled frames advanced the mission clock
 from 0 to 160 ms after both deployment and reload. Each pair of resulting
-screenshots matched byte for byte. Training initially faces a nearby wall.
-The tutorial and the rest of the campaign progression remain open.
+screenshots matched byte for byte. The tutorial and the rest of the
+campaign progression remain open.
+
+### Mounted follow view and movement
+
+Training originally faced concrete. The three forward rays reached only
+4.17 to 4.33 units. A clear alternative reached the probe limit of 14
+on all three rays but its 3.05-unit camera arm missed the 3.6 cutoff.
+Keep normal candidates first. A shorter arm needs a clear lens, room to
+show the actor, floor support ahead and at least eight units on all three
+rays. Preserve the spawn position. These are native camera heuristics.
+
+Movement used world axes even after the view turned. Project local input
+onto the horizontal heading and its right vector after applying yaw.
+Normalize diagonal input before rotation. In mounted play J/L turn and
+the save panel retains L for Load. The hallway regression uses a raised
+collision surface for the camera and a visual wall for the sightline.
 
 ### Native callsign entry
 
@@ -479,6 +494,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Training opening | Facing a wall, W moved backward relative to the view. The first short-arm trial hid the actor. Four hallway checks failed with a visual-only fixture and unbound turning. | Shared the actor visibility limit, added physical camera clearance to the fixture and wired J/L in mounted play. |
 | 2026-12-20 | New agent destination | Alphabetical start, title fallback after valid load, and a review finding that keyboard Next used a different order from mouse Next. | Added starting choice, guarded standalone simulation and one training exit rule. Rechecked both routes across process restarts. |
 | 2026-12-20 | Agent name | Name had no action. First overlay kept inactive footer prompts visible. The temporary restart harness used an invalid database key limit. The dependency gate caught SDL importing the editor. Moved only input events into the SDL interface. | Added modal entry, replaced hints while open and verified clicks. Retested the restart with the supported campaign key limit. Seven Release tests passed. |
 | 2026-12-20 | Create Agent shoulder actions | The old mapping failed 14 checks in a stateful virtual-pad sequence starting with RB on Gender. Subsequent assertions inherited the wrong selection. | Route remapped edges through the focused control. Six Release checks passed, including both gameplay suites. Expanded controller and menu smoke checks passed again. |

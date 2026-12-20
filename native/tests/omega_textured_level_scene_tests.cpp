@@ -9950,7 +9950,8 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
 }
 
 [[nodiscard]] std::vector<std::byte> MakeVerticalWallCol(
-    const float wall_y, const float half_width_x, const float wall_height_z)
+    const float wall_y, const float half_width_x, const float wall_height_z,
+    const float base_z = 0.0F)
 {
     std::vector<std::byte> bytes(208U, std::byte{0U});
     bytes[0U] = std::byte{'C'};
@@ -9971,7 +9972,7 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
 
     WriteF32(bytes, 48U, -half_width_x);
     WriteF32(bytes, 52U, wall_y);
-    WriteF32(bytes, 56U, 0.0F);
+    WriteF32(bytes, 56U, base_z);
     WriteF32(bytes, 60U, 1.0F);
     WriteF32(bytes, 64U, half_width_x);
     WriteF32(bytes, 68U, wall_y);
@@ -9993,8 +9994,8 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
         WriteF32(bytes, off + 8U, z);
         WriteF32(bytes, off + 12U, 1.0F);
     };
-    write_vtx(128U, -half_width_x, wall_y, 0.0F);
-    write_vtx(144U, half_width_x, wall_y, 0.0F);
+    write_vtx(128U, -half_width_x, wall_y, base_z);
+    write_vtx(144U, half_width_x, wall_y, base_z);
     write_vtx(160U, half_width_x, wall_y, wall_height_z);
     write_vtx(176U, -half_width_x, wall_y, wall_height_z);
 
@@ -18594,6 +18595,74 @@ void TestWave65SpawnFrustumBriefingHoverAndAiSuppression(
                     "Wave 65 close-wall scene tears down with 0 GPU mesh leaks");
             }
         }
+    }
+
+    // A closed end leaves space for a compact shoulder view down the hall.
+    // A closer end would put the camera inside the player suppression range.
+    for (const bool compact : {true, false})
+    {
+        const auto root = work_dir / (compact ? "compact_hall" : "short_hall");
+        const float end_y = compact ? 3.95F : 3.15F;
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> vums{
+            {"C000.VUM", MakeVerticalVumQuadUsn1("M000.TGA", -3.0F, 3.0F, end_y, end_y, 0.1F, 8.0F)},
+            {"C001.VUM", MakeVerticalVumQuadUsn1("M001.TGA", -2.6F, -2.6F, -24.0F, end_y, 0.1F, 8.0F)},
+            {"C002.VUM", MakeVerticalVumQuadUsn1("M002.TGA", 2.6F, 2.6F, -24.0F, end_y, 0.1F, 8.0F)},
+        };
+        // Visual geometry alone never shortens an arm below four units.
+        // Constrain the camera above the collision-only spawn yaw probes.
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> cols{
+            {"F000.COL", MakeVerticalWallCol(end_y, 3.0F, 8.0F, 3.6F)},
+            {"F001.COL", floor40},
+        };
+        Check(write_scene(root, "TRAINING", vums, cols, {}, false), "Training hallway written");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "TRAINING";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started && cfg, "Training hallway mounted");
+        if (!started || !cfg)
+            continue;
+        auto created = Access::CreateNonSandbox(std::move(*cfg), w65_settings, std::move(*started));
+        Check(created.has_value(), "Training hallway runtime created");
+        if (!created)
+            continue;
+        auto& app = *created;
+        const auto pos = Access::NonSandboxPlayerPosition(app);
+        const auto aim = Access::NonSandboxAimForward(app);
+        Check(std::hypot(pos.x, pos.y) < 0.01F &&
+                  std::fabs(pos.z - omega::app::kMissionPlayerColliderRadius) < 0.05F,
+            "Hallway view adjustment preserves the player spawn");
+        Check(compact ? aim[1] < -0.99F : aim[1] > 0.99F,
+            compact ? "Compact follow view faces down the hall" :
+                      "An arm too short to show the player keeps the original yaw");
+        if (compact)
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            Access::SetNextRunElapsedOverride(app, w65_settings.frame.simulation_step);
+            Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                "Hallway enters gameplay");
+            const auto step_key = [&](const SDL_Scancode key, const bool held) {
+                Access::SetNextRunElapsedOverride(app, w65_settings.frame.simulation_step);
+                return PushKey(key, held) && app.Run(1).has_value();
+            };
+            const auto before = Access::NonSandboxPlayerPosition(app);
+            Check(step_key(SDL_SCANCODE_W, true), "Forward movement runs");
+            const auto walked = Access::NonSandboxPlayerPosition(app);
+            Check(walked.y < before.y - 0.1F && std::fabs(walked.x - before.x) < 0.01F,
+                "Forward follows the reversed view");
+            Check(step_key(SDL_SCANCODE_W, false) && step_key(SDL_SCANCODE_D, true),
+                "Forward releases and right strafe runs");
+            const auto strafed = Access::NonSandboxPlayerPosition(app);
+            Check(strafed.x < walked.x - 0.1F, "Screen right follows the reversed view");
+            Check(step_key(SDL_SCANCODE_D, false) && step_key(SDL_SCANCODE_L, true) &&
+                      step_key(SDL_SCANCODE_L, false), "Right turn runs and releases");
+            const auto turned = Access::NonSandboxAimForward(app);
+            Check(turned[0] < aim[0] - 0.02F && turned[1] < -0.99F,
+                "Right turn changes heading from a reversed view");
+        }
+        Access::ReleaseDiagnosticScene(app);
     }
 
     // 3. MNTNEGR1 straddled thin visual-only knee-height .VUM prop nudges <= 1.35m on same .COL floor.

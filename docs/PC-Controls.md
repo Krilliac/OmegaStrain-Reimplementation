@@ -29,7 +29,12 @@ overlays, and gameplay. These controls describe the current PC viewer.
 | Graphics preset toggle | Insert | Unbound |
 | UI style toggle | Home | Unbound |
 
-Hold target and move the mouse to look around, or use M to capture mouse look.
+In mounted tactical play, W/S move along the current heading and A/D
+strafe. Turn with J/L or the horizontal right stick. In the save panel,
+L loads the selected slot. Vertical stick look and the mouse-look
+controls below apply to the 3D sandbox.
+
+In the sandbox, hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
 overrides sprint. Free camera uses E/Q for vertical movement. J/L turn the view
 and I/K change pitch. F also fires, and T or V also targets/aims.

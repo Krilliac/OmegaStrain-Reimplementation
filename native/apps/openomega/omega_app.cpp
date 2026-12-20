@@ -3267,6 +3267,13 @@ struct SandboxSurface final
     return camera;
 }
 
+// A full shoulder offset keeps the actor clear of the center of the view
+// even when a rear wall limits the follow arm. Keep extra room when squeezed.
+[[nodiscard]] constexpr float MinimumVisibleFollowArm(const float right_offset) noexcept
+{
+    return right_offset >= 1.0F ? 3.0F : 3.4F;
+}
+
 struct NonSandboxShoulderPivot final
 {
     asset::Float3IR position{};
@@ -15283,6 +15290,40 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         }
         Sandbox3DInput sandbox_frame_input{};
         bool fire_pressed = false;
+        const bool tactical_play_active = diagnostic_play_input_context && simulation_allowed &&
+            textured_level_scene_active() && !events.window_focus_lost && !controls_modal;
+        if (sandbox_play_active || tactical_play_active)
+        {
+            constexpr float kSandboxLookRateRadiansPerStep = 0.045F;
+            sandbox_frame_input.move_forward =
+                (input_snapshot.IsHeld(kDebugMoveForwardAction) ? 1.0F : 0.0F) -
+                (input_snapshot.IsHeld(kDebugMoveBackwardAction) ? 1.0F : 0.0F);
+            sandbox_frame_input.move_strafe =
+                (input_snapshot.IsHeld(kDebugMoveRightAction) ? 1.0F : 0.0F) -
+                (input_snapshot.IsHeld(kDebugMoveLeftAction) ? 1.0F : 0.0F);
+            sandbox_frame_input.camera_vertical =
+                (input_snapshot.IsHeld(kSandboxCameraUpAction) ? 1.0F : 0.0F) -
+                (input_snapshot.IsHeld(kSandboxCameraDownAction) ? 1.0F : 0.0F);
+            sandbox_frame_input.yaw_delta =
+                ((input_snapshot.IsHeld(kSandboxYawRightAction) ? 1.0F : 0.0F) -
+                    (input_snapshot.IsHeld(kSandboxYawLeftAction) ? 1.0F : 0.0F)) *
+                kSandboxLookRateRadiansPerStep;
+            sandbox_frame_input.pitch_delta =
+                ((input_snapshot.IsHeld(kSandboxPitchUpAction) ? 1.0F : 0.0F) -
+                    (input_snapshot.IsHeld(kSandboxPitchDownAction) ? 1.0F : 0.0F)) *
+                kSandboxLookRateRadiansPerStep;
+            // Prefer digital movement as a pair so stick drift cannot steer a
+            // keyboard walk. Look axes are independent of movement and mouse.
+            if (sandbox_frame_input.move_forward == 0.0F && sandbox_frame_input.move_strafe == 0.0F)
+            {
+                sandbox_frame_input.move_forward = events.move_y;
+                sandbox_frame_input.move_strafe = events.move_x;
+            }
+            if (sandbox_frame_input.yaw_delta == 0.0F)
+                sandbox_frame_input.yaw_delta = events.look_x * kSandboxLookRateRadiansPerStep;
+            if (sandbox_frame_input.pitch_delta == 0.0F)
+                sandbox_frame_input.pitch_delta = events.look_y * kSandboxLookRateRadiansPerStep;
+        }
         if (sandbox_play_active)
         {
             if (diagnostic_scene_presentation_ &&
@@ -15356,35 +15397,6 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     pending_sandbox_mouse_dy = 0.0F;
                 }
             }
-            constexpr float kSandboxLookRateRadiansPerStep = 0.045F;
-            sandbox_frame_input.move_forward =
-                (input_snapshot.IsHeld(kDebugMoveForwardAction) ? 1.0F : 0.0F) -
-                (input_snapshot.IsHeld(kDebugMoveBackwardAction) ? 1.0F : 0.0F);
-            sandbox_frame_input.move_strafe =
-                (input_snapshot.IsHeld(kDebugMoveRightAction) ? 1.0F : 0.0F) -
-                (input_snapshot.IsHeld(kDebugMoveLeftAction) ? 1.0F : 0.0F);
-            sandbox_frame_input.camera_vertical =
-                (input_snapshot.IsHeld(kSandboxCameraUpAction) ? 1.0F : 0.0F) -
-                (input_snapshot.IsHeld(kSandboxCameraDownAction) ? 1.0F : 0.0F);
-            sandbox_frame_input.yaw_delta =
-                ((input_snapshot.IsHeld(kSandboxYawRightAction) ? 1.0F : 0.0F) -
-                    (input_snapshot.IsHeld(kSandboxYawLeftAction) ? 1.0F : 0.0F)) *
-                kSandboxLookRateRadiansPerStep;
-            sandbox_frame_input.pitch_delta =
-                ((input_snapshot.IsHeld(kSandboxPitchUpAction) ? 1.0F : 0.0F) -
-                    (input_snapshot.IsHeld(kSandboxPitchDownAction) ? 1.0F : 0.0F)) *
-                kSandboxLookRateRadiansPerStep;
-            // Prefer digital movement as a pair so stick drift cannot steer a
-            // keyboard walk. Look axes are independent of movement and mouse.
-            if (sandbox_frame_input.move_forward == 0.0F && sandbox_frame_input.move_strafe == 0.0F)
-            {
-                sandbox_frame_input.move_forward = events.move_y;
-                sandbox_frame_input.move_strafe = events.move_x;
-            }
-            if (sandbox_frame_input.yaw_delta == 0.0F)
-                sandbox_frame_input.yaw_delta = events.look_x * kSandboxLookRateRadiansPerStep;
-            if (sandbox_frame_input.pitch_delta == 0.0F)
-                sandbox_frame_input.pitch_delta = events.look_y * kSandboxLookRateRadiansPerStep;
             sandbox_frame_input.fire_held = input_snapshot.IsHeld(kDebugFireAction);
             sandbox_frame_input.toggle_camera_mode =
                 input_snapshot.WasPressed(kSandboxToggleCameraAction);
@@ -16042,6 +16054,24 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             std::chrono::duration_cast<std::chrono::milliseconds>(
                                 frame_scheduler_->Snapshot().config.simulation_step)
                                 .count()));
+                    // The mission world and collision-free session both consume world XY.
+                    // Turn first, then project the same local controls as the follow camera.
+                    const float turn = SanitizeFiniteOrZero(sandbox_frame_input.yaw_delta);
+                    if (turn != 0.0F)
+                    {
+                        const float yaw = std::atan2(SanitizeFiniteOrZero(rt.aim_forward[0U]),
+                            SanitizeFiniteOrZero(rt.aim_forward[1U])) + turn;
+                        rt.aim_forward[0U] = std::sin(yaw);
+                        rt.aim_forward[1U] = std::cos(yaw);
+                    }
+                    const float forward = SanitizeFiniteOrZero(sandbox_frame_input.move_forward);
+                    const float right = SanitizeFiniteOrZero(sandbox_frame_input.move_strafe);
+                    const float aim_length = std::hypot(rt.aim_forward[0U], rt.aim_forward[1U]);
+                    const bool valid_aim = std::isfinite(aim_length) && aim_length > 1.0e-4F;
+                    const float fx = valid_aim ? rt.aim_forward[0U] / aim_length : 0.0F;
+                    const float fy = valid_aim ? rt.aim_forward[1U] / aim_length : 1.0F;
+                    // Normalize diagonals before rotating, so per-axis clamping cannot skew them.
+                    const float scale = 1.0F / std::max(1.0F, std::hypot(forward, right));
                     const TacticalStepInput tactical_input{
                         .select_primary = (step == 0U) &&
                             input_snapshot.WasPressed(kSandboxSelectPrimaryAction),
@@ -16053,12 +16083,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             input_snapshot.WasPressed(kSandboxReloadAction),
                         .use_gadget_pressed = (step == 0U) &&
                             input_snapshot.WasPressed(kSandboxThrowProjectileAction),
-                        .move_forward =
-                            (input_snapshot.IsHeld(kDebugMoveForwardAction) ? 1.0F : 0.0F) -
-                            (input_snapshot.IsHeld(kDebugMoveBackwardAction) ? 1.0F : 0.0F),
-                        .move_right =
-                            (input_snapshot.IsHeld(kDebugMoveRightAction) ? 1.0F : 0.0F) -
-                            (input_snapshot.IsHeld(kDebugMoveLeftAction) ? 1.0F : 0.0F),
+                        .move_forward = (fy * forward - fx * right) * scale,
+                        .move_right = (fx * forward + fy * right) * scale,
                         .jump_pressed = (step == 0U) &&
                             input_snapshot.WasPressed(kSandboxJumpAction),
                         .sprint_held = input_snapshot.IsHeld(kSandboxSprintAction),
@@ -20486,11 +20512,9 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 rt.camera_stance_height_offset);
             const float dx = cam_eye.x - shoulder.position.x;
             const float dy = cam_eye.y - shoulder.position.y;
-            const float dz = cam_eye.z - shoulder.position.z;
             const float dist_horiz = std::hypot(dx, dy);
-            const float dist_3d = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if ((std::isfinite(dist_horiz) && dist_horiz < 3.4F) ||
-                (std::isfinite(dist_3d) && dist_3d < 3.4F))
+            if (std::isfinite(dist_horiz) &&
+                dist_horiz < MinimumVisibleFollowArm(shoulder.clamped_right_offset))
             {
                 suppress_close_local_player = true;
             }
@@ -21999,6 +22023,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         {
                             float arm = 0.0F;
                             bool lens_open = false;
+                            bool actor_visible = false;
                         };
                         const auto visual_lens_and_arm =
                             [&](const asset::Float3IR& center_pos,
@@ -22047,7 +22072,13 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                 if (segment_blocked_any(collar_origins[ci], shoulder.position))
                                     lens_open = false;
                             }
-                            return VisualViewMetrics{.arm = arm, .lens_open = lens_open};
+                            return VisualViewMetrics{
+                                .arm = arm,
+                                .lens_open = lens_open,
+                                .actor_visible = std::hypot(cand_eye.x - shoulder.position.x,
+                                    cand_eye.y - shoulder.position.y) >=
+                                    MinimumVisibleFollowArm(shoulder.clamped_right_offset),
+                            };
                         };
 
                         struct ForwardSightlineMetrics final
@@ -22416,10 +22447,15 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             const float cur_floor_z = cur_pos.z - kMissionPlayerColliderRadius;
                             float best_yaw = cur_yaw;
                             float best_score = -1.0F;
+                            // In a corridor the back wall may shorten the follow arm even
+                            // when the lens and the entire forward lane are unobstructed.
+                            // Prefer every normal-arm solution over a compact one.
+                            constexpr float kNormalArm = 0.45F * kFollowArmDist;
+                            bool best_is_compact = false;
                             for (const float cand_yaw : candidate_yaws)
                             {
                                 const VisualViewMetrics vm = visual_lens_and_arm(cur_pos, cand_yaw);
-                                if (!vm.lens_open || vm.arm < 0.45F * kFollowArmDist)
+                                if (!vm.lens_open || !vm.actor_visible)
                                     continue;
                                 const float sx = std::sin(cand_yaw);
                                 const float cy = std::cos(cand_yaw);
@@ -22445,8 +22481,13 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                 {
                                     const float score =
                                         0.65F * fs.center_fwd + 0.35F * fs.min_side_fwd;
-                                    if (score > best_score)
+                                    const bool compact = vm.arm < kNormalArm;
+                                    if (compact && fs.min_3ray < kFollowArmDist)
+                                        continue;
+                                    if (best_score < 0.0F || (best_is_compact && !compact) ||
+                                        (best_is_compact == compact && score > best_score))
                                     {
+                                        best_is_compact = compact;
                                         best_score = score;
                                         best_yaw = cand_yaw;
                                     }
@@ -23517,8 +23558,13 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
             },
             runtime::InputBinding{
                 .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_J),
+                .action = kSandboxYawLeftAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_L),
-                .action = kSaveSlotsLoadAction,
+                .action = kSandboxYawRightAction,
             },
             runtime::InputBinding{
                 .device = runtime::InputDevice::Keyboard,
@@ -32142,7 +32188,7 @@ void OmegaApp::HandlePcSaveSlotsInput(
     }
     else if (input_snapshot.WasPressed(kSaveSlotsLoadAction) ||
              input_snapshot.WasPressed(kSandboxRestoreCheckpointAction) ||
-             (sandbox_mode && input_snapshot.WasPressed(kSandboxYawRightAction)))
+             input_snapshot.WasPressed(kSandboxYawRightAction))
     {
         const auto loaded = LoadFromPcSlot(static_cast<std::uint8_t>(panel.selected_slot));
         panel.status = loaded ? ("LOADED SLOT " + std::to_string(panel.selected_slot + 1U))
