@@ -167,6 +167,33 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Handheld placement
+
+The earlier preview transform rotated each long axis to +Y, recentered
+the mesh and assumed a pivot 18% from the rear. On the starting bodies,
+the rigid right hand instead extends along local +X from the animated
+wrist. Preserve the original positions and normals for standalone meshes
+with an exact rig name and compatible bounds. Scale the local basis by
+the actor's native height divided by its largest bind extent, leaving
+the animated translation alone. The sandbox already cancels its extra
+world scale. Scale ratios outside 0.5 through 2 use unity. Other item
+orientations keep the old preview transform.
+
+In a local bind-pose check, 52 of 54 selected slots across 18 levels met
+the bounds and rig criteria. For each eligible slot, average the nearest
+item-vertex distance over hand vertices with at least 95% weight on the
+right wrist, in wrist coordinates. The average across slots fell from
+0.1762 to 0.0920 on the first starting body and from 0.1669 to 0.0762
+on the second. All eligible comparisons improved. Repeated slots count
+separately. This is a proximity heuristic. It cannot prove exact finger
+contact, pose accuracy or original rig semantics.
+
+In 1280×896 enhanced PC fixed-step comparisons at frame 5 of 6, changes
+were confined to the right-hand region in MINSK and TRAINING (1,008
+pixels each) and TORONTO1 (1,363 pixels). Normal gameplay showed the
+grip between the fingers on both starting bodies. The first body's
+patchy hair remains under investigation.
+
 ### Held item material lookup
 
 Some manifests have a different name from the mesh and rig they bind.
@@ -188,7 +215,7 @@ Repeated appearances count separately.
 
 Enhanced PC fixed-step screenshots at 1280×896, frame 5 of 6, changed 618
 pixels in MINSK, 426 in TORONTO1 and 618 in TRAINING. Changes were confined
-to the held item in each frame. The MINSK normal-play view still shows the
+to the held item in each frame. At this stage the MINSK normal-play view still showed the
 grip displaced from the hand. The comparison does not establish the source
 game's exact filtering, placement or material choice for ambiguous names.
 
@@ -312,6 +339,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Grip alignment | Preview centering moved the grip across the wrist. The first distance probe assumed a common axis and the initial captures used variable timing. | Repeated with the runtime eligibility check and fixed steps. Preserved wrist coordinates for 52 eligible slots. Six targeted Release checks passed. |
 | 2026-12-20 | Held item texture | Two synthetic assertions failed. One fixture was below the ten-record minimum and used disallowed dotted part names. Corrected it and verified both declarations independently and together. The old resolver missed 54 unambiguous mounted references. | Resolve exact agreed bindings after selection. All six targeted Release checks passed after correction. The comparison reports 54 textured previews with no slot or geometry changes. |
 | 2026-12-20 | Creation preset toggle | A synthetic character-flow test failed because the Gender row had no handler. | Added a two-preset cycle and SDL Enter checks for both directions. |
 | 2026-12-20 | Startup bindings | Two empty-manifest checks failed because adding four keyboard bindings at startup changed the 26-binding, 9-action base table. | Removed the startup additions. The original assertions and all nine Release checks passed, including SDL F4 deployment and slot metadata. |

@@ -9256,6 +9256,46 @@ void TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(
     return bytes;
 }
 
+void TestMountedWristAttachment()
+{
+    using Actor = omega::app::OmegaApp::UploadedIsoActorGpu;
+    using Item = omega::app::OmegaApp::UploadedIsoWeaponGpu;
+    using Point = omega::asset::Float3IR;
+    constexpr Point low{0.10F, -0.15F, -0.12F};
+    constexpr Point high{1.50F, 0.25F, 0.02F};
+    Check(Item::UsesWristSpace(true, low, high) &&
+              Item::UsesWristSpace(true, {-0.60F, -0.15F, -0.12F}, high),
+        "forward standalone rigs can have a stock extending behind the wrist");
+    Check(!Item::UsesWristSpace(false, low, high) &&
+              !Item::UsesWristSpace(true, {2.0F, -0.15F, -0.12F}, {3.4F, 0.25F, 0.02F}) &&
+              !Item::UsesWristSpace(true, low, {0.20F, 1.25F, 0.02F}) &&
+              !Item::UsesWristSpace(true, low, {8.0F, 0.25F, 0.02F}) &&
+              !Item::UsesWristSpace(true, low, {1.50F, 0.25F, -0.12F}) &&
+              !Item::UsesWristSpace(true, low, {std::numeric_limits<float>::infinity(), 0.25F, 0.02F}),
+        "unmatched, translated, off-axis, oversized or invalid meshes retain the preview transform");
+
+    Actor actor{};
+    actor.hand_unit_scale = 0.75F;
+    actor.hand_grip_transform = omega::asset::Matrix4x4IR{.row_major = {
+        0.0F, -1.0F, 0.0F, 2.0F,
+        1.0F,  0.0F, 0.0F, 3.0F,
+        0.0F,  0.0F, 1.0F, 4.0F,
+        0.0F,  0.0F, 0.0F, 1.0F,
+    }};
+    const auto wrist = actor.GripFor(true);
+    Check(wrist.row_major == std::array<float, 16U>{
+              0.0F, -0.75F, 0.0F, 2.0F,
+              0.75F, 0.0F, 0.0F, 3.0F,
+              0.0F, 0.0F, 0.75F, 4.0F,
+              0.0F, 0.0F, 0.0F, 1.0F} &&
+              actor.GripFor(false).row_major == actor.hand_grip_transform->row_major,
+        "rotated wrist scales the item once, preserving the animated origin and fallback basis");
+    actor.hand_grip_transform->row_major[7U] = -2.0F;
+    Check(actor.GripFor(true).row_major[7U] == -2.0F &&
+              actor.GripFor(true).row_major[4U] == 0.75F,
+        "subsequent poses retain scale without accumulating it");
+}
+
 void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
     const omega::runtime::RuntimeSettings& settings,
     const std::filesystem::path& work_dir)
@@ -18764,6 +18804,7 @@ int main()
         TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(settings, work_dir);
         TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(settings, work_dir);
         TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
+        TestMountedWristAttachment();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);

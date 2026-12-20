@@ -949,8 +949,10 @@ public:
         // Menu edits can change the selected variant before replacing live geometry.
         std::optional<std::uint32_t> player_variant;
         bool active_clip_is_crouch = false;
+        float hand_unit_scale = 1.0F;
 
         [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
+        [[nodiscard]] asset::Matrix4x4IR GripFor(bool wrist_local) const noexcept;
     };
 
     struct UploadedIsoWeaponGpu final
@@ -958,6 +960,9 @@ public:
         runtime::RenderMeshHandle mesh{};
         runtime::RenderTextureHandle texture{};
         bool procedural = false;
+        bool wrist_local = false;
+        [[nodiscard]] static bool UsesWristSpace(bool standalone_exact_rig,
+            const asset::Float3IR& low, const asset::Float3IR& high) noexcept;
         content::WeaponMeshArchetype archetype = content::WeaponMeshArchetype::Unknown;
 
         [[nodiscard]] bool valid() const noexcept { return mesh.valid(); }

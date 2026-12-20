@@ -268,6 +268,7 @@ struct LoadedWeaponMesh
     std::string stem;
     std::vector<asset::Float3IR> normals;
     WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+    bool standalone_exact_rig = false;
 };
 
 inline constexpr std::uint32_t kMaxAgentBodyVariants = 12U;

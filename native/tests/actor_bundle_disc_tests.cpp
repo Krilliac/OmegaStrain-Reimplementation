@@ -341,6 +341,8 @@ int main()
             for (const auto& item : *items)
             {
                 ++previews;
+                if (!item.standalone_exact_rig)
+                    ++errors;
                 if (item.texture && item.texture->width > 0U && item.texture->height > 0U &&
                     item.texture->rgba8_pixels.size() ==
                         4ULL * item.texture->width * item.texture->height &&

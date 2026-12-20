@@ -4085,6 +4085,7 @@ struct EvaluatedIsoActorBundleMesh
     std::uint32_t total_triangles = 0U;
     asset::Float3IR sample_vertex{};
     std::optional<asset::Matrix4x4IR> hand_grip_transform{};
+    float hand_unit_scale = 1.0F;
 };
 
 [[nodiscard]] asset::Matrix4x4IR MultiplyMat4(
@@ -4831,6 +4832,14 @@ struct EvaluatedIsoActorBundleMesh
         result.sample_vertex = skinned_positions[std::min(
             kSandboxSkinnedSampleVertexIndex, skinned_positions.size() - 1U)];
         result.hand_grip_transform = normalized_hand_grip;
+        // The sandbox cancels its world scale at draw time. Express this
+        // ratio in native units for both paths, independent of pose height.
+        if (raw_hand_grip && bind_max_extent > 1.0e-4F)
+        {
+            const float scale = kIsoActorNativeHeight / bind_max_extent;
+            if (scale >= 0.5F && scale <= 2.0F)
+                result.hand_unit_scale = scale;
+        }
         std::vector<std::uint32_t> remap(vert_count, std::numeric_limits<std::uint32_t>::max());
         std::vector<std::uint32_t> touched;
         for (std::size_t g = 0U; g < group_tex_order.size(); ++g)
@@ -4999,6 +5008,7 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         }
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
+        gpu.hand_unit_scale = evaluated->hand_unit_scale;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         if (out_sample != nullptr)
@@ -5165,6 +5175,7 @@ struct HeldWeaponDrawBinding final
     if (avail >= 3U && weapons[2U].valid())
     {
         const bool already_gadget =
+            weapons[2U].wrist_local ||
             weapons[2U].archetype == content::WeaponMeshArchetype::Gadget;
         return HeldWeaponDrawBinding{
             .weapon = &weapons[2U],
@@ -5292,6 +5303,7 @@ struct HeldWeaponDrawBinding final
         gpu.parts = std::move(next_parts);
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
+        gpu.hand_unit_scale = evaluated->hand_unit_scale;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         committed = true;
@@ -20343,7 +20355,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     {
                         const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                             player_world,
-                            MultiplyMat4(*rt.iso_actor_gpu.hand_grip_transform,
+                            MultiplyMat4(rt.iso_actor_gpu.GripFor(held.weapon->wrist_local),
                                 held.local_slot_transform));
                         if (const auto weapon_clip = runtime::ComposeObjectToClip(
                                 oriented_camera, weapon_world))
@@ -20471,7 +20483,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                                 MakeSandboxTranslationScale({}, 1.0F, 1.0F, inv_z);
                             const asset::Matrix4x4IR npc_weapon_world = MultiplyMat4(
                                 npc_world,
-                                MultiplyMat4(*npc_gpu->hand_grip_transform,
+                                MultiplyMat4(npc_gpu->GripFor(held.weapon->wrist_local),
                                     MultiplyMat4(local_z_unscale, held.local_slot_transform)));
                             if (const auto npc_weapon_clip =
                                     runtime::ComposeObjectToClip(oriented_camera, npc_weapon_world))
@@ -20549,13 +20561,11 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     emit_actor_gpu_parts(peer_gpu, *peer_clip,
                         peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw,
                         peer_shared_tex);
-                    const std::optional<asset::Matrix4x4IR>& peer_grip =
-                        peer_gpu.hand_grip_transform.has_value()
-                            ? peer_gpu.hand_grip_transform
-                            : rt.iso_actor_gpu.hand_grip_transform;
+                    const auto& peer_grip = peer_gpu.hand_grip_transform.has_value()
+                        ? peer_gpu : rt.iso_actor_gpu;
                     if (!peer_down &&
                         presentation.player_weapon_count > 0U &&
-                        peer_grip.has_value() &&
+                        peer_grip.hand_grip_transform.has_value() &&
                         mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
                     {
                         const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
@@ -20569,7 +20579,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                                 MakeSandboxTranslationScale({}, 1.0F, 1.0F, inv_z);
                             const asset::Matrix4x4IR peer_weapon_world = MultiplyMat4(
                                 peer_world,
-                                MultiplyMat4(*peer_grip,
+                                MultiplyMat4(peer_grip.GripFor(held_peer.weapon->wrist_local),
                                     MultiplyMat4(local_z_unscale, held_peer.local_slot_transform)));
                             if (const auto peer_weapon_clip = runtime::ComposeObjectToClip(
                                     oriented_camera, peer_weapon_world))
@@ -27225,7 +27235,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                     held.local_slot_transform);
                 const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                     player_world,
-                    MultiplyMat4(*sandbox.iso_player_gpu.hand_grip_transform, local_scale));
+                    MultiplyMat4(sandbox.iso_player_gpu.GripFor(held.weapon->wrist_local), local_scale));
                 if (const auto weapon_clip = runtime::ComposeObjectToClip(
                         next_camera, weapon_world))
                 {
@@ -27356,7 +27366,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         {}, inv_sb, inv_sb, inv_sb);
                     const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                         npc_world,
-                        MultiplyMat4(*npc_iso_gpu->hand_grip_transform,
+                        MultiplyMat4(npc_iso_gpu->GripFor(held.weapon->wrist_local),
                             MultiplyMat4(local_scale, held.local_slot_transform)));
                     if (const auto weapon_clip = runtime::ComposeObjectToClip(
                             next_camera, weapon_world))
@@ -27456,13 +27466,11 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             emit_sandbox_iso_parts(peer_gpu, *peer_clip,
                 peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw,
                 peer_shared_tex);
-            const std::optional<asset::Matrix4x4IR>& peer_grip =
-                peer_gpu.hand_grip_transform.has_value()
-                    ? peer_gpu.hand_grip_transform
-                    : sandbox.iso_player_gpu.hand_grip_transform;
+            const auto& peer_grip = peer_gpu.hand_grip_transform.has_value()
+                ? peer_gpu : sandbox.iso_player_gpu;
             if (!peer_down &&
                 diagnostic_scene_presentation_->player_weapon_count > 0U &&
-                peer_grip.has_value() &&
+                peer_grip.hand_grip_transform.has_value() &&
                 commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
             {
                 const HeldWeaponDrawBinding held_peer = ResolveActiveHeldWeaponBinding(
@@ -27477,7 +27485,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         {}, inv_xy, inv_xy, inv_z);
                     const asset::Matrix4x4IR weapon_world = MultiplyMat4(
                         peer_world,
-                        MultiplyMat4(*peer_grip,
+                        MultiplyMat4(peer_grip.GripFor(held_peer.weapon->wrist_local),
                             MultiplyMat4(local_scale, held_peer.local_slot_transform)));
                     if (const auto weapon_clip =
                             runtime::ComposeObjectToClip(next_camera, weapon_world))
@@ -33460,6 +33468,35 @@ void OmegaApp::ReleasePlayerWeapons(DiagnosticScenePresentation& presentation) n
     }
 }
 
+asset::Matrix4x4IR OmegaApp::UploadedIsoActorGpu::GripFor(const bool wrist_local) const noexcept
+{
+    auto grip = hand_grip_transform.value_or(asset::kIdentityMatrix4x4IR);
+    if (wrist_local)
+    {
+        // Scale only the rotated local axes. The wrist translation already
+        // received the actor normalization during skinning.
+        for (std::size_t row = 0U; row < 3U; ++row)
+            for (std::size_t col = 0U; col < 3U; ++col)
+                grip.row_major[4U * row + col] *= hand_unit_scale;
+    }
+    return grip;
+}
+
+bool OmegaApp::UploadedIsoWeaponGpu::UsesWristSpace(const bool standalone_exact_rig,
+    const asset::Float3IR& low, const asset::Float3IR& high) noexcept
+{
+    // Inferred from the rigid hand vertices in wrist coordinates. Only
+    // preserve a forward X-major mesh intersecting the palm envelope.
+    // Translated props and other axis families retain preview normalization.
+    const float dx = high.x - low.x;
+    const float dy = high.y - low.y;
+    const float dz = high.z - low.z;
+    return standalone_exact_rig && dx > dy && dy > dz && dz > 0.0F &&
+           dx <= 4.0F && low.x <= 0.65F && high.x >= 0.30F &&
+           low.y <= 0.30F && high.y >= -0.16F &&
+           low.z <= 0.08F && high.z >= -0.24F;
+}
+
 void OmegaApp::LoadPlayerWeaponsForPresentation(
     DiagnosticScenePresentation& presentation,
     const std::string_view level_code,
@@ -33513,7 +33550,9 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                     const float ext_x = max_x - min_x;
                     const float ext_y = max_y - min_y;
                     const float ext_z = max_z - min_z;
-                    // Orient the weapon's longest axis along +Y (barrel pointing forward)
+                    const bool wrist_local = UploadedIsoWeaponGpu::UsesWristSpace(
+                        wm.standalone_exact_rig, {min_x, min_y, min_z}, {max_x, max_y, max_z});
+                    // Orient the fallback's longest axis along +Y
                     // with a right-handed (det = +1) rotation so guns aim cleanly ahead.
                     const int longest_axis =
                         (ext_x >= ext_y && ext_x >= ext_z) ? 0
@@ -33563,7 +33602,7 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                     for (const asset::Float3IR& p : raw_pos)
                     {
                         const asset::Float3IR r = orient_to_plus_y(p);
-                        positions.push_back(asset::Float3IR{
+                        positions.push_back(wrist_local ? p : asset::Float3IR{
                             .x = (r.x - cx) * norm_scale,
                             .y = (r.y - rmin_y) * norm_scale - 0.18F * target_len,
                             .z = (r.z - cz) * norm_scale,
@@ -33615,7 +33654,8 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                     {
                         for (std::size_t ni = 0U; ni < raw_pos.size(); ++ni)
                         {
-                            const asset::Float3IR rn = orient_to_plus_y(wm.normals[ni]);
+                            const asset::Float3IR rn = wrist_local
+                                ? wm.normals[ni] : orient_to_plus_y(wm.normals[ni]);
                             if (std::isfinite(rn.x) && std::isfinite(rn.y) && std::isfinite(rn.z))
                             {
                                 const float nlen =
@@ -33653,6 +33693,7 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                             .mesh = *uploaded_mesh,
                             .texture = tex_handle,
                             .procedural = false,
+                            .wrist_local = wrist_local,
                             .archetype = wm.archetype,
                         };
                 }

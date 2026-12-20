@@ -8002,6 +8002,7 @@ GameDataService::LoadWeaponPreviewMeshes(
                 }
                 item.texture = std::move(resolved_tex.texture);
                 item.stem = ref.stem;
+                item.standalone_exact_rig = is_gun_tier && gun_exact_by_stem.contains(ref.stem);
                 item.archetype =
                     (cand.gun != nullptr && cand.gun->archetype != WeaponMeshArchetype::Unknown)
                         ? cand.gun->archetype
