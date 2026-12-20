@@ -72,10 +72,28 @@ texture uploads and range lookup. After unifying their slot numbering, the
 three fixed-step Release views above matched the post-radar baseline from
 `1d5c670` pixel for pixel. The native outfit mismatch is still open.
 
+### Automatic appearance selection
+
+Twelve fixed-step MINSK captures at head zero produced 12 different frames.
+Selection `11:0` had a visible gap from boots to torso with approximately 48%
+of vertical extent uncovered in a 64-band measurement. Its texture bindings
+were present. The automatic selector now skips full-body candidates with at
+least five consecutive empty bands out of 16 in the standing mesh. This is
+a diagnostic heuristic for major gaps. It cannot detect every seam, a single
+missing limb or a mismatched garment. Explicit named lookups remain unchanged.
+
+Both `native-level` and `native-play` showed a complete alternative model
+at `11:0` after the change. This is fallback selection, not a repair of the
+original model. The `0:0` fixed-step PNG remained byte-identical. The opt-in
+actor test independently checks the 12 head-zero choices on one mounted level
+by merging triangle height intervals. The normal default-bundle check still
+runs on every available level.
+
 ## Failures
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Selection diagnostics | Two new assertions failed before the diagnostic fields were added. A disconnected automatic choice also passed the old full-body checks. | Debug scene and ISO tests passed. Both Release capture modes confirmed selection `11:0` and visual review showed a complete fallback. All 635 Python tests passed. |
 | 2026-12-20 | Agent slot integrity | Seven synthetic assertions failed on the prior build. A full catalog overwrote slot zero, a rejected same-level checkpoint changed the appearance, an unavailable appearance was silently ignored and a rejected cold launch retained a scene. | Initial fix passed the textured scene suite. Slot selection now precedes deployment. Checkpoints are validated against the destination before publishing the scene. |
 | 2026-12-20 | Loaded appearance | Review caught stale geometry after same-scene creation and a summary-only switch publishing before binding. RAM preflight stopped the expanded regression build before compilation. | Follow-up changes track the selection on the live mesh and stage the destination first. Review passed. The expanded textured scene suite passed in Debug and Release with a corrupt catalog, consecutive deployments on the same level, and a menu round trip. Eight related Debug tests also passed. |
 | 2026-12-20 | Test environment | The restricted Python run could not create worktree fixtures and reported 67 errors, one failure and one skip. | Resolved by running with worktree access. All 631 tests passed. |

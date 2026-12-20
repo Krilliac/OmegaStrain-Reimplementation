@@ -20,6 +20,8 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -127,6 +129,36 @@ struct MaterialCoverage
         return false;
     sample.part_ranges.front().texture_index = static_cast<std::size_t>(-1);
     return !MeasureMaterialCoverage(sample, metrics);
+}
+
+// Independent of the loader's quantized coverage check. Merge the actual
+// triangle height intervals and reject gaps spanning over 40% of the figure.
+[[nodiscard]] bool HasContinuousFigure(const content::LoadedSkinnedActorBundle& bundle)
+{
+    const auto& mesh = bundle.model.mesh;
+    if (mesh.triangle_indices.empty() || mesh.triangle_indices.size() % 3U != 0U)
+        return false;
+    std::vector<std::pair<float, float>> spans;
+    spans.reserve(mesh.triangle_indices.size() / 3U);
+    for (std::size_t i = 0U; i < mesh.triangle_indices.size(); i += 3U)
+    {
+        const float a = mesh.positions.at(mesh.triangle_indices[i]).z;
+        const float b = mesh.positions.at(mesh.triangle_indices[i + 1U]).z;
+        const float c = mesh.positions.at(mesh.triangle_indices[i + 2U]).z;
+        if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c))
+            return false;
+        spans.emplace_back(std::min({a, b, c}), std::max({a, b, c}));
+    }
+    std::sort(spans.begin(), spans.end());
+    double top = spans.front().second;
+    double gap = 0.0;
+    for (const auto& [low, high] : spans)
+    {
+        gap = std::max(gap, low - top);
+        top = std::max(top, static_cast<double>(high));
+    }
+    const double height = top - spans.front().first;
+    return height > 0.0 && gap <= height * 0.40;
 }
 
 [[nodiscard]] bool ValidateActorBundle(
@@ -265,6 +297,14 @@ int main()
         if (!verified_modular_variants)
         {
             verified_modular_variants = true;
+            // The shared automatic selection pool is common to the levels.
+            for (std::uint32_t body = 0U; body < content::kMaxAgentBodyVariants; ++body)
+            {
+                const auto selection = service->LoadSkinnedActorBundle(
+                    info.level_code, {}, content::PackAgentVariant(body, 0U));
+                if (!selection || !ValidateActorBundle(*selection) || !HasContinuousFigure(*selection))
+                    ++errors;
+            }
             const auto mod_0_1 = service->LoadSkinnedActorBundle(
                 info.level_code, {}, content::PackAgentVariant(0U, 1U));
             const auto mod_1_2 = service->LoadSkinnedActorBundle(

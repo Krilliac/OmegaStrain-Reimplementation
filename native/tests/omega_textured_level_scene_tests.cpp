@@ -680,6 +680,27 @@ struct OmegaAppTestAccess final
             ->npcs().front().character.position;
     }
 
+    [[nodiscard]] static bool CheckVariantDiagnostics(OmegaApp& app)
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->tactical_runtime)
+            return false;
+        auto& gpu = app.diagnostic_scene_presentation_->tactical_runtime->iso_actor_gpu;
+        const auto loaded = gpu.player_variant;
+        const auto selected = app.active_agent_variant_index_;
+        const auto match = app.BuildDiagnosticSummaryJson({});
+        app.active_agent_variant_index_ = content::PackAgentVariant(0U, 2U);
+        const auto changed = app.BuildDiagnosticSummaryJson({});
+        gpu.player_variant.reset();
+        const auto unknown = app.BuildDiagnosticSummaryJson({});
+        app.active_agent_variant_index_ = selected;
+        gpu.player_variant = loaded;
+        return match.find("\"selected_agent_variant\":[1,3]") != std::string::npos &&
+            match.find("\"loaded_agent_variant\":[1,3]") != std::string::npos &&
+            changed.find("\"selected_agent_variant\":[0,2]") != std::string::npos &&
+            changed.find("\"loaded_agent_variant\":[1,3]") != std::string::npos &&
+            unknown.find("\"loaded_agent_variant\":null") != std::string::npos;
+    }
+
     [[nodiscard]] static bool LaunchSavedAgent(OmegaApp& app, const std::uint8_t index) noexcept
     {
         return app.TryLaunchPcSaveSlotFromLoadAgent(index);
@@ -12523,6 +12544,8 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                                   app2.active_agent_variant_index()) == 3U &&
                               app2.NonSandboxIsoActorTriangles() != default_tris,
                         "Wave 41 Part A cross-lifetime OOSLOT02 reload restores exact (body=1, head=3) and live GPU actor geometry");
+                    Check(Access::CheckVariantDiagnostics(app2),
+                        "diagnostics distinguish selected, loaded and unavailable variant metadata");
                     Access::ReleaseDiagnosticScene(app2);
                     if (auto* db = Access::PersistenceDatabase(app2))
                     {
@@ -18632,6 +18655,8 @@ void TestWave65bHeadlessOffscreenAndDiagnosticSummaryJson(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 65b headless scene tears down with 0 GPU mesh leaks");
     const std::string unmounted_json = app.BuildDiagnosticSummaryJson(*run);
+    Check(unmounted_json.find("\"loaded_agent_variant\":null") != std::string::npos,
+        "an unmounted scene never reports a loaded player variant");
     Check(unmounted_json.find("\"level\":\"\"") != std::string::npos &&
               unmounted_json.find("\"player_pos\":null") != std::string::npos &&
               unmounted_json.find("\"player_yaw\":null") != std::string::npos &&

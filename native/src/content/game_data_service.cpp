@@ -6018,6 +6018,52 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 });
         }
 
+        // A torso and detached boots can pass the joint checks even when the
+        // middle of the standing mesh is absent. Count triangle spans, not just
+        // vertices, so a sparse but continuous mesh still qualifies. Keep
+        // explicit part lookups and small diagnostic skeletons unchanged.
+        const auto has_vertical_coverage = [](const LoadedSkinnedActorBundle& bundle) noexcept {
+            if (!bundle.model.skeleton || bundle.model.skeleton->joints.size() < 21U)
+                return true;
+            const auto& mesh = bundle.model.mesh;
+            const auto& indices = mesh.triangle_indices;
+            if (indices.empty() || indices.size() % 3U != 0U)
+                return false;
+            double low = std::numeric_limits<double>::infinity();
+            double high = -low;
+            for (const auto index : indices)
+            {
+                if (index >= mesh.positions.size() || !std::isfinite(mesh.positions[index].z))
+                    return false;
+                const double z = mesh.positions[index].z;
+                low = std::min(low, z);
+                high = std::max(high, z);
+            }
+            if (!(high > low))
+                return false;
+            constexpr std::size_t kBands = 16U;
+            std::array<bool, kBands> occupied{};
+            const auto band = [&](const std::size_t i) {
+                const double t = (mesh.positions[indices[i]].z - low) / (high - low);
+                return std::min(kBands - 1U, static_cast<std::size_t>(t * kBands));
+            };
+            for (std::size_t i = 0U; i < indices.size(); i += 3U)
+            {
+                const auto [first, last] = std::minmax({band(i), band(i + 1U), band(i + 2U)});
+                for (std::size_t j = first; j <= last; ++j)
+                    occupied[j] = true;
+            }
+            // Tolerate seams. Five consecutive empty bands exceed 30% of the height.
+            unsigned gap = 0U;
+            for (const bool present : occupied)
+            {
+                gap = present ? 0U : gap + 1U;
+                if (gap >= 5U)
+                    return false;
+            }
+            return true;
+        };
+
         auto is_headed_full_body = [](const LoadedSkinnedActorBundle& bundle) noexcept -> bool {
             if (!bundle.model.skeleton.has_value() || bundle.model.skeleton->joints.size() < 21U)
                 return true;
@@ -6150,7 +6196,12 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     if (auto assembled = try_assemble_skl(skl_ref, true))
                     {
                         if (matched_headed_indices.size() == target_variant)
-                            return assembled;
+                        {
+                            // Do not renumber later selections when one is incomplete.
+                            if (has_vertical_coverage(*assembled))
+                                return assembled;
+                            continue;
+                        }
                         matched_headed_indices.push_back(idx);
                         if (matched_headed_indices.size() >= kMaxCheckedHeadedVariants)
                             break;
@@ -6161,7 +6212,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     const std::size_t wrapped_idx =
                         matched_headed_indices[static_cast<std::size_t>(body_idx) %
                                                matched_headed_indices.size()];
-                    if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true))
+                    if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true);
+                        assembled && has_vertical_coverage(*assembled))
                         return assembled;
                 }
                 return std::nullopt;
@@ -6540,7 +6592,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     if (auto assembled = assemble_from_skm_list(
                             skm_names, tdx_names, skeleton, chosen_body.bon_stem))
                     {
-                        if (is_headed_full_body(*assembled))
+                        if (is_headed_full_body(*assembled) && has_vertical_coverage(*assembled))
                             return assembled;
                     }
                 }
@@ -6566,7 +6618,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             const MemberRef& skl_ref = skl_refs[idx];
             if (!target_stem.empty() && skl_ref.stem != target_stem)
                 continue;
-            if (auto assembled = try_assemble_skl(skl_ref, false))
+            if (auto assembled = try_assemble_skl(skl_ref, false);
+                assembled && (!target_stem.empty() || has_vertical_coverage(*assembled)))
                 return std::move(*assembled);
         }
 

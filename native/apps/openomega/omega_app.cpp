@@ -21391,6 +21391,22 @@ std::string OmegaApp::BuildDiagnosticSummaryJson(const RunResult& run) const
             diagnostic_scene_presentation_->camera, camera_eye, camera_target);
     }
 
+    // Report the menu selection separately from the selection recorded at
+    // mesh upload. Several selections may still resolve to identical content.
+    const UploadedIsoActorGpu* player = nullptr;
+    if (sandbox_active)
+        player = &diagnostic_scene_presentation_->sandbox->iso_player_gpu;
+    else if (diagnostic_scene_presentation_ && diagnostic_scene_presentation_->tactical_runtime)
+        player = &diagnostic_scene_presentation_->tactical_runtime->iso_actor_gpu;
+
+    const auto append_variant = [](std::string& out, const std::uint32_t packed) {
+        out.push_back('[');
+        out.append(std::to_string(content::UnpackAgentBodyVariant(packed)));
+        out.push_back(',');
+        out.append(std::to_string(content::UnpackAgentHeadVariant(packed)));
+        out.push_back(']');
+    };
+
     const int clamped_rendered_frames = run.rendered_frames > 0 ? run.rendered_frames : 0;
     std::string json;
     json.reserve(512U);
@@ -21414,6 +21430,13 @@ std::string OmegaApp::BuildDiagnosticSummaryJson(const RunResult& run) const
     json.append(sandbox_active ? "true" : "false");
     json.append(",\"level\":");
     append_escaped_string(json, level_code, kMaxLevelCodeChars);
+    json.append(",\"selected_agent_variant\":");
+    append_variant(json, active_agent_variant_index_);
+    json.append(",\"loaded_agent_variant\":");
+    if (player && player->valid() && player->player_variant)
+        append_variant(json, *player->player_variant);
+    else
+        json.append("null");
     json.append(",\"gpu_frame_submissions\":");
     json.append(std::to_string(gpu_snap.frame_submissions));
     json.append(",\"gpu_mesh_draws\":");

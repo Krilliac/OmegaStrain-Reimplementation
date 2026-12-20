@@ -886,6 +886,17 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   smoke run. The harness clears inherited diagnostic opt-in for other runs.
   The portable package GPU check requires both menu and sandbox runs to report
   `headless=true`.
+  For a reproducible appearance check, add `--agent-variant 1:2` to
+  `tools/launch_openomega_smoke.py` with either `--mode native-level` or
+  `--mode native-play`. Use zero-based body and head numbers from 0 to 11.
+  The menu displays them as 1 to 12. The option overrides the child process's
+  `OPENOMEGA_AGENT_VARIANT` and requests diagnostics automatically. Without
+  this option the child continues to inherit the environment setting.
+  The harness saves the PNG only if `selected_agent_variant` and
+  `loaded_agent_variant` both match the requested pair. A missing player mesh
+  or unavailable upload metadata produces `null` for the loaded pair. These
+  fields identify the selection used for upload. Automatic fallback can show
+  different clothing or reuse a model for several selections.
 - **Enhanced radar** — A number at the rim counts distant enemies with nearby
   bearings. Its color reflects the highest alert level in that group. In-range
   contacts, teammates and pickups keep their individual markers. The classic
