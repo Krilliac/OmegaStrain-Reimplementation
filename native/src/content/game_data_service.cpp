@@ -1690,6 +1690,10 @@ template <typename Map>
 
 struct GameDataService::Impl
 {
+    [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError> LoadActorFromScopes(
+        const std::string& level, std::string_view model_stem,
+        std::uint32_t variant, std::string_view creation_preset) const;
+
     GameDataIdentity identity;
     vfs::VirtualFileSystem files;
     GameDataServiceConfig config;
@@ -5268,6 +5272,24 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     if (!normalized_level)
         return std::unexpected(normalized_level.error());
 
+    // The front-end supplies two complete starting outfits. Only the
+    // automatic base selections use them. Keep named actors and alternate
+    // heads on their existing paths, with a clean retry for older mounts.
+    if (model_stem.empty() && agent_variant_index <= 1U)
+    {
+        const auto preset = agent_variant_index == 0U ? "MALE" : "FEMALE";
+        auto actor = impl_->LoadActorFromScopes(
+            *normalized_level, model_stem, agent_variant_index, preset);
+        if (actor || actor.error().code != GameDataErrorCode::MissingRequiredFile)
+            return actor;
+    }
+    return impl_->LoadActorFromScopes(*normalized_level, model_stem, agent_variant_index, {});
+}
+
+std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::LoadActorFromScopes(
+    const std::string& level, const std::string_view model_stem,
+    const std::uint32_t agent_variant_index, const std::string_view creation_preset) const
+{
     constexpr std::uint32_t kMaxHogDepth = 3U;
     constexpr std::size_t kMaxScopeFiles = 8192U;
     constexpr std::size_t kMaxIndexedMembers = 32768U;
@@ -5343,6 +5365,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     std::unordered_map<std::string, std::size_t> tdx_by_stem;
     std::size_t total_indexed = 0U;
 
+    bool reading_creation = !creation_preset.empty();
     auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
                              const std::uint64_t sz, const std::string_view member_name,
                              const bool from_shared_scope) {
@@ -5353,6 +5376,17 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
         extract_stem_and_ext(member_name, stem, ext);
         if (stem.empty())
             return;
+        if (!creation_preset.empty())
+        {
+            // Use gameplay animations, but never fill missing clothing or
+            // skeleton bindings from a coincidentally named level member.
+            if (reading_creation ? ext == ".SKA" : ext != ".SKA")
+                return;
+            if (ext == ".SKL" && (stem != creation_preset || vfs_path != member_name))
+                return;
+            if (ext == ".SKEL" && stem != creation_preset)
+                return;
+        }
         if (ext == ".SKL")
         {
             skl_refs.push_back(MemberRef{
@@ -5438,7 +5472,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     };
 
     auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
-        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        const auto listed = files.ListFileEntries(scope_prefix, kMaxScopeFiles);
         if (!listed)
             return;
         for (const vfs::VfsFileEntry& entry : *listed)
@@ -5455,7 +5489,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             extract_stem_and_ext(entry.game_path, estem, eext);
             if (eext == ".HOG")
             {
-                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                VfsReadContext ctx{.files = &files, .path = entry.game_path};
                 scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
                     0U, from_shared_scope);
             }
@@ -5469,9 +5503,17 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
     try
     {
+        if (reading_creation)
+        {
+            scan_scope("GAMEDATA/FRONTEND", true);
+            reading_creation = false;
+            if (skl_refs.size() != 1U || skel_refs.size() != 1U)
+                return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                    "no unique front-end preset and skeleton"));
+        }
         // Level scope first (highest precedence for explicit model_stem overrides), then shared
         // scopes (COMMON on retail disc, SHARED for synthetic fixtures).
-        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/" + level, false);
         scan_scope("GAMEDATA/COMMON", true);
         scan_scope("GAMEDATA/SHARED", true);
 
@@ -5479,7 +5521,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
                 return std::nullopt;
             std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
-            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+            if (!files.ReadRange(ref.vfs_path, ref.offset, buf))
                 return std::nullopt;
             return buf;
         };
@@ -5491,7 +5533,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             extract_stem_and_ext(model_stem, target_stem, ignored_ext);
         }
 
-        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        const asset::DecodeLimits decode_limits = config.decode_limits;
 
         auto try_decode_tdx = [&](const std::string_view raw_tdx_name)
             -> std::optional<OwnedRgba8Texture> {
@@ -6122,6 +6164,14 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (!manifest)
                 return std::nullopt;
 
+            if (!creation_preset.empty())
+            {
+                std::string rig;
+                std::string ext;
+                extract_stem_and_ext(manifest->skel_filename, rig, ext);
+                if (rig != creation_preset || manifest->parts.size() > kMaxActorParts)
+                    return std::nullopt;
+            }
             if (require_full_multipart)
             {
                 std::size_t resolvable_parts = 0U;
@@ -6159,6 +6209,14 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (auto assembled =
                     assemble_from_skm_list(skm_names, tdx_names, skeleton, manifest->bon_stem))
             {
+                if (!creation_preset.empty() &&
+                    (!assembled->model.skeleton || assembled->model.skeleton->joints.size() < 21U ||
+                        assembled->decoded_part_count != manifest->parts.size() ||
+                        std::any_of(assembled->part_ranges.begin(), assembled->part_ranges.end(),
+                            [&](const auto& part) {
+                                return part.texture_index >= assembled->part_textures.size();
+                            })))
+                    return std::nullopt;
                 if (!require_full_multipart ||
                     (assembled->decoded_part_count >= 9U && assembled->part_textures.size() >= 4U &&
                      is_headed_full_body(*assembled)))
@@ -6176,6 +6234,15 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             }
             return std::nullopt;
         };
+
+        if (!creation_preset.empty())
+        {
+            if (auto actor = try_assemble_skl(skl_refs.front(), true);
+                actor && has_vertical_coverage(*actor))
+                return std::move(*actor);
+            return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                "front-end preset is incomplete"));
+        }
 
         if (target_stem.empty())
         {

@@ -795,8 +795,11 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   If all eight are full, free a slot before deploying. A full or unreadable
   catalog blocks creation and logs a warning. Explicit save commands still
   use the slot you select.
-  BODY and HEAD are selection numbers. HEAD 1 normally selects a complete
-  preset. Higher values use compatible sets of parts, and changing HEAD can
+  BODY and HEAD are selection numbers. With HEAD 1, BODY 1 and BODY 2
+  use the two starting outfits in the mounted front-end data. Existing
+  saves with those numbers also display the corrected outfits. If a preset
+  is incomplete, the previous level and shared model selection takes over.
+  Higher HEAD values use compatible sets of parts, and changing HEAD can
   also change clothing. These controls do not represent the original game's
   Body Shape and Skin Tone options. The selector keeps shared shoulder
   pieces on the body when a separate head is available. The first position

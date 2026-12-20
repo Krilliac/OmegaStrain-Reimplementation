@@ -522,9 +522,10 @@ public:
         const LevelAudioIndex& index, std::size_t ordinal) const;
 
     // [any worker thread after Open(); thread-safe]
-    // Discovers and decodes a level/shared actor bundle (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8
-    // .SKA clips) dynamically from the mounted ISO/extracted disc. Empty model_stem selects the
-    // shared headed player actor at `agent_variant_index` (0 = default).
+    // Decodes mounted actor data (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8 .SKA clips).
+    // Empty model_stem selects a player variant. Base selections 0:0 and 1:0 prefer
+    // complete front-end presets. Other selections, fallback and explicit names
+    // resolve against level and shared data.
     [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
     LoadSkinnedActorBundle(std::string_view level_code,
                            std::string_view model_stem = {},

@@ -4479,6 +4479,70 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             "moved-from service LoadLevelSoundBankCues fails with ForeignService");
     }
 
+    // Creation presets are loose manifests with archived rigs and parts.
+    // Reuse common names but change the vertices to detect scope mixing.
+    const auto frontend = root / "GAMEDATA" / "FRONTEND";
+    std::filesystem::create_directories(frontend, dir_error);
+    const auto preset = [&](const std::string_view rig, const std::string_view torso) {
+        return build_skl_manifest(rig, {
+            {torso, "TEX0"}, {"SA_TORSO2", "TEX0"}, {"SA_SHL", "TEX1"},
+            {"SA_SHR", "TEX1"}, {"SA_ARML", "TEX2"}, {"SA_ARMR", "TEX2"},
+            {"SA_LEGL", "TEX3"}, {"SA_LEGR", "TEX3"}, {"HEAD_A", "TEX0"},
+        });
+    };
+    std::vector<HogMember> creation_parts{
+        {.name = "FEMALE.SKEL", .payload = build_skel21(0.25F)},
+        {.name = "MALE.SKEL", .payload = build_skel21(0.0F)},
+        {.name = "SA_TORSO1.SKM", .payload = build_quad_skm(2U, 3.0F, 0.0F, 0.6F)},
+        {.name = "ALT_TORSO.SKM", .payload = build_quad_skm(2U, 4.0F, 0.0F, 0.6F)},
+    };
+    for (const auto& member : char_members)
+    {
+        if ((member.name.ends_with(".SKM") && member.name != "SA_TORSO1.SKM") ||
+            member.name.ends_with(".TDX"))
+            creation_parts.push_back(member);
+    }
+    const bool creation_ready = !dir_error &&
+        WriteBytes(frontend / "FEMALE.SKL", preset("FEMALE.SKEL", "ALT_TORSO")) &&
+        WriteBytes(frontend / "MALE.SKL", preset("MALE.SKEL", "SA_TORSO1")) &&
+        WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
+    Check(creation_ready, "front-end preset fixture is available");
+    if (creation_ready)
+    {
+        auto catalog = omega::content::GameDataService::Open({.root = root});
+        Check(catalog.has_value(), "creation catalog mounts");
+        if (catalog)
+        {
+            const auto first = catalog->LoadSkinnedActorBundle("MINSK");
+            const auto second = catalog->LoadSkinnedActorBundle("MINSK", {}, 1U);
+            Check(first && second && first->model.mesh.positions.front().x == 3.0F &&
+                      second->model.mesh.positions.front().x == 4.0F &&
+                      first->model.skeleton && second->model.skeleton &&
+                      first->model.skeleton->joints[9].local_bind_transform.row_major[11] !=
+                          second->model.skeleton->joints[9].local_bind_transform.row_major[11],
+                "both starting selections use the matching archived front-end rig and parts");
+            const auto named = catalog->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
+            const auto modular = catalog->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
+            Check(named && modular && named->model.mesh.positions.front().x == 0.0F &&
+                      modular->model.mesh.positions.front().x == 0.0F &&
+                      !catalog->LoadSkinnedActorBundle("MINSK", "ALT_TORSO"),
+                "named actors and alternate heads stay in level and shared scopes");
+        }
+    }
+    // Omit a required part which is still available under the same shared name.
+    std::erase_if(creation_parts, [](const auto& part) { return part.name == "SA_SHR.SKM"; });
+    const bool incomplete = WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
+    auto missing = omega::content::GameDataService::Open({.root = root});
+    Check(incomplete && missing, "incomplete front-end fixture mounts");
+    if (missing)
+    {
+        const auto fallback = missing->LoadSkinnedActorBundle("MINSK");
+        Check(fallback && fallback->model.mesh.positions.front().x == 0.0F &&
+                  fallback->decoded_part_count == 9U,
+            "missing front-end part retries a complete shared model without mixing outfits");
+    }
+
     std::filesystem::remove_all(root, dir_error);
     Check(!dir_error, "Wave 30 synthetic test tree is removed");
 }

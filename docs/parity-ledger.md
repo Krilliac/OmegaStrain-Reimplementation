@@ -37,17 +37,37 @@ show uncovered heads, dark shirts and trousers. The latter shows Body Shape
 and Skin Tone in the Body submenu. The [training view](https://www.youtube.com/watch?v=W-uDkGzMHIk&t=419s)
 also has an uncovered head. These recordings are visual references only.
 
-The native app initializes `active_agent_variant_index_` to zero. In developer
-diagnostics `OPENOMEGA_AGENT_VARIANT` can override it. With no explicit stem,
-`GameDataService::LoadSkinnedActorBundle` tries eligible shared full-body
-models in stable tier order for head zero. Eligibility checks assembly and
+**Starting outfit correction.** The native app initializes
+`active_agent_variant_index_` to zero. With no explicit stem, the resolver
+now looks up the two front-end presets for zero-based `0:0` and `1:0`.
+The original no-card views and both native captures agree on dark sleeves,
+an uncovered head, a waist belt and straps around gray-brown trousers.
+The first preset still shows a patchy hairline. This comparison does not
+establish identical face, hair, shading or unlock behavior.
+
+The resolver reads the loose preset manifest and matching skeleton, meshes
+and textures only from the mounted front-end scope. Gameplay clips come
+from the normal level and shared scopes. Incomplete assemblies retry the
+old lookup with fresh indexes. Named actors and positive head selections
+retain their prior routing. Existing saves contain numbers only. The two
+affected numbers will render the new presets on reload without save edits.
+
+With `OPENOMEGA_AGENT_VARIANT` cleared and a temporary profile, the
+Enhanced PC MINSK frame (fixed step, 1280×896, frame 5 of 6) matched explicit
+`0:0` byte for byte. MINSK normal play and TORONTO1 fixed step also showed
+the corrected clothing. The opt-in actor check loaded 18 levels with 324
+bound part observations and 144 clips. Synthetic checks cover two different
+rigs, conflicting shared names, missing-part fallback and explicit lookups.
+
+**Earlier shared selection.** Before this correction the loader tried
+eligible shared full-body models in stable tier order for head zero. Eligibility checks assembly and
 coverage, without establishing starter availability. A fresh MINSK fixed-step
 capture (Enhanced PC, 1280×896, frame 5 of 6) with no override was byte-identical
 to an explicit `0:0` run. Each had a separate temporary profile and only the
 ISO as the mounted data source. `1:0` changed the silhouette and `1:2` changed
 the head and coat. Neither established a matching recruit. No PCSX2 save was
-needed to reproduce this. The correct initial selection and cause of the white
-shading still need independent evidence. No outfit mapping changed.
+needed to reproduce this. The shared lookup selected a winter coat before
+the front-end manifests were considered.
 
 **P-05 and P-13.** Frame comparisons now reject a flat reference and can
 enforce an explicit histogram minimum. This measures brightness distribution
@@ -97,7 +117,7 @@ times height was at most two texels for 94 of 149 observations at head
 zero and 83 of 139 at head one. Repeated parts count each time. All 12
 head-one captures agreed with requested and loaded indices. The rear
 views of `8:1` and `9:1` were byte-identical. This cannot establish that
-the front views match. The starting outfit mapping remains open.
+the front views match. These samples predate the starting outfit correction.
 
 **UV scale hypothesis.** With the same fixed-step settings, temporarily
 multiplying the decoded actor U and V by 16 at mesh evaluation made a belt
@@ -140,7 +160,7 @@ After successful navigation from the title into Create Agent, begin with
 the native default selection. A refused screen change leaves the previous
 selection intact. Repainting the editor preserves edits, Back restores the
 selection held before entry, and successful deployment keeps the chosen
-appearance. This does not change the native default or the save format.
+appearance. That navigation change alone preserved the previous default and save format.
 The Debug `omega_app_retail_presentation_smoke` and
 `omega_textured_level_scene_tests` checks cover these transitions.
 
@@ -169,7 +189,7 @@ position and simulation steps fixed within each sequence. Changing the
 zero-based pair from `0:2` to `0:3` changed 12,258 RGB pixels at rows 430
 and below in 1280×896 output. The coat and sleeves changed visibly. A menu
 selection number therefore cannot certify independent geometry. The initial
-white outfit remains open. No starting preset was replaced.
+white outfit was still present at this stage, before front-end resolution.
 
 **Shoulder correction.** At the same camera and fixed step, the earlier
 `0:2` to `0:3` comparison had 7,203 pixels at rows 430 and below with an
@@ -220,6 +240,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Front-end preset | The first lookup assumed a loose skeleton and still selected the white coat. | Kept the loose manifest requirement and accepted its matching archived rig. Both presets rendered in Release. Debug core, textured-scene and actor checks passed. |
 | 2026-12-20 | New Agent selection | Two synthetic navigation assertions failed. A previous selection entered New Agent unchanged and an abandoned edit persisted after Back. | Save the previous selection only when navigation succeeds, restore it on cancellation and clear the snapshot on deployment. The same navigation and deployment tests passed. |
 | 2026-12-20 | SKM scale | Two dedicated decoder assertions failed with the previous divisor. The first core-only run did not include that test. Review flagged that endpoint frequency alone could not verify retail units. | Ran the dedicated test, compared real bound renders and separated raw endpoint counts from normalized spans. The scale remains an inference. |
 | 2026-12-20 | UV trial | After the diagnostic source change was reversed, preflight stopped the normal Release rebuild at 1.8 GiB free RAM. | Waited for RAM recovery, rebuilt with the normal scale and verified the fixed-step default frame against the earlier build. |
@@ -239,7 +260,7 @@ runs on every available level.
 | 2026-12-20 | Input | Focus loss followed by queued key and pointer events restored held controls and masked the next key edge. | Reproduced in default mode. Release and Debug input tests passed with same-pump suppression. |
 | 2026-12-20 | Radar | Crowded rim markers overlapped. First iteration left adjacent count badges touching. | Fixed with spacing and highest-alert color in enhanced mode. Verified by synthetic tests and repeated captures. |
 | 2026-12-20 | Automation | Missing requested summaries, inherited opt-in, empty package smoke results and flat reference images could go undetected. An initial environment test checked after its mock ended. | Fixed the test scope and added negative coverage. All 631 Python tests passed. |
-| 2026-12-20 | P-06 | Initial browser verification was blocked. The native white outfit differs from both Create Agent recordings. | Video verified in Zen. Native mismatch remains open as documented above. |
+| 2026-12-20 | P-06 | Initial browser verification was blocked. The native white outfit differs from both Create Agent recordings. | Video verified in Zen. The front-end preset correction resolved the starting coat mismatch. |
 | 2026-12-17 | P-01 | Codex turn stopped on the OpenAI usage limit before the disc comparison ran | handed to Claude session; open |
 | 2026-12-17 | suite | Debug `omega_app_preview_options_smoke` fails 5 checks (title Options navigation, Enter/Escape/F2), alone and under load; `omega_core_tests` passes with the P-01 diff | diagnosed: not a code regression. The test's visible SDL window takes real OS mouse motion, which hover-selects button 0 (`omega_app.cpp` hover on idle frames, since c956fe0). Passes with a still cursor, fails 5/5 checks with the cursor nudged. Fixed on branch `fix/options-smoke-os-pointer-events` (`2e321b5`), reviewed PASS and merged into `ag/native-compat-parity` (`f05fb7d`), plus `CheckBoundaryAfterMovie` (`--preview`) guarded against armed-skip OS clicks; `#130` 2/2 PASS (10.68 s / 10.58 s) and `#131` 2/2 PASS (8.52 s / 8.51 s) |
 | 2026-12-17 | suite | Full Debug run at -j 8 with ~2.3 GB free RAM: 9 tests timed out (all pass alone); #130 timed out once alone at 15 s (12.0 s before the fix, 12.5 s after) | resolved: `#130` measured solo 15.13 s TIMEOUT / 15.08 s TIMEOUT / 13.70 s PASS (16 sequential `OmegaApp` startups), `#134` measured solo 51.66 s–53.78 s vs 60 s, `#138` measured solo 3.20 s vs 5 s; 7 non-serial `-j 8` timeouts diagnosed as NTFS `FlushFileBuffers` lockstep contention (`#29` 0.28 s solo, `#128` 0.12 s solo). Added `RESOURCE_LOCK fs_persistence` on 12 persistence/FS-heavy tests, `RUN_SERIAL TRUE` on 4 SDL/app tests (`omega_sdl_audio_tests`, `omega_sdl_audio_mix_stream_tests`, `omega_sdl_input_tests`, `openomega_process_contract`), and raised measured timeouts (`#130/#131` 15->45 s, `#134/#135` 60->120 s, `#138` 5->15 s). Full Debug CTest `-j 8`: 100% tests passed out of 181 (180 passed, 0 failed, 0 timeouts, 1 opt-in disc test skipped) in 156.52 s |
