@@ -2998,13 +2998,13 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
             }
         }
         // Place persistent agency rank & campaign summary in the open lower band inside the
-        // summary panel (screen x=108..532), lifting rank/progress slightly when medals are
-        // present so 2-row wrapped 6/6 medal summaries fit cleanly above the panel bottom border.
+        // summary panel (screen x=108..532), lifting rank/progress when medals are present so
+        // 3-row wrapped 6/6 medal summaries (screen y=304..356) sit cleanly inside the box.
         const bool has_medals_line = !params.agency_medals_line.empty();
         if (!params.agency_rank_label.empty())
         {
             (void)AppendFontTextInRect(font, atlas, params.agency_rank_label,
-                {.left = -212.0F, .top = has_medals_line ? -60.0F : -76.0F,
+                {.left = -212.0F, .top = has_medals_line ? -44.0F : -76.0F,
                     .width = 424.0F, .height = 18.0F},
                 frontend::HorizontalTextAlignment::Left,
                 frontend::VerticalTextAlignment::Center,
@@ -3014,7 +3014,7 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
         if (!params.campaign_progress_line.empty())
         {
             (void)AppendFontTextInRect(font, atlas, params.campaign_progress_line,
-                {.left = -212.0F, .top = has_medals_line ? -78.0F : -96.0F,
+                {.left = -212.0F, .top = has_medals_line ? -62.0F : -96.0F,
                     .width = 424.0F, .height = 18.0F},
                 frontend::HorizontalTextAlignment::Left,
                 frontend::VerticalTextAlignment::Center,
@@ -3024,7 +3024,7 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
         if (has_medals_line)
         {
             (void)AppendFontTextInRect(font, atlas, params.agency_medals_line,
-                {.left = -212.0F, .top = -96.0F, .width = 424.0F, .height = 38.0F},
+                {.left = -212.0F, .top = -80.0F, .width = 424.0F, .height = 52.0F},
                 frontend::HorizontalTextAlignment::Left,
                 frontend::VerticalTextAlignment::Top,
                 frontend::TextWrapMode::SpacesAndExplicitNewlines,

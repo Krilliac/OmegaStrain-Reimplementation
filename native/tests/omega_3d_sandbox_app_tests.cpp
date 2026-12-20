@@ -168,6 +168,117 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->sandbox->throwable_bounce_cues;
     }
 
+    [[nodiscard]] static std::uint8_t SandboxPauseDossierTab(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return 0U;
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->dossier_tab;
+    }
+
+    [[nodiscard]] static bool SandboxPauseLoadoutModifySubview(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return false;
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->loadout_modify_subview;
+    }
+
+    [[nodiscard]] static std::optional<std::uint8_t> SandboxPauseLoadoutPreviewSlot(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return std::nullopt;
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->loadout_preview_slot;
+    }
+
+    [[nodiscard]] static std::span<const std::uint8_t> SandboxPcPauseMenuPixels(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->pixels;
+    }
+
+    [[nodiscard]] static gameplay::LoadoutSlot SandboxActiveLoadoutSlot(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return gameplay::LoadoutSlot::Primary;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->loadout.active_slot;
+    }
+
+    [[nodiscard]] static std::uint32_t SandboxNpcReloadPoseTransitions(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->npc_reload_pose_transitions;
+    }
+
+    [[nodiscard]] static float SandboxNpcVisualReloadRemaining(
+        const OmegaApp& app, const std::size_t npc_index) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0.0F;
+        }
+        const auto& states =
+            app.diagnostic_scene_presentation_->sandbox->npc_visual_reload_states;
+        return (npc_index < states.size()) ? states[npc_index].reload_remaining_seconds : 0.0F;
+    }
+
+    static bool PrepareSandboxNpcForReloadTest(OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return false;
+        }
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (sb.npc_count == 0U)
+            return false;
+        auto& npc = sb.npcs[0U];
+        npc.health.hitpoints = 100.0F;
+        npc.health.alive = true;
+        npc.character.position = asset::Float3IR{
+            .x = sb.player_state.position.x,
+            .y = sb.player_state.position.y + 6.0F,
+            .z = sb.player_state.position.z,
+        };
+        npc.facing = asset::Float3IR{.x = 0.0F, .y = -1.0F, .z = 0.0F};
+        npc.awareness.state = gameplay::NpcState::Alerted;
+        npc.awareness.last_seen_player_pos = sb.player_state.position;
+        npc.awareness.has_last_seen = true;
+        npc.awareness.timer = 0.0F;
+        npc.sees_player = true;
+        npc.weapon.aim_seconds = 0.01F;
+        npc.weapon.cooldown_seconds = 0.0F;
+        npc.weapon_params.aim_up_seconds = 0.01F;
+        npc.weapon_params.cooldown_seconds = 0.02F;
+        npc.weapon_params.damage = 1.0F;
+        sb.player_health.hitpoints = 10000.0F;
+        sb.player_health.alive = true;
+        return true;
+    }
+
     [[nodiscard]] static std::optional<SandboxSpatialEmitterTelemetry>
     SandboxAmbientEmitterTelemetry(const OmegaApp& app, const std::size_t idx) noexcept
     {
@@ -14115,6 +14226,130 @@ void TestWave57SandboxThrowableBounceCueParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 57 --3d-sandbox throwable bounce parity tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave58SandboxPauseDossierAndNpcReloadParity(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "Wave 58 sandbox test config parses");
+    if (!cfg)
+        return;
+
+    omega::runtime::RuntimeSettings sb_settings = settings;
+    sb_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    sb_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    sb_settings.accessibility.audio_cue_captions = true;
+    auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "Wave 58 --3d-sandbox boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 58 --3d-sandbox enters DiagnosticPlay cleanly");
+
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+    const auto capture_pause = [&]() {
+        const auto sp = Access::SandboxPcPauseMenuPixels(app);
+        return std::vector<std::uint8_t>(sp.begin(), sp.end());
+    };
+
+    // Part A: --3d-sandbox Pause Dossier parity + Q/E read-only slot preview + R EQMODIFY toggle.
+    Check(Access::SandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+        "Wave 58 --3d-sandbox starts on Primary loadout slot");
+    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+              Access::SandboxPauseDossierTab(app) == 0U &&
+              !Access::SandboxPauseLoadoutPreviewSlot(app).has_value(),
+        "Wave 58 --3d-sandbox P opens Pause Menu on Tab 0 (Objectives)");
+    const auto px_tab0 = capture_pause();
+
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              Access::SandboxPauseDossierTab(app) == 1U,
+        "Wave 58 --3d-sandbox steps Pause dossier Tab 0 -> 1 (Briefing)");
+    const auto px_tab1 = capture_pause();
+    Check(!px_tab0.empty() && px_tab1.size() == px_tab0.size() && px_tab1 != px_tab0,
+        "Wave 58 --3d-sandbox Pause Dossier renders live mission data (dossier.available==true)");
+
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              Access::SandboxPauseDossierTab(app) == 2U,
+        "Wave 58 --3d-sandbox steps Pause dossier Tab 1 -> 2 (Loadout)");
+    const auto px_slot0 = capture_pause();
+    Check(px_slot0 != px_tab1, "Wave 58 --3d-sandbox Pause Loadout renders live loadout telemetry");
+
+    Check(tap_zero_sim(SDL_SCANCODE_E) &&
+              Access::SandboxPauseLoadoutPreviewSlot(app) ==
+                  std::optional<std::uint8_t>{std::uint8_t{1U}} &&
+              Access::SandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+        "Wave 58 --3d-sandbox E cycles Loadout preview 0->1 without mutating live slot");
+    const auto px_slot1 = capture_pause();
+    Check(px_slot1 != px_slot0,
+        "Wave 58 --3d-sandbox Pause Loadout slot 1 renders distinct SIDEARM stats");
+
+    Check(tap_zero_sim(SDL_SCANCODE_E) &&
+              Access::SandboxPauseLoadoutPreviewSlot(app) ==
+                  std::optional<std::uint8_t>{std::uint8_t{2U}} &&
+              Access::SandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+        "Wave 58 --3d-sandbox E cycles Loadout preview 1->2 without mutating live slot");
+    const auto px_slot2 = capture_pause();
+    Check(px_slot2 != px_slot1 && px_slot2 != px_slot0,
+        "Wave 58 --3d-sandbox Pause Loadout slot 2 renders distinct GADGET stats");
+
+    Check(tap_zero_sim(SDL_SCANCODE_Q) &&
+              Access::SandboxPauseLoadoutPreviewSlot(app) ==
+                  std::optional<std::uint8_t>{std::uint8_t{1U}} &&
+              capture_pause() == px_slot1,
+        "Wave 58 --3d-sandbox Q steps Loadout preview backward 2->1 reproducing slot 1 pixels");
+
+    Check(tap_zero_sim(SDL_SCANCODE_R) && Access::SandboxPauseLoadoutModifySubview(app),
+        "Wave 58 --3d-sandbox R toggles Loadout EQMODIFY sub-view");
+    const auto px_mod = capture_pause();
+    Check(px_mod != px_slot1,
+        "Wave 58 --3d-sandbox Pause Loadout EQMODIFY renders distinct tuning indicator");
+
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              Access::SandboxPauseDossierTab(app) == 3U &&
+              !Access::SandboxPauseLoadoutModifySubview(app) &&
+              !Access::SandboxPauseLoadoutPreviewSlot(app).has_value(),
+        "Wave 58 --3d-sandbox leaving Loadout tab resets preview slot and modify sub-view");
+    Check(capture_pause() != px_mod,
+        "Wave 58 --3d-sandbox Pause Agency tab renders distinct telemetry");
+
+    Check(tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+        "Wave 58 --3d-sandbox P closes Pause Menu cleanly");
+
+    // Part B: --3d-sandbox NPC visual reload pose cycle via StepSandbox3D.
+    Check(Access::SandboxNpcReloadPoseTransitions(app) == 0U &&
+              Access::PrepareSandboxNpcForReloadTest(app),
+        "Wave 58 --3d-sandbox prepares NPC 0 for visual reload pose transition test");
+    const omega::app::Sandbox3DInput idle_input{};
+    bool saw_reload_pose = false;
+    for (int step = 0; step < 120; ++step)
+    {
+        Check(app.StepSandbox3D(idle_input, 1.0F / 60.0F).has_value(),
+            "Wave 58 --3d-sandbox NPC reload simulation step succeeds");
+        if (Access::SandboxNpcReloadPoseTransitions(app) >= 1U &&
+            Access::SandboxNpcVisualReloadRemaining(app, 0U) > 0.0F)
+        {
+            saw_reload_pose = true;
+            break;
+        }
+    }
+    Check(saw_reload_pose && Access::SandboxNpcReloadPoseTransitions(app) >= 1U,
+        "Wave 58 --3d-sandbox NPC firing triggers visual reload pose cycle (npc_reload_pose_transitions >= 1)");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::SandboxHasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 58 --3d-sandbox Pause Dossier + NPC reload test tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -14188,6 +14423,7 @@ int main(int argc, char** argv)
     TestWave40SandboxCoopWeaponSlotSync(settings);
     TestWave56SandboxSpatialSndOcclusionAndMovieSubtitlesParity(settings);
     TestWave57SandboxThrowableBounceCueParity(settings);
+    TestWave58SandboxPauseDossierAndNpcReloadParity(settings);
 
     if (failures != 0)
     {

@@ -23291,6 +23291,7 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         if (!npc.health.alive)
         {
             npc.sees_player = false;
+            sandbox.npc_visual_reload_states[i].Reset();
             continue;
         }
         const float npc_cull_radius = std::max(
@@ -23441,6 +23442,37 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 sandbox.player_health, npc.weapon_params.damage);
             if (!sandbox.player_health.alive && sandbox.mission_graph)
                 sandbox.mission_graph->NotifyPlayerDefeated();
+        }
+        {
+            auto& npc_rstate = sandbox.npc_visual_reload_states[i];
+            const std::uint32_t prior_reload_transitions = npc_rstate.reload_transitions;
+            if (npc_shot.fired)
+                npc_rstate.was_firing = false;
+            const std::size_t npc_weapon_slot = gameplay::SelectNpcHeldWeaponSlotIndex(
+                static_cast<std::size_t>(i),
+                diagnostic_scene_presentation_ != nullptr
+                    ? diagnostic_scene_presentation_->player_weapon_count
+                    : 0U,
+                false);
+            const content::WeaponMeshArchetype npc_arch =
+                (diagnostic_scene_presentation_ != nullptr &&
+                 npc_weapon_slot < diagnostic_scene_presentation_->player_weapon_count)
+                    ? diagnostic_scene_presentation_->player_weapons[npc_weapon_slot].archetype
+                    : (npc_weapon_slot == 1U
+                              ? content::WeaponMeshArchetype::Sidearm
+                              : (npc_weapon_slot == 2U
+                                        ? content::WeaponMeshArchetype::Gadget
+                                        : content::WeaponMeshArchetype::Carbine));
+            const bool npc_reloading_now = gameplay::AdvanceNpcVisualReloadCycle(
+                npc_rstate, npc_shot.fired, dt, static_cast<std::uint8_t>(npc_arch), 0.0F);
+            if (npc_rstate.reload_transitions > prior_reload_transitions)
+            {
+                sandbox.npc_reload_pose_transitions +=
+                    (npc_rstate.reload_transitions - prior_reload_transitions);
+                sandbox.npc_skin_dirty = true;
+            }
+            if (npc_reloading_now)
+                sandbox.npc_skin_dirty = true;
         }
 
         if (log_npc_steps)
@@ -24226,6 +24258,10 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                     bool any_moving = false;
                     bool any_searching = false;
                     bool any_alert = false;
+                    bool any_reloading = false;
+                    bool picked_variant_arch = false;
+                    content::WeaponMeshArchetype variant_arch =
+                        content::WeaponMeshArchetype::Carbine;
                     float variant_anim_time = anim_npc.anim_time;
                     for (std::uint32_t ni = 0U; ni < sandbox.npc_count; ++ni)
                     {
@@ -24236,6 +24272,23 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         if (!sandbox.npcs[ni].health.alive)
                             continue;
                         any_alive = true;
+                        if (!picked_variant_arch)
+                        {
+                            picked_variant_arch = true;
+                            const std::size_t wslot = gameplay::SelectNpcHeldWeaponSlotIndex(
+                                static_cast<std::size_t>(ni),
+                                diagnostic_scene_presentation_->player_weapon_count, false);
+                            variant_arch =
+                                (wslot < diagnostic_scene_presentation_->player_weapon_count)
+                                    ? diagnostic_scene_presentation_->player_weapons[wslot].archetype
+                                    : (wslot == 1U
+                                              ? content::WeaponMeshArchetype::Sidearm
+                                              : (wslot == 2U
+                                                        ? content::WeaponMeshArchetype::Gadget
+                                                        : content::WeaponMeshArchetype::Carbine));
+                        }
+                        if (sandbox.npc_visual_reload_states[ni].reload_remaining_seconds > 0.0F)
+                            any_reloading = true;
                         if (sandbox.npcs[ni].walk_blend > 0.15F)
                             any_moving = true;
                         if (sandbox.npcs[ni].awareness.state == gameplay::NpcState::Searching)
@@ -24247,9 +24300,18 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         }
                     }
                     const bool all_downed = any_assigned && !any_alive;
-                    variant.active_clip_index = SelectIsoActorClipIndex(
-                        variant.bundle->clips, any_moving, any_searching,
-                        any_alert, all_downed);
+                    const bool variant_reloading = !all_downed && any_reloading;
+                    variant.active_clip_index = gameplay::SelectActorClipIndex(
+                        variant.bundle->clips,
+                        gameplay::ActorClipQuery{
+                            .moving = variant_reloading ? false : any_moving,
+                            .crouching = any_searching,
+                            .aiming_or_firing = variant_reloading ? false : any_alert,
+                            .reloading = variant_reloading,
+                            .downed = all_downed,
+                            .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
+                                static_cast<std::uint8_t>(variant_arch)),
+                        });
                     variant.anim_time = variant_anim_time;
                     static_cast<void>(ReuploadIsoActorMeshesTransactional(
                         *host_, variant.actor_gpu, *variant.bundle,
@@ -25702,6 +25764,7 @@ std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
     sandbox.trigger_count = chk.trigger_count;
     sandbox.npcs = chk.npcs;
     sandbox.npc_count = chk.npc_count;
+    sandbox.npc_visual_reload_states.fill({});
     if (sandbox.audio_mixer)
         sandbox.audio_mixer->StopAll();
     if (sandbox.realtime_audio_stream)
@@ -32088,6 +32151,32 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
     return data;
 }
 
+namespace
+{
+[[nodiscard]] const profiles::MissionProgressRecord* FindCommandCenterSectorRecord(
+    const profiles::CampaignProgress& progress,
+    const std::string_view active_zone_code,
+    const std::size_t mission_index) noexcept
+{
+    const std::optional<std::uint16_t> mounted_slot = MountedDiagnosticSlot(active_zone_code);
+    if (mounted_slot.has_value())
+    {
+        for (const profiles::MissionProgressRecord& rec : progress.missions)
+        {
+            if (rec.mission_slot == *mounted_slot)
+                return &rec;
+        }
+    }
+    const auto fallback_slot = static_cast<std::uint16_t>(mission_index);
+    for (const profiles::MissionProgressRecord& rec : progress.missions)
+    {
+        if (rec.mission_slot == fallback_slot)
+            return &rec;
+    }
+    return nullptr;
+}
+} // namespace
+
 bool OmegaApp::TryComposeVanillaCommandCenterSubView(
     const gameplay::CommandCenterSubViewTab active_tab,
     const bool show_ranks,
@@ -32166,6 +32255,32 @@ bool OmegaApp::TryComposeVanillaCommandCenterSubView(
                 static_cast<int>(data.active_zone_code.size()), data.active_zone_code.data(),
                 data.selected_zone_locked ? " [LOCKED]" : " [READY]");
             push_line(fmt_buf.data());
+            if (const profiles::MissionProgressRecord* const sector_rec =
+                    FindCommandCenterSectorRecord(
+                        briefing_room_session().progress(), data.active_zone_code, mission_index))
+            {
+                std::string status_upper(profiles::MissionProgressStatusName(sector_rec->status));
+                for (char& ch : status_upper)
+                {
+                    if (ch >= 'a' && ch <= 'z')
+                        ch = static_cast<char>(ch - 'a' + 'A');
+                }
+                const std::string best_time_str =
+                    profiles::FormatCampaignBestTime(sector_rec->best_time_milliseconds);
+                const auto cp_count = static_cast<unsigned>(
+                    std::popcount(sector_rec->checkpoint_mask));
+                std::snprintf(fmt_buf.data(), fmt_buf.size(), "STATUS: %s   CHECKPOINTS: %u",
+                    status_upper.c_str(), cp_count);
+                push_line(fmt_buf.data());
+                std::snprintf(fmt_buf.data(), fmt_buf.size(), "BEST SCORE: %u   BEST TIME: %s",
+                    static_cast<unsigned>(sector_rec->best_score), best_time_str.c_str());
+                push_line(fmt_buf.data());
+            }
+            else
+            {
+                push_line("STATUS: NOT STARTED   CHECKPOINTS: 0");
+                push_line("BEST SCORE: 0   BEST TIME: --:--");
+            }
             std::snprintf(fmt_buf.data(), fmt_buf.size(), "CAMPAIGN ZONES CLEARED: %u / %u",
                 data.zones_completed, data.zones_total);
             push_line(fmt_buf.data());
@@ -32234,6 +32349,16 @@ bool OmegaApp::TryComposeVanillaCommandCenterSubView(
                 std::string(data.active_zone_label));
             if (!data.campaign_stats_line.empty())
                 push_line(std::string(data.campaign_stats_line));
+            const profiles::CampaignSummary& camp_summary = briefing_room_session().summary();
+            std::snprintf(fmt_buf.data(), fmt_buf.size(), "OBJECTIVES: %u   CHECKPOINTS: %u",
+                camp_summary.total_objectives_completed, camp_summary.total_checkpoints_reached);
+            push_line(fmt_buf.data());
+            const std::string total_time_str =
+                profiles::FormatCampaignBestTime(camp_summary.total_play_milliseconds);
+            std::snprintf(fmt_buf.data(), fmt_buf.size(), "TOTAL SCORE: %llu   PLAY TIME: %s",
+                static_cast<unsigned long long>(camp_summary.total_best_score),
+                total_time_str.c_str());
+            push_line(fmt_buf.data());
             std::snprintf(fmt_buf.data(), fmt_buf.size(), "MEDALS EARNED: %u / %u",
                 medals_summary.earned_count, medals_summary.total_count);
             push_line(fmt_buf.data());
@@ -32389,6 +32514,27 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel() noexcept
         mix(data.zones_completed);
         mix(data.zones_total);
         mix(data.completed_mission_mask);
+        {
+            const profiles::CampaignSummary& cc_camp_summary = briefing_room_session().summary();
+            mix(cc_camp_summary.total_objectives_completed);
+            mix(cc_camp_summary.total_checkpoints_reached);
+            mix(cc_camp_summary.total_best_score);
+            mix(cc_camp_summary.total_play_milliseconds);
+            if (const profiles::MissionProgressRecord* const cc_sector_rec =
+                    FindCommandCenterSectorRecord(
+                        briefing_room_session().progress(), data.active_zone_code, cc_mission_index))
+            {
+                mix(1U);
+                mix(static_cast<std::uint64_t>(cc_sector_rec->status));
+                mix(cc_sector_rec->best_score);
+                mix(cc_sector_rec->best_time_milliseconds);
+                mix(cc_sector_rec->checkpoint_mask);
+            }
+            else
+            {
+                mix(0U);
+            }
+        }
         for (const char ch : data.agency_rank_label)
             mix(static_cast<std::uint8_t>(ch));
         mix(0xFEU);
@@ -32657,8 +32803,24 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
         };
         mix_preview(cur_camp_summary.completed_missions);
         mix_preview(cur_completed_mask);
+        mix_preview(cur_camp_summary.total_objectives_completed);
+        mix_preview(cur_camp_summary.total_checkpoints_reached);
         mix_preview(cur_camp_summary.total_best_score);
         mix_preview(cur_camp_summary.total_play_milliseconds);
+        if (const profiles::MissionProgressRecord* const cur_sector_rec =
+                FindCommandCenterSectorRecord(
+                    briefing_room_session().progress(), active_level, cur_selected_mission_index))
+        {
+            mix_preview(1U);
+            mix_preview(static_cast<std::uint64_t>(cur_sector_rec->status));
+            mix_preview(cur_sector_rec->best_score);
+            mix_preview(cur_sector_rec->best_time_milliseconds);
+            mix_preview(cur_sector_rec->checkpoint_mask);
+        }
+        else
+        {
+            mix_preview(0U);
+        }
         mix_preview(cur_medals_summary.earned_mask);
         for (const char ch : cur_medals_line)
             mix_preview(static_cast<std::uint8_t>(ch));
@@ -33341,6 +33503,118 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
 
         PcPauseMissionDossier dossier{};
         std::uint32_t session_damage_taken = 0U;
+        float dossier_weapon_spread_radians = -1.0F;
+        const auto slot_index_from_loadout =
+            [](const gameplay::LoadoutSlot slot) noexcept -> std::uint8_t {
+            switch (slot)
+            {
+            case gameplay::LoadoutSlot::Primary:
+                return 0U;
+            case gameplay::LoadoutSlot::Sidearm:
+                return 1U;
+            case gameplay::LoadoutSlot::Gadget:
+            case gameplay::LoadoutSlot::Consumable:
+            default:
+                return 2U;
+            }
+        };
+        const auto loadout_slot_from_index =
+            [](const std::uint8_t idx) noexcept -> gameplay::LoadoutSlot {
+            switch (idx)
+            {
+            case 1U:
+                return gameplay::LoadoutSlot::Sidearm;
+            case 2U:
+                return gameplay::LoadoutSlot::Gadget;
+            case 0U:
+            default:
+                return gameplay::LoadoutSlot::Primary;
+            }
+        };
+        const auto populate_loadout_item =
+            [&](const gameplay::InventoryLoadout& loadout, const std::uint8_t slot_idx) {
+                auto item = gameplay::GetEquippedItem(loadout, loadout_slot_from_index(slot_idx));
+                if (!item.has_value() && slot_idx == 2U)
+                    item = gameplay::GetEquippedItem(loadout, gameplay::LoadoutSlot::Consumable);
+                if (!item.has_value())
+                    return;
+                if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
+                {
+                    dossier.ammo_in_magazine = item->uses_remaining;
+                    dossier.ammo_reserve = item->spec.max_uses;
+                    dossier.weapon_rpm = 0U;
+                }
+                else
+                {
+                    dossier.ammo_in_magazine = item->magazine_ammo;
+                    dossier.ammo_reserve = item->reserve_ammo;
+                    if (std::isfinite(item->spec.fire_interval_seconds) &&
+                        item->spec.fire_interval_seconds > 1.0e-3F)
+                    {
+                        const long rounded_rpm = std::lround(
+                            60.0 / static_cast<double>(item->spec.fire_interval_seconds));
+                        dossier.weapon_rpm = static_cast<std::uint32_t>(
+                            std::clamp(rounded_rpm, 1L, 9999L));
+                    }
+                    else
+                    {
+                        dossier.weapon_rpm = (slot_idx == 0U) ? 600U : 300U;
+                    }
+                }
+                const float dmg = std::isfinite(item->spec.base_damage)
+                    ? std::clamp(item->spec.base_damage, 0.0F, 9999.0F)
+                    : 0.0F;
+                dossier.weapon_damage = static_cast<std::uint32_t>(dmg + 0.5F);
+                const float rng = std::isfinite(item->spec.effective_range)
+                    ? std::clamp(item->spec.effective_range, 0.0F, 9999.0F)
+                    : 0.0F;
+                dossier.weapon_range_m = static_cast<std::uint32_t>(rng + 0.5F);
+                if (std::isfinite(item->spec.spread_radians) && item->spec.spread_radians > 0.0F)
+                    dossier_weapon_spread_radians = item->spec.spread_radians;
+            };
+        const auto populate_coop_peers =
+            [&](const multiplayer_net::MpSessionRunner* const mp_sess,
+                const std::size_t fallback_peer_count, const bool is_host) {
+                const std::size_t live_peers =
+                    (mp_sess != nullptr && mp_sess->IsRunning())
+                        ? mp_sess->RemotePeerSnapshots().size()
+                        : fallback_peer_count;
+                dossier.coop_peer_count =
+                    static_cast<std::uint32_t>(std::min<std::size_t>(live_peers, 99U));
+                dossier.coop_is_host = is_host;
+                if (mp_sess != nullptr && mp_sess->IsRunning())
+                {
+                    dossier.coop_peer_health_percents.fill(100U);
+                    dossier.coop_peer_downed.fill(false);
+                    const auto& peers = mp_sess->RemotePeerSnapshots();
+                    std::size_t out_idx = 0U;
+                    for (const multiplayer_net::RemotePeerPoseSnapshot& peer : peers)
+                    {
+                        if (out_idx >= dossier.coop_peer_health_percents.size())
+                            break;
+                        if (!peer.has_pose)
+                            continue;
+                        const float peer_hp = std::isfinite(peer.interpolated_pose.hp)
+                            ? std::clamp(peer.interpolated_pose.hp, 0.0F, 100.0F)
+                            : 0.0F;
+                        const bool peer_down =
+                            (peer.interpolated_pose.flags &
+                                multiplayer::kSandboxPoseFlagNeutralized) != 0U ||
+                            !(peer_hp > 0.0F);
+                        dossier.coop_peer_health_percents[out_idx] = peer_down
+                            ? std::uint8_t{0U}
+                            : static_cast<std::uint8_t>(std::clamp(std::lround(peer_hp), 0L, 100L));
+                        dossier.coop_peer_downed[out_idx] = peer_down;
+                        ++out_idx;
+                    }
+                }
+            };
+        const bool on_loadout_tab =
+            static_cast<PcPauseMenuMode>(panel.mode) == PcPauseMenuMode::Main &&
+            static_cast<gameplay::PauseDossierTab>(panel.dossier_tab) ==
+                gameplay::PauseDossierTab::Loadout;
+        const std::optional<std::uint8_t> preview_slot_override =
+            on_loadout_tab ? panel.loadout_preview_slot : std::nullopt;
         if (textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr)
         {
@@ -33391,61 +33665,14 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                 }
                 dossier.npcs_neutralized = std::max(dossier.npcs_neutralized, world_downed);
             }
-            std::uint32_t slot_idx = 0U;
-            switch (rt.session.loadout.active_slot)
-            {
-            case gameplay::LoadoutSlot::Primary:
-                slot_idx = 0U;
-                dossier.active_slot_label = "PRIMARY";
-                break;
-            case gameplay::LoadoutSlot::Sidearm:
-                slot_idx = 1U;
-                dossier.active_slot_label = "SIDEARM";
-                break;
-            case gameplay::LoadoutSlot::Gadget:
-            case gameplay::LoadoutSlot::Consumable:
-            default:
-                slot_idx = 2U;
-                dossier.active_slot_label = "GADGET";
-                break;
-            }
+            const std::uint8_t slot_idx = preview_slot_override.has_value()
+                ? static_cast<std::uint8_t>(std::min<std::uint8_t>(*preview_slot_override, 2U))
+                : slot_index_from_loadout(rt.session.loadout.active_slot);
+            dossier.active_slot_label.assign(gameplay::LoadoutPreviewSlotLabel(slot_idx));
             dossier.weapon_class_label.assign(
                 WeaponArchetypeClassLabel(rt.slot_weapon_archetypes[slot_idx], slot_idx));
             dossier.weapon_curve_from_gun = rt.slot_weapon_from_gun[slot_idx];
-            if (const auto item = gameplay::GetActiveItem(rt.session.loadout))
-            {
-                if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
-                {
-                    dossier.ammo_in_magazine = item->uses_remaining;
-                    dossier.ammo_reserve = item->spec.max_uses;
-                    dossier.weapon_rpm = 0U;
-                }
-                else
-                {
-                    dossier.ammo_in_magazine = item->magazine_ammo;
-                    dossier.ammo_reserve = item->reserve_ammo;
-                    if (std::isfinite(item->spec.fire_interval_seconds) &&
-                        item->spec.fire_interval_seconds > 1.0e-3F)
-                    {
-                        const long rounded_rpm = std::lround(
-                            60.0 / static_cast<double>(item->spec.fire_interval_seconds));
-                        dossier.weapon_rpm = static_cast<std::uint32_t>(
-                            std::clamp(rounded_rpm, 1L, 9999L));
-                    }
-                    else
-                    {
-                        dossier.weapon_rpm = (slot_idx == 0U) ? 600U : 300U;
-                    }
-                }
-                const float dmg = std::isfinite(item->spec.base_damage)
-                    ? std::clamp(item->spec.base_damage, 0.0F, 9999.0F)
-                    : 0.0F;
-                dossier.weapon_damage = static_cast<std::uint32_t>(dmg + 0.5F);
-                const float rng = std::isfinite(item->spec.effective_range)
-                    ? std::clamp(item->spec.effective_range, 0.0F, 9999.0F)
-                    : 0.0F;
-                dossier.weapon_range_m = static_cast<std::uint32_t>(rng + 0.5F);
-            }
+            populate_loadout_item(rt.session.loadout, slot_idx);
             {
                 float reload_sec = rt.slot_weapon_reload_durations[slot_idx];
                 if (!(std::isfinite(reload_sec) && reload_sec > 0.0F))
@@ -33463,39 +33690,108 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             dossier.agent_body_variant = content::UnpackAgentBodyVariant(packed_variant) + 1U;
             dossier.agent_head_variant = content::UnpackAgentHeadVariant(packed_variant) + 1U;
             dossier.agent_variant_count = content::kMaxAgentBodyVariants;
-            const std::size_t live_peers =
-                (rt.mp_session != nullptr && rt.mp_session->IsRunning())
-                    ? rt.mp_session->RemotePeerSnapshots().size()
-                    : rt.mp_remote_peer_count;
-            dossier.coop_peer_count =
-                static_cast<std::uint32_t>(std::min<std::size_t>(live_peers, 99U));
-            dossier.coop_is_host = rt.mp_is_host;
-            if (rt.mp_session != nullptr && rt.mp_session->IsRunning())
+            populate_coop_peers(rt.mp_session.get(), rt.mp_remote_peer_count, rt.mp_is_host);
+        }
+        else if (sandbox_3d_active())
+        {
+            const auto& sb = *diagnostic_scene_presentation_->sandbox;
+            dossier.available = true;
+            dossier.stage_index = 1U;
+            dossier.stage_total = 1U;
+            const float hp_clamped = std::isfinite(sb.player_health.hitpoints)
+                ? std::clamp(sb.player_health.hitpoints, 0.0F, 100.0F)
+                : 0.0F;
+            dossier.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
+            dossier.shots_fired = sb.player_shots_fired;
+            dossier.shots_hit = sb.player_hits_landed;
+            dossier.npcs_total = sb.npc_count;
+            std::uint32_t sb_downed = 0U;
+            for (std::uint32_t ni = 0U; ni < sb.npc_count; ++ni)
             {
-                dossier.coop_peer_health_percents.fill(100U);
-                dossier.coop_peer_downed.fill(false);
-                const auto& peers = rt.mp_session->RemotePeerSnapshots();
-                std::size_t out_idx = 0U;
-                for (const multiplayer_net::RemotePeerPoseSnapshot& peer : peers)
-                {
-                    if (out_idx >= dossier.coop_peer_health_percents.size())
-                        break;
-                    if (!peer.has_pose)
-                        continue;
-                    const float peer_hp = std::isfinite(peer.interpolated_pose.hp)
-                        ? std::clamp(peer.interpolated_pose.hp, 0.0F, 100.0F)
-                        : 0.0F;
-                    const bool peer_down =
-                        (peer.interpolated_pose.flags &
-                            multiplayer::kSandboxPoseFlagNeutralized) != 0U ||
-                        !(peer_hp > 0.0F);
-                    dossier.coop_peer_health_percents[out_idx] = peer_down
-                        ? std::uint8_t{0U}
-                        : static_cast<std::uint8_t>(std::clamp(std::lround(peer_hp), 0L, 100L));
-                    dossier.coop_peer_downed[out_idx] = peer_down;
-                    ++out_idx;
-                }
+                if (!sb.npcs[ni].health.alive)
+                    ++sb_downed;
             }
+            dossier.npcs_neutralized = sb_downed;
+            if (sb.mission_graph.has_value())
+            {
+                const std::size_t node_count = std::min<std::size_t>(
+                    sb.mission_graph->NodeCount(),
+                    std::min<std::size_t>(
+                        sb.mission_graph_definition.node_count, gameplay::kMaxMissionObjectives));
+                std::uint32_t req_total = 0U;
+                std::uint32_t req_done = 0U;
+                std::uint32_t bonus_total = 0U;
+                std::uint32_t bonus_done = 0U;
+                std::optional<std::uint32_t> active_node_id{};
+                for (std::size_t ni = 0U; ni < node_count; ++ni)
+                {
+                    const gameplay::MissionObjectiveNode& node =
+                        sb.mission_graph_definition.nodes[ni];
+                    const bool is_req = sb.mission_node_required[ni];
+                    const auto st = sb.mission_graph->StateOf(node.id);
+                    if (is_req)
+                    {
+                        ++req_total;
+                        if (st == gameplay::MissionObjectiveState::Completed)
+                            ++req_done;
+                        else if (!active_node_id.has_value() &&
+                                 st == gameplay::MissionObjectiveState::Active)
+                            active_node_id = node.id;
+                    }
+                    else
+                    {
+                        ++bonus_total;
+                        if (st == gameplay::MissionObjectiveState::Completed)
+                            ++bonus_done;
+                    }
+                }
+                dossier.objectives_completed = req_done;
+                dossier.objectives_total = req_total;
+                dossier.bonus_completed = bonus_done;
+                dossier.bonus_total = bonus_total;
+                const std::uint8_t st_total = static_cast<std::uint8_t>(
+                    std::clamp<std::uint32_t>(req_total > 0U ? req_total : 1U, 1U, 255U));
+                dossier.stage_total = st_total;
+                dossier.stage_index = static_cast<std::uint8_t>(
+                    std::clamp<std::uint32_t>(req_done + 1U, 1U, st_total));
+                if (sb.mission_graph->Outcome() == gameplay::MissionOutcome::Succeeded)
+                    dossier.stage_label = "MISSION COMPLETE";
+                else if (sb.mission_graph->Outcome() == gameplay::MissionOutcome::Failed)
+                    dossier.stage_label = "MISSION FAILED";
+                else if (active_node_id.has_value())
+                    dossier.stage_label = "OBJECTIVE #" + std::to_string(*active_node_id);
+                else
+                    dossier.stage_label = "ACTIVE OPERATION";
+            }
+            const std::uint8_t slot_idx = preview_slot_override.has_value()
+                ? static_cast<std::uint8_t>(std::min<std::uint8_t>(*preview_slot_override, 2U))
+                : slot_index_from_loadout(sb.loadout.active_slot);
+            dossier.active_slot_label.assign(gameplay::LoadoutPreviewSlotLabel(slot_idx));
+            const content::WeaponMeshArchetype sb_arch =
+                (slot_idx < diagnostic_scene_presentation_->player_weapon_count)
+                    ? diagnostic_scene_presentation_->player_weapons[slot_idx].archetype
+                    : (slot_idx == 1U
+                              ? content::WeaponMeshArchetype::Sidearm
+                              : (slot_idx == 2U
+                                        ? content::WeaponMeshArchetype::Gadget
+                                        : content::WeaponMeshArchetype::Carbine));
+            dossier.weapon_class_label.assign(WeaponArchetypeClassLabel(sb_arch, slot_idx));
+            dossier.weapon_curve_from_gun = false;
+            populate_loadout_item(sb.loadout, slot_idx);
+            {
+                const float reload_sec = std::clamp(
+                    gameplay::ReloadAnimDurationForStance(
+                        gameplay::WeaponStanceFromArchetypeId(static_cast<std::uint8_t>(sb_arch))),
+                    0.90F, 2.40F);
+                dossier.weapon_reload_ms = static_cast<std::uint32_t>(
+                    std::clamp(std::lround(static_cast<double>(reload_sec) * 1000.0), 900L, 2400L));
+            }
+            const std::uint32_t packed_variant =
+                NormalizePackedAgentVariant(active_agent_variant_index_);
+            dossier.agent_body_variant = content::UnpackAgentBodyVariant(packed_variant) + 1U;
+            dossier.agent_head_variant = content::UnpackAgentHeadVariant(packed_variant) + 1U;
+            dossier.agent_variant_count = content::kMaxAgentBodyVariants;
+            populate_coop_peers(sb.mp_session.get(), sb.mp_remote_peer_count, sb.mp_host_mode);
         }
 
         const profiles::CampaignSummary& pause_camp_summary =
@@ -33557,6 +33853,21 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                 default: lbl = "OBJECTIVE #" + std::to_string(id); break;
                 }
                 pause_failed_owned.push_back(std::move(lbl));
+            }
+        }
+        else if (sandbox_3d_active() &&
+                 diagnostic_scene_presentation_->sandbox->mission_graph.has_value())
+        {
+            const auto& sb = *diagnostic_scene_presentation_->sandbox;
+            const std::size_t node_count = std::min<std::size_t>(
+                sb.mission_graph->NodeCount(),
+                std::min<std::size_t>(
+                    sb.mission_graph_definition.node_count, gameplay::kMaxMissionObjectives));
+            for (std::size_t ni = 0U; ni < node_count; ++ni)
+            {
+                const std::uint32_t id = sb.mission_graph_definition.nodes[ni].id;
+                if (sb.mission_graph->StateOf(id) == gameplay::MissionObjectiveState::Failed)
+                    pause_failed_owned.push_back("OBJECTIVE #" + std::to_string(id));
             }
         }
         std::vector<std::string_view> pause_failed_views;
@@ -33741,8 +34052,15 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                                     dossier.weapon_class_label.find("SMG") != std::string::npos;
                                 const char* const barrel_label =
                                     is_marksman ? "MATCH LONG" : (is_smg ? "COMPACT" : "TACTICAL");
+                                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
                                 const double spread_deg =
-                                    is_marksman ? 0.35 : (is_smg ? 2.40 : 1.10);
+                                    (std::isfinite(dossier_weapon_spread_radians) &&
+                                     dossier_weapon_spread_radians > 0.0F)
+                                        ? std::clamp(
+                                              static_cast<double>(dossier_weapon_spread_radians) *
+                                                  kRadToDeg,
+                                              0.05, 45.0)
+                                        : (is_marksman ? 0.35 : (is_smg ? 2.40 : 1.10));
                                 std::snprintf(fmt_buf.data(), fmt_buf.size(),
                                     "BARREL: %s   SPREAD: %.2f DEG",
                                     barrel_label, spread_deg);
@@ -33809,8 +34127,8 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                         const std::string_view tab_footer =
                             (tab == gameplay::PauseDossierTab::Loadout)
                                 ? (panel.loadout_modify_subview
-                                       ? std::string_view{"[ / ] TAB  R: SETUP  ESC: RESUME"}
-                                       : std::string_view{"[ / ] TAB  R: MODIFY  ESC: RESUME"})
+                                       ? std::string_view{"[ / ] TAB  Q/E: SLOT  R: SETUP  ESC: RESUME"}
+                                       : std::string_view{"[ / ] TAB  Q/E: SLOT  R: MODIFY  ESC: RESUME"})
                                 : std::string_view{"[ / ] TAB   ESC: RESUME"};
                         const frontend::presentation::RetailSubViewFrameParams sparams{
                             .heading = tab_heading,
@@ -34097,7 +34415,45 @@ void OmegaApp::HandlePcPauseMenuInput(
             const auto next_tab = gameplay::StepPauseDossierTab(current_tab, tab_right ? 1 : -1);
             panel.dossier_tab = static_cast<std::uint8_t>(next_tab);
             if (next_tab != gameplay::PauseDossierTab::Loadout)
+            {
                 panel.loadout_modify_subview = false;
+                panel.loadout_preview_slot.reset();
+            }
+            PlayNonSandboxUiSwitchAudio();
+            panel.dirty = true;
+        }
+        else if (static_cast<gameplay::PauseDossierTab>(panel.dossier_tab) ==
+                     gameplay::PauseDossierTab::Loadout &&
+                 (input_snapshot.WasPressed(kSandboxCameraDownAction) ||
+                  input_snapshot.WasPressed(kSandboxCameraUpAction)))
+        {
+            const bool slot_next = input_snapshot.WasPressed(kSandboxCameraUpAction);
+            std::uint8_t cur_slot = 0U;
+            if (panel.loadout_preview_slot.has_value())
+            {
+                cur_slot = *panel.loadout_preview_slot;
+            }
+            else
+            {
+                gameplay::LoadoutSlot live_slot = gameplay::LoadoutSlot::Primary;
+                if (textured_level_scene_active() &&
+                    diagnostic_scene_presentation_->tactical_runtime != nullptr)
+                {
+                    live_slot = diagnostic_scene_presentation_->tactical_runtime->session.loadout
+                                    .active_slot;
+                }
+                else if (sandbox_3d_active())
+                {
+                    live_slot = diagnostic_scene_presentation_->sandbox->loadout.active_slot;
+                }
+                if (live_slot == gameplay::LoadoutSlot::Sidearm)
+                    cur_slot = 1U;
+                else if (live_slot == gameplay::LoadoutSlot::Gadget ||
+                         live_slot == gameplay::LoadoutSlot::Consumable)
+                    cur_slot = 2U;
+            }
+            panel.loadout_preview_slot =
+                gameplay::StepLoadoutPreviewSlot(cur_slot, slot_next ? 1 : -1);
             PlayNonSandboxUiSwitchAudio();
             panel.dirty = true;
         }
@@ -34133,6 +34489,7 @@ void OmegaApp::HandlePcPauseMenuInput(
                 {
                     panel.mode = static_cast<std::uint8_t>(PcPauseMenuMode::MissionSelect);
                     panel.loadout_modify_subview = false;
+                    panel.loadout_preview_slot.reset();
                     panel.dirty = true;
                 }
                 break;

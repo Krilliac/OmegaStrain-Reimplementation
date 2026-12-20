@@ -1301,6 +1301,63 @@ void TestThrowableBounceCuePredicateAndGain()
               CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Dossier) == "DOSSIER",
         "CommandCenterSubViewTab 4-tab contract stays intact alongside Wave 57 bounce cue helpers");
 }
+
+void TestLoadoutPreviewSlotSteppingAndLabels()
+{
+    using omega::gameplay::kLoadoutPreviewSlotCount;
+    using omega::gameplay::LoadoutPreviewSlotLabel;
+    using omega::gameplay::StepLoadoutPreviewSlot;
+
+    static_assert(kLoadoutPreviewSlotCount == 3U);
+    static_assert(LoadoutPreviewSlotLabel(0U) == "PRIMARY");
+    static_assert(LoadoutPreviewSlotLabel(1U) == "SIDEARM");
+    static_assert(LoadoutPreviewSlotLabel(2U) == "GADGET");
+    static_assert(LoadoutPreviewSlotLabel(3U) == "PRIMARY");
+    static_assert(StepLoadoutPreviewSlot(2U, 1) == 0U);
+    static_assert(StepLoadoutPreviewSlot(0U, -1) == 2U);
+
+    Check(kLoadoutPreviewSlotCount == 3U &&
+              LoadoutPreviewSlotLabel(0U) == "PRIMARY" &&
+              LoadoutPreviewSlotLabel(1U) == "SIDEARM" &&
+              LoadoutPreviewSlotLabel(2U) == "GADGET" &&
+              LoadoutPreviewSlotLabel(3U) == "PRIMARY" &&
+              LoadoutPreviewSlotLabel(255U) == "PRIMARY",
+        "LoadoutPreviewSlotLabel returns PRIMARY/SIDEARM/GADGET and clamps out-of-range slots to PRIMARY");
+
+    // Forward/backward wrap across 0..2, zero delta, and multi-step wrap (+3, +4, -3, -4, +7, -7).
+    Check(StepLoadoutPreviewSlot(0U, 0) == 0U &&
+              StepLoadoutPreviewSlot(1U, 0) == 1U &&
+              StepLoadoutPreviewSlot(2U, 0) == 2U &&
+              StepLoadoutPreviewSlot(0U, 1) == 1U &&
+              StepLoadoutPreviewSlot(1U, 1) == 2U &&
+              StepLoadoutPreviewSlot(2U, 1) == 0U &&
+              StepLoadoutPreviewSlot(0U, -1) == 2U &&
+              StepLoadoutPreviewSlot(2U, -1) == 1U &&
+              StepLoadoutPreviewSlot(1U, -1) == 0U &&
+              StepLoadoutPreviewSlot(1U, 3) == 1U &&
+              StepLoadoutPreviewSlot(1U, -3) == 1U &&
+              StepLoadoutPreviewSlot(0U, 4) == 1U &&
+              StepLoadoutPreviewSlot(0U, -4) == 2U &&
+              StepLoadoutPreviewSlot(2U, 7) == 0U &&
+              StepLoadoutPreviewSlot(2U, -7) == 1U,
+        "StepLoadoutPreviewSlot wraps cleanly forward and backward across slots 0..2");
+
+    // INT_MIN (-2147483648 == -715827883 * 3 + 1) and INT_MAX (2147483647 == 715827882 * 3 + 1),
+    // plus out-of-range current_slot clamping (3U, 99U, 255U -> base 0U).
+    const int int_min = std::numeric_limits<int>::min();
+    const int int_max = std::numeric_limits<int>::max();
+    static_assert(std::numeric_limits<int>::digits == 31);
+    Check(StepLoadoutPreviewSlot(0U, int_max) == 1U &&
+              StepLoadoutPreviewSlot(1U, int_max) == 2U &&
+              StepLoadoutPreviewSlot(2U, int_max) == 0U &&
+              StepLoadoutPreviewSlot(0U, int_min) == 1U &&
+              StepLoadoutPreviewSlot(1U, int_min) == 2U &&
+              StepLoadoutPreviewSlot(2U, int_min) == 0U &&
+              StepLoadoutPreviewSlot(3U, 0) == 0U &&
+              StepLoadoutPreviewSlot(99U, 1) == 1U &&
+              StepLoadoutPreviewSlot(255U, -1) == 2U,
+        "StepLoadoutPreviewSlot handles INT_MIN, INT_MAX, and out-of-range current_slot clamping");
+}
 } // namespace
 
 int main()
@@ -1319,6 +1376,7 @@ int main()
     TestCommandCenterSubViewTabSteppingAndLabels();
     TestNpcVisualReloadCyclePerArchetypeAndFailSafes();
     TestThrowableBounceCuePredicateAndGain();
+    TestLoadoutPreviewSlotSteppingAndLabels();
 
     if (g_failures != 0)
     {

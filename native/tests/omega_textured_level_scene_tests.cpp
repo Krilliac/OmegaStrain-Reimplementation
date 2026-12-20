@@ -1547,6 +1547,17 @@ struct OmegaAppTestAccess final
         return app.telemetry_and_panel_state_->pc_pause_menu->loadout_modify_subview;
     }
 
+    [[nodiscard]] static std::optional<std::uint8_t> PauseMenuLoadoutPreviewSlot(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return std::nullopt;
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->loadout_preview_slot;
+    }
+
     static void SetIpcaPreviewModeForTest(
         OmegaApp& app, const OmegaApp::IpcaPreviewViewMode mode) noexcept
     {
@@ -10066,7 +10077,7 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         },
     };
 
-    // Build a 128x64 synthetic Indexed8 font atlas (16x8 grid of 8x8 glyph cells) for 0x21..0x5F.
+    // Build a 128x64 synthetic Indexed8 font atlas (16x8 grid of 8x8 glyph cells) for 0x21..0x7E.
     constexpr std::uint32_t kAtlasW = 128U;
     constexpr std::uint32_t kAtlasH = 64U;
     omega::asset::IndexedImageIR atlas_img{};
@@ -10077,12 +10088,14 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         omega::asset::RawGsRgba8{.red = 0U, .green = 0U, .blue = 0U, .alpha = 0U},
         omega::asset::RawGsRgba8{.red = 255U, .green = 255U, .blue = 255U, .alpha = 0x80U},
     };
+    atlas_img.palette.resize(256U,
+        omega::asset::RawGsRgba8{.red = 0U, .green = 0U, .blue = 0U, .alpha = 0U});
     atlas_img.indices.assign(static_cast<std::size_t>(kAtlasW) * kAtlasH, std::uint8_t{0U});
 
     omega::retail::FntV3IR fnt{};
     fnt.atlas_reference = "DEFAULT.TDX";
     fnt.space_advance = 5;
-    constexpr std::size_t kGlyphCount = 64U; // 0x21 ('!') .. 0x60
+    constexpr std::size_t kGlyphCount = 94U; // 0x21 ('!') .. 0x7E ('~'), 6 rows of 16x8 cells
     fnt.glyphs.reserve(kGlyphCount);
     for (std::size_t gi = 0U; gi < kGlyphCount; ++gi)
     {
@@ -10093,8 +10106,15 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
             for (std::uint32_t px = 1U; px < 7U; ++px)
             {
                 const bool border = (px == 1U || px == 6U || py == 1U || py == 6U);
-                const bool diag = (((px + py + static_cast<std::uint32_t>(gi)) & 1U) == 0U);
-                if (border || diag)
+                bool interior = false;
+                if (!border)
+                {
+                    const std::uint32_t bit_idx = (py - 2U) * 4U + (px - 2U);
+                    interior = (bit_idx < 8U)
+                        ? (((static_cast<std::uint32_t>(gi) >> bit_idx) & 1U) != 0U)
+                        : (((px + py + static_cast<std::uint32_t>(gi)) & 1U) == 0U);
+                }
+                if (border || interior)
                 {
                     atlas_img.indices[(cell_y + py) * kAtlasW + (cell_x + px)] = 1U;
                 }
@@ -15396,6 +15416,264 @@ void TestWave57PauseLoadoutModifyAndCommandCenterRanksParity(
             "Wave 57 Part 2 Command Center tears down with 0 GPU mesh or caption leaks");
     }
 }
+
+void TestWave58PauseSlotPreviewAndCommandCenterTelemetryParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave55_parity_root";
+    omega::runtime::RuntimeSettings w58_settings = settings;
+    w58_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w58_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+    w58_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    // 1. Pause Loadout Q/E read-only weapon slot preview (0->1->2->0) without mutating live slot.
+    {
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 58 resolves mounted MINSK startup cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), w58_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt);
+        Check(created.has_value(), "Wave 58 non-sandbox app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 58 enters DiagnosticPlay cleanly");
+
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto tap_zero_sim = [&](const SDL_Scancode code) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+            return app.Run(1).has_value();
+        };
+        const auto capture_pause = [&]() {
+            const auto sp = Access::PcPauseMenuPixels(app);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        };
+
+        Access::InstallVanillaDiscSubViewBundleForTest(app,
+            omega::content::RetailUiScreenKey::EquipSetup, MakeSyntheticVanillaFontTitleBundle());
+        Access::InstallVanillaDiscSubViewBundleForTest(app,
+            omega::content::RetailUiScreenKey::EquipModify, MakeSyntheticVanillaFontTitleBundle());
+
+        Check(Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 58 starts with Primary live loadout slot");
+        Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+                  Access::PauseMenuDossierTab(app) == 0U &&
+                  !Access::PauseMenuLoadoutPreviewSlot(app).has_value(),
+            "Wave 58 P opens Pause Menu on Tab 0 with empty loadout_preview_slot");
+        Check(tap_zero_sim(SDL_SCANCODE_E) && tap_zero_sim(SDL_SCANCODE_Q) &&
+                  !Access::PauseMenuLoadoutPreviewSlot(app).has_value(),
+            "Wave 58 Q/E are no-ops on Pause Tab 0 (Objectives)");
+
+        Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  Access::PauseMenuDossierTab(app) == 2U,
+            "Wave 58 navigates to Pause Tab 2 (Loadout EQSETUP)");
+        const auto px_slot0 = capture_pause();
+
+        Check(tap_zero_sim(SDL_SCANCODE_E) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{1U}} &&
+                  Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 58 E steps Loadout preview 0->1 (SIDEARM) without mutating live loadout slot");
+        const auto px_slot1 = capture_pause();
+        Check(!px_slot0.empty() && px_slot1.size() == px_slot0.size() && px_slot1 != px_slot0,
+            "Wave 58 Loadout preview slot 1 renders distinct SIDEARM telemetry");
+
+        Check(tap_zero_sim(SDL_SCANCODE_E) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{2U}} &&
+                  Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 58 E steps Loadout preview 1->2 (GADGET) without mutating live loadout slot");
+        const auto px_slot2 = capture_pause();
+        Check(px_slot2 != px_slot1 && px_slot2 != px_slot0,
+            "Wave 58 Loadout preview slot 2 renders distinct GADGET telemetry");
+
+        Check(tap_zero_sim(SDL_SCANCODE_E) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{0U}} &&
+                  capture_pause() == px_slot0,
+            "Wave 58 E wraps Loadout preview 2->0 reproducing baseline PRIMARY pixels");
+        Check(tap_zero_sim(SDL_SCANCODE_Q) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{2U}} &&
+                  capture_pause() == px_slot2,
+            "Wave 58 Q wraps Loadout preview backward 0->2 reproducing GADGET pixels");
+
+        // R toggles EQMODIFY while preserving preview slot; E steps inside EQMODIFY cleanly.
+        Check(tap_zero_sim(SDL_SCANCODE_R) && Access::PauseMenuLoadoutModifySubview(app) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{2U}},
+            "Wave 58 R toggles EQMODIFY while preserving preview slot 2");
+        const auto px_mod_slot2 = capture_pause();
+        Check(tap_zero_sim(SDL_SCANCODE_E) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{0U}} &&
+                  Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 58 E cycles EQMODIFY preview slot 2->0 without mutating live loadout");
+        const auto px_mod_slot0 = capture_pause();
+        Check(px_mod_slot0 != px_mod_slot2 && px_mod_slot2 != px_slot2,
+            "Wave 58 EQMODIFY reflects per-slot stats and real spread cleanly");
+
+        // Leaving Loadout tab resets both loadout_preview_slot and loadout_modify_subview.
+        Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+                  Access::PauseMenuDossierTab(app) == 3U &&
+                  !Access::PauseMenuLoadoutPreviewSlot(app).has_value() &&
+                  !Access::PauseMenuLoadoutModifySubview(app),
+            "Wave 58 leaving Pause Loadout resets both loadout_preview_slot and loadout_modify_subview");
+
+        Check(tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+            "Wave 58 P closes Pause Menu cleanly");
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 58 Part 1 tears down with 0 GPU mesh or caption leaks");
+    }
+
+    // 2. Command Center BRIEFING.HOG & DOSSIERS.HOG live campaign telemetry & dirty hashes.
+    {
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        omega::persistence::SaveDatabaseLimits cc_limits{};
+        cc_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto cc_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave58_cc_persistence_db", cc_limits);
+        auto started_cc = omega::runtime::StartContent(opts);
+        auto cfg_cc = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(cc_persistence.has_value() && started_cc.has_value() && cfg_cc.has_value(),
+            "Wave 58 Part 2 Command Center persistence + content + config bootstrap cleanly");
+        if (!cc_persistence || !started_cc || !cfg_cc)
+            return;
+
+        auto created_cc = Access::CreateNonSandbox(
+            std::move(*cfg_cc), w58_settings, std::move(*started_cc), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*cc_persistence)));
+        Check(created_cc.has_value(), "Wave 58 Part 2 Command Center app creates cleanly");
+        if (!created_cc)
+            return;
+
+        auto app_cc = std::move(*created_cc);
+        Access::InstallRetailBundleForTest(app_cc,
+            omega::content::FrontEndScreenKey::Title, MakeSyntheticVanillaFontTitleBundle());
+        Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+            omega::content::RetailUiScreenKey::Briefing, MakeSyntheticVanillaFontTitleBundle());
+        Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+            omega::content::RetailUiScreenKey::Dossiers, MakeSyntheticVanillaFontTitleBundle());
+        const auto p1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+        const auto p2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveProfile,
+            .profile_slot = omega::app::FrontEndProfileSlot::First});
+        const auto c1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+        const auto c2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+            .character_slot = omega::app::FrontEndCharacterSlot::First});
+        Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+            "Wave 58 Part 2 confirms profile + character cleanly");
+
+        const auto capture_cc = [&]() {
+            const auto sp = Access::VanillaCommandCenterPixels(app_cc);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        };
+
+        Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::BriefingRoom);
+        Check(app_cc.Run(1).has_value() && app_cc.vanilla_command_center_active(),
+            "Wave 58 enters BriefingRoom cleanly");
+        app_cc.StepCommandCenterSubViewTabLive(1); // Hub -> Briefing
+        Check(app_cc.command_center_sub_view_tab() ==
+                  omega::gameplay::CommandCenterSubViewTab::Briefing,
+            "Wave 58 activates Command Center Briefing sub-view");
+        const auto brief_empty = capture_cc();
+
+        const auto* const active_scene = app_cc.briefing_room_session().selected_scene();
+        const std::uint16_t active_slot =
+            (active_scene != nullptr) ? active_scene->mission_slot : std::uint16_t{0U};
+
+        omega::profiles::CampaignProgress prog_v1{};
+        prog_v1.missions.push_back(omega::profiles::MissionProgressRecord{
+            .mission_slot = active_slot,
+            .status = omega::profiles::MissionProgressStatus::Completed,
+            .best_score = 4250U,
+            .best_time_milliseconds = 125'000U,
+            .checkpoint_mask = 0x7U,
+        });
+        Access::SeedCampaignSummaryForTest(app_cc, prog_v1);
+        Check(app_cc.Run(1).has_value(),
+            "Wave 58 Command Center Briefing refreshes after per-sector progress save");
+        const auto brief_v1 = capture_cc();
+        Check(!brief_empty.empty() && brief_v1.size() == brief_empty.size() &&
+                  brief_v1 != brief_empty,
+            "Wave 58 Command Center Briefing renders live MissionProgressRecord telemetry");
+
+        // Mutate ONLY best_score and checkpoint_mask (same completed count) to prove FNV-1a invalidates.
+        omega::profiles::CampaignProgress prog_v2 = prog_v1;
+        prog_v2.missions[0U].best_score = 9999U;
+        prog_v2.missions[0U].checkpoint_mask = 0x1FU;
+        Access::SeedCampaignSummaryForTest(app_cc, prog_v2);
+        Check(app_cc.Run(1).has_value(),
+            "Wave 58 Command Center Briefing refreshes when score/checkpoints change");
+        const auto brief_v2 = capture_cc();
+        Check(brief_v2 != brief_v1,
+            "Wave 58 Command Center Briefing FNV-1a dirty hash invalidates on per-sector score/checkpoints");
+
+        // Verify IpcaPreviewPanel TacticalBriefing dirty hash also tracks per-sector score/checkpoints.
+        Access::SetIpcaPreviewModeForTest(
+            app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::TacticalBriefing);
+        Check(Access::RefreshIpcaPreviewDirectForTest(app_cc),
+            "Wave 58 IpcaPreviewPanel builds VanillaDisc Briefing with v2 sector stats");
+        const auto ipca_v2_span = Access::IpcaPreviewPixels(app_cc);
+        const std::vector<std::byte> ipca_v2(ipca_v2_span.begin(), ipca_v2_span.end());
+        Access::SeedCampaignSummaryForTest(app_cc, prog_v1);
+        Check(Access::RefreshIpcaPreviewDirectForTest(app_cc),
+            "Wave 58 IpcaPreviewPanel refreshes when sector stats revert to v1");
+        const auto ipca_v1_span = Access::IpcaPreviewPixels(app_cc);
+        const std::vector<std::byte> ipca_v1(ipca_v1_span.begin(), ipca_v1_span.end());
+        Check(!ipca_v2.empty() && ipca_v1.size() == ipca_v2.size() && ipca_v1 != ipca_v2,
+            "Wave 58 IpcaPreviewPanel FNV-1a dirty hash invalidates on per-sector score/checkpoints");
+        Access::SetIpcaPreviewModeForTest(
+            app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::None);
+
+        // Verify Dossier sub-view renders career objectives/checkpoints/score/play time & invalidates.
+        app_cc.StepCommandCenterSubViewTabLive(2); // Briefing -> Medals -> Dossier
+        Check(app_cc.command_center_sub_view_tab() ==
+                  omega::gameplay::CommandCenterSubViewTab::Dossier &&
+                  app_cc.Run(1).has_value(),
+            "Wave 58 activates Command Center Dossier sub-view");
+        const auto dossier_v1 = capture_cc();
+        omega::profiles::CampaignProgress prog_v3 = prog_v2;
+        prog_v3.missions[0U].best_time_milliseconds = 240'000U;
+        prog_v3.missions[0U].checkpoint_mask = 0xFFU;
+        Access::SeedCampaignSummaryForTest(app_cc, prog_v3);
+        Check(app_cc.Run(1).has_value(),
+            "Wave 58 Command Center Dossier refreshes when career totals change");
+        const auto dossier_v3 = capture_cc();
+        Check(!dossier_v1.empty() && dossier_v3.size() == dossier_v1.size() &&
+                  dossier_v3 != dossier_v1,
+            "Wave 58 Command Center Dossier renders career telemetry and invalidates FNV-1a dirty hash");
+
+        Access::ReleaseDiagnosticScene(app_cc);
+        Check(!Access::HasCaptionStripTexture(app_cc) &&
+                  Access::HostMeshSnapshot(app_cc).resident_slots == 0U,
+            "Wave 58 Part 2 tears down with 0 GPU mesh or caption leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -15465,6 +15743,7 @@ int main()
         TestWave55DebriefMedalsThrowableBounceAndDiscModalBackdropsParity(settings, work_dir);
         TestWave56CommandCenterMedalsSubViewsNpcReloadAndDebriefParity(settings, work_dir);
         TestWave57PauseLoadoutModifyAndCommandCenterRanksParity(settings, work_dir);
+        TestWave58PauseSlotPreviewAndCommandCenterTelemetryParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

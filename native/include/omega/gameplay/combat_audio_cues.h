@@ -444,4 +444,42 @@ inline constexpr float kThrowableBounceAudioGain = 0.32F;
 {
     return (bounce_count > 0U) && (detonation_count == 0U);
 }
+
+inline constexpr std::size_t kLoadoutPreviewSlotCount = 3U;
+
+// [any thread; reentrant; zero-alloc] Steps read-only Pause Loadout preview
+// slot index across 0..2 (PRIMARY, SIDEARM, GADGET), clamping out-of-range
+// `current_slot` values to 0U and handling INT_MIN safely via unsigned math.
+[[nodiscard]] constexpr std::uint8_t StepLoadoutPreviewSlot(
+    const std::uint8_t current_slot, const int delta) noexcept
+{
+    const std::size_t raw = static_cast<std::size_t>(current_slot);
+    const std::size_t base = (raw < kLoadoutPreviewSlotCount) ? raw : 0U;
+    if (delta >= 0)
+    {
+        const std::size_t step =
+            static_cast<std::size_t>(delta) % kLoadoutPreviewSlotCount;
+        return static_cast<std::uint8_t>((base + step) % kLoadoutPreviewSlotCount);
+    }
+    const std::size_t abs_delta = static_cast<std::size_t>(-(delta + 1)) + 1U;
+    const std::size_t step = abs_delta % kLoadoutPreviewSlotCount;
+    return static_cast<std::uint8_t>(
+        (base + kLoadoutPreviewSlotCount - step) % kLoadoutPreviewSlotCount);
+}
+
+[[nodiscard]] constexpr std::string_view LoadoutPreviewSlotLabel(
+    const std::uint8_t slot) noexcept
+{
+    switch (slot)
+    {
+    case 0U:
+        return "PRIMARY";
+    case 1U:
+        return "SIDEARM";
+    case 2U:
+        return "GADGET";
+    default:
+        return "PRIMARY";
+    }
+}
 } // namespace omega::gameplay

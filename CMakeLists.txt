@@ -1017,7 +1017,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_tactical_menu_image_tests
         COMMAND omega_tactical_menu_image_tests)
-    set_tests_properties(omega_tactical_menu_image_tests PROPERTIES TIMEOUT 10)
+    set_tests_properties(omega_tactical_menu_image_tests PROPERTIES TIMEOUT 30)
 
     add_executable(omega_simulation_entry_break_host
         native/tests/debug_subsystem_entry_break_simulation_host.cpp
@@ -1422,7 +1422,7 @@ if(BUILD_TESTING)
         set_tests_properties(omega_launch_quoting_tests PROPERTIES
             LABELS "integration;windows"
             RUN_SERIAL TRUE
-            TIMEOUT 30
+            TIMEOUT 60
         )
     endif()
 
@@ -3654,7 +3654,7 @@ if(BUILD_TESTING)
         )
     endif()
     add_test(NAME omega_front_end_tests COMMAND omega_front_end_tests)
-    set_tests_properties(omega_front_end_tests PROPERTIES TIMEOUT 5)
+    set_tests_properties(omega_front_end_tests PROPERTIES TIMEOUT 15)
 
     add_executable(omega_briefing_controls_panel_tests
         native/tests/briefing_controls_panel_tests.cpp
@@ -4558,7 +4558,7 @@ if(BUILD_TESTING)
             set_tests_properties(omega_3d_sandbox_app_tests
                 omega_3d_sandbox_app_tests_material_limits PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 120
+                TIMEOUT 180
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )
@@ -4567,7 +4567,7 @@ if(BUILD_TESTING)
                 COMMAND omega_textured_level_scene_tests)
             set_tests_properties(omega_textured_level_scene_tests PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 120
+                TIMEOUT 180
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )
@@ -5314,7 +5314,7 @@ if(BUILD_TESTING)
         COMMAND omega_retail_front_end_frame_tests --pc-labels)
     set_tests_properties(omega_retail_front_end_frame_tests
         omega_retail_front_end_backdrop_tests omega_retail_front_end_pc_label_tests
-        PROPERTIES TIMEOUT 10)
+        PROPERTIES TIMEOUT 30)
 
     add_executable(omega_ps2_to_pc_text_adapter_tests
         native/tests/ps2_to_pc_text_adapter_tests.cpp

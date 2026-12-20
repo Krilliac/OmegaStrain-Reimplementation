@@ -1444,6 +1444,8 @@ private:
         std::size_t npc_actor_variant_count = 0U;
         std::array<std::string, kMaximumSandboxNpcs> npc_model_stems{};
         std::array<std::uint8_t, kMaximumSandboxNpcs> npc_variant_indices{};
+        std::array<gameplay::NpcVisualReloadState, kMaximumSandboxNpcs> npc_visual_reload_states{};
+        std::uint32_t npc_reload_pose_transitions = 0U;
         runtime::RenderDrawList hud_draw_list{};
         std::vector<std::byte> hud_pixels{};
         std::string hud_last_text{};
@@ -1982,6 +1984,7 @@ private:
             std::size_t selected_mission_index = 0U;
             std::uint8_t dossier_tab = 0U; // PauseDossierTab (0=Obj, 1=Brief, 2=Loadout, 3=Agency)
             bool loadout_modify_subview = false; // Loadout tab: false=EQSETUP, true=EQMODIFY
+            std::optional<std::uint8_t> loadout_preview_slot{}; // Read-only slot preview (0..2)
             struct MissionRow final
             {
                 std::string code{};

@@ -2733,19 +2733,30 @@ void CheckExtendedDiscUiCompositors()
                             ++prompt_tail_diffs;
                     }
                 }
-                // 6-medal string wraps onto 2 rows inside y=320..358 (gui top=-96, height=38),
-                // producing second-row glyph pixels in y=336..356 absent from the 1-medal 1-row string.
+                // Wave 58: 6-medal string wraps across 3 lifted rows inside y=304..356
+                // (gui top=-80, height=52), producing Row 2 (y=320..335) and Row 3 (y=336..356)
+                // glyph pixels while staying strictly above y=358 (0 diffs at y>=357).
                 std::size_t medals_row2_diffs = 0U;
-                for (std::uint32_t y = 336U; y < 356U; ++y)
+                std::size_t medals_row3_diffs = 0U;
+                std::size_t below_box_diffs = 0U;
+                for (std::uint32_t y = 320U; y < 448U; ++y)
                 {
-                    for (std::uint32_t x = 108U; x < 532U; ++x)
+                    for (std::uint32_t x = 0U; x < 640U; ++x)
                     {
                         if (Pixel(*f57_med1, x, y) != Pixel(*f57_med6, x, y))
-                            ++medals_row2_diffs;
+                        {
+                            if (x >= 108U && x < 532U && y < 336U)
+                                ++medals_row2_diffs;
+                            else if (x >= 108U && x < 532U && y <= 356U)
+                                ++medals_row3_diffs;
+                            else if (y >= 357U)
+                                ++below_box_diffs;
+                        }
                     }
                 }
-                Check(prompt_tail_diffs > 80U && medals_row2_diffs > 200U,
-                      "ComposeRetailMissionSummaryFrame renders full widened continue_prompt past x=590 and wraps 6/6 medals across 2 rows");
+                Check(prompt_tail_diffs > 80U && medals_row2_diffs > 200U &&
+                          medals_row3_diffs > 200U && below_box_diffs == 0U,
+                      "ComposeRetailMissionSummaryFrame renders full widened continue_prompt past x=590 and wraps 6/6 medals inside y=304..356 strictly above y=358");
             }
         }
     }
