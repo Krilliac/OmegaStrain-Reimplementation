@@ -795,7 +795,10 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   BODY and HEAD are selection numbers. HEAD 1 normally selects a complete
   preset. Higher values use compatible sets of parts, and changing HEAD can
   also change clothing. These controls do not represent the original game's
-  Body Shape and Skin Tone options.
+  Body Shape and Skin Tone options. The selector keeps shared shoulder
+  pieces on the body when a separate head is available. Head choices use
+  the mesh and material bindings that actually change. This can change which
+  head an existing numeric selection displays. Saved values are unchanged.
 - **Arcing throwables (`G`) & bounce cues**: Pressing **G** in live mounted play
   and `--3d-sandbox` launches an arcing throwable with `.COL` wall-bounce
   distraction noise, non-detonating bounce audio cues and `"SFX"` /

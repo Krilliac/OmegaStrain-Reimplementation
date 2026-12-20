@@ -90,7 +90,18 @@ position and simulation steps fixed within each sequence. Changing the
 zero-based pair from `0:2` to `0:3` changed 12,258 RGB pixels at rows 430
 and below in 1280×896 output. The coat and sleeves changed visibly. A menu
 selection number therefore cannot certify independent geometry. The initial
-white outfit and this coupling remain open. No starting preset was replaced.
+white outfit remains open. No starting preset was replaced.
+
+**Shoulder correction.** At the same camera and fixed step, the earlier
+`0:2` to `0:3` comparison had 7,203 pixels at rows 430 and below with an
+absolute change over 30 in any 8-bit color channel. The revised comparison
+had 40. Scaling can still vary with the assembled head. Rear views alone
+cannot establish identical faces. A temporary 180-degree model rotation
+showed the `1:0` to `1:1` and `1:1` to `1:2` differences confined to
+the face. The temporary rotation is absent from normal builds. Repeated
+head bindings no longer occupy separate entries solely because of retained
+seams. Distinct material bindings on one mesh can occupy separate entries.
+No save migration was applied. Numeric choices can resolve differently.
 
 Twelve fixed-step MINSK captures at head zero produced 12 different frames.
 Selection `11:0` had a visible gap from boots to torso with approximately 48%
@@ -111,6 +122,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Neck seam | Three synthetic checks failed when one shoulder vertex followed the head. The first weighting experiment removed a doubled sleeve but collapsed the observed 1:0, 1:1 and 1:2 images. Review also found a risk of reclassifying one-piece models as headless. | The revised rule preserves catalog signatures and keeps the original grouping unless a separate head meets the height gate. Reviewed, Debug core and ISO bundle checks passed after memory recovered from a preflight stop. A rear-only comparison was inconclusive under the hood. With the revised binding key and a temporary front view, 1:0, 1:1 and 1:2 differ within the face only. The diagnostic rotation was removed. |
 | 2026-12-20 | Original-disc verification | Short button presses did not reliably advance the missing-card screen. A stale window binding failed after restarting the emulator. | Rebound to the live window, used temporary controller toggles, chose offline play, verified both previews and exited without a save. |
 | 2026-12-20 | Selection diagnostics | Two new assertions failed before the diagnostic fields were added. A disconnected automatic choice also passed the old full-body checks. | Debug scene and ISO tests passed. Both Release capture modes confirmed selection `11:0` and visual review showed a complete fallback. All 635 Python tests passed. |
 | 2026-12-20 | Agent slot integrity | Seven synthetic assertions failed on the prior build. A full catalog overwrote slot zero, a rejected same-level checkpoint changed the appearance, an unavailable appearance was silently ignored and a rejected cold launch retained a scene. | Initial fix passed the textured scene suite. Slot selection now precedes deployment. Checkpoints are validated against the destination before publishing the scene. |

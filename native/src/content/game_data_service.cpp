@@ -6234,10 +6234,20 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             struct SkmPartSummary
             {
                 bool valid = false;
-                bool uses_joint_14 = false;
+                // A garment can follow the neck at its seam. A single shared
+                // vertex must not cause the whole garment to move with a head.
+                double head_weight = 0.0;
+                double other_weight = 0.0;
                 bool has_torso = false;
                 bool has_arms = false;
                 bool has_feet_joint = false;
+
+                [[nodiscard]] bool retain_on_body() const noexcept
+                {
+                    return head_weight > 0.0 && head_weight <= other_weight &&
+                        (has_arms || has_feet_joint || (has_torso && max_z < 1.75F));
+                }
+
                 float min_z = std::numeric_limits<float>::infinity();
                 float max_z = -std::numeric_limits<float>::infinity();
             };
@@ -6281,9 +6291,13 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                         }
                                         const std::uint32_t j = inf.joint_indices[k];
                                         if (j == 14U)
-                                            summary.uses_joint_14 = true;
-                                        else if (j == 2U || j == 5U || j == 8U || j == 9U ||
-                                                 j == 10U)
+                                        {
+                                            summary.head_weight += inf.weights[k];
+                                            continue;
+                                        }
+                                        summary.other_weight += inf.weights[k];
+                                        if (j == 2U || j == 5U || j == 8U || j == 9U ||
+                                            j == 10U)
                                         {
                                             summary.has_torso = true;
                                         }
@@ -6301,17 +6315,20 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 return inserted_it->second;
             };
 
+            // Identify only the bindings actually swapped. A retained collar
+            // cannot make an otherwise identical head into another choice.
+            using HeadKey = std::vector<std::pair<std::string, std::string>>;
             struct ModularBodyEntry
             {
                 std::string skel_key;
                 std::string skel_filename;
                 std::string bon_stem;
                 std::vector<retail::SklPartBinding> parts;
-                std::string origin_head_sig;
+                HeadKey origin_head_sig;
             };
             struct ModularHeadCluster
             {
-                std::string head_sig;
+                HeadKey head_sig;
                 std::vector<retail::SklPartBinding> parts;
             };
 
@@ -6329,7 +6346,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 std::set<std::string> seen_body_sigs;
                 std::unordered_map<std::string, std::vector<ModularHeadCluster>>
                     head_pools_by_skel;
-                std::unordered_map<std::string, std::set<std::string>> seen_head_sigs_by_skel;
+                std::unordered_map<std::string, std::set<HeadKey>> seen_head_sigs_by_skel;
 
                 std::size_t inspected_manifests = 0U;
                 for (const std::size_t idx : skl_order)
@@ -6360,13 +6377,28 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     std::vector<retail::SklPartBinding> body_parts;
                     std::vector<retail::SklPartBinding> head_parts;
                     std::vector<std::string> body_sig_tokens;
-                    std::vector<std::string> head_sig_stems;
+                    HeadKey head_sig;
                     std::set<std::string> unique_tdx;
                     bool body_has_torso = false;
                     bool body_has_arms = false;
                     bool body_has_feet_joint = false;
                     float body_min_z = std::numeric_limits<float>::infinity();
                     float head_max_z = -std::numeric_limits<float>::infinity();
+
+                    // Keep the original catalog entry when no independent
+                    // head can meet the height gate. In particular, a blended
+                    // one-piece model must not become a headless base suit.
+                    const bool has_separate_head = std::any_of(
+                        manifest->parts.begin(), manifest->parts.end(), [&](const auto& part) {
+                            std::string stem;
+                            std::string ext;
+                            extract_stem_and_ext(part.skm_name, stem, ext);
+                            if (stem.empty())
+                                return false;
+                            const auto& sum = inspect_skm_part(stem);
+                            return sum.valid && sum.head_weight > 0.0 && !sum.retain_on_body() &&
+                                sum.max_z >= 1.75F;
+                        });
 
                     for (const retail::SklPartBinding& part : manifest->parts)
                     {
@@ -6388,11 +6420,18 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                 unique_tdx.insert(tstem);
                         }
 
-                        if (sum.uses_joint_14)
+                        if (sum.head_weight > 0.0)
                         {
-                            head_parts.push_back(part);
-                            head_sig_stems.push_back(std::move(mstem));
-                            head_max_z = std::max(head_max_z, sum.max_z);
+                            if (!has_separate_head || !sum.retain_on_body())
+                            {
+                                head_sig.emplace_back(std::move(mstem), std::move(tstem));
+                                head_parts.push_back(part);
+                                head_max_z = std::max(head_max_z, sum.max_z);
+                            }
+                            else
+                            {
+                                body_parts.push_back(part);
+                            }
                         }
                         else
                         {
@@ -6444,18 +6483,6 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     }
                     else if (head_max_z >= 1.75F)
                     {
-                        std::sort(head_sig_stems.begin(), head_sig_stems.end());
-                        head_sig_stems.erase(
-                            std::unique(head_sig_stems.begin(), head_sig_stems.end()),
-                            head_sig_stems.end());
-                        std::string head_sig;
-                        for (const std::string& hstem : head_sig_stems)
-                        {
-                            if (!head_sig.empty())
-                                head_sig.push_back('+');
-                            head_sig += hstem;
-                        }
-
                         auto& skel_heads = head_pools_by_skel[skel_key];
                         if (skel_heads.size() < kMaxHeadPoolCapPerSkel &&
                             seen_head_sigs_by_skel[skel_key].insert(head_sig).second)

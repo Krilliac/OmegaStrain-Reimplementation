@@ -3602,7 +3602,7 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
     auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
                               const float z0, const float z1,
                               const std::int16_t nx_fp = 0, const std::int16_t ny_fp = 256,
-                              const std::int16_t nz_fp = 0) {
+                              const std::int16_t nz_fp = 0, const bool neck_seam = false) {
         const auto to_fp = [](const float v) -> std::int16_t {
             return static_cast<std::int16_t>(std::lround(v * 256.0F));
         };
@@ -3621,11 +3621,21 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         push_f32(chunk, -1.0F);
         push_f32(chunk, 16.0F);
 
-        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+        const std::uint8_t header_count = neck_seam ? 3U : 2U;
+        push_vif(chunk, 0x6DU, header_count,
+            static_cast<std::uint16_t>(0x4000U | (104U - header_count)));
         push_u16(chunk, 0U);
-        push_u16(chunk, 4U);
+        push_u16(chunk, neck_seam ? 3U : 4U);
         push_u16(chunk, vu1_reg);
         push_u16(chunk, 0U);
+        if (neck_seam)
+        {
+            // Only the last shoulder vertex follows the head.
+            push_u16(chunk, 3U);
+            push_u16(chunk, 1U);
+            push_u16(chunk, 133U + 14U * 7U);
+            push_u16(chunk, 0U);
+        }
         push_u16(chunk, 4U);
         push_u16(chunk, 4U);
         push_u16(chunk, 1U);
@@ -3767,10 +3777,13 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         HogMember{.name = "TEX1.TDX", .payload = MakeDirect24Tdx(0x30U)},
         HogMember{.name = "TEX2.TDX", .payload = MakeDirect24Tdx(0x50U)},
         HogMember{.name = "TEX3.TDX", .payload = MakeDirect24Tdx(0x70U)},
-        // Suit A body parts (8 parts, !uses_joint_14, x = 0.0)
+        // Suit A body parts (8 parts, one shared neck vertex, x = 0.0)
         HogMember{.name = "SA_TORSO1.SKM", .payload = build_quad_skm(2U, 0.0F, 0.0F, 0.6F)},
         HogMember{.name = "SA_TORSO2.SKM", .payload = build_quad_skm(5U, 0.0F, 0.6F, 1.1F)},
-        HogMember{.name = "SA_SHL.SKM", .payload = build_quad_skm(8U, 0.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SA_SHL.SKM",
+            .payload = build_quad_skm(8U, 0.0F, 1.1F, 1.4F, 0, 256, 0, true)},
+        HogMember{.name = "SA_ALT.SKM",
+            .payload = build_quad_skm(8U, -0.5F, 1.1F, 1.4F, 0, 256, 0, true)},
         HogMember{.name = "SA_SHR.SKM", .payload = build_quad_skm(10U, 0.0F, 1.1F, 1.4F)},
         HogMember{.name = "SA_ARML.SKM", .payload = build_quad_skm(17U, 0.0F, 0.2F, 1.0F)},
         HogMember{.name = "SA_ARMR.SKM", .payload = build_quad_skm(18U, 0.0F, 0.2F, 1.0F)},
@@ -3816,6 +3829,30 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                     {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
                     {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
                     {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
+                }),
+        },
+        // Another B with a different retained shoulder is still the same head.
+        HogMember{
+            .name = "B_AGENT3.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_ALT", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
+                }),
+        },
+        // Head A with a different material is a distinct visible option.
+        HogMember{
+            .name = "B_AGENT4.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX1"},
                 }),
         },
         // 3. C_OTHER_SKEL.SKL (headed on OTHER_1.SKEL: 8 Suit A + HEAD_OTHER = 9 parts)
@@ -3991,6 +4028,20 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       v_0_0->model.mesh.positions.size() == 36U &&
                       v_0_1->model.mesh.positions.size() == 40U,
                 "PackAgentVariant(0, 1) swaps 1-part HEAD_A for 2-part HEAD_B cluster on Suit A");
+            const auto v_0_2 = svc->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(0U, 2U));
+            Check(v_0_2 && v_0_2->model.mesh.positions == v_0_0->model.mesh.positions &&
+                      !v_0_2->part_ranges.empty() && !v_0_0->part_ranges.empty() &&
+                      v_0_2->part_ranges.back().texture_index == 1U &&
+                      v_0_0->part_ranges.back().texture_index == 0U,
+                "a retained shoulder does not duplicate head B or hide the alternate material on A");
+            const auto& influences = v_0_1->model.skin_influences;
+            Check(influences && influences->size() >= 12U &&
+                      (*influences)[8U].joint_indices[0] == 8U &&
+                      (*influences)[11U].joint_indices[0] == 14U &&
+                      (*influences)[11U].used_influences == 1U &&
+                      (*influences)[11U].weights[0] == 1.0F,
+                "a neck seam retains the shoulder in the body and preserves its head weight");
             Check(std::equal(v_0_0->model.mesh.positions.begin(),
                       v_0_0->model.mesh.positions.begin() + 32,
                       v_0_1->model.mesh.positions.begin()) &&
