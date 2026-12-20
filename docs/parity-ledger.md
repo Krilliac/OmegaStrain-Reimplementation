@@ -164,8 +164,33 @@ vertex processor or a matched original draw.
   252 bound parts. The count spanning at most one texel on each axis
   fell from 54 to zero. These counts include repeats. In an in-memory
   comparison, all 54 weapon previews retained their geometry and selection.
-  Neither run bound weapons to textures, so the mounted check cannot establish
+  At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
+
+### Held item material lookup
+
+Some manifests have a different name from the mesh and rig they bind.
+The earlier reader skipped those material references. The new fallback
+applies only after slot selection, only to an untextured standalone mesh
+with an exact rig match. Matching declarations must agree on one texture
+stem. The loader checks that exact name under the existing level and shared
+precedence, decode limits and opacity rules. It skips conflicting declarations
+and does not guess from similar names. Already bound models and multipart
+rendering retain their previous behavior.
+
+The opt-in `actor_bundle_disc_tests` check now requires all three previews
+on each mounted level to have textures and a UV array matching the vertex
+count. In a local in-memory comparison across 18 levels, the number bound
+rose from 0 of 54 to 54 of 54. Model identity, slot order, geometry,
+classification, normals and UVs stayed identical. Each new material yielded
+a grayscale range of at least 10 among opaque nearest-sampled vertex UVs.
+Repeated appearances count separately.
+
+Enhanced PC fixed-step screenshots at 1280×896, frame 5 of 6, changed 618
+pixels in MINSK, 426 in TORONTO1 and 618 in TRAINING. Changes were confined
+to the held item in each frame. The MINSK normal-play view still shows the
+grip displaced from the hand. The comparison does not establish the source
+game's exact filtering, placement or material choice for ambiguous names.
 
 ### Create Agent PC controls
 
@@ -287,6 +312,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Held item texture | Two synthetic assertions failed. One fixture was below the ten-record minimum and used disallowed dotted part names. Corrected it and verified both declarations independently and together. The old resolver missed 54 unambiguous mounted references. | Resolve exact agreed bindings after selection. All six targeted Release checks passed after correction. The comparison reports 54 textured previews with no slot or geometry changes. |
 | 2026-12-20 | Creation preset toggle | A synthetic character-flow test failed because the Gender row had no handler. | Added a two-preset cycle and SDL Enter checks for both directions. |
 | 2026-12-20 | Startup bindings | Two empty-manifest checks failed because adding four keyboard bindings at startup changed the 26-binding, 9-action base table. | Removed the startup additions. The original assertions and all nine Release checks passed, including SDL F4 deployment and slot metadata. |
 | 2026-12-20 | Creation legends | The PC menu drew shoulder icons behind captions and advertised E for Save. The first icon cleanup left the animated brackets over Randomize. | Filter the bracket and button art in PC creation only. Bind and show F4 for deployment, with E reserved for body selection. |

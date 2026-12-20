@@ -7200,6 +7200,10 @@ GameDataService::LoadWeaponPreviewMeshes(
         std::set<std::string> humanoid_skm_stems;
         std::vector<GunSklCandidate> gun_skl_candidates;
         std::unordered_map<std::string, std::vector<std::string>> skm_bound_tdx_stems;
+        // Differently named wrappers can still identify the material for an
+        // exact rig-backed part. Bound the map by the existing rig index.
+        // An empty value marks a conflict and cannot be revived by later rows.
+        std::unordered_map<std::string, std::string> wrapper_tdx_by_part;
         auto record_skm_tdx_binding = [&](const std::string& pstem, const std::string& tstem) {
             if (pstem.empty() || tstem.empty())
                 return;
@@ -7238,18 +7242,31 @@ GameDataService::LoadWeaponPreviewMeshes(
             if (!bytes)
                 continue;
             const auto manifest = retail::DecodeSklManifest(*bytes, decode_limits);
-            if (!manifest || manifest->parts.size() < 3U)
+            if (!manifest)
                 continue;
 
+            const bool multipart = manifest->parts.size() >= 3U;
             for (const retail::SklPartBinding& part : manifest->parts)
             {
                 std::string pstem;
                 std::string pext;
                 extract_stem_and_ext(part.skm_name, pstem, pext);
-                if (!pstem.empty())
+                if (gun_exact_by_stem.contains(pstem))
+                {
+                    std::string material;
+                    std::string ext;
+                    extract_stem_and_ext(part.tdx_name, material, ext);
+                    if (!material.empty() && (ext.empty() || ext == ".TDX"))
+                    {
+                        const auto [it, added] = wrapper_tdx_by_part.try_emplace(pstem, material);
+                        if (!added && it->second != material)
+                            it->second.clear();
+                    }
+                }
+                if (multipart && !pstem.empty())
                     humanoid_skm_stems.insert(std::move(pstem));
             }
-            if (!manifest->shadow_skm.empty())
+            if (multipart && !manifest->shadow_skm.empty())
             {
                 std::string sstem;
                 std::string sext;
@@ -7750,6 +7767,7 @@ GameDataService::LoadWeaponPreviewMeshes(
         struct CandidateWeapon
         {
             LoadedWeaponMesh mesh;
+            bool standalone = false;
             bool is_gun_backed = false;
             bool from_level_scope = false;
             bool has_texture = false;
@@ -8000,6 +8018,7 @@ GameDataService::LoadWeaponPreviewMeshes(
                 const std::size_t order = candidates.size();
                 candidates.push_back(CandidateWeapon{
                     .mesh = std::move(item),
+                    .standalone = true,
                     .is_gun_backed = is_gun_tier,
                     .from_level_scope = !ref.from_shared_scope,
                     .has_texture = has_tex,
@@ -8095,7 +8114,33 @@ GameDataService::LoadWeaponPreviewMeshes(
             if (!best_idx.has_value())
                 return false;
             used[*best_idx] = 1U;
-            weapons.push_back(std::move(candidates[*best_idx].mesh));
+            // Resolve only after ranking. A newly found material must not
+            // change the selected model, slot or candidate budget.
+            auto& selected = candidates[*best_idx];
+            auto& mesh = selected.mesh;
+            if (selected.standalone && selected.is_gun_backed && !mesh.texture)
+            {
+                const auto binding = wrapper_tdx_by_part.find(mesh.stem);
+                if (binding != wrapper_tdx_by_part.end() && !binding->second.empty())
+                {
+                    // Only the exact declared name is evidence for this
+                    // fallback. Do not expand prefixes or LOD suffixes here.
+                    const auto matches = tdx_indices_by_stem.find(binding->second);
+                    if (matches != tdx_indices_by_stem.end())
+                    {
+                        for (const auto index : matches->second)
+                        {
+                            auto texture = decode_tdx_at_index(index);
+                            if (texture && validate_weapon_texture(*texture, mesh.uvs, true))
+                            {
+                                mesh.texture = std::move(texture);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            weapons.push_back(std::move(mesh));
             return true;
         };
 

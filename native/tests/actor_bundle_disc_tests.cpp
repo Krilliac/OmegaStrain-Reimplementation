@@ -327,10 +327,29 @@ int main()
     std::uint64_t errors = 0U;
 
     MaterialCoverage coverage{};
+    std::uint64_t previews = 0U;
+    std::uint64_t bound_previews = 0U;
     bool verified_modular_variants = false;
     for (const content::AvailableLevelInfo& info : *levels)
     {
         ++levels_checked;
+        const auto items = service->LoadWeaponPreviewMeshes(info.level_code, 3U);
+        if (!items || items->size() != 3U)
+            ++errors;
+        if (items)
+        {
+            for (const auto& item : *items)
+            {
+                ++previews;
+                if (item.texture && item.texture->width > 0U && item.texture->height > 0U &&
+                    item.texture->rgba8_pixels.size() ==
+                        4ULL * item.texture->width * item.texture->height &&
+                    !item.uvs.empty() && item.uvs.size() == item.model.mesh.positions.size())
+                    ++bound_previews;
+                else
+                    ++errors;
+            }
+        }
         const auto bundle = service->LoadSkinnedActorBundle(info.level_code);
         if (!bundle || !ValidateActorBundle(*bundle) || !MeasureMaterialCoverage(*bundle, coverage))
         {
@@ -391,6 +410,8 @@ int main()
               << " bound_parts=" << Shown(coverage.bound)
               << " uv_area_parts=" << Shown(coverage.with_uv_area)
               << " subtexel_parts=" << Shown(coverage.subtexel)
+              << " previews=" << Shown(previews)
+              << " bound_previews=" << Shown(bound_previews)
               << " errors=" << errors << "\n";
 
     if (levels_checked == 0U || loaded_count != levels_checked || total_parts == 0U ||

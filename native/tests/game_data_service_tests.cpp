@@ -4409,6 +4409,66 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                     }
                 }
             }
+            // A differently named wrapper can bind an otherwise untextured
+            // standalone item. Reopen on each change so no index is reused.
+            if (sort_wrote)
+            {
+                const auto read_items = [&]() {
+                    auto catalog = omega::content::GameDataService::Open({.root = sort_root});
+                    if (catalog)
+                    {
+                        if (auto items = catalog->LoadWeaponPreviewMeshes("BELARUS2", 3U))
+                            return std::move(*items);
+                    }
+                    return std::vector<omega::content::LoadedWeaponMesh>{};
+                };
+                const auto before = read_items();
+                Check(before.size() == 3U && before[0].texture && !before[1].texture,
+                    "unbound secondary and textured reference swatch are present");
+                const auto check_binding = [&](const std::vector<HogMember>& extra, bool bound) {
+                    if (before.size() != 3U || !before[0].texture ||
+                        !WriteBytes(sort_root / "GAMEDATA" / "BELARUS2" / "EXTRA.HOG",
+                            MakeHog(extra)))
+                        return false;
+                    const auto after = read_items();
+                    if (after.size() != before.size())
+                        return false;
+                    for (std::size_t i = 0U; i < before.size(); ++i)
+                    {
+                        if (before[i].stem != after[i].stem ||
+                            before[i].archetype != after[i].archetype ||
+                            before[i].model != after[i].model || before[i].uvs != after[i].uvs ||
+                            before[i].normals != after[i].normals ||
+                            (i != 1U && before[i].texture != after[i].texture))
+                            return false;
+                    }
+                    return bound ? after[1].texture == before[0].texture : !after[1].texture;
+                };
+                const HogMember wrapper{"ACCESSORY.SKL",
+                    build_skl_manifest("ITEM.SKEL",
+                        {{"side_handgun", "COATING"}, {"OTHER", "DUMMY"}, {"LAST", "DUMMY"}})};
+                const HogMember sheet{"COATING.TDX", MakeDirect24Tdx(0x66U)};
+                const HogMember decoy{"COATING_TEX.TDX", MakeDirect24Tdx(0x44U)};
+                Check(check_binding({wrapper, decoy, sheet}, true),
+                    "a differently named wrapper supplies the exact texture without changing slot order");
+                const HogMember multi{"DISPLAY.SKL", build_skl_manifest("ITEM.SKEL",
+                    {{"UNRELATED", "DUMMY"}, {"SIDE_HANDGUN", "coating"}, {"THIRD", "DUMMY"}})};
+                Check(check_binding({multi, sheet}, true) &&
+                          check_binding({multi, sheet, wrapper}, true),
+                    "multipart and repeated identical bindings resolve the standalone material");
+                const HogMember conflict{"DIFFERENT.SKL",
+                    build_skl_manifest("ITEM.SKEL",
+                        {{"SIDE_HANDGUN", "COATING_TEX"}, {"OTHER", "DUMMY"}, {"LAST", "DUMMY"}})};
+                Check(check_binding({conflict, sheet}, false) &&
+                          check_binding({conflict, {"COATING_TEX.TDX", MakeDirect24Tdx(0x66U)}}, true),
+                    "the alternate declaration resolves only its own texture in isolation");
+                Check(check_binding({wrapper, conflict, sheet, decoy}, false) &&
+                          check_binding({conflict, wrapper, sheet, decoy}, false),
+                    "conflicting wrapper materials stay unresolved in either order");
+                Check(check_binding({wrapper, decoy}, false) &&
+                          check_binding({wrapper, decoy, {"COATING.TDX", Bytes("bad")}}, false),
+                    "missing or malformed explicit textures never borrow a similar name");
+            }
             std::filesystem::remove_all(sort_root, sort_err);
         }
 
