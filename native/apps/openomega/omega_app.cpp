@@ -1,4 +1,5 @@
 #include "omega_app.h"
+#include "agent_name_view.h"
 #include "create_agent_framing.h"
 #include "diagnostic_actor_marker.h"
 #include "enhanced_tactical_hud_view.h"
@@ -13892,8 +13893,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             telemetry_and_panel_state_->pc_controls != nullptr;
         const bool lobby_panel_open = local_controls &&
             telemetry_and_panel_state_->pc_mp_lobby != nullptr;
+        const bool name_modal = local_controls && !title_panel_open && !lobby_panel_open &&
+            RetailPreviewActive() && retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
+            creation_name_.open;
         ControlsInputMode controls_mode = ControlsInputMode::Disabled;
-        if (lobby_panel_open)
+        if (name_modal)
+            controls_mode = ControlsInputMode::AgentNameEdit;
+        else if (lobby_panel_open)
         {
             const auto& lobby_panel = *telemetry_and_panel_state_->pc_mp_lobby;
             controls_mode = (!lobby_panel.runner && lobby_panel.menu.editing)
@@ -14020,7 +14026,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             controls_mode == ControlsInputMode::LobbyMenu ||
             controls_mode == ControlsInputMode::LobbyTextEdit ||
             events.lobby_command == LobbyCommand::TogglePanel;
-        bool controls_modal = checkpoint_modal || lobby_modal ||
+        bool controls_modal = name_modal || checkpoint_modal || lobby_modal ||
             save_slots_panel_open() || non_sandbox_level_details_open() ||
             controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::MovieBrowser ||
@@ -14836,6 +14842,23 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             // Consume the entire modal pump, including the closing edge.
             // Keep the last successfully published title and its clock intact.
         }
+        else if (name_modal)
+        {
+            // Consume the closing frame too. No queued key may also deploy,
+            // rotate the preview, cancel creation or change appearance.
+            if (!events.quit_requested && !events.window_focus_lost)
+            {
+                if (!events.agent_name.count && events.controls_pointer &&
+                    events.controls_pointer->pressed)
+                {
+                    if (const auto point = MapPanelPointer(*events.controls_pointer, 640U, 448U))
+                        CollectNameClick(events.agent_name, point->x, point->y);
+                }
+                if (events.agent_name.count)
+                    UpdateRetailFrontEndPresentation({}, nullptr, std::chrono::nanoseconds::zero(),
+                        0, &events.agent_name);
+            }
+        }
         else if (RetailPreviewActive())
         {
             // The explicit decoded-data preview owns input only after a complete
@@ -15005,7 +15028,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             if (RetailPreviewActive())
             {
                 if (retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
-                    !controls_modal && !events.window_focus_lost)
+                    !creation_name_.open && !controls_modal && !events.window_focus_lost)
                 {
                     bool create_key_nav = command.previous || command.next ||
                         command.accept || command.back || creation_step != 0;
@@ -18588,6 +18611,8 @@ void OmegaApp::CommitPublishedRetailNavigation(
         active_agent_variant_index_ = *variant_before_new_agent_;
         variant_before_new_agent_.reset();
     }
+    if (next.screen != Screen::CreateAgent || retail_nav_.screen != Screen::CreateAgent)
+        creation_name_ = {};
     retail_nav_ = next;
     retail_composed_nav_ = next;
 }
@@ -18987,7 +19012,8 @@ bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed, const bool resume)
 bool OmegaApp::UpdateRetailFrontEndPresentation(
     const frontend::presentation::RetailFrontEndNavInput& input,
     const PreviewPointerSample* const pointer,
-    const std::optional<std::chrono::nanoseconds> elapsed, const int creation_step) noexcept
+    const std::optional<std::chrono::nanoseconds> elapsed, const int creation_step,
+    const AgentNameInput* const name_input) noexcept
 {
     if (!RetailPreviewActive() || !host_)
         return false;
@@ -19002,6 +19028,9 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
         std::uint32_t button_count = 0U;
         std::optional<content::FrontEndScreenKey> button_target;
         std::optional<std::uint32_t> pending_appearance;
+        auto pending_name = creation_name_;
+        if (name_input && proposed.screen == content::FrontEndScreenKey::CreateAgent)
+            pending_name.Apply(*name_input);
         if (const auto* const current =
                 CachedRetailBundleForScreen(retail_nav_.screen))
         {
@@ -19038,7 +19067,11 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                     command.accept && !command.back && !button.target.has_value())
                 {
                     const std::string_view id = button.identifier;
-                    if (const auto cycled =
+                    if (ContainsAsciiInsensitive(id, "name"))
+                    {
+                        pending_name.Begin();
+                    }
+                    else if (const auto cycled =
                             CycleCreateAgentControlIdentifier(active_agent_variant_index_, id))
                     {
                         active_agent_variant_index_ = *cycled;
@@ -19114,7 +19147,7 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 steps, last_tick - retail_animation_tick_));
         if (candidate_tick == last_tick)
             remainder = {};
-        if (nav_unchanged &&
+        if (nav_unchanged && pending_name == creation_name_ &&
             (!retail_screen_has_animation_ || candidate_tick == retail_animation_tick_))
         {
             if (retail_screen_has_animation_)
@@ -19143,8 +19176,8 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 selected_identifier = buttons[candidate.selected].identifier;
 
             outcome = ComposeRetailScreenPresentation(*candidate_bundle,
-                selected_identifier, candidate_tick,
-                candidate_has_animation);
+                selected_identifier, candidate_tick, candidate_has_animation, nullptr,
+                candidate.screen == content::FrontEndScreenKey::CreateAgent ? &pending_name : nullptr);
         }
 
         const frontend::presentation::RetailFrontEndNavCommit commit =
@@ -19157,6 +19190,12 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 ? remainder : std::chrono::nanoseconds{};
             retail_screen_has_animation_ = candidate_has_animation;
             CommitPublishedRetailNavigation(commit.nav);
+            if (commit.nav.screen == content::FrontEndScreenKey::CreateAgent)
+            {
+                if (creation_name_.open != pending_name.open && sdl_input_)
+                    sdl_input_->RequestControlReset();
+                creation_name_ = pending_name;
+            }
             if (pending_appearance)
                 active_agent_variant_index_ = *pending_appearance;
             if (commit.nav.screen != content::FrontEndScreenKey::LoadAgent)
@@ -19194,7 +19233,7 @@ OmegaApp::ComposeRetailScreenPresentation(
     const content::FrontEndScreenBundle& bundle,
     const std::string_view selected_identifier,
     const std::uint32_t animation_tick, bool& out_has_animation,
-    const PcAgentMenu* const candidate_page) noexcept
+    const PcAgentMenu* const candidate_page, const AgentNameEditor* const name) noexcept
 {
     if (!host_)
         return frontend::presentation::RetailFrontEndPresentOutcome::PublishFailed;
@@ -19317,7 +19356,7 @@ OmegaApp::ComposeRetailScreenPresentation(
     }
 
     frontend::presentation::RetailFrontEndFrameDiagnostics diagnostics;
-    const auto frame = frontend::presentation::ComposeRetailFrontEndFrame(
+    auto frame = frontend::presentation::ComposeRetailFrontEndFrame(
         bundle, {}, &diagnostics, selected_identifier, animation_tick,
         raster_executor, pc_profile_labels,
         /*adapt_ps2_text_for_pc=*/graphics_settings_.pc_adapted_text);
@@ -19375,6 +19414,8 @@ OmegaApp::ComposeRetailScreenPresentation(
     // also have produced on-canvas glyph geometry in this candidate frame.
     if (choices.count && diagnostics.pc_labels_emitted != choices.count)
         return frontend::presentation::RetailFrontEndPresentOutcome::ComposeFailed;
+    if (name && (name->open || name->accepted.size))
+        DrawAgentName(frame->pixels, *name, accessibility_settings_.high_contrast_hud);
     const runtime::Rgba8TextureUploadView upload{
         .width = frame->width,
         .height = frame->height,
@@ -19538,6 +19579,7 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
             *active_profile_id_, *character_id);
         if (!confirmed)
             return std::unexpected(confirmation_failure(confirmed.error().code));
+        active_pc_agent_name_ = {};
         active_character_id_ = *character_id;
         DiscardOtherOwnerCheckpoint();
         TryRefreshBriefingRoomFromPersistence();
@@ -19696,6 +19738,7 @@ std::expected<void, std::string> OmegaApp::ApplyFrontEndCommand(
         std::move(next_first_character_presentation);
     front_end_character_startup_model_ = *projected_characters;
     can_create_first_character_ = can_create_first_character;
+    active_pc_agent_name_ = {};
     active_profile_id_ = *profile_id;
     active_character_id_.reset();
     DiscardOtherOwnerCheckpoint();
@@ -32078,6 +32121,13 @@ void OmegaApp::HandlePcSaveSlotsInput(
 std::expected<void, std::string> OmegaApp::SaveToPcSlot(
     const std::uint8_t slot_index, const std::string_view label)
 {
+    return SavePcSlotWithName(slot_index, label, active_pc_agent_name_);
+}
+
+std::expected<void, std::string> OmegaApp::SavePcSlotWithName(
+    const std::uint8_t slot_index, const std::string_view label, const AgentName& name)
+{
+    static_assert(AgentName{}.bytes.size() == persistence::kMaxPcSaveAgentNameBytes);
     if (slot_index >= persistence::kMaxPcSaveSlots)
         return std::unexpected(std::string{"PC save slot index out of range"});
     if (native_persistence_ == nullptr)
@@ -32110,7 +32160,9 @@ std::expected<void, std::string> OmegaApp::SaveToPcSlot(
     }
     record.summary.label = std::move(resolved_label);
 
-    if (active_profile_id_.has_value())
+    if (name.size)
+        record.summary.agent_name = name.View();
+    else if (active_profile_id_.has_value())
     {
         for (const auto& prof : front_end_startup_model_.profiles)
         {
@@ -32513,6 +32565,7 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
             *diagnostic_scene_presentation_, "PC SAVE SLOT LOADED");
         if (save_slots_panel_open())
             static_cast<void>(RefreshPcSaveSlotsPanel());
+        active_pc_agent_name_.Assign(record.summary.agent_name);
         return {};
     }
     if (sandbox_3d_active())
@@ -32611,6 +32664,7 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
             "SYSTEM", "PC SAVE SLOT LOADED");
         if (save_slots_panel_open())
             static_cast<void>(RefreshPcSaveSlotsPanel());
+        active_pc_agent_name_.Assign(record.summary.agent_name);
         return {};
     }
     return std::unexpected(
@@ -36196,7 +36250,9 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel(const bool allow_panel) noexcept
                 static_cast<std::uint32_t>(cc_mission_count));
 
         std::string callsign{"OPERATIVE"};
-        if (view.active_character_slot.has_value() &&
+        if (active_pc_agent_name_.size)
+            callsign = active_pc_agent_name_.View();
+        else if (view.active_character_slot.has_value() &&
             static_cast<std::size_t>(*view.active_character_slot) <
                 view.characters.characters.size())
         {
@@ -39805,13 +39861,17 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
                 ? ("AGENT #" + std::to_string(body_idx + 1U))
                 : ("AGENT B" + std::to_string(body_idx + 1U) + " H" +
                       std::to_string(head_idx + 1U));
-            if (!SaveToPcSlot(*free_slot, agent_label))
+            const auto label = creation_name_.accepted.size
+                ? creation_name_.accepted.View() : std::string_view{agent_label};
+            if (!SavePcSlotWithName(*free_slot, label, creation_name_.accepted))
             {
                 log_->Warning("persistence", "Create Agent could not save a checkpoint");
                 return false;
             }
         }
 
+        active_pc_agent_name_ = creation_name_.accepted;
+        creation_name_ = {};
         variant_before_new_agent_.reset();
         ReleaseCreateAgentTurntable();
         retail_front_end_ready_ = false;
@@ -39894,6 +39954,7 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
             else if (!ApplyPlayerAgentVariantLive(target_variant))
                 return false;
         }
+        active_pc_agent_name_.Assign(rec.summary.agent_name);
         ReleaseCreateAgentTurntable();
         retail_front_end_ready_ = false;
         retail_composed_nav_.reset();

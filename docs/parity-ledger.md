@@ -167,6 +167,30 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Native callsign entry
+
+Accepting Name previously left the editor unchanged. The native overlay
+uses the current menu texture and an independent draft. A rejected
+composition keeps the last published draft. Keyboard, primary gamepad
+and mouse entry consume the modal input frame, including confirmation
+and cancellation. Keyboard input follows physical US key positions.
+The accepted character set is narrower than the existing 24-byte
+printable ASCII save field. No on-disc text, profile name or slot format
+changes. This is a native input design, without a console keyboard claim.
+
+A confirmed name supplies the initial PC slot label and the agent name.
+The callsign follows successful deployment, slot loads, later checkpoint
+writes and the command center. A profile or character confirmation clears
+the slot override. Empty drafts preserve generated labels. Slot allocation
+and the existing slot-zero quicksave policy are unchanged.
+
+Seven targeted Release checks passed. In a separate mounted walkthrough
+with a temporary database, one process edited the name with controller,
+keyboard and mouse, then deployed with F4. A second process reopened the
+slot, checked the callsign, loaded the checkpoint and wrote a differently
+labeled checkpoint with the same agent name. Additional captures exercised
+both legend modes and high contrast at the character limit.
+
 ### Create Agent shoulder actions
 
 Default LB and RB previously advanced body and head globally even when
@@ -181,8 +205,7 @@ inputs, navigation, activation, a remapped shoulder, refused publication,
 recovery and Back. The checks ran with both legend settings. A separate
 mounted walkthrough used seven captures in each mode and checked that
 the selected pair matched the loaded turntable model after each action.
-No save was made. This does not add the original detailed submenus or a
-name editor.
+No save was made. The detailed appearance submenus and name editor were still open at this stage.
 
 ### Controller focus in Create Agent
 
@@ -428,6 +451,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Agent name | Name had no action. First overlay kept inactive footer prompts visible. The temporary restart harness used an invalid database key limit. The dependency gate caught SDL importing the editor. Moved only input events into the SDL interface. | Added modal entry, replaced hints while open and verified clicks. Retested the restart with the supported campaign key limit. Seven Release tests passed. |
 | 2026-12-20 | Create Agent shoulder actions | The old mapping failed 14 checks in a stateful virtual-pad sequence starting with RB on Gender. Subsequent assertions inherited the wrong selection. | Route remapped edges through the focused control. Six Release checks passed, including both gameplay suites. Expanded controller and menu smoke checks passed again. |
 | 2026-12-20 | Creation controller focus | Unbound markers overlapped Randomize and active markers fell off-screen. | Use the selected button center and skip unused templates. Six Release checks passed, with the three compositor checks repeated after adding invalid-coordinate and hidden-child coverage. |
 | 2026-12-20 | Create Agent framing | Fixed framing undersized the actor. Comparing different animation frames initially included changes across the backdrop. | Fit the rotated pose and compare matching frame numbers from the earlier install. All 20 pairs stayed inside the drag region. |

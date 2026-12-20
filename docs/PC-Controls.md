@@ -799,6 +799,19 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   and LB reverses that step. Name ignores both shoulders. Simultaneous
   shoulder presses cancel. Navigation, activation and direct appearance
   shortcuts take priority. Remapped buttons follow the active profile.
+  Select **Name** and press **Enter** or the south button to edit a
+  callsign. Type with the keyboard, click a key, or move with the D-pad
+  and press south to insert. **SP** inserts a space. **Backspace** or
+  west deletes the last character. **Enter** or **Start** applies the
+  draft. **Esc** or east cancels it. Mouse buttons for Erase, Cancel
+  and Apply are also available. The editor accepts up to 24 uppercase
+  ASCII letters, digits, spaces, periods, hyphens and underscores using
+  physical key positions. Leading and trailing spaces are trimmed.
+  Applying the name returns to creation. **F4** deploys and, when native
+  persistence is enabled, creates a slot with the callsign as its initial
+  label and agent name. Later checkpoints may have their own labels.
+  An empty name keeps the generated slot label and existing profile
+  fallback. Editing an agent never renames a profile.
   On non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
   across all 8 PC save slots (`1–3`, `4–6`, `7–8`).
   Entering New Agent from the title screen starts with the same body and

@@ -1,3 +1,4 @@
+#include "agent_name_view.h"
 #include "opening_movie_player.h"
 #include "omega_app.h"
 #include "sdl_input_service.h"
@@ -122,6 +123,11 @@ struct OmegaAppTestAccess final
     static void ForceNextMenuComposition(OmegaApp& app) noexcept
     {
         app.retail_screen_has_animation_ = true;
+    }
+
+    static const AgentNameEditor& NameEditor(const OmegaApp& app) noexcept
+    {
+        return app.creation_name_;
     }
 
     static bool SetTestProfile(OmegaApp& app, const runtime::InputBindingProfile& profile)
@@ -1409,6 +1415,38 @@ void CheckPreviewOptionsRoutingBoundary()
     }
 }
 
+void CheckNamePointerAndContrast()
+{
+    using namespace omega::app;
+    AgentNameEditor editor;
+    editor.Begin();
+    AgentNameInput batch;
+    CollectNameClick(batch, 27, 153);
+    CollectNameClick(batch, 53, 153); // gap between keys
+    CollectNameClick(batch, 300, 270); // space
+    CollectNameClick(batch, 302, 353); // apply
+    editor.Apply(batch);
+    Check(!editor.open && editor.accepted.View() == "A" && batch.count == 3U,
+        "name keys use half-open bounds and Apply trims trailing space");
+    editor.Begin();
+    batch = {};
+    CollectNameClick(batch, 75, 351);
+    editor.Apply(batch);
+    Check(editor.draft.View().empty(), "name pointer deletes the last character");
+    batch = {};
+    CollectNameClick(batch, 166, 354);
+    editor.Apply(batch);
+    Check(!editor.open && editor.accepted.View() == "A", "name pointer cancels deletion");
+    editor.Begin();
+    std::vector<std::uint8_t> regular(640U * 448U * 4U);
+    auto contrast = regular;
+    DrawAgentName(regular, editor, false);
+    DrawAgentName(contrast, editor, true);
+    Check(regular != contrast && regular[(180U * 640U + 450U) * 4U + 3U] == 0U &&
+              contrast[(180U * 640U + 450U) * 4U + 3U] == 0U,
+        "contrast mode changes the editor but leaves the preview clear");
+}
+
 void CheckCreationGamepad(const bool keyboard_legend)
 {
     using omega::content::FrontEndScreenKey;
@@ -1500,6 +1538,63 @@ void CheckCreationGamepad(const bool keyboard_legend)
     tap(lb);
     tap(rb);
     Check(at(4, 0, 0), "shoulders on Name leave appearance unchanged");
+    const auto& name = OmegaAppTestAccess::NameEditor(*app);
+    const auto before_name = OmegaAppTestAccess::RetailFrontEndTexture(*app);
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(name.open && name.draft.View().empty(), "Name opens an empty draft");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(false, false, true, false, true));
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(name.open && name.draft.View().empty(),
+        "unpublished name input does not mutate the visible draft");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(true, false, true, false, true));
+    tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    tap(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(name.draft.View() == "BA" && name.accepted.View().empty(),
+        "controller types into the draft only");
+    tap(SDL_GAMEPAD_BUTTON_WEST);
+    tap(SDL_GAMEPAD_BUTTON_START);
+    Check(!name.open && at(4, 0, 0) && name.accepted.View() == "B",
+        "controller delete and Start confirm without leaving the editor row");
+    const auto keys = [&](std::initializer_list<SDL_Scancode> list) {
+        for (auto code : list)
+        {
+            for (bool pressed : {true, false})
+            {
+                SDL_Event e{};
+                e.type = pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                e.key.scancode = code;
+                e.key.down = pressed;
+                Check(SDL_PushEvent(&e), "name key enqueues");
+            }
+        }
+        step();
+    };
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    keys({SDL_SCANCODE_Q, SDL_SCANCODE_E, SDL_SCANCODE_H, SDL_SCANCODE_F4});
+    Check(name.draft.View() == "BQEH" && at(4, 0, 0),
+        "batched typing consumes shortcut letters and suppresses deployment");
+    keys({SDL_SCANCODE_ESCAPE});
+    Check(!name.open && name.accepted.View() == "B" && at(4, 0, 0),
+        "Escape restores the previous name without leaving creation");
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    keys({SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_SPACE, SDL_SCANCODE_E, SDL_SCANCODE_C,
+        SDL_SCANCODE_H, SDL_SCANCODE_O, SDL_SCANCODE_MINUS, SDL_SCANCODE_4,
+        SDL_SCANCODE_SPACE, SDL_SCANCODE_RETURN, SDL_SCANCODE_E});
+    Check(!name.open && name.accepted.View() == "ECHO-4" && at(4, 0, 0),
+        "confirm trims spaces and ignores remaining input in that pump");
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    for (int i = 0; i < 5; ++i)
+        keys({SDL_SCANCODE_A, SDL_SCANCODE_A, SDL_SCANCODE_A, SDL_SCANCODE_A});
+    Check(name.draft.size == 24U && name.accepted.View() == "ECHO-4",
+        "draft is bounded by PC slot capacity");
+    tap(SDL_GAMEPAD_BUTTON_EAST);
+    Check(!name.open && name.accepted.View() == "ECHO-4" &&
+              OmegaAppTestAccess::RetailFrontEndTexture(*app) == before_name,
+        "controller cancel preserves the name and reuses the preview texture");
     tap(up);
     tap(up);
     Check(at(2, 0, 0), "D-pad navigation returns to Body");
@@ -1527,6 +1622,7 @@ void CheckCreationGamepad(const bool keyboard_legend)
     Check(at(3, 0, 2), "a new edge after recovery commits exactly once");
     tap(rb, SDL_GAMEPAD_BUTTON_EAST);
     Check(OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::Title &&
+              name.accepted.View().empty() &&
               app->active_agent_variant_index() == PackAgentVariant(0U, 2U),
         "Back and a shoulder together leave the directly opened editor without another edit");
 }
@@ -2215,6 +2311,7 @@ int main(int argc, char** argv)
         CheckRunPropagatesRetailAnimationElapsed();
         CheckRetailNavigationCommitsOnlyAfterPublication();
         CheckCreationKeysBeforeDeployment();
+        CheckNamePointerAndContrast();
         CheckCreationGamepad(false);
         CheckCreationGamepad(true);
         CheckRetailPointerNavigation();

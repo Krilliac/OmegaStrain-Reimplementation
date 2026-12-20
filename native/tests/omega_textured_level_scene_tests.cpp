@@ -747,6 +747,11 @@ struct OmegaAppTestAccess final
             unknown.find("\"loaded_agent_variant\":null") != std::string::npos;
     }
 
+    [[nodiscard]] static std::string_view ActivePcName(const OmegaApp& app) noexcept
+    {
+        return app.active_pc_agent_name_.View();
+    }
+
     [[nodiscard]] static bool LaunchSavedAgent(OmegaApp& app, const std::uint8_t index) noexcept
     {
         return app.TryLaunchPcSaveSlotFromLoadAgent(index);
@@ -783,6 +788,7 @@ struct OmegaAppTestAccess final
         app.CommitPublishedRetailNavigation({.screen = content::FrontEndScreenKey::Title});
         app.CommitPublishedRetailNavigation({.screen = content::FrontEndScreenKey::CreateAgent});
         app.active_agent_variant_index_ = 2U;
+        app.creation_name_.accepted.Assign("ECHO-4");
         const bool deployed = app.RetailPreviewActive() && tap(SDL_SCANCODE_F4) &&
             !app.RetailPreviewActive() && !app.variant_before_new_agent_ &&
             app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
@@ -7793,8 +7799,21 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                     "F4 deploys the selected appearance through SDL");
                 const auto via_key = store.ReadSlot(1U);
                 Check(via_key && *via_key && (*via_key)->summary.occupied &&
-                          (*via_key)->summary.agent_variant_index == 2U,
-                    "F4 creates the next synthetic save with the selected appearance");
+                          (*via_key)->summary.agent_variant_index == 2U &&
+                          (*via_key)->summary.agent_name == "ECHO-4" &&
+                          (*via_key)->summary.label == "ECHO-4" &&
+                          Access::ActivePcName(app) == "ECHO-4",
+                    "F4 creates the next synthetic save with the selected appearance and name");
+                Check(app.LoadFromPcSlot(0U) &&
+                          Access::ActivePcName(app) == (*slot0)->summary.agent_name &&
+                          app.LoadFromPcSlot(1U) && Access::ActivePcName(app) == "ECHO-4",
+                    "switching slots restores the saved name without editing the profile");
+                Check(app.SaveToPcSlot(2U, "CHECK").has_value(),
+                    "named agent saves a new checkpoint");
+                const auto saved_again = store.ReadSlot(2U);
+                Check(saved_again && *saved_again && (*saved_again)->summary.label == "CHECK" &&
+                          (*saved_again)->summary.agent_name == "ECHO-4",
+                    "a separate checkpoint label preserves the loaded callsign");
                 // This fixture deliberately has no actor materials. A request for a
                 // different appearance must not claim success on the previous one.
                 omega::persistence::PcSaveSlotStore writer(*db);
@@ -7802,7 +7821,8 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                 other.summary.agent_variant_index = 3U;
                 other.summary.label = "OTHER";
                 Check(writer.WriteSlot(1U, other).has_value(), "seed unavailable appearance");
-                Check(!app.LoadFromPcSlot(1U) && app.active_agent_variant_index() == 2U,
+                Check(!app.LoadFromPcSlot(1U) && app.active_agent_variant_index() == 2U &&
+                          Access::ActivePcName(app) == "ECHO-4",
                     "same-level load rejects an unavailable requested appearance");
                 other.checkpoint_blob.clear();
                 other.summary.checkpoint_blob_bytes = 0U;

@@ -21,6 +21,7 @@
 #include "sandbox_checkpoint.h"
 #include "sdl_audio_service.h"
 #include "sdl_gpu_host.h"
+#include "agent_name.h"
 #include "sdl_input_service.h"
 #include "sdl_platform_service.h"
 #include "tactical_gameplay_session.h"
@@ -1190,7 +1191,8 @@ private:
     ComposeRetailScreenPresentation(
         const content::FrontEndScreenBundle& bundle,
         std::string_view selected_identifier, std::uint32_t animation_tick,
-        bool& out_has_animation, const PcAgentMenu* candidate_page = nullptr) noexcept;
+        bool& out_has_animation, const PcAgentMenu* candidate_page = nullptr,
+        const AgentNameEditor* name = nullptr) noexcept;
     // Separate PC commands are available only in the opt-in offline viewer.
     // The decoded navigation reducer stays independent of native persistence.
     [[nodiscard]] bool HandlePcAgentInput(
@@ -1241,7 +1243,7 @@ private:
         const frontend::presentation::RetailFrontEndNavInput& input,
         const PreviewPointerSample* pointer = nullptr,
         std::optional<std::chrono::nanoseconds> elapsed = std::nullopt,
-        int creation_step = 0) noexcept;
+        int creation_step = 0, const AgentNameInput* name_input = nullptr) noexcept;
     // [game/main/render thread; no concurrent use] Atomically rebuilds fixed CPU
     // texture fallback/overlay commands and, when a scene is resident, the
     // environment-plus-actor mesh commands for the final post-step position.
@@ -2958,6 +2960,10 @@ private:
     runtime::GraphicsSettings graphics_settings_{};
     std::uint32_t active_agent_variant_index_ = 0U;
     std::optional<std::uint32_t> variant_before_new_agent_;
+    AgentNameEditor creation_name_{};
+    AgentName active_pc_agent_name_{};
+    [[nodiscard]] std::expected<void, std::string> SavePcSlotWithName(
+        std::uint8_t slot, std::string_view label, const AgentName& name);
     bool flashlight_enabled_ = false;
     float muzzle_flash_remaining_seconds_ = 0.0F;
     asset::Float3IR muzzle_flash_world_pos_{};
