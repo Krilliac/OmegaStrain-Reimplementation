@@ -584,6 +584,15 @@ public:
             }
             return false;
         };
+        if (contains_ci(identifier, "gender"))
+        {
+            // This row selects between the two creation presets. A shared
+            // model has no preset identity, so start at the first one.
+            const auto body = content::UnpackAgentBodyVariant(packed);
+            const auto head = content::UnpackAgentHeadVariant(packed) %
+                content::kMaxAgentHeadVariants;
+            return content::PackAgentVariant(body == 0U ? 1U : 0U, head);
+        }
         if (contains_ci(identifier, "head") || contains_ci(identifier, "hair") ||
             contains_ci(identifier, "face") || contains_ci(identifier, "goggles"))
         {

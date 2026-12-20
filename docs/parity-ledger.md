@@ -176,6 +176,10 @@ changing the selected row. The existing local preview input upgrade runs
 before the first SDL pump. The base table is unchanged. SDL event checks
 exercise E on the first frame, body and head changes, row selection and
 F4 deployment into the next free slot of a synthetic save database.
+Accepting the Gender row now switches the two native creation presets.
+It preserves the numeric head choice within each preset's own material
+group. Other models have no recorded preset association, so this action
+starts at the first preset. This is a native input convention.
 
 In four 1280×896 Release captures the actor region was unchanged. With
 `graphics.pc_adapted_text=false` the before and after controller frames
@@ -283,6 +287,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Creation preset toggle | A synthetic character-flow test failed because the Gender row had no handler. | Added a two-preset cycle and SDL Enter checks for both directions. |
 | 2026-12-20 | Startup bindings | Two empty-manifest checks failed because adding four keyboard bindings at startup changed the 26-binding, 9-action base table. | Removed the startup additions. The original assertions and all nine Release checks passed, including SDL F4 deployment and slot metadata. |
 | 2026-12-20 | Creation legends | The PC menu drew shoulder icons behind captions and advertised E for Save. The first icon cleanup left the animated brackets over Randomize. | Filter the bracket and button art in PC creation only. Bind and show F4 for deployment, with E reserved for body selection. |
 | 2026-12-20 | Legend checks | The first layout probe used the wrong MSVC runtime. Review found the new test outside an unbraced group condition. | Matched the Release static runtime and braced both PC-label checks. |

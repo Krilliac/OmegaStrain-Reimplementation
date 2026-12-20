@@ -598,7 +598,8 @@ private:
 // only the capability creates an otherwise identical uncomposable candidate.
 [[nodiscard]] FrontEndScreenBundle MakeRoutingBundle(
     const bool valid_capability, const bool hidden_button_ancestor = false,
-    const bool pointer_routes = false, const bool disable_first_button = false)
+    const bool pointer_routes = false, const bool disable_first_button = false,
+    const bool creation_rows = false)
 {
     FrontendVisualNodeIR root = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{
@@ -624,7 +625,7 @@ private:
         hidden.children.push_back(std::move(hidden_button));
         root_widget.children.push_back(std::move(hidden));
     }
-    FrontendWidgetIR button = MakeWidget("newagent");
+    FrontendWidgetIR button = MakeWidget(creation_rows ? "gender" : "newagent");
     button.kind = FrontendWidgetKind::Button;
     button.enabled = !disable_first_button;
     if (pointer_routes)
@@ -1399,7 +1400,7 @@ void CheckCreationKeysBeforeDeployment()
     OmegaAppTestAccess::InstallRetailBundle(
         *app, FrontEndScreenKey::Title, MakeRoutingBundle(true));
     OmegaAppTestAccess::InstallRetailBundle(
-        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true, false, true));
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true, false, true, false, true));
     OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, FrontEndScreenKey::CreateAgent, true);
     const auto tap = [&](SDL_Scancode key) {
         PumpOptionsKey(*app, key, true);
@@ -1429,6 +1430,13 @@ void CheckCreationKeysBeforeDeployment()
     tap(SDL_SCANCODE_Q);
     Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(0U, 1U),
         "H cycles the head and Q restores the body before deployment");
+    tap(SDL_SCANCODE_RETURN);
+    Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(1U, 1U) &&
+              OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::CreateAgent,
+        "Enter on Gender changes preset without leaving the editor or dropping the head choice");
+    tap(SDL_SCANCODE_RETURN);
+    Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(0U, 1U),
+        "Enter on Gender cycles back to the first preset");
 }
 
 void CheckRetailNavigationCommitsOnlyAfterPublication()

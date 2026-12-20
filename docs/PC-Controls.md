@@ -781,7 +781,9 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
 
 - **Modular agent appearance (`CreateAgent`) & non-sandbox `LoadAgent` paging**:
   In the decoded Create Agent preview, **W/S** or **Up/Down** select a row.
-  Hold **A/D** or **Left/Right** to rotate without moving the selection.
+  Press **Enter** on **Gender** to switch between BODY 1 and BODY 2 while
+  keeping the HEAD number. From a shared model, the first press returns
+  to BODY 1. Hold **A/D** or **Left/Right** to rotate without moving the selection.
   **Q/E** step the body, **H** advances the head and **F4** saves and deploys.
   These keys work before the first level loads. Click either half of the
   top-right BODY / HEAD control to advance its value, or drag the character
