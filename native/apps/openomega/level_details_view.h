@@ -3,6 +3,7 @@
 #include "ipca_ui_theme.h"
 #include "level_audio_preview.h"
 #include "pc_controls_view.h"
+#include "vanilla_fnt_text_renderer.h"
 
 #include <algorithm>
 #include <array>
@@ -30,7 +31,11 @@ struct LevelDetailsData
     std::uint32_t skm{}, ska{}, skas{}, skl{}, model_failures{}, archive_failures{}, archive_skipped{};
     bool manifest_objectives{};
     bool high_contrast{};
+    bool vanilla_style = false;
+    bool non_sandbox_mode = false;
+    VanillaBitmapFontView vanilla_font{};
 };
+using LevelDetailsViewData = LevelDetailsData;
 
 namespace level_details_detail
 {
@@ -64,6 +69,263 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
         return;
 
     const bool hc = data.high_contrast;
+    const bool van = data.vanilla_style && !hc;
+    if (van)
+    {
+        vanilla_fnt_detail::DrawPs2PdaBackdropRgba8(
+            s, 0, 0, static_cast<int>(kWidth), static_cast<int>(kHeight), 255U, false);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 10.0F, 630.0F, 9.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 10.0F, 630.0F, 438.5F);
+        vanilla_fnt_detail::DrawPs2MetallicVerticalRule(s, 10.5F, 10.0F, 438.0F);
+        vanilla_fnt_detail::DrawPs2MetallicVerticalRule(s, 629.5F, 10.0F, 438.0F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 67.5F);
+
+        const Rgba8 ps2_white{238U, 246U, 255U, 255U};
+        const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
+        const Rgba8 ps2_silver{186U, 212U, 232U, 244U};
+        const Rgba8 ps2_muted{128U, 162U, 192U, 232U};
+        const Rgba8 ps2_gold{248U, 214U, 96U, 255U};
+        const Rgba8 ps2_green{92U, 218U, 148U, 255U};
+        const Rgba8 ps2_glow{54U, 152U, 238U, 108U};
+        const Rgba8 ps2_card_bg{6U, 15U, 28U, 224U};
+        const Rgba8 ps2_card_bd{102U, 154U, 196U, 210U};
+        const Rgba8 ps2_hairline{122U, 160U, 194U, 100U};
+
+        const auto measure_v = [&](const std::string_view sv, const float h) noexcept {
+            return MeasureVanillaBitmapTextWidth(data.vanilla_font, sv, h, 1.0F);
+        };
+        const auto draw_v_u32 = [&](const std::uint32_t value, const float right_x,
+                                    const float y, const float h, const Rgba8 col) noexcept {
+            StackText num;
+            num.AppendU32(value);
+            const float nw = std::min(120.0F, measure_v(num.View(), h));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, num.View(),
+                std::max(0.0F, right_x - nw), y, h, col, true, {0U, 0U, 0U, 0U}, 120.0F);
+        };
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "IPCA DIAGNOSTICS // MOUNTED SCENE",
+            28.0F, 18.0F, 8.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, 290.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "LEVEL DETAILS",
+            28.0F, 34.5F, 14.5F, ps2_white, true, ps2_glow, 290.0F);
+
+        FillRoundedRectAa(s, 332.0F, 16.0F, 284.0F, 44.0F, 2.5F, ps2_card_bg, ps2_card_bd, 1.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "ACTIVE SECTOR",
+            344.0F, 21.0F, 7.6F, ps2_muted, true, {0U, 0U, 0U, 0U}, 260.0F);
+        const std::string_view level =
+            data.level.empty() ? std::string_view{"UNKNOWN"} : data.level;
+        StackText level_buf;
+        if (level.size() > 22U)
+        {
+            level_buf.Append(level.substr(0U, 19U));
+            level_buf.Append("...");
+        }
+        else
+        {
+            level_buf.Append(level);
+        }
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, level_buf.View(),
+            344.0F, 35.0F, 12.0F, ps2_gold, true, ps2_glow, 260.0F);
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "MOUNTED DATA // INSPECTION ONLY",
+            24.0F, 74.0F, 8.0F, ps2_muted, true, {0U, 0U, 0U, 0U}, 300.0F);
+        const std::string_view sub_cue =
+            data.non_sandbox_mode ? "F1 / ESC: RETURN" : "[ ] BROWSE LEVELS";
+        const float cue_w = std::min(240.0F, measure_v(sub_cue, 8.0F));
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, sub_cue,
+            616.0F - cue_w, 74.0F, 8.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, 240.0F);
+
+        const auto draw_vcard = [&](const float x, const float y, const float h) noexcept {
+            FillRoundedRectAa(s, x, y, 284.0F, h, 2.5F, ps2_card_bg, ps2_card_bd, 1.0F);
+            FillRectBlend(s, static_cast<int>(x), static_cast<int>(y + 5.0F), 3, 18, ps2_ice);
+        };
+        const auto draw_vrow = [&](const float x, const float y, const std::string_view lbl,
+                                   const std::uint32_t count, const Rgba8 val_col) noexcept {
+            DrawLineAa(s, x + 10.0F, y + 20.5F, x + 274.0F, y + 20.5F, 0.75F, ps2_hairline);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, lbl, x + 12.0F, y + 5.0F, 8.2F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 150.0F);
+            draw_v_u32(count, x + 272.0F, y + 2.5F, 11.2F, val_col);
+        };
+
+        draw_vcard(24.0F, 90.0F, 144.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            data.visual ? "VISUAL PUBLISHED" : "GEOMETRY PUBLISHED",
+            36.0F, 99.0F, 8.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, 260.0F);
+        draw_vrow(24.0F, 121.0F, "DRAWN CELLS", data.drawn, ps2_white);
+        draw_vrow(24.0F, 147.0F, "SPATIAL CELLS", data.spatial, ps2_white);
+        draw_vrow(24.0F, 173.0F, "SHARED CELLS", data.shared, ps2_white);
+        draw_vrow(24.0F, 199.0F, "COLLISION TRIS", data.triangles, ps2_ice);
+
+        draw_vcard(332.0F, 90.0F, 144.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "TEXTURES & MESHES",
+            344.0F, 99.0F, 8.8F, ps2_green, true, {0U, 0U, 0U, 0U}, 180.0F);
+        if (data.visual)
+        {
+            StackText mips;
+            mips.Append("MIPS ");
+            mips.AppendU32(data.mip_levels);
+            const Rgba8 mip_col = data.omitted_mips != 0U ? ps2_gold : ps2_green;
+            const float mw = std::min(96.0F, measure_v(mips.View(), 7.8F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, mips.View(),
+                604.0F - mw, 99.5F, 7.8F, mip_col, true, {0U, 0U, 0U, 0U}, 96.0F);
+        }
+        draw_vrow(332.0F, 121.0F, "RESIDENT TEX", data.textures, ps2_green);
+        draw_vrow(332.0F, 147.0F, "REQUESTED TEX", data.requested_textures, ps2_white);
+        draw_vrow(332.0F, 173.0F, "FALLBACK MESH", data.fallback_meshes,
+            data.fallback_meshes != 0U ? ps2_gold : ps2_white);
+        draw_vrow(332.0F, 199.0F, "TOTAL MESHES", data.total_meshes, ps2_white);
+
+        draw_vcard(24.0F, 244.0F, 130.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SHORT AUDIO",
+            36.0F, 253.0F, 8.8F, ps2_gold, true, {0U, 0U, 0U, 0U}, 110.0F);
+        const auto draw_vaudio = [&](const float x, const std::string_view lbl,
+                                     const std::uint32_t count) noexcept {
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, lbl, x, 272.0F, 7.4F,
+                ps2_muted, true, {0U, 0U, 0U, 0U}, 72.0F);
+            draw_v_u32(count, x + 68.0F, 284.0F, count < 10000U ? 10.8F : 8.8F, ps2_white);
+        };
+        draw_vaudio(36.0F, "EXAMINED", data.audio_examined);
+        draw_vaudio(128.0F, "ELIGIBLE", data.audio_eligible);
+        draw_vaudio(220.0F, "BOUND", data.audio_bound);
+
+        const bool previewable = data.preview_selected < data.preview_count &&
+            data.preview_count <= LevelAudioPreview::kCapacity;
+        if (previewable)
+        {
+            StackText clip_lbl;
+            clip_lbl.Append("CLIP ");
+            clip_lbl.AppendU32(data.preview_selected + 1U);
+            clip_lbl.AppendChar('/');
+            clip_lbl.AppendU32(data.preview_count);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clip_lbl.View(),
+                124.0F, 254.0F, 7.8F, ps2_ice, true, {0U, 0U, 0U, 0U}, 96.0F);
+
+            const bool silent = data.preview_status == LevelAudioStatus::Unavailable;
+            std::string_view status = "READY";
+            switch (data.preview_status)
+            {
+            case LevelAudioStatus::Ready: break;
+            case LevelAudioStatus::Queued: status = "SENT"; break;
+            case LevelAudioStatus::Busy: status = "BUSY"; break;
+            case LevelAudioStatus::Unavailable: status = "NO OUTPUT"; break;
+            case LevelAudioStatus::TooLong: status = "TOO LONG"; break;
+            case LevelAudioStatus::BadClip: status = "BAD CLIP"; break;
+            case LevelAudioStatus::NoRoom: status = "NO ROOM"; break;
+            }
+            const bool ok = data.preview_status == LevelAudioStatus::Ready ||
+                data.preview_status == LevelAudioStatus::Queued;
+            const float sw = std::min(90.0F, measure_v(status, 7.8F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, status,
+                298.0F - sw, 254.0F, 7.8F, ok ? ps2_green : ps2_gold, true,
+                {0U, 0U, 0U, 0U}, 90.0F);
+
+            // Preserve exact kLevelAudioButtons bounds for LevelAudioHit 1:1.
+            for (const auto& button : kLevelAudioButtons)
+            {
+                const bool play = button.action == LevelAudioAction::Play;
+                const bool enabled = play ? !silent : data.preview_count > 1U;
+                FillRoundedRectAa(s, static_cast<float>(button.x),
+                    static_cast<float>(kAudioButtonTop), static_cast<float>(button.width),
+                    static_cast<float>(kAudioButtonHeight), 2.0F,
+                    play && enabled ? Rgba8{18U, 52U, 86U, 238U} : Rgba8{7U, 20U, 34U, 224U},
+                    enabled ? (play ? ps2_ice : ps2_card_bd) : Rgba8{66U, 88U, 110U, 180U},
+                    play && enabled ? 1.4F : 1.0F);
+                const float bh = play ? 9.6F : 8.4F;
+                const float max_bw = static_cast<float>(button.width) - 8.0F;
+                const float lw = std::min(max_bw, measure_v(button.label, bh));
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, button.label,
+                    static_cast<float>(button.x) + (static_cast<float>(button.width) - lw) * 0.5F,
+                    static_cast<float>(kAudioButtonTop) + (static_cast<float>(kAudioButtonHeight) - bh) * 0.5F,
+                    bh, enabled ? (play ? ps2_gold : ps2_white) : ps2_muted, true,
+                    {0U, 0U, 0U, 0U}, max_bw);
+            }
+        }
+        else
+        {
+            FillRoundedRectAa(s, 36.0F, static_cast<float>(kAudioButtonTop), 260.0F,
+                static_cast<float>(kAudioButtonHeight), 2.0F, Rgba8{7U, 20U, 34U, 210U},
+                ps2_hairline, 1.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "NO PREVIEW CLIPS MOUNTED",
+                64.0F, 319.0F, 8.4F, ps2_muted, true, {0U, 0U, 0U, 0U}, 220.0F);
+        }
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            data.audio_truncated || data.audio_read_failed ? "SCAN LIMITED" : "SCAN COMPLETE",
+            36.0F, 354.5F, 7.8F,
+            data.audio_truncated || data.audio_read_failed ? ps2_gold : ps2_muted, true,
+            {0U, 0U, 0U, 0U}, 150.0F);
+        {
+            const std::string_view read_txt = data.audio_read_failed ? "READ FAILED" : "READ OK";
+            const float rw = std::min(100.0F, measure_v(read_txt, 7.8F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, read_txt,
+                296.0F - rw, 354.5F, 7.8F,
+                data.audio_read_failed ? ps2_gold : ps2_green, true, {0U, 0U, 0U, 0U}, 100.0F);
+        }
+
+        draw_vcard(332.0F, 244.0F, 130.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            data.common_models ? "SHARED MODEL DESCRIPTORS" : "LEVEL MODEL DESCRIPTORS",
+            344.0F, 253.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, 260.0F);
+        if (data.models_available)
+        {
+            const auto draw_vpair = [&](const std::string_view lbl, const std::uint32_t count,
+                                        const float x, const float y) noexcept {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, lbl, x, y + 2.0F, 8.2F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 56.0F);
+                draw_v_u32(count, x + 122.0F, y, count <= 99999U ? 10.6F : 8.4F, ps2_white);
+            };
+            draw_vpair("SKM", data.skm, 344.0F, 273.0F);
+            draw_vpair("SKA", data.ska, 482.0F, 273.0F);
+            draw_vpair("SKAS", data.skas, 344.0F, 294.0F);
+            draw_vpair("SKL", data.skl, 482.0F, 294.0F);
+            DrawLineAa(s, 344.0F, 313.0F, 604.0F, 313.0F, 0.8F, ps2_hairline);
+            const auto draw_vdiag = [&](const std::string_view lbl, const std::uint32_t count,
+                                        const float y) noexcept {
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, lbl, 344.0F, y, 7.8F,
+                    ps2_muted, true, {0U, 0U, 0U, 0U}, 160.0F);
+                draw_v_u32(count, 604.0F, y, 8.2F, count != 0U ? ps2_gold : ps2_white);
+            };
+            draw_vdiag("MODEL ERRORS", data.model_failures, 318.0F);
+            draw_vdiag("ARCHIVE ERRORS", data.archive_failures, 330.5F);
+            draw_vdiag("ARCHIVES SKIPPED", data.archive_skipped, 343.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+                data.models_truncated ? "SCAN LIMITED" : "NO LIMIT HIT",
+                344.0F, 356.0F, 7.8F, data.models_truncated ? ps2_gold : ps2_muted, true,
+                {0U, 0U, 0U, 0U}, 160.0F);
+        }
+        else
+        {
+            FillRoundedRectAa(s, 344.0F, 296.0F, 260.0F, 36.0F, 2.0F, Rgba8{7U, 20U, 34U, 210U},
+                ps2_gold, 1.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "INDEX UNAVAILABLE",
+                392.0F, 309.0F, 9.6F, ps2_gold, true, {0U, 0U, 0U, 0U}, 200.0F);
+        }
+
+        FillRoundedRectAa(s, 24.0F, 382.0F, 592.0F, 24.0F, 2.0F, ps2_card_bg, ps2_card_bd, 1.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            data.manifest_objectives ? "MANIFEST OBJ" : "TEST OBJ",
+            36.0F, 389.5F, 8.8F, data.manifest_objectives ? ps2_green : ps2_gold, true,
+            {0U, 0U, 0U, 0U}, 136.0F);
+        const std::string_view hint = !previewable
+            ? "OBJECTIVE SOURCE // ASSET COUNTS ONLY"
+            : (data.gamepad ? "LEFT/RIGHT SELECT  //  F5 OR WEST PLAY"
+                            : "LEFT/RIGHT SELECT  //  F5 PLAY");
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, hint,
+            190.0F, 389.5F, 8.4F, ps2_silver, true, {0U, 0U, 0U, 0U}, 416.0F);
+
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 412.0F);
+        const std::string_view footer = data.non_sandbox_mode
+            ? (data.common_models
+                   ? "[F1/ESC] RETURN   [F3] LOCAL   [L/R/F5] AUDIO PREVIEW"
+                   : "[F1/ESC] RETURN   [F3] SHARED   [L/R/F5] AUDIO PREVIEW")
+            : (data.common_models
+                   ? "[F1] BACK   [F3] LOCAL   [F8/F9] LEVEL   [F11] CLEAN"
+                   : "[F1] BACK   [F3] SHARED   [F8/F9] LEVEL   [F11] CLEAN");
+        const float fw_txt = std::min(584.0F, measure_v(footer, 8.2F));
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, footer,
+            320.0F - fw_txt * 0.5F, 419.5F, 8.2F, ps2_ice, true, {0U, 0U, 0U, 0U}, 584.0F);
+        return;
+    }
+
     const IpcaPalette p = IpcaPalette::Make(hc);
     const Rgba8 violet = hc ? p.gold : Rgba8{186U, 168U, 248U, 255U};
 
@@ -122,8 +384,10 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
     DrawIpcaTextRgba8(s, "MOUNTED DATA // INSPECTION ONLY", 24.0F, 74.5F, 8.0F, p.muted,
         0.14F, false);
     {
-        const float bw = MeasureIpcaTextWidth("[ ] BROWSE LEVELS", 8.0F, 0.13F);
-        DrawIpcaTextRgba8(s, "[ ] BROWSE LEVELS", 616.0F - bw, 74.5F, 8.0F, p.cyan_bright,
+        const std::string_view sub_cue =
+            data.non_sandbox_mode ? "F1 / ESC: RETURN" : "[ ] BROWSE LEVELS";
+        const float bw = MeasureIpcaTextWidth(sub_cue, 8.0F, 0.13F);
+        DrawIpcaTextRgba8(s, sub_cue, 616.0F - bw, 74.5F, 8.0F, p.cyan_bright,
             0.13F, false);
     }
 
@@ -319,10 +583,19 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
     // Footer key-badge pills (y = 416..435).
     {
         float kx = 24.0F;
-        kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F1", "BACK", hc);
-        kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F3", data.common_models ? "LOCAL" : "SHARED", hc);
-        kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F8/F9", "LEVEL", hc);
-        (void)DrawIpcaKeyLegendPill(s, kx, 417.0F, "F11", "CLEAN", hc);
+        if (data.non_sandbox_mode)
+        {
+            kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F1/ESC", "RETURN", hc);
+            kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F3", data.common_models ? "LOCAL" : "SHARED", hc);
+            (void)DrawIpcaKeyLegendPill(s, kx, 417.0F, "L/R/F5", "AUDIO PREVIEW", hc);
+        }
+        else
+        {
+            kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F1", "BACK", hc);
+            kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F3", data.common_models ? "LOCAL" : "SHARED", hc);
+            kx = DrawIpcaKeyLegendPill(s, kx, 417.0F, "F8/F9", "LEVEL", hc);
+            (void)DrawIpcaKeyLegendPill(s, kx, 417.0F, "F11", "CLEAN", hc);
+        }
     }
 }
 } // namespace omega::app

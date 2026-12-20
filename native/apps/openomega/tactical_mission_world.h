@@ -834,7 +834,10 @@ public:
                 }
             }
 
-            AddPatrolNpc(start, patrol_end, 100.0F);
+            const std::array<float, 3> snapped_start = SnapNpcFloorZ(start);
+            const std::array<float, 3> snapped_patrol_end =
+                (patrol_end == start) ? snapped_start : SnapNpcFloorZ(patrol_end);
+            AddPatrolNpc(snapped_start, snapped_patrol_end, 100.0F);
         }
 
         const bool has_pop_npcs = !npcs_.empty();
@@ -2791,6 +2794,32 @@ private:
         }
 
         return std::atan2(std::sin(best_yaw), std::cos(best_yaw));
+    }
+
+    // [simulation thread; reentrant; zero-alloc] Snaps a .POP NPC spawn or
+    // patrol waypoint authored at Z-up floor surface height onto `floor_z +
+    // kMissionPlayerColliderRadius` so sphere-centered NPC feet rest flush on
+    // the .COL floor. Leaves Y-up fixtures (normal.z <= 0.5) and empty/missed
+    // BVH queries untouched.
+    [[nodiscard]] std::array<float, 3> SnapNpcFloorZ(
+        const std::array<float, 3>& pos) const noexcept
+    {
+        if (bvh_.empty() || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) ||
+            !std::isfinite(pos[2]))
+        {
+            return pos;
+        }
+        const asset::Float3IR z_origin{
+            .x = pos[0], .y = pos[1], .z = pos[2] + 3.0F};
+        if (const auto hit =
+                bvh_.Raycast(z_origin, {.x = 0.0F, .y = 0.0F, .z = -1.0F}, 16.0F);
+            hit.has_value() && hit->normal.z > 0.5F)
+        {
+            const float floor_z = z_origin.z - hit->distance;
+            if (std::isfinite(floor_z))
+                return {pos[0], pos[1], floor_z + kMissionPlayerColliderRadius};
+        }
+        return pos;
     }
 
     [[nodiscard]] std::optional<asset::Float3IR> SnapAnchorToFloor(

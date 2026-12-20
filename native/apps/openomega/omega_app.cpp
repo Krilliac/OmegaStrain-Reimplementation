@@ -975,6 +975,148 @@ constexpr std::size_t kSandboxSkinnedSampleVertexIndex = 200U;
     };
 }
 
+struct TacticalSupplyCaseMesh final
+{
+    std::vector<asset::Float3IR> positions{};
+    std::vector<std::array<float, 2>> uvs{};
+    std::vector<asset::Float3IR> vertex_colors{};
+    std::vector<asset::Float3IR> normals{};
+    std::vector<std::uint32_t> indices{};
+};
+
+// Procedural beveled multi-panel IPCA tactical supply case (~0.76m x 0.50m x 0.34m,
+// split per-face outward normals + olive-gunmetal tub / beveled slate lid / dark seam /
+// amber tactical latch & cross-band, rendered via TexturedMeshLighting::Directional).
+[[nodiscard]] TacticalSupplyCaseMesh BuildTacticalSupplyCaseMesh()
+{
+    TacticalSupplyCaseMesh mesh{};
+    mesh.positions.reserve(168U);
+    mesh.uvs.reserve(168U);
+    mesh.vertex_colors.reserve(168U);
+    mesh.normals.reserve(168U);
+    mesh.indices.reserve(252U);
+
+    const auto append_box = [&](const float x0, const float x1, const float y0, const float y1,
+                                const float z0, const float z1, const asset::Float3IR& col) {
+        const auto add_quad = [&](const asset::Float3IR& a, const asset::Float3IR& b,
+                                  const asset::Float3IR& c, const asset::Float3IR& d,
+                                  const asset::Float3IR& n) {
+            const auto base = static_cast<std::uint32_t>(mesh.positions.size());
+            mesh.positions.push_back(a);
+            mesh.positions.push_back(b);
+            mesh.positions.push_back(c);
+            mesh.positions.push_back(d);
+            for (int k = 0; k < 4; ++k)
+            {
+                mesh.uvs.push_back({0.5F, 0.5F});
+                mesh.vertex_colors.push_back(col);
+                mesh.normals.push_back(n);
+            }
+            mesh.indices.push_back(base + 0U);
+            mesh.indices.push_back(base + 1U);
+            mesh.indices.push_back(base + 2U);
+            mesh.indices.push_back(base + 0U);
+            mesh.indices.push_back(base + 2U);
+            mesh.indices.push_back(base + 3U);
+        };
+        // Bottom (-Z)
+        add_quad({x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}, {x1, y0, z0}, {0.0F, 0.0F, -1.0F});
+        // Top (+Z)
+        add_quad({x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}, {0.0F, 0.0F, 1.0F});
+        // Front (-Y)
+        add_quad({x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1}, {0.0F, -1.0F, 0.0F});
+        // Back (+Y)
+        add_quad({x1, y1, z0}, {x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1}, {0.0F, 1.0F, 0.0F});
+        // Left (-X)
+        add_quad({x0, y1, z0}, {x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {-1.0F, 0.0F, 0.0F});
+        // Right (+X)
+        add_quad({x1, y0, z0}, {x1, y1, z0}, {x1, y1, z1}, {x1, y0, z1}, {1.0F, 0.0F, 0.0F});
+    };
+
+    const asset::Float3IR kTubCol{0.20F, 0.24F, 0.21F};   // Armored olive-gunmetal tub
+    const asset::Float3IR kSeamCol{0.11F, 0.13F, 0.15F};  // Recessed dark gasket seam
+    const asset::Float3IR kLidCol{0.30F, 0.34F, 0.32F};   // Beveled slate lid
+    const asset::Float3IR kCapCol{0.34F, 0.38F, 0.36F};   // Upper lid bevel cap
+    const asset::Float3IR kAmberCol{0.90F, 0.66F, 0.18F}; // Tactical amber latch & band
+
+    append_box(-0.38F, 0.38F, -0.25F, 0.25F, 0.00F, 0.22F, kTubCol);
+    append_box(-0.365F, 0.365F, -0.235F, 0.235F, 0.22F, 0.245F, kSeamCol);
+    append_box(-0.35F, 0.35F, -0.22F, 0.22F, 0.245F, 0.32F, kLidCol);
+    append_box(-0.30F, 0.30F, -0.18F, 0.18F, 0.32F, 0.34F, kCapCol);
+    append_box(-0.14F, 0.14F, -0.265F, -0.235F, 0.16F, 0.27F, kAmberCol);
+    append_box(-0.14F, 0.14F, 0.235F, 0.265F, 0.16F, 0.27F, kAmberCol);
+    append_box(-0.08F, 0.08F, -0.20F, 0.20F, 0.335F, 0.35F, kAmberCol);
+    return mesh;
+}
+
+[[nodiscard]] bool IsCrouchAnimationClipName(const std::string_view clip_name) noexcept
+{
+    if (clip_name.empty())
+        return false;
+    const auto contains_ci = [](const std::string_view haystack,
+                                const std::string_view needle) noexcept -> bool {
+        if (needle.empty() || needle.size() > haystack.size())
+            return false;
+        const std::size_t limit = haystack.size() - needle.size();
+        for (std::size_t i = 0U; i <= limit; ++i)
+        {
+            bool match = true;
+            for (std::size_t j = 0U; j < needle.size(); ++j)
+            {
+                const auto hc = static_cast<unsigned char>(haystack[i + j]);
+                const char hl = (hc >= 'A' && hc <= 'Z')
+                    ? static_cast<char>(hc + ('a' - 'A'))
+                    : static_cast<char>(hc);
+                if (hl != needle[j])
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match)
+                return true;
+        }
+        return false;
+    };
+    return contains_ci(clip_name, "crouch") ||
+        contains_ci(clip_name, "kneel") ||
+        contains_ci(clip_name, "cr_") ||
+        contains_ci(clip_name, "_cr") ||
+        contains_ci(clip_name, "duck");
+}
+
+[[nodiscard]] constexpr std::size_t LoadoutSlotToWeaponArrayIndex(
+    const gameplay::LoadoutSlot slot) noexcept
+{
+    switch (slot)
+    {
+    case gameplay::LoadoutSlot::Primary: return 0U;
+    case gameplay::LoadoutSlot::Sidearm: return 1U;
+    case gameplay::LoadoutSlot::Gadget:
+    case gameplay::LoadoutSlot::Consumable:
+    default: return 2U;
+    }
+}
+
+[[nodiscard]] float ComputeHudReticleSpreadPx(
+    const bool aiming, const float gun_spread_radians,
+    const gameplay::RecoilKickState& recoil, const float aim_blend,
+    const bool stabilized) noexcept
+{
+    const float safe_gun = (std::isfinite(gun_spread_radians) && gun_spread_radians > 0.0F)
+        ? gun_spread_radians
+        : 0.0F;
+    const float recoil_mag =
+        (std::isfinite(recoil.pitch_radians) ? std::fabs(recoil.pitch_radians) : 0.0F) +
+        (std::isfinite(recoil.yaw_jitter_radians) ? std::fabs(recoil.yaw_jitter_radians) : 0.0F);
+    if (!aiming && recoil_mag <= 1.0e-5F)
+        return 0.0F;
+    const float safe_blend = std::isfinite(aim_blend) ? std::clamp(aim_blend, 0.0F, 1.0F) : 0.0F;
+    const float base_px = safe_gun * 120.0F + recoil_mag * 180.0F;
+    const float tighten = (1.0F - 0.45F * safe_blend) * (stabilized ? 0.75F : 1.0F);
+    return std::clamp(base_px * tighten, 0.0F, 18.0F);
+}
+
 void AppendBoxCollisionTriangles(
     std::vector<gameplay::CollisionTriangle>& out,
     const float min_x, const float max_x, const float min_y, const float max_y,
@@ -3187,7 +3329,10 @@ struct NonSandboxShoulderPivot final
     const LevelSceneBounds& level_bounds,
     const float aspect_ratio = kLevelSceneAspectRatio,
     const gameplay::SpatialBvh* const collision_bvh = nullptr,
-    const MountedCameraGeometry* const camera_geometry = nullptr) noexcept
+    const MountedCameraGeometry* const camera_geometry = nullptr,
+    const float aim_blend = -1.0F,
+    const content::WeaponMeshArchetype active_weapon_archetype =
+        content::WeaponMeshArchetype::Unknown) noexcept
 {
     if (!std::isfinite(player_position.x) || !std::isfinite(player_position.y) ||
         !std::isfinite(player_position.z) || !std::isfinite(aspect_ratio) ||
@@ -3218,10 +3363,13 @@ struct NonSandboxShoulderPivot final
     const NonSandboxShoulderPivot shoulder = ComputeNonSandboxThirdPersonShoulderPivot(
         player_position, aim_forward, collision_bvh);
 
-    const float back_dist = aiming ? 4.8F : 8.0F;
-    const float eye_height = aiming ? 4.4F : 5.0F;
+    const float blend = (std::isfinite(aim_blend) && aim_blend >= 0.0F)
+        ? std::clamp(aim_blend, 0.0F, 1.0F)
+        : (aiming ? 1.0F : 0.0F);
+    const float back_dist = 8.0F + (4.8F - 8.0F) * blend;
+    const float eye_height = 5.0F + (4.4F - 5.0F) * blend;
     constexpr float kTargetAhead = 14.0F;
-    const float target_right = shoulder.clamped_right_offset * (aiming ? 0.95F : 0.82F);
+    const float target_right = shoulder.clamped_right_offset * (0.82F + (0.95F - 0.82F) * blend);
     const float target_height = 3.7F + pitch * 6.0F;
 
     asset::Float3IR eye{
@@ -3300,8 +3448,12 @@ struct NonSandboxShoulderPivot final
     if (camera_geometry != nullptr && !camera_geometry->empty())
         far_plane = camera_geometry->FarPlane(eye, far_plane);
     constexpr float kFollowFovRadians = 0.92F;
+    const float aim_fov = (active_weapon_archetype == content::WeaponMeshArchetype::Marksman)
+        ? 0.58F
+        : 0.72F;
+    const float follow_fov = kFollowFovRadians + (aim_fov - kFollowFovRadians) * blend;
     const auto proj = runtime::PerspectiveProjection(
-        kFollowFovRadians, aspect_ratio, 0.5F, far_plane);
+        follow_fov, aspect_ratio, 0.5F, far_plane);
     if (!proj)
         return std::nullopt;
     return asset::SceneCameraIR{.world_to_view = *view, .view_to_clip = *proj};
@@ -4358,12 +4510,37 @@ struct EvaluatedIsoActorBundleMesh
             max_z = std::max(max_z, p.z);
         }
 
+        // Normalize scale from bind-pose standing dimensions so crouching/kneeling .SKA
+        // clips retain true 1:1 head/shoulder proportions and natural crouched height
+        // while keeping post-skinning feet strictly flush at z = 0.0F.
+        float bind_min_x = std::numeric_limits<float>::infinity();
+        float bind_min_y = std::numeric_limits<float>::infinity();
+        float bind_min_z = std::numeric_limits<float>::infinity();
+        float bind_max_x = -std::numeric_limits<float>::infinity();
+        float bind_max_y = -std::numeric_limits<float>::infinity();
+        float bind_max_z = -std::numeric_limits<float>::infinity();
+        for (const asset::Float3IR& bp : model.mesh.positions)
+        {
+            bind_min_x = std::min(bind_min_x, bp.x);
+            bind_min_y = std::min(bind_min_y, bp.y);
+            bind_min_z = std::min(bind_min_z, bp.z);
+            bind_max_x = std::max(bind_max_x, bp.x);
+            bind_max_y = std::max(bind_max_y, bp.y);
+            bind_max_z = std::max(bind_max_z, bp.z);
+        }
+        const float bind_max_extent = std::max(
+            {bind_max_x - bind_min_x, bind_max_y - bind_min_y, bind_max_z - bind_min_z});
+
         const float cx = 0.5F * (min_x + max_x);
         const float cy = 0.5F * (min_y + max_y);
         const float extent_x = max_x - min_x;
         const float extent_y = max_y - min_y;
         const float extent_z = max_z - min_z;
-        const float max_extent = std::max({extent_x, extent_y, extent_z});
+        const float anim_max_extent = std::max({extent_x, extent_y, extent_z});
+        const float max_extent =
+            (std::isfinite(bind_max_extent) && bind_max_extent > 1.0e-4F)
+                ? bind_max_extent
+                : anim_max_extent;
         const float norm_scale = (max_extent > 1.0e-4F) ? (target_height / max_extent) : 1.0F;
         for (asset::Float3IR& p : skinned_positions)
         {
@@ -4695,6 +4872,8 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         }
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
+        gpu.active_clip_is_crouch =
+            clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         if (out_sample != nullptr)
             *out_sample = evaluated->sample_vertex;
         committed = true;
@@ -4986,6 +5165,8 @@ struct HeldWeaponDrawBinding final
         gpu.parts = std::move(next_parts);
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
+        gpu.active_clip_is_crouch =
+            clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         committed = true;
         if (out_sample != nullptr)
             *out_sample = evaluated->sample_vertex;
@@ -15858,6 +16039,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         fired_this_step || tactical_input.fire_pressed ||
                         input_snapshot.IsHeld(kSandboxAimAction) || debug_target_held_;
                     rt.player_aiming = player_aiming;
+                    const float aim_target = player_aiming ? 1.0F : 0.0F;
+                    const float aim_step = std::clamp(dt_seconds * 8.0F, 0.0F, 1.0F);
+                    rt.aim_camera_blend = std::clamp(
+                        rt.aim_camera_blend + (aim_target - rt.aim_camera_blend) * aim_step,
+                        0.0F, 1.0F);
                     if (debug_target_held_ && rt.mission_world != nullptr)
                     {
                         const auto& npcs = rt.mission_world->npcs();
@@ -19062,12 +19248,15 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
                     visual_aim_forward[2U] + rt.recoil_kick_state.pitch_radians * 1.4F,
                     -0.6F, 0.6F);
             }
+            const std::size_t active_wslot =
+                LoadoutSlotToWeaponArrayIndex(rt.session.loadout.active_slot);
             const auto follow_camera = BuildNonSandboxThirdPersonFollowCamera(
                 rt.session.character.position, visual_aim_forward, rt.player_aiming,
                 diagnostic_scene_presentation_->level_scene_bounds,
                 kLevelSceneAspectRatio,
                 rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr,
-                &diagnostic_scene_presentation_->camera_geometry);
+                &diagnostic_scene_presentation_->camera_geometry,
+                rt.aim_camera_blend, rt.slot_weapon_archetypes[active_wslot]);
             if (follow_camera)
             {
                 auto applied = ApplyTexturedLevelSceneCamera(*follow_camera);
@@ -19654,9 +19843,11 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 if (npc_gpu == nullptr || !npc_gpu->valid())
                     continue;
                 const float npc_yaw = std::atan2(npc.facing.x, npc.facing.y);
+                const bool apply_crouch_squash =
+                    npc.in_cover && !npc.peeking_from_cover && !npc_gpu->active_clip_is_crouch;
                 const float z_scale = !npc.health.alive
                     ? 0.35F
-                    : ((npc.in_cover && !npc.peeking_from_cover) ? 0.68F : 1.0F);
+                    : (apply_crouch_squash ? 0.68F : 1.0F);
                 const bool npc_alert =
                     npc.health.alive && (npc.ai.state == gameplay::NpcState::Alerted ||
                                          npc.ai.state == gameplay::NpcState::Chasing);
@@ -19755,8 +19946,15 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 const bool peer_crouch =
                     !peer_down &&
                     ((peer_pose.flags & multiplayer::kSandboxPoseFlagCrouching) != 0U);
+                const bool use_peer_pose_gpu =
+                    pi < rt.mp_remote_peer_pose_slots.size() &&
+                    rt.mp_remote_peer_pose_slots[pi].actor_gpu.valid();
+                const UploadedIsoActorGpu& peer_gpu = use_peer_pose_gpu
+                    ? rt.mp_remote_peer_pose_slots[pi].actor_gpu
+                    : rt.iso_actor_gpu;
+                const bool apply_peer_crouch = peer_crouch && !peer_gpu.active_clip_is_crouch;
                 const float peer_z_scale =
-                    peer_down ? 0.35F : (peer_crouch ? 0.68F : 1.0F);
+                    peer_down ? 0.35F : (apply_peer_crouch ? 0.68F : 1.0F);
                 const float peer_yaw = SanitizeFiniteOrZero(peer_pose.yaw_radians);
                 const asset::Float3IR peer_feet{
                     .x = SanitizeFiniteOrZero(peer_pose.pos[0U]),
@@ -19772,12 +19970,6 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     ? kSandboxNpcNeutralizedColor
                     : runtime::RenderMeshColorRgba8{
                           .red = 64U, .green = 224U, .blue = 248U, .alpha = 255U};
-                const bool use_peer_pose_gpu =
-                    pi < rt.mp_remote_peer_pose_slots.size() &&
-                    rt.mp_remote_peer_pose_slots[pi].actor_gpu.valid();
-                const UploadedIsoActorGpu& peer_gpu = use_peer_pose_gpu
-                    ? rt.mp_remote_peer_pose_slots[pi].actor_gpu
-                    : rt.iso_actor_gpu;
                 const std::span<const runtime::RenderTextureHandle> peer_shared_tex =
                     use_peer_pose_gpu
                         ? std::span<const runtime::RenderTextureHandle>{rt.iso_actor_gpu.textures}
@@ -19838,15 +20030,23 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         }
     }
 
-    // 3D INV: world pickups (lazy mesh upload only when the level defines pickups).
+    // 3D INV: world pickups (beveled multi-panel IPCA tactical supply cases, lazy mesh
+    // upload; reuses sky_dome_texture in Enhanced PC for 0 extra GPU texture slots).
     if (presentation.tactical_runtime != nullptr &&
         presentation.tactical_runtime->mission_world != nullptr &&
         !presentation.tactical_runtime->mission_world->pickups().empty() &&
         EnsureNonSandboxPickupMesh(*presentation.tactical_runtime))
     {
+        if (graphics_settings_.enhanced_lighting)
+            static_cast<void>(EnsureSkyDomeMesh(presentation));
+        const runtime::RenderTextureHandle case_texture =
+            (graphics_settings_.enhanced_lighting && presentation.sky_dome_texture.valid())
+                ? presentation.sky_dome_texture
+                : runtime::RenderTextureHandle{};
         const auto& rt = *presentation.tactical_runtime;
         const float anim_t = static_cast<float>(rt.session.mission_elapsed_ms) * 0.001F;
         const auto& pickups = rt.mission_world->pickups();
+        const auto& col_bvh = rt.mission_world->collision_bvh();
         for (std::size_t pi = 0U; pi < pickups.size(); ++pi)
         {
             if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
@@ -19854,13 +20054,32 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             const MissionPickupState& p = pickups[pi];
             if (p.collected)
                 continue;
-            const float phase = anim_t * 2.5F + static_cast<float>(pi) * 0.9F;
+            float base_z = p.position.z;
+            if (!col_bvh.empty())
+            {
+                const float probe_z = p.position.z + 2.5F;
+                if (const auto floor_hit = col_bvh.Raycast(
+                        asset::Float3IR{
+                            .x = p.position.x,
+                            .y = p.position.y,
+                            .z = probe_z,
+                        },
+                        asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.0F}, 8.0F);
+                    floor_hit.has_value() && floor_hit->normal.z > 0.5F &&
+                    std::isfinite(floor_hit->distance))
+                {
+                    const float floor_z = probe_z - floor_hit->distance;
+                    if (std::isfinite(floor_z))
+                        base_z = floor_z;
+                }
+            }
+            const float phase = anim_t * 2.0F + static_cast<float>(pi) * 0.9F;
             const asset::Float3IR pos{
                 .x = p.position.x,
                 .y = p.position.y,
-                .z = p.position.z + 0.25F + 0.16F * std::sin(phase),
+                .z = base_z + 0.03F + 0.025F * std::sin(phase),
             };
-            const float spin_yaw = anim_t * 1.4F + static_cast<float>(pi);
+            const float spin_yaw = anim_t * 0.6F + static_cast<float>(pi) * 0.7F;
             if (const auto pickup_clip = runtime::ComposeObjectToClip(
                     oriented_camera,
                     MakeIsoActorYawScaleTransform(pos, spin_yaw, 1.0F, 1.0F)))
@@ -19869,10 +20088,15 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 mesh_commands.push_back(runtime::RenderMeshDrawCommand{
                     .mesh = rt.pickup_mesh_handle,
                     .object_to_clip = *pickup_clip,
-                    .color = is_medkit
-                        ? runtime::RenderMeshColorRgba8{76U, 224U, 138U, 255U}
-                        : runtime::RenderMeshColorRgba8{242U, 192U, 78U, 255U},
+                    .color = case_texture.valid()
+                        ? runtime::RenderMeshColorRgba8{255U, 255U, 255U, 255U}
+                        : (is_medkit
+                               ? runtime::RenderMeshColorRgba8{76U, 224U, 138U, 255U}
+                               : runtime::RenderMeshColorRgba8{242U, 192U, 78U, 255U}),
                     .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .texture = case_texture,
+                    .world_origin = SanitizeFloat3OrZero(pos),
+                    .normal_yaw_radians = SanitizeFiniteOrZero(spin_yaw),
                 });
             }
         }
@@ -20119,12 +20343,15 @@ bool OmegaApp::CycleNonSandboxPopCameraPreset() noexcept
         if (use_follow_camera)
         {
             const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+            const std::size_t active_wslot =
+                LoadoutSlotToWeaponArrayIndex(rt.session.loadout.active_slot);
             next_camera = BuildNonSandboxThirdPersonFollowCamera(
                 rt.session.character.position, rt.aim_forward, rt.player_aiming,
                 diagnostic_scene_presentation_->level_scene_bounds,
                 kLevelSceneAspectRatio,
                 rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr,
-                &diagnostic_scene_presentation_->camera_geometry);
+                &diagnostic_scene_presentation_->camera_geometry,
+                rt.aim_camera_blend, rt.slot_weapon_archetypes[active_wslot]);
         }
         if (!next_camera.has_value())
         {
@@ -21258,11 +21485,14 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         if (use_follow_camera)
         {
             const auto& rt = *presentation.tactical_runtime;
+            const std::size_t active_wslot =
+                LoadoutSlotToWeaponArrayIndex(rt.session.loadout.active_slot);
             if (const auto follow_camera = BuildNonSandboxThirdPersonFollowCamera(
                     rt.session.character.position, rt.aim_forward, rt.player_aiming,
                     presentation.level_scene_bounds, kLevelSceneAspectRatio,
                     rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr,
-                    &presentation.camera_geometry))
+                    &presentation.camera_geometry,
+                    rt.aim_camera_blend, rt.slot_weapon_archetypes[active_wslot]))
             {
                 presentation.camera = *follow_camera;
             }
@@ -25588,9 +25818,17 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         const bool peer_crouch =
             !peer_down &&
             ((peer_pose.flags & multiplayer::kSandboxPoseFlagCrouching) != 0U);
+        const bool use_peer_pose_gpu =
+            sandbox.iso_player_gpu.valid() &&
+            p < sandbox.mp_remote_peer_pose_slots.size() &&
+            sandbox.mp_remote_peer_pose_slots[p].actor_gpu.valid();
+        const bool peer_clip_crouch = sandbox.iso_player_gpu.valid() &&
+            (use_peer_pose_gpu ? sandbox.mp_remote_peer_pose_slots[p].actor_gpu.active_clip_is_crouch
+                               : sandbox.iso_player_gpu.active_clip_is_crouch);
+        const bool apply_peer_crouch = peer_crouch && !peer_clip_crouch;
         const float peer_z_scale = peer_down
             ? (kSandboxHumanoidScale * 0.35F)
-            : (peer_crouch ? (kSandboxHumanoidScale * 0.68F) : kSandboxHumanoidScale);
+            : (apply_peer_crouch ? (kSandboxHumanoidScale * 0.68F) : kSandboxHumanoidScale);
         const float peer_yaw = SanitizeFiniteOrZero(peer_pose.yaw_radians);
         const asset::Float3IR peer_feet{
             .x = SanitizeFiniteOrZero(peer_pose.pos[0U]),
@@ -25611,9 +25849,6 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                       .red = 156U, .green = 238U, .blue = 255U, .alpha = 255U};
             const runtime::RenderMeshColorRgba8 peer_untextured_tint =
                 peer_down ? kSandboxNpcNeutralizedColor : kSandboxRemotePeerMeshColor;
-            const bool use_peer_pose_gpu =
-                p < sandbox.mp_remote_peer_pose_slots.size() &&
-                sandbox.mp_remote_peer_pose_slots[p].actor_gpu.valid();
             const UploadedIsoActorGpu& peer_gpu = use_peer_pose_gpu
                 ? sandbox.mp_remote_peer_pose_slots[p].actor_gpu
                 : sandbox.iso_player_gpu;
@@ -27320,6 +27555,7 @@ void OmegaApp::FinalizeNonSandboxCheckpointRestore(
     auto& rt = *presentation.tactical_runtime;
     ++rt.checkpoint_restores;
     rt.checkpoint_prompt_open = false;
+    rt.aim_camera_blend = 0.0F;
     rt.recoil_kick_state = {};
     rt.player_reload_anim_remaining_seconds = 0.0F;
     rt.npc_visual_reload_states.clear();
@@ -27461,6 +27697,15 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
                 });
         }
         const auto models = sb.SelectedModels().value_or(content::MountedModelInventory{});
+        const bool details_vanilla =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+            !accessibility_settings_.high_contrast_hud;
+        VanillaBitmapFontView details_vanilla_font{};
+        if (details_vanilla)
+        {
+            EnsureVanillaUiFontLoaded();
+            details_vanilla_font = GetVanillaUiFontView();
+        }
         const LevelDetailsData details{
             .level = sb.active_level_code,
             .visual = sb.uses_provisional_vum_visual_meshes,
@@ -27492,6 +27737,9 @@ bool OmegaApp::ShowLevelDetails(Sandbox3DState& sb)
             .archive_skipped = models.archive_skipped,
             .manifest_objectives = sb.uses_manifest_objectives,
             .high_contrast = accessibility_settings_.high_contrast_hud,
+            .vanilla_style = details_vanilla,
+            .non_sandbox_mode = false,
+            .vanilla_font = details_vanilla_font,
         };
         std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
         RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
@@ -28776,6 +29024,16 @@ void OmegaApp::ApplyGraphicsSettingsLive(
             if (pc_debrief_panel_active() || non_sandbox_debrief_open())
             {
                 static_cast<void>(RefreshPcDebriefPanel());
+            }
+            if (non_sandbox_level_details_open())
+            {
+                static_cast<void>(RefreshNonSandboxLevelDetails());
+            }
+            if (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open)
+            {
+                auto& sb = *diagnostic_scene_presentation_->sandbox;
+                sb.audio_preview.dirty = true;
+                static_cast<void>(ShowLevelDetails(sb));
             }
             static_cast<void>(RefreshIpcaPreviewPanel());
             static_cast<void>(RefreshVanillaCommandCenterPanel());
@@ -30815,6 +31073,15 @@ bool OmegaApp::RefreshNonSandboxLevelDetails() noexcept
         const auto& selected_models = rt.common_models_selected
             ? rt.common_model_inventory : rt.local_model_inventory;
         const auto models = selected_models.value_or(content::MountedModelInventory{});
+        const bool details_vanilla =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+            !accessibility_settings_.high_contrast_hud;
+        VanillaBitmapFontView details_vanilla_font{};
+        if (details_vanilla)
+        {
+            EnsureVanillaUiFontLoaded();
+            details_vanilla_font = GetVanillaUiFontView();
+        }
         const LevelDetailsData details{
             .level = rt.active_level_code,
             .visual = true,
@@ -30850,6 +31117,9 @@ bool OmegaApp::RefreshNonSandboxLevelDetails() noexcept
             .archive_skipped = models.archive_skipped,
             .manifest_objectives = rt.mission_world != nullptr,
             .high_contrast = accessibility_settings_.high_contrast_hud,
+            .vanilla_style = details_vanilla,
+            .non_sandbox_mode = true,
+            .vanilla_font = details_vanilla_font,
         };
         std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
         RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
@@ -31609,9 +31879,14 @@ bool OmegaApp::EnsureNonSandboxPickupMesh(
         return false;
     try
     {
-        const asset::RenderMeshIR crate =
-            BuildSandboxBoxMesh(-0.55F, 0.55F, -0.55F, 0.55F, 0.0F, 0.72F);
-        auto uploaded = host_->UploadRenderMesh(crate);
+        const TacticalSupplyCaseMesh crate = BuildTacticalSupplyCaseMesh();
+        auto uploaded = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
+            .positions = crate.positions,
+            .triangle_indices = crate.indices,
+            .uvs = crate.uvs,
+            .vertex_colors = crate.vertex_colors,
+            .normals = crate.normals,
+        }, TexturedMeshLighting::Directional);
         if (!uploaded)
             return false;
         rt.pickup_mesh_handle = *uploaded;
@@ -34483,6 +34758,15 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             LevelDetailsData details{};
             details.gamepad = sdl_input_ != nullptr && sdl_input_->GamepadEnabled();
             details.high_contrast = accessibility_settings_.high_contrast_hud;
+            details.vanilla_style =
+                graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+                !details.high_contrast;
+            details.non_sandbox_mode = !sandbox_3d_active() && textured_level_scene_active();
+            if (details.vanilla_style)
+            {
+                EnsureVanillaUiFontLoaded();
+                details.vanilla_font = GetVanillaUiFontView();
+            }
             if (sandbox_3d_active())
             {
                 auto& sb = *diagnostic_scene_presentation_->sandbox;
@@ -36448,14 +36732,17 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 : 0.0F;
             data.health_percent = static_cast<std::uint32_t>(hp_clamped + 0.5F);
             data.aiming = rt.player_aiming;
+            data.crouching = rt.prev_player_crouching;
             slot_to_index_and_label(rt.session.loadout.active_slot, data.weapon_slot, data.weapon_label);
             hud_weapon_archetype =
                 rt.slot_weapon_archetypes[std::min<std::size_t>(data.weapon_slot, 2U)];
             data.weapon_silhouette = WeaponArchetypeToHudSilhouette(
                 hud_weapon_archetype,
                 data.weapon_slot);
+            float active_gun_spread_rad = 0.0F;
             if (const auto item = gameplay::GetActiveItem(rt.session.loadout))
             {
+                active_gun_spread_rad = item->spec.spread_radians;
                 if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
                 {
                     data.ammo_in_mag = item->uses_remaining;
@@ -36467,6 +36754,28 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     data.ammo_reserve = item->reserve_ammo;
                 }
             }
+            const float ns_reload_rem = std::isfinite(rt.player_reload_anim_remaining_seconds)
+                ? std::max(0.0F, rt.player_reload_anim_remaining_seconds)
+                : 0.0F;
+            data.reloading = ns_reload_rem > 0.0F;
+            if (data.reloading)
+            {
+                const std::size_t rslot = std::min<std::size_t>(data.weapon_slot, 2U);
+                float total_dur = rt.slot_weapon_reload_durations[rslot];
+                if (!(std::isfinite(total_dur) && total_dur > 0.0F))
+                {
+                    total_dur = gameplay::ReloadAnimDurationForStance(
+                        gameplay::WeaponStanceFromArchetypeId(
+                            static_cast<std::uint8_t>(rt.slot_weapon_archetypes[rslot])));
+                }
+                total_dur = std::clamp(total_dur, 0.90F, 2.40F);
+                data.reload_progress = std::clamp(1.0F - (ns_reload_rem / total_dur), 0.0F, 1.0F);
+            }
+            const bool ns_stabilized = data.crouching ||
+                (rt.mission_world != nullptr && rt.mission_world->in_cover());
+            data.reticle_spread_px = ComputeHudReticleSpreadPx(
+                data.aiming, active_gun_spread_rad, rt.recoil_kick_state,
+                rt.aim_camera_blend, ns_stabilized);
             const float aim_len = std::hypot(rt.aim_forward[0U], rt.aim_forward[1U]);
             const float sin_y = (std::isfinite(aim_len) && aim_len > 1.0e-4F)
                 ? (rt.aim_forward[0U] / aim_len)
@@ -36732,8 +37041,10 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             hud_weapon_archetype = sb_arch;
             data.weapon_silhouette =
                 WeaponArchetypeToHudSilhouette(sb_arch, data.weapon_slot);
+            float sb_gun_spread_rad = 0.0F;
             if (const auto item = gameplay::GetActiveItem(sb.loadout))
             {
+                sb_gun_spread_rad = item->spec.spread_radians;
                 if (item->spec.magazine_capacity == 0U && item->spec.max_uses > 0U)
                 {
                     data.ammo_in_mag = item->uses_remaining;
@@ -36746,7 +37057,27 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 }
             }
             data.in_cover = sb.player_in_cover;
+            data.crouching = sb.player_crouching;
             data.aiming = sb.player_aiming;
+            const float sb_reload_rem = std::isfinite(sb.player_reload_anim_remaining_seconds)
+                ? std::max(0.0F, sb.player_reload_anim_remaining_seconds)
+                : 0.0F;
+            data.reloading = sb_reload_rem > 0.0F;
+            if (data.reloading)
+            {
+                const std::size_t rslot = std::min<std::size_t>(data.weapon_slot, 2U);
+                float total_dur = sb.sidecar_slot_weapon_reload_durations[rslot];
+                if (!(std::isfinite(total_dur) && total_dur > 0.0F))
+                {
+                    total_dur = gameplay::ReloadAnimDurationForStance(
+                        gameplay::WeaponStanceFromArchetypeId(static_cast<std::uint8_t>(sb_arch)));
+                }
+                total_dur = std::clamp(total_dur, 0.90F, 2.40F);
+                data.reload_progress = std::clamp(1.0F - (sb_reload_rem / total_dur), 0.0F, 1.0F);
+            }
+            data.reticle_spread_px = ComputeHudReticleSpreadPx(
+                data.aiming, sb_gun_spread_rad, sb.recoil_kick_state,
+                sb.camera_aim_blend, data.crouching || data.in_cover);
             hud_player_yaw = sb.player_yaw;
             const asset::Float3IR fwd = SandboxPlayerForward(sb.player_yaw);
             const float sin_y = fwd.x;
@@ -36968,7 +37299,17 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             (static_cast<std::uint64_t>(data.has_projected_objective ? 1U : 0U) << 13U) |
             (static_cast<std::uint64_t>(data.projected_objective_clamped ? 1U : 0U) << 14U) |
             (static_cast<std::uint64_t>(data.vanilla_style ? 1U : 0U) << 15U) |
-            (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 16U));
+            (static_cast<std::uint64_t>(data.vanilla_font.valid() ? 1U : 0U) << 16U) |
+            (static_cast<std::uint64_t>(data.crouching ? 1U : 0U) << 17U) |
+            (static_cast<std::uint64_t>(data.reloading ? 1U : 0U) << 18U));
+        const float clamped_reload_prog = std::isfinite(data.reload_progress)
+            ? std::clamp(data.reload_progress, 0.0F, 1.0F)
+            : 0.0F;
+        mix(static_cast<std::uint64_t>(clamped_reload_prog * 100.0F + 0.5F));
+        const float clamped_spread_px = std::isfinite(data.reticle_spread_px)
+            ? std::clamp(data.reticle_spread_px, 0.0F, 18.0F)
+            : 0.0F;
+        mix(static_cast<std::uint64_t>(clamped_spread_px * 4.0F + 0.5F));
         if (data.vanilla_font.valid())
         {
             mix(data.vanilla_font.glyphs.size());

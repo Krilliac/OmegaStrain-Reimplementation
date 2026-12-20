@@ -136,15 +136,22 @@ float4 main(VSOutput input) : SV_Target0
             {
                 if (i < light_count)
                 {
-                    float dist = length(input.ObjectPos - PointLightPosInner[i].xyz);
+                    float3 to_light = PointLightPosInner[i].xyz - input.ObjectPos;
+                    float dist = length(to_light);
+                    float3 l_dir = dist > 1e-4f ? (to_light / dist) : float3(0.0f, 0.0f, 1.0f);
                     float outer = max(PointLightColorOuter[i].w, 1e-3f);
                     float inner = min(PointLightPosInner[i].w, outer);
                     float t = saturate((outer - dist) / max(outer - inner, 1e-3f));
                     float atten = t * t;
-                    point_accum += PointLightColorOuter[i].xyz * atten;
+                    float pt_ndotl = input.VertexOnly > 0.5f
+                        ? 1.0f
+                        : (saturate(dot(shading_normal, l_dir)) * 0.72f + 0.28f);
+                    point_accum += PointLightColorOuter[i].xyz * (atten * pt_ndotl);
                 }
             }
-            float point_scale = input.VertexOnly > 0.5f ? 0.35f : 0.65f;
+            if (input.VertexOnly <= 0.5f)
+                point_accum = point_accum / (1.0f + 0.85f * point_accum);
+            float point_scale = input.VertexOnly > 0.5f ? 0.35f : 0.28f;
             lit_rgb = saturate(lit_rgb + albedo.rgb * point_accum * point_scale);
         }
     }
@@ -165,17 +172,24 @@ float4 main(VSOutput input) : SV_Target0
             {
                 if (i < light_count)
                 {
-                    float dist = length(input.ObjectPos - PointLightPosInner[i].xyz);
+                    float3 to_light = PointLightPosInner[i].xyz - input.ObjectPos;
+                    float dist = length(to_light);
+                    float3 l_dir = dist > 1e-4f ? (to_light / dist) : float3(0.0f, 0.0f, 1.0f);
                     float outer = max(PointLightColorOuter[i].w, 1e-3f);
                     float inner = min(PointLightPosInner[i].w, outer);
                     float t = saturate((outer - dist) / max(outer - inner, 1e-3f));
                     float atten = t * t;
-                    point_accum += PointLightColorOuter[i].xyz * atten;
+                    float pt_ndotl = input.VertexOnly > 0.5f
+                        ? 1.0f
+                        : (saturate(dot(shading_normal, l_dir)) * 0.72f + 0.28f);
+                    point_accum += PointLightColorOuter[i].xyz * (atten * pt_ndotl);
                 }
             }
+            if (input.VertexOnly <= 0.5f)
+                point_accum = point_accum / (1.0f + 0.85f * point_accum);
             float point_scale = input.VertexOnly > 0.5f
                 ? lerp(0.35f, 0.55f, enhanced_str)
-                : lerp(0.65f, 0.85f, enhanced_str);
+                : lerp(0.28f, 0.38f, enhanced_str);
             hdr_rgb += albedo.rgb * point_accum * point_scale;
         }
 

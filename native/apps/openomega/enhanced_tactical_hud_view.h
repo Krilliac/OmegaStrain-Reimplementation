@@ -104,6 +104,10 @@ struct EnhancedTacticalHudData
     std::span<const std::uint8_t> disc_composed_rgba8{};
     std::array<EnhancedHudSquadMate, 3U> squad_mates{};
     std::size_t squad_mate_count = 0U;
+    bool crouching = false;
+    bool reloading = false;
+    float reload_progress = 0.0F; // [0..1]
+    float reticle_spread_px = 0.0F; // extra radial expansion in pixels [0..18]
 };
 
 namespace enhanced_tactical_hud_detail
@@ -445,6 +449,142 @@ inline void DrawEnhancedHudSquadStrip(const ipca_ui::Rgba8Surface s,
         }
     }
 }
+
+inline void DrawEnhancedHudReticle(const ipca_ui::Rgba8Surface s,
+    const std::uint32_t width, const std::uint32_t height,
+    const EnhancedTacticalHudData& data, const ipca_ui::IpcaPalette& p) noexcept
+{
+    using namespace ipca_ui;
+    if (!data.aiming)
+        return;
+    const float cx = static_cast<float>(width) * 0.5F;
+    const float cy = static_cast<float>(height) * 0.5F;
+    const float spread = std::isfinite(data.reticle_spread_px)
+        ? std::clamp(data.reticle_spread_px, 0.0F, 18.0F)
+        : 0.0F;
+    const float inner = 4.0F + spread;
+    const float outer = 14.0F + spread;
+    const Rgba8 ret_core =
+        data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{192U, 242U, 255U, 245U};
+    const Rgba8 ret_glow = WithAlpha(p.electric_blue, 140U);
+    DrawLineAa(s, cx - outer, cy, cx - inner, cy, 1.3F, ret_core, ret_glow, 1.8F);
+    DrawLineAa(s, cx + inner, cy, cx + outer, cy, 1.3F, ret_core, ret_glow, 1.8F);
+    DrawLineAa(s, cx, cy - outer, cx, cy - inner, 1.3F, ret_core, ret_glow, 1.8F);
+    DrawLineAa(s, cx, cy + inner, cx, cy + outer, 1.3F, ret_core, ret_glow, 1.8F);
+    DrawFilledCircleAa(s, cx, cy, 1.2F, Rgba8{255U, 255U, 255U, 255U});
+}
+
+inline void DrawEnhancedHudHitMarker(const ipca_ui::Rgba8Surface s,
+    const std::uint32_t width, const std::uint32_t height,
+    const EnhancedTacticalHudData& data, const ipca_ui::IpcaPalette& p) noexcept
+{
+    using namespace ipca_ui;
+    if (!data.hit_marker_active)
+        return;
+    const float cx = static_cast<float>(width) * 0.5F;
+    const float cy = static_cast<float>(height) * 0.5F;
+    const Rgba8 hit_col = p.danger_red;
+    const Rgba8 hit_glow = WithAlpha(p.danger_red, 165U);
+    DrawLineAa(s, cx - 10.0F, cy - 10.0F, cx - 4.0F, cy - 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
+    DrawLineAa(s, cx + 4.0F, cy - 4.0F, cx + 10.0F, cy - 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
+    DrawLineAa(s, cx - 10.0F, cy + 10.0F, cx - 4.0F, cy + 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
+    DrawLineAa(s, cx + 4.0F, cy + 4.0F, cx + 10.0F, cy + 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
+}
+
+inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
+    const std::uint32_t width, const std::uint32_t height,
+    const EnhancedTacticalHudData& data, const ipca_ui::IpcaPalette& p,
+    const bool vanilla_mode) noexcept
+{
+    using namespace ipca_ui;
+    if ((!data.crouching && !data.reloading) || width < 320U || height < 420U)
+        return;
+
+    const float cx = static_cast<float>(width) * 0.5F;
+    const Rgba8 ps2_ring_core{66U, 158U, 238U, 240U};
+    const Rgba8 ps2_gold{255U, 217U, 51U, 255U};
+    const Rgba8 ps2_white{244U, 248U, 255U, 255U};
+
+    // Compact live reload progress bar centered at y=352..370 (clear of radar, weapon cluster,
+    // VanillaDisc objective subtitle at y=398, and caption strip at y>=412).
+    if (data.reloading)
+    {
+        constexpr float kBarW = 128.0F;
+        constexpr float kBarH = 18.0F;
+        const float bx = cx - kBarW * 0.5F;
+        constexpr float kBy = 352.0F;
+        const float progress = std::isfinite(data.reload_progress)
+            ? std::clamp(data.reload_progress, 0.0F, 1.0F)
+            : 0.0F;
+        const Rgba8 bg = data.high_contrast
+            ? Rgba8{0U, 0U, 0U, 242U}
+            : (vanilla_mode ? Rgba8{4U, 13U, 24U, 224U} : Rgba8{8U, 18U, 34U, 212U});
+        const Rgba8 bd = data.high_contrast
+            ? p.gold
+            : (vanilla_mode ? ps2_ring_core : WithAlpha(p.electric_blue, 215U));
+        const Rgba8 fill_col = data.high_contrast ? p.gold : (vanilla_mode ? ps2_gold : p.amber_warn);
+        const Rgba8 track_col = data.high_contrast
+            ? Rgba8{24U, 24U, 24U, 240U}
+            : Rgba8{10U, 22U, 38U, 220U};
+
+        FillRoundedRectAa(s, bx, kBy, kBarW, kBarH, 2.5F, bg, bd, 1.0F);
+        if (vanilla_mode)
+        {
+            const float tw = std::min(kBarW - 10.0F,
+                MeasureVanillaBitmapTextWidth(data.vanilla_font, "RELOADING", 7.2F, 0.9F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RELOADING",
+                cx - tw * 0.5F, kBy + 2.0F, 7.2F, ps2_gold, false, {0U, 0U, 0U, 0U}, kBarW - 10.0F);
+        }
+        else
+        {
+            const float tw = MeasureIpcaTextWidth("RELOADING", 7.0F, 0.14F);
+            DrawIpcaTextRgba8(s, "RELOADING", cx - tw * 0.5F, kBy + 2.2F, 7.0F,
+                fill_col, 0.14F, false, {0U, 0U, 0U, 0U}, kBarW - 10.0F);
+        }
+        constexpr float kTrackInset = 5.0F;
+        const float track_w = kBarW - kTrackInset * 2.0F;
+        FillRoundedRectAa(s, bx + kTrackInset, kBy + 11.2F, track_w, 4.4F, 1.0F,
+            track_col, WithAlpha(bd, 180U), 0.75F);
+        if (progress > 0.01F)
+        {
+            FillRoundedRectAa(s, bx + kTrackInset + 1.0F, kBy + 12.1F,
+                std::max(2.0F, (track_w - 2.0F) * progress), 2.6F, 0.6F, fill_col);
+        }
+    }
+
+    // Compact stance pill (COVER when crouching in cover, else CROUCH) centered at y=376..391
+    // (strictly below reload bar y=370 and above VanillaDisc objective text y=398 & captions y>=412).
+    if (data.crouching)
+    {
+        const std::string_view label = data.in_cover ? "COVER" : "CROUCH";
+        constexpr float kPillW = 66.0F;
+        constexpr float kPillH = 15.0F;
+        const float px = cx - kPillW * 0.5F;
+        constexpr float kPy = 376.0F;
+        const Rgba8 bg = data.high_contrast
+            ? Rgba8{0U, 0U, 0U, 242U}
+            : (vanilla_mode ? Rgba8{4U, 13U, 24U, 224U} : Rgba8{10U, 24U, 42U, 216U});
+        const Rgba8 accent = data.high_contrast
+            ? p.gold
+            : (data.in_cover ? (vanilla_mode ? ps2_gold : p.gold)
+                             : (vanilla_mode ? ps2_ring_core : p.cyan_bright));
+        FillRoundedRectAa(s, px, kPy, kPillW, kPillH, 2.5F, bg, accent, 1.0F);
+        if (vanilla_mode)
+        {
+            const float tw = std::min(kPillW - 8.0F,
+                MeasureVanillaBitmapTextWidth(data.vanilla_font, label, 8.0F, 0.9F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label,
+                cx - tw * 0.5F, kPy + 3.2F, 8.0F,
+                data.in_cover ? ps2_gold : ps2_white, false, {0U, 0U, 0U, 0U}, kPillW - 8.0F);
+        }
+        else
+        {
+            const float tw = MeasureIpcaTextWidth(label, 7.8F, 0.14F);
+            DrawIpcaTextRgba8(s, label, cx - tw * 0.5F, kPy + 3.6F, 7.8F,
+                accent, 0.14F, false, {0U, 0U, 0U, 0U}, kPillW - 8.0F);
+        }
+    }
+}
 } // namespace enhanced_tactical_hud_detail
 
 // [game/main/render thread; pure, allocation-free] Rasterizes the authentic transparent-exterior
@@ -471,6 +611,11 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U)
     {
         std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(), rgba8_out.begin());
+        const IpcaPalette p_disc = IpcaPalette::Make(false);
+        enhanced_tactical_hud_detail::DrawEnhancedHudReticle(s, width, height, data, p_disc);
+        enhanced_tactical_hud_detail::DrawEnhancedHudHitMarker(s, width, height, data, p_disc);
+        enhanced_tactical_hud_detail::DrawEnhancedHudStanceAndReload(
+            s, width, height, data, p_disc, true);
         if (data.squad_mate_count > 0U)
         {
             enhanced_tactical_hud_detail::DrawEnhancedHudSquadStrip(s, data, true);
@@ -976,19 +1121,7 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
 
     // 4. Context-Sensitive Reticle & Target-Lock Overlay:
     // ZERO center '+' clutter while walking idle!
-    if (data.aiming)
-    {
-        const float cx = static_cast<float>(width) * 0.5F;
-        const float cy = static_cast<float>(height) * 0.5F;
-        const Rgba8 ret_core =
-            data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{192U, 242U, 255U, 245U};
-        const Rgba8 ret_glow = WithAlpha(p.electric_blue, 140U);
-        DrawLineAa(s, cx - 14.0F, cy, cx - 4.0F, cy, 1.3F, ret_core, ret_glow, 1.8F);
-        DrawLineAa(s, cx + 4.0F, cy, cx + 14.0F, cy, 1.3F, ret_core, ret_glow, 1.8F);
-        DrawLineAa(s, cx, cy - 14.0F, cx, cy - 4.0F, 1.3F, ret_core, ret_glow, 1.8F);
-        DrawLineAa(s, cx, cy + 4.0F, cx, cy + 14.0F, 1.3F, ret_core, ret_glow, 1.8F);
-        DrawFilledCircleAa(s, cx, cy, 1.2F, Rgba8{255U, 255U, 255U, 255U});
-    }
+    enhanced_tactical_hud_detail::DrawEnhancedHudReticle(s, width, height, data, p);
 
     if (data.target_locked)
     {
@@ -1061,17 +1194,9 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         }
     }
 
-    if (data.hit_marker_active)
-    {
-        const float cx = static_cast<float>(width) * 0.5F;
-        const float cy = static_cast<float>(height) * 0.5F;
-        const Rgba8 hit_col = p.danger_red;
-        const Rgba8 hit_glow = WithAlpha(p.danger_red, 165U);
-        DrawLineAa(s, cx - 10.0F, cy - 10.0F, cx - 4.0F, cy - 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
-        DrawLineAa(s, cx + 4.0F, cy - 4.0F, cx + 10.0F, cy - 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
-        DrawLineAa(s, cx - 10.0F, cy + 10.0F, cx - 4.0F, cy + 4.0F, 1.8F, hit_col, hit_glow, 2.0F);
-        DrawLineAa(s, cx + 4.0F, cy + 4.0F, cx + 10.0F, cy + 10.0F, 1.8F, hit_col, hit_glow, 2.0F);
-    }
+    enhanced_tactical_hud_detail::DrawEnhancedHudHitMarker(s, width, height, data, p);
+    enhanced_tactical_hud_detail::DrawEnhancedHudStanceAndReload(
+        s, width, height, data, p, vanilla_mode);
 
     // 5. Projected 3D / Edge-Clamped IPCA Objective Waypoint Diamond + Distance Pill.
     // Custom IPCA / HC only; Vanilla Disc keeps the 3D viewport clean without floating pills.

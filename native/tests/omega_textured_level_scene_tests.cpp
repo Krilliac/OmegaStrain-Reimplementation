@@ -1987,6 +1987,56 @@ struct OmegaAppTestAccess final
             return 0.0;
         return -static_cast<double>(pm[11U]) / denom;
     }
+
+    [[nodiscard]] static float NonSandboxAimCameraBlend(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0.0F;
+        return app.diagnostic_scene_presentation_->tactical_runtime->aim_camera_blend;
+    }
+
+    [[nodiscard]] static double ActiveCameraVerticalFovRadians(const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return 0.0;
+        const double f = static_cast<double>(
+            app.diagnostic_scene_presentation_->camera.view_to_clip.row_major[5U]);
+        if (!(f > 0.0) || !std::isfinite(f))
+            return 0.0;
+        return 2.0 * std::atan(1.0 / f);
+    }
+
+    static void SetNonSandboxSlotWeaponArchetypeForTest(
+        OmegaApp& app, const std::size_t slot,
+        const content::WeaponMeshArchetype archetype) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) || slot >= 3U)
+            return;
+        app.diagnostic_scene_presentation_->tactical_runtime->slot_weapon_archetypes[slot] =
+            archetype;
+    }
+
+    static void SetNonSandboxCrouchReloadAndRecoilForTest(
+        OmegaApp& app, const bool crouching, const float reload_remaining,
+        const bool aiming, const float recoil_pitch) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        rt.prev_player_crouching = crouching;
+        rt.player_reload_anim_remaining_seconds = reload_remaining;
+        rt.player_aiming = aiming;
+        rt.recoil_kick_state.pitch_radians = recoil_pitch;
+        rt.recoil_kick_state.yaw_jitter_radians = 0.0F;
+    }
+
+    [[nodiscard]] static bool EnsureNonSandboxPickupMeshForTest(OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        return app.EnsureNonSandboxPickupMesh(
+            *app.diagnostic_scene_presentation_->tactical_runtime);
+    }
 };
 } // namespace omega::app::detail
 
@@ -14048,10 +14098,10 @@ void TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(
         return app.Run(1).has_value();
     };
 
-    // Position player at (0, -9, 0) facing +Y (19m > 18m clear of extract_point at (0, 10, 0),
-    // and landing zone ~+11.6m lands right beside AGENT_A at (0, 12, 0)).
+    // Position player at (0, -9, kMissionPlayerColliderRadius) above F000.COL z=0 floor facing +Y
+    // (19m > 18m clear of extract_point at (0, 10, 0), and landing zone ~+11.6m lands right beside AGENT_A).
     Access::SetNonSandboxPlayerPosition(
-        app, omega::asset::Float3IR{.x = 0.0F, .y = -9.0F, .z = 0.0F});
+        app, omega::asset::Float3IR{.x = 0.0F, .y = -9.0F, .z = omega::app::kMissionPlayerColliderRadius});
     Check(Access::SetNonSandboxAimForward(app, {0.0F, 1.0F, 0.0F}) && step_one(),
         "Wave 52 positions player facing AGENT_A cleanly");
 
@@ -14176,7 +14226,7 @@ void TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(
     Check(tap_zero_sim(SDL_SCANCODE_F7),
         "Wave 52 restores checkpoint before local splash test so AGENT_A starts at origin");
     Access::SetNonSandboxPlayerPosition(
-        app, omega::asset::Float3IR{.x = 0.0F, .y = -9.0F, .z = 0.0F});
+        app, omega::asset::Float3IR{.x = 0.0F, .y = -9.0F, .z = omega::app::kMissionPlayerColliderRadius});
     Check(Access::SetNonSandboxAimForward(app, {0.0F, 1.0F, 0.0F}),
         "Wave 52 resets player aim toward AGENT_A for splash test");
     Access::AdvanceSubtitlesAndRefresh(app, 3500U);
@@ -16870,6 +16920,289 @@ void TestWave61NonSandboxLevelDetailsAndIndexedAudioPreviewParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 61 tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave62SupplyCaseSmoothAimFovHudAndLevelDetailsVanillaParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave61_details_root";
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    // 1. Enhanced PC: smooth Aim FOV zoom (standard 0.92->0.72 + Marksman 0.58),
+    //    HUD crouch/reload/spread FNV-1a refresh, and LevelDetailsView VanillaDisc + non_sandbox_mode.
+    {
+        omega::runtime::RuntimeSettings w62_settings = settings;
+        w62_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        w62_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+        w62_settings.accessibility.audio_cue_captions = true;
+        w62_settings.accessibility.high_contrast_hud = false;
+
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 62 Part 1 resolves mounted MINSK startup cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), w62_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, work_dir / "wave62_bindings.cfg");
+        Check(created.has_value(), "Wave 62 Part 1 non-sandbox app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 62 Part 1 enters DiagnosticPlay cleanly");
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        const auto step_ms = [&](const int ms) {
+            Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{ms});
+            return app.Run(1).has_value();
+        };
+        const auto tap_key = [&](const SDL_Scancode code, const int ms = 0) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            return step_ms(ms);
+        };
+
+        // 1A. Smooth aim_camera_blend FOV zoom (0.92 -> 0.72 standard, 0.58 Marksman)
+        //     without mutating TacticalWorldSnapshot, reset to 0.0F on checkpoint restore.
+        Check(step_ms(0), "Wave 62 baseline camera frame runs");
+        const double base_fov = Access::ActiveCameraVerticalFovRadians(app);
+        Check(Access::NonSandboxAimCameraBlend(app) == 0.0F &&
+                  base_fov > 0.90 && base_fov < 0.94,
+            "Wave 62 starts with aim_camera_blend=0 and 0.92 rad follow-camera FOV");
+
+        const auto snap_before = Access::CaptureNonSandboxWorldSnapshotForTest(app);
+        Check(snap_before.has_value() && tap_key(SDL_SCANCODE_F6),
+            "Wave 62 captures baseline snapshot and checkpoint prior to Aim zoom");
+
+        Check(PushKey(SDL_SCANCODE_T, true) && step_ms(50),
+            "Wave 62 steps 50ms with Aim/Target held");
+        const float mid_blend = Access::NonSandboxAimCameraBlend(app);
+        const double mid_fov = Access::ActiveCameraVerticalFovRadians(app);
+        Check(mid_blend > 0.10F && mid_blend < 0.90F &&
+                  mid_fov < base_fov - 0.02 && mid_fov > 0.73,
+            "Wave 62 Aim zoom blends aim_camera_blend smoothly between 0.92 and 0.72 rad");
+
+        for (int i = 0; i < 16; ++i)
+            Check(step_ms(50), "Wave 62 continues Aim zoom ramp");
+        const float full_blend = Access::NonSandboxAimCameraBlend(app);
+        const double std_aim_fov = Access::ActiveCameraVerticalFovRadians(app);
+        Check(full_blend > 0.95F && std_aim_fov > 0.70 && std_aim_fov < 0.74,
+            "Wave 62 standard Aim converges cleanly to ~0.72 rad FOV");
+
+        Access::SetNonSandboxSlotWeaponArchetypeForTest(
+            app, 0U, omega::content::WeaponMeshArchetype::Marksman);
+        Check(step_ms(20), "Wave 62 steps Marksman Aim frame");
+        const double marksman_fov = Access::ActiveCameraVerticalFovRadians(app);
+        Check(marksman_fov > 0.56 && marksman_fov < 0.60,
+            "Wave 62 Marksman Aim tightens follow-camera FOV to ~0.58 rad");
+
+        Check(PushKey(SDL_SCANCODE_T, false) && step_ms(0),
+            "Wave 62 releases Aim key cleanly");
+        const auto snap_after_aim = Access::CaptureNonSandboxWorldSnapshotForTest(app);
+        Check(snap_before.has_value() && snap_after_aim.has_value() &&
+                  snap_after_aim->loadout == snap_before->loadout &&
+                  snap_after_aim->character.position.x == snap_before->character.position.x &&
+                  snap_after_aim->character.position.y == snap_before->character.position.y,
+            "Wave 62 smooth aim_camera_blend never mutates TacticalWorldSnapshot state");
+        Check(tap_key(SDL_SCANCODE_F7) &&
+                  Access::NonSandboxAimCameraBlend(app) == 0.0F &&
+                  Access::ActiveCameraVerticalFovRadians(app) > 0.90,
+            "Wave 62 checkpoint restore resets aim_camera_blend=0 and restores 0.92 rad FOV");
+
+        // 1B. Enhanced Tactical HUD crouching/reloading/reload_progress/reticle_spread_px FNV-1a refresh.
+        const auto capture_hud = [&]() {
+            Access::RefreshEnhancedHudDirect(app);
+            const auto sp = Access::EnhancedHudPixels(app);
+            return std::vector<std::uint8_t>(sp.begin(), sp.end());
+        };
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, false, 0.0F, false, 0.0F);
+        const auto hud_base = capture_hud();
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, true, 0.0F, false, 0.0F);
+        const auto hud_crouch = capture_hud();
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, true, 1.2F, false, 0.0F);
+        const auto hud_reload_early = capture_hud();
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, true, 0.35F, false, 0.0F);
+        const auto hud_reload_late = capture_hud();
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, false, 0.0F, true, 0.0F);
+        const auto hud_aim_calm = capture_hud();
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, false, 0.0F, true, 0.09F);
+        const auto hud_aim_spread = capture_hud();
+        Check(!hud_base.empty() &&
+                  hud_crouch != hud_base &&
+                  hud_reload_early != hud_crouch &&
+                  hud_reload_late != hud_reload_early &&
+                  hud_aim_spread != hud_aim_calm,
+            "Wave 62 Enhanced HUD FNV-1a dirty hash invalidates on crouch, reload, reload progress, and reticle spread");
+        Access::SetNonSandboxCrouchReloadAndRecoilForTest(app, false, 0.0F, false, 0.0F);
+        Access::RefreshEnhancedHudDirect(app);
+
+        // 1C. LevelDetailsView VanillaDisc theme + non_sandbox_mode + LevelAudioHit alignment.
+        Access::SetIpcaPreviewModeForTest(
+            app, omega::app::OmegaApp::IpcaPreviewViewMode::LevelDetails);
+        Check(Access::RefreshIpcaPreviewDirectForTest(app),
+            "Wave 62 LevelDetails preview refreshes in CustomIpca");
+        const auto prev_custom_span = Access::IpcaPreviewPixels(app);
+        const std::vector<std::byte> prev_custom(prev_custom_span.begin(), prev_custom_span.end());
+        app.ToggleUiThemeLive(); // CustomIpca -> VanillaDisc
+        Check(Access::RefreshIpcaPreviewDirectForTest(app),
+            "Wave 62 LevelDetails preview refreshes in VanillaDisc");
+        const auto prev_vanilla_span = Access::IpcaPreviewPixels(app);
+        const std::vector<std::byte> prev_vanilla(prev_vanilla_span.begin(), prev_vanilla_span.end());
+        Check(!prev_custom.empty() && prev_vanilla.size() == prev_custom.size() &&
+                  prev_vanilla != prev_custom,
+            "Wave 62 LevelDetails renders distinct VanillaDisc vs CustomIpca theme pixels");
+        Access::SetIpcaPreviewModeForTest(app, omega::app::OmegaApp::IpcaPreviewViewMode::None);
+        static_cast<void>(Access::RefreshIpcaPreviewDirectForTest(app));
+
+        // Open live non-sandbox LevelDetailsView in VanillaDisc, click NEXT, and close cleanly.
+        struct ActiveWindowMetrics final
+        {
+            SDL_WindowID id = 0U;
+            int win_w = 0;
+            int win_h = 0;
+            int pix_w = 0;
+            int pix_h = 0;
+        };
+        ActiveWindowMetrics win{};
+        {
+            int count = 0;
+            SDL_Window** windows = SDL_GetWindows(&count);
+            if (windows != nullptr)
+            {
+                for (int i = 0; i < count; ++i)
+                {
+                    if (windows[i] == nullptr)
+                        continue;
+                    const SDL_WindowID wid = SDL_GetWindowID(windows[i]);
+                    int lw = 0;
+                    int lh = 0;
+                    int pw = 0;
+                    int ph = 0;
+                    if (wid != 0U && SDL_GetWindowSize(windows[i], &lw, &lh) &&
+                        SDL_GetWindowSizeInPixels(windows[i], &pw, &ph) &&
+                        lw > 0 && lh > 0 && pw > 0 && ph > 0)
+                    {
+                        win = ActiveWindowMetrics{wid, lw, lh, pw, ph};
+                        break;
+                    }
+                }
+                SDL_free(windows);
+            }
+        }
+        Check(win.id != 0U, "Wave 62 resolves SDL window geometry for VanillaDisc LevelDetails click");
+        const auto click_panel_640x448 = [&](const float panel_x, const float panel_y) {
+            if (win.id == 0U)
+                return false;
+            const auto plan = omega::runtime::PlanTextureBlit(
+                {0U, 0U, 640U, 448U},
+                {0U, 0U, omega::runtime::kNormalizedRenderExtent,
+                    omega::runtime::kNormalizedRenderExtent},
+                omega::runtime::RenderTextureFitMode::Contain,
+                static_cast<std::uint32_t>(win.pix_w),
+                static_cast<std::uint32_t>(win.pix_h));
+            if (!plan)
+                return false;
+            const double dest_x = plan->destination.left +
+                (static_cast<double>(panel_x) / 640.0) *
+                    (plan->destination.right - plan->destination.left);
+            const double dest_y = plan->destination.top +
+                (static_cast<double>(panel_y) / 448.0) *
+                    (plan->destination.bottom - plan->destination.top);
+            const float wx = static_cast<float>(
+                dest_x * static_cast<double>(win.win_w) / static_cast<double>(win.pix_w));
+            const float wy = static_cast<float>(
+                dest_y * static_cast<double>(win.win_h) / static_cast<double>(win.pix_h));
+            SDL_Event down{};
+            down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+            down.button.windowID = win.id;
+            down.button.button = SDL_BUTTON_LEFT;
+            down.button.down = true;
+            down.button.x = wx;
+            down.button.y = wy;
+            SDL_Event up{};
+            up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            up.button.windowID = win.id;
+            up.button.button = SDL_BUTTON_LEFT;
+            up.button.down = false;
+            up.button.x = wx;
+            up.button.y = wy;
+            if (!SDL_PushEvent(&down) || !SDL_PushEvent(&up))
+                return false;
+            return step_ms(0);
+        };
+
+        const std::size_t tex_before_det = Access::HostGpuSnapshot(app).textures.resident_slots;
+        const bool cap_before_det = Access::HasCaptionStripTexture(app);
+        Check(tap_key(SDL_SCANCODE_F1) && app.non_sandbox_level_details_open() &&
+                  Access::NonSandboxDetailsTextureValid(app),
+            "Wave 62 opens live non-sandbox LevelDetailsView in VanillaDisc cleanly");
+        const auto* preview = Access::NonSandboxAudioPreview(app);
+        Check(preview != nullptr && preview->count >= 2U && preview->selected == 0U &&
+                  click_panel_640x448(269.0F, 324.0F) && preview->selected == 1U,
+            "Wave 62 VanillaDisc LevelDetailsView preserves 1:1 LevelAudioHit NEXT button click");
+        app.ToggleUiThemeLive(); // VanillaDisc -> CustomIpca live while open
+        const bool close_ok = app.non_sandbox_level_details_open() &&
+            tap_key(SDL_SCANCODE_ESCAPE) && !app.non_sandbox_level_details_open() &&
+            !Access::NonSandboxDetailsTextureValid(app);
+        const std::size_t expected_tex_after_det =
+            tex_before_det + (Access::HasCaptionStripTexture(app) ? 1U : 0U) -
+            (cap_before_det ? 1U : 0U);
+        Check(close_ok &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots == expected_tex_after_det,
+            "Wave 62 live theme toggle + Escape close on LevelDetailsView leaks 0 GPU textures");
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 62 Part 1 tears down with 0 GPU mesh or caption leaks");
+    }
+
+    // 2. Minimal PS2 Classic (enhanced_lighting=false): beveled supply case mesh uploads
+    //    with 0 extra GPU textures and tears down with 0 leaks.
+    {
+        omega::runtime::RuntimeSettings ps2_settings = settings;
+        ps2_settings.graphics = omega::runtime::GraphicsSettings::MakeRetailPs2();
+        ps2_settings.accessibility.audio_cue_captions = false;
+
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 62 Part 2 resolves minimal PS2 Classic MINSK cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), ps2_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, work_dir / "wave62_ps2_bindings.cfg");
+        Check(created.has_value(), "Wave 62 Part 2 PS2 Classic app creates cleanly");
+        if (!created)
+            return;
+
+        auto app_ps2 = std::move(*created);
+        Check(app_ps2.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 62 Part 2 enters DiagnosticPlay cleanly");
+        const std::size_t tex_before = Access::HostGpuSnapshot(app_ps2).textures.resident_slots;
+        const std::size_t meshes_before = Access::HostMeshSnapshot(app_ps2).resident_slots;
+        Check(Access::EnsureNonSandboxPickupMeshForTest(app_ps2) &&
+                  Access::HostGpuSnapshot(app_ps2).textures.resident_slots == tex_before &&
+                  Access::HostMeshSnapshot(app_ps2).resident_slots <= meshes_before + 1U,
+            "Wave 62 beveled IPCA supply case mesh uploads with 0 extra GPU texture slots in minimal PS2 Classic mode");
+
+        Access::ReleaseDiagnosticScene(app_ps2);
+        Check(!Access::HasCaptionStripTexture(app_ps2) &&
+                  Access::HostMeshSnapshot(app_ps2).resident_slots == 0U,
+            "Wave 62 Part 2 tears down with 0 GPU mesh or caption leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -16943,6 +17276,7 @@ int main()
         TestWave59CustomIpcaLoadoutEqModifyAndCommandCenterSubViewsParity(settings, work_dir);
         TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(settings, work_dir);
         TestWave61NonSandboxLevelDetailsAndIndexedAudioPreviewParity(settings, work_dir);
+        TestWave62SupplyCaseSmoothAimFovHudAndLevelDetailsVanillaParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

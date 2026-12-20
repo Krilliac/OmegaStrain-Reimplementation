@@ -1397,6 +1397,55 @@ struct OmegaAppTestAccess final
     {
         return app.content_stage_;
     }
+
+    [[nodiscard]] static bool SandboxPlayerActiveClipIsCrouch(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        return app.diagnostic_scene_presentation_->sandbox->iso_player_gpu.active_clip_is_crouch;
+    }
+
+    static void SetSandboxMountedHudFlagForTest(
+        OmegaApp& app, const bool enabled) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        sb.uses_loaded_level_geometry = enabled;
+        sb.uses_cooked_package_geometry = false;
+        sb.active_level_code = enabled ? "MINSK" : std::string{};
+    }
+
+    static void RefreshSandboxEnhancedHudForTest(OmegaApp& app) noexcept
+    {
+        app.RefreshEnhancedTacticalHud();
+    }
+
+    [[nodiscard]] static std::span<const std::uint8_t> SandboxEnhancedHudPixels(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->enhanced_hud == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->enhanced_hud->pixels;
+    }
+
+    static void SetSandboxHudTestStatesForTest(
+        OmegaApp& app, const bool crouching, const float reload_remaining,
+        const bool aiming, const float recoil_pitch) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        sb.player_crouching = crouching;
+        sb.player_reload_anim_remaining_seconds = reload_remaining;
+        sb.player_aiming = aiming;
+        sb.recoil_kick_state.pitch_radians = recoil_pitch;
+        sb.recoil_kick_state.yaw_jitter_radians = 0.0F;
+    }
 };
 } // namespace omega::app::detail
 
@@ -14895,6 +14944,101 @@ void TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(
             "Wave 59 --3d-sandbox Part B tears down with 0 GPU mesh leaks");
     }
 }
+
+void TestWave62SandboxBindPoseCrouchGuardAndHudParity(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    constexpr float kDt = 1.0F / 60.0F;
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "Wave 62 sandbox config parses");
+    if (!cfg)
+        return;
+
+    omega::runtime::RuntimeSettings sb_settings = settings;
+    sb_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    sb_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    sb_settings.accessibility.audio_cue_captions = true;
+    auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "Wave 62 --3d-sandbox boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 62 --3d-sandbox enters DiagnosticPlay cleanly");
+    Check(Access::InstallSyntheticWave59ActorsAndPoseSlots(app),
+        "Wave 62 --3d-sandbox installs synthetic 8-clip actor bundle cleanly");
+
+    const auto chk_before = Access::SnapshotSandboxCheckpointForTest(app);
+
+    // 1. Standing clip clears active_clip_is_crouch; crouch_reload sets active_clip_is_crouch
+    //    so procedural 0.68F crouch double-squash is skipped on native crouch clips.
+    Check(app.StepSandbox3D({}, kDt).has_value() &&
+              !Access::SandboxPlayerActiveClipIsCrouch(app),
+        "Wave 62 --3d-sandbox standing clip sets active_clip_is_crouch=false");
+
+    // Spend one round so ReloadActiveWeapon accepts reload_pressed and enters crouch_reload.
+    Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.fire_held = true}, kDt).has_value(),
+        "Wave 62 --3d-sandbox fires one round before crouch_reload test");
+    for (int s = 0; s < 5; ++s)
+    {
+        Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.crouch_held = true}, 0.05F)
+                  .has_value(),
+            "Wave 62 --3d-sandbox ramps crouch blend cleanly");
+    }
+    Check(app.StepSandbox3D(
+                  omega::app::Sandbox3DInput{.reload_pressed = true, .crouch_held = true}, kDt)
+                  .has_value() &&
+              Access::SandboxPlayerReloadAnimRemaining(app) > 0.0F &&
+              Access::SandboxPlayerActiveClipIsCrouch(app),
+        "Wave 62 --3d-sandbox crouch_reload clip sets active_clip_is_crouch=true (no double-squash)");
+
+    // 2. Sandbox Enhanced Tactical HUD wires crouching, reloading, reload_progress, and reticle_spread_px
+    //    into FNV-1a dirty hash cleanly.
+    Access::SetSandboxMountedHudFlagForTest(app, true);
+    const auto capture_hud = [&]() {
+        Access::RefreshSandboxEnhancedHudForTest(app);
+        const auto sp = Access::SandboxEnhancedHudPixels(app);
+        return std::vector<std::uint8_t>(sp.begin(), sp.end());
+    };
+    Access::SetSandboxHudTestStatesForTest(app, false, 0.0F, false, 0.0F);
+    const auto hud_stand = capture_hud();
+    Access::SetSandboxHudTestStatesForTest(app, true, 0.0F, false, 0.0F);
+    const auto hud_crouch = capture_hud();
+    Access::SetSandboxHudTestStatesForTest(app, true, 1.1F, false, 0.0F);
+    const auto hud_reload_early = capture_hud();
+    Access::SetSandboxHudTestStatesForTest(app, true, 0.3F, false, 0.0F);
+    const auto hud_reload_late = capture_hud();
+    Access::SetSandboxHudTestStatesForTest(app, false, 0.0F, true, 0.0F);
+    const auto hud_aim_calm = capture_hud();
+    Access::SetSandboxHudTestStatesForTest(app, false, 0.0F, true, 0.09F);
+    const auto hud_aim_spread = capture_hud();
+    Check(!hud_stand.empty() &&
+              hud_crouch != hud_stand &&
+              hud_reload_early != hud_crouch &&
+              hud_reload_late != hud_reload_early &&
+              hud_aim_spread != hud_aim_calm,
+        "Wave 62 --3d-sandbox Enhanced HUD reflects crouch, reload progress, and recoil reticle spread via FNV-1a");
+    Access::SetSandboxMountedHudFlagForTest(app, false);
+    Access::RefreshSandboxEnhancedHudForTest(app);
+
+    // 3. Checkpoint restore remains 100% deterministic.
+    Check(Access::ApplySandboxCheckpointForTest(app, chk_before).has_value(),
+        "Wave 62 --3d-sandbox checkpoint restore succeeds cleanly");
+    const auto chk_after = Access::SnapshotSandboxCheckpointForTest(app);
+    Check(chk_after.loadout == chk_before.loadout &&
+              chk_after.player_crouching == chk_before.player_crouching &&
+              chk_after.player_state.position.x == chk_before.player_state.position.x &&
+              chk_after.player_state.position.y == chk_before.player_state.position.y,
+        "Wave 62 --3d-sandbox SnapshotCheckpoint determinism is completely untouched");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::SandboxHasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 62 --3d-sandbox tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -14970,6 +15114,7 @@ int main(int argc, char** argv)
     TestWave57SandboxThrowableBounceCueParity(settings);
     TestWave58SandboxPauseDossierAndNpcReloadParity(settings);
     TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(settings);
+    TestWave62SandboxBindPoseCrouchGuardAndHudParity(settings);
 
     if (failures != 0)
     {

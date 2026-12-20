@@ -1,6 +1,7 @@
 #include "omega/runtime/tactical_menu_image.h"
 
 #include "enhanced_tactical_hud_view.h"
+#include "level_details_view.h"
 #include "pc_controls_view.h"
 #include "pc_debrief_view.h"
 #include "pc_movie_view.h"
@@ -18,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -2052,6 +2054,315 @@ void TestWave61PauseTab0HeaderBar() {
           "Pause Tab 0 renders always-visible 4-tab bar aligned with PcPauseMenuHitAt in unmounted VanillaDisc");
   }
 }
+
+void TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity() {
+  using omega::app::EnhancedTacticalHudData;
+  using omega::app::ExpandIndexedFontAtlasToRgba8;
+  using omega::app::kAudioButtonHeight;
+  using omega::app::kAudioButtonTop;
+  using omega::app::kLevelAudioButtons;
+  using omega::app::LevelAudioAction;
+  using omega::app::LevelAudioHit;
+  using omega::app::LevelAudioStatus;
+  using omega::app::LevelDetailsData;
+  using omega::app::LevelDetailsViewData;
+  using omega::app::RasterizeEnhancedHudPanelRgba8;
+  using omega::app::RasterizeLevelDetails;
+  using omega::app::VanillaBitmapFontView;
+  using omega::app::VanillaGlyphUvRect;
+
+  constexpr std::uint32_t kW = 640U;
+  constexpr std::uint32_t kH = 448U;
+  constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+
+  // Build a compact synthetic VanillaBitmapFontView covering ASCII 0x21..0x5A.
+  constexpr std::uint32_t kAtlasW = 64U;
+  constexpr std::uint32_t kAtlasH = 16U;
+  std::vector<std::uint8_t> indices(static_cast<std::size_t>(kAtlasW) * kAtlasH, 0U);
+  for (std::uint32_t cell = 0U; cell < 8U; ++cell) {
+    const std::uint32_t x0 = cell * 8U;
+    for (std::uint32_t gy = 1U; gy < 14U; ++gy) {
+      for (std::uint32_t gx = 1U; gx < 7U; ++gx) {
+        if (gx == 1U || gx == 6U || gy == 1U || gy == 13U ||
+            ((gx + gy + cell) % 3U == 0U)) {
+          indices[static_cast<std::size_t>(gy) * kAtlasW + (x0 + gx)] = 1U;
+        }
+      }
+    }
+  }
+  const std::array<std::uint8_t, 8U> gs_palette{{
+      0U,   0U,   0U,   0x00U,
+      255U, 255U, 255U, 0x80U,
+  }};
+  std::vector<std::uint8_t> atlas_rgba;
+  Check(ExpandIndexedFontAtlasToRgba8(kAtlasW, kAtlasH, indices, gs_palette, true,
+                                      atlas_rgba),
+        "Wave 62 synthetic VanillaBitmapFontView atlas builds cleanly");
+  std::vector<VanillaGlyphUvRect> glyphs(0x5AU - 0x21U + 1U);
+  for (std::size_t i = 0U; i < glyphs.size(); ++i) {
+    const std::uint32_t cell = static_cast<std::uint32_t>(i % 8U);
+    glyphs[i] = VanillaGlyphUvRect{
+        .u_left = static_cast<float>(cell * 8U) / static_cast<float>(kAtlasW),
+        .u_right = static_cast<float>((cell + 1U) * 8U) / static_cast<float>(kAtlasW),
+        .v_top = 0.0F,
+        .v_bottom = 14.0F / static_cast<float>(kAtlasH),
+    };
+  }
+  const VanillaBitmapFontView font_view{
+      .glyphs = glyphs,
+      .space_advance_px = 6.0F,
+      .atlas_rgba8 = atlas_rgba,
+      .atlas_width = kAtlasW,
+      .atlas_height = kAtlasH,
+  };
+  Check(font_view.valid(), "Wave 62 synthetic VanillaBitmapFontView is valid");
+
+  // 1. EnhancedTacticalHudView: stance (CROUCH/COVER), reload bar, dynamic reticle spread,
+  //    and VanillaDisc disc_composed_rgba8 overlay parity.
+  const auto render_hud = [&](const EnhancedTacticalHudData &d) {
+    std::vector<std::uint8_t> out(kBytes, 0U);
+    RasterizeEnhancedHudPanelRgba8(out, kW, kH, d, TestBitmapGlyph);
+    return out;
+  };
+
+  std::vector<std::uint8_t> synth_disc(kBytes, 0U);
+  for (std::uint32_t y = 340U; y < 420U; ++y) {
+    for (std::uint32_t x = 20U; x < 120U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * kW + x) * 4U;
+      synth_disc[off + 0U] = 20U;
+      synth_disc[off + 1U] = 80U;
+      synth_disc[off + 2U] = 152U;
+      synth_disc[off + 3U] = 255U;
+    }
+  }
+
+  EnhancedTacticalHudData hud_base{};
+  hud_base.health_percent = 88U;
+  hud_base.armor_percent = 72U;
+  hud_base.ammo_in_mag = 18U;
+  hud_base.ammo_reserve = 120U;
+  hud_base.weapon_label = "M16A2";
+  hud_base.aiming = false;
+  hud_base.in_cover = false;
+
+  const auto check_hud_mode = [&](EnhancedTacticalHudData tmpl,
+                                  const bool disc_backed,
+                                  const std::string_view mode_name) {
+    // Default new fields must match explicit zero/false defaults bit-exact.
+    EnhancedTacticalHudData exp_def = tmpl;
+    exp_def.crouching = false;
+    exp_def.reloading = false;
+    exp_def.reload_progress = 0.0F;
+    exp_def.reticle_spread_px = 0.0F;
+    const auto f_base = render_hud(tmpl);
+    const auto f_exp_def = render_hud(exp_def);
+    Check(f_base == f_exp_def && (!disc_backed || f_base == synth_disc),
+          std::string("Wave 62 HUD default fields stay bit-exact in ") +
+              std::string(mode_name));
+
+    // Stance pill: CROUCH vs COVER inside y=374..393, zero bleed into y>=398 or radar/weapon corners.
+    EnhancedTacticalHudData d_crouch = tmpl;
+    d_crouch.crouching = true;
+    d_crouch.in_cover = false;
+    EnhancedTacticalHudData d_cover = d_crouch;
+    d_cover.in_cover = true;
+    const auto f_crouch = render_hud(d_crouch);
+    const auto f_cover = render_hud(d_cover);
+    const std::size_t stance_diff_base =
+        RegionDifferenceBytes(f_base, f_crouch, kW, 280U, 374U, 80U, 20U);
+    const std::size_t stance_diff_cover =
+        RegionDifferenceBytes(f_crouch, f_cover, kW, 280U, 374U, 80U, 20U);
+    const std::size_t stance_bottom_bleed =
+        RegionDifferenceBytes(f_base, f_crouch, kW, 0U, 398U, kW, kH - 398U);
+    const std::size_t stance_radar_bleed =
+        RegionDifferenceBytes(f_base, f_crouch, kW, 0U, 300U, 140U, 148U);
+    const std::size_t stance_weapon_bleed =
+        RegionDifferenceBytes(f_base, f_crouch, kW, 450U, 300U, 190U, 148U);
+    Check(stance_diff_base > 300U && stance_diff_cover > 80U &&
+              stance_bottom_bleed == 0U && stance_radar_bleed == 0U &&
+              stance_weapon_bleed == 0U,
+          std::string("Wave 62 HUD CROUCH/COVER stance pill renders cleanly above y=398 in ") +
+              std::string(mode_name));
+
+    // Live reload progress bar inside y=350..372, fills monotonically from 0.25 to 0.85.
+    EnhancedTacticalHudData d_rel25 = tmpl;
+    d_rel25.reloading = true;
+    d_rel25.reload_progress = 0.25F;
+    EnhancedTacticalHudData d_rel85 = d_rel25;
+    d_rel85.reload_progress = 0.85F;
+    const auto f_rel25 = render_hud(d_rel25);
+    const auto f_rel85 = render_hud(d_rel85);
+    const std::size_t rel_diff_base =
+        RegionDifferenceBytes(f_base, f_rel25, kW, 250U, 350U, 140U, 22U);
+    const std::size_t rel_diff_prog =
+        RegionDifferenceBytes(f_rel25, f_rel85, kW, 250U, 360U, 140U, 10U);
+    const std::size_t rel_bottom_bleed =
+        RegionDifferenceBytes(f_base, f_rel85, kW, 0U, 398U, kW, kH - 398U);
+    Check(rel_diff_base > 500U && rel_diff_prog > 80U && rel_bottom_bleed == 0U,
+          std::string("Wave 62 HUD reload progress bar scales from 25% to 85% cleanly in ") +
+              std::string(mode_name));
+
+    // Dynamic reticle spread: spread=0 stays tight (inner=4..outer=14); spread=8 expands outward (12..22).
+    EnhancedTacticalHudData d_ret0 = tmpl;
+    d_ret0.aiming = true;
+    d_ret0.reticle_spread_px = 0.0F;
+    EnhancedTacticalHudData d_ret8 = d_ret0;
+    d_ret8.reticle_spread_px = 8.0F;
+    const auto f_ret0 = render_hud(d_ret0);
+    const auto f_ret8 = render_hud(d_ret8);
+    const auto px_outer_ret0 = PixelAtRgba8(f_ret0, kW, 301U, 224U);
+    const auto px_outer_ret8 = PixelAtRgba8(f_ret8, kW, 301U, 224U);
+    const std::size_t ret_diff =
+        RegionDifferenceBytes(f_ret0, f_ret8, kW, 290U, 194U, 60U, 60U);
+    Check(RegionDifferenceBytes(f_base, f_ret0, kW, 300U, 204U, 40U, 40U) > 100U &&
+              ret_diff > 100U && px_outer_ret0[3U] == 0U && px_outer_ret8[3U] > 100U,
+          std::string("Wave 62 HUD reticle expands outward with reticle_spread_px in ") +
+              std::string(mode_name));
+
+    // Hit marker renders over center reticle region (including disc_composed_rgba8 VanillaDisc).
+    EnhancedTacticalHudData d_hit = d_ret0;
+    d_hit.hit_marker_active = true;
+    const auto f_hit = render_hud(d_hit);
+    Check(RegionDifferenceBytes(f_ret0, f_hit, kW, 306U, 210U, 28U, 28U) > 100U,
+          std::string("Wave 62 HUD hit marker renders cleanly in ") +
+              std::string(mode_name));
+  };
+
+  check_hud_mode(hud_base, false, "CustomIpca");
+  EnhancedTacticalHudData hud_hc = hud_base;
+  hud_hc.high_contrast = true;
+  check_hud_mode(hud_hc, false, "WCAG high_contrast");
+  EnhancedTacticalHudData hud_van = hud_base;
+  hud_van.vanilla_style = true;
+  hud_van.vanilla_font = font_view;
+  check_hud_mode(hud_van, false, "VanillaDisc procedural");
+  EnhancedTacticalHudData hud_disc = hud_van;
+  hud_disc.disc_composed_rgba8 = synth_disc;
+  check_hud_mode(hud_disc, true, "VanillaDisc disc_composed_rgba8");
+
+  // 2. LevelDetailsView: VanillaDisc midnight-teal PS2 PDA theme + non_sandbox_mode key hints +
+  //    LevelAudioHit button alignment + WCAG high_contrast precedence.
+  static_assert(std::is_same_v<LevelDetailsViewData, LevelDetailsData>,
+                "LevelDetailsViewData alias matches LevelDetailsData");
+
+  const auto render_ld = [&](const LevelDetailsData &d) {
+    std::vector<std::byte> raw(kBytes, std::byte{0U});
+    RasterizeLevelDetails(raw, d, TestBitmapGlyph);
+    std::vector<std::uint8_t> out(kBytes, 0U);
+    for (std::size_t i = 0U; i < kBytes; ++i)
+      out[i] = static_cast<std::uint8_t>(raw[i]);
+    return out;
+  };
+  const auto is_opaque_u8 = [&](const std::vector<std::uint8_t> &px) noexcept {
+    if (px.size() != kBytes)
+      return false;
+    for (std::size_t off = 3U; off < px.size(); off += 4U) {
+      if (px[off] != 255U)
+        return false;
+    }
+    return true;
+  };
+
+  LevelDetailsData ld_base{};
+  ld_base.level = "TORONTO1";
+  ld_base.visual = true;
+  ld_base.drawn = 18U;
+  ld_base.spatial = 24U;
+  ld_base.shared = 4U;
+  ld_base.triangles = 14200U;
+  ld_base.textures = 64U;
+  ld_base.requested_textures = 64U;
+  ld_base.mip_levels = 5U;
+  ld_base.total_meshes = 92U;
+  ld_base.audio_examined = 40U;
+  ld_base.audio_eligible = 12U;
+  ld_base.audio_bound = 12U;
+  ld_base.preview_count = 3U;
+  ld_base.preview_selected = 1U;
+  ld_base.preview_status = LevelAudioStatus::Ready;
+  ld_base.models_available = true;
+  ld_base.skm = 11U;
+  ld_base.ska = 16U;
+  ld_base.skas = 6U;
+  ld_base.skl = 11U;
+  ld_base.manifest_objectives = true;
+
+  LevelDetailsData ld_explicit_def = ld_base;
+  ld_explicit_def.vanilla_style = false;
+  ld_explicit_def.non_sandbox_mode = false;
+  ld_explicit_def.vanilla_font = {};
+
+  const auto f_ld_custom = render_ld(ld_base);
+  const auto f_ld_def = render_ld(ld_explicit_def);
+  Check(f_ld_custom == f_ld_def && is_opaque_u8(f_ld_custom),
+        "LevelDetailsView default CustomIpca frame is opaque and bit-exact with explicit defaults");
+
+  LevelDetailsData ld_van_nofont = ld_base;
+  ld_van_nofont.vanilla_style = true;
+  LevelDetailsData ld_van_fnt = ld_van_nofont;
+  ld_van_fnt.vanilla_font = font_view;
+  const auto f_ld_van_nofont = render_ld(ld_van_nofont);
+  const auto f_ld_van_fnt = render_ld(ld_van_fnt);
+  Check(is_opaque_u8(f_ld_van_nofont) && is_opaque_u8(f_ld_van_fnt) &&
+            RegionDifferenceBytes(f_ld_custom, f_ld_van_nofont, kW, 0U, 0U, kW, kH) > 50000U &&
+            RegionDifferenceBytes(f_ld_van_nofont, f_ld_van_fnt, kW, 0U, 0U, kW, kH) > 5000U,
+        "LevelDetailsView VanillaDisc renders opaque PS2 PDA theme distinct from CustomIpca (fallback & .FNT)");
+
+  // WCAG high_contrast takes precedence over vanilla_style and keeps (0,0) pure opaque black.
+  LevelDetailsData ld_hc = ld_base;
+  ld_hc.high_contrast = true;
+  LevelDetailsData ld_hc_van = ld_van_fnt;
+  ld_hc_van.high_contrast = true;
+  const auto f_ld_hc = render_ld(ld_hc);
+  const auto f_ld_hc_van = render_ld(ld_hc_van);
+  Check(is_opaque_u8(f_ld_hc) && f_ld_hc == f_ld_hc_van &&
+            PixelAtRgba8(f_ld_hc, kW, 0U, 0U) ==
+                std::array<std::uint8_t, 4U>{0U, 0U, 0U, 255U},
+        "LevelDetailsView WCAG high_contrast takes precedence over vanilla_style and preserves (0,0)");
+
+  // non_sandbox_mode updates both sub-header cue and footer cleanly across CustomIpca, WCAG, and VanillaDisc.
+  const auto check_non_sandbox = [&](LevelDetailsData tmpl,
+                                     const std::string_view label) {
+    LevelDetailsData d_ns = tmpl;
+    d_ns.non_sandbox_mode = true;
+    const auto f_sb = render_ld(tmpl);
+    const auto f_ns = render_ld(d_ns);
+    const std::size_t cue_diff =
+        RegionDifferenceBytes(f_sb, f_ns, kW, 400U, 70U, 224U, 18U);
+    const std::size_t footer_diff =
+        RegionDifferenceBytes(f_sb, f_ns, kW, 16U, 412U, 608U, 30U);
+    Check(cue_diff > 100U && footer_diff > 200U,
+          std::string("LevelDetailsView non_sandbox_mode updates cue and footer hints in ") +
+              std::string(label));
+  };
+  check_non_sandbox(ld_base, "CustomIpca");
+  check_non_sandbox(ld_hc, "WCAG high_contrast");
+  check_non_sandbox(ld_van_fnt, "VanillaDisc");
+
+  // LevelAudioHit 1:1 parity in VanillaDisc: all 3 kLevelAudioButtons map to their exact actions
+  // and render visibly distinct interactive buttons inside their exact bounds.
+  bool van_audio_buttons_ok = true;
+  for (const auto &btn : kLevelAudioButtons) {
+    const auto hit = LevelAudioHit(
+        static_cast<double>(btn.x) + static_cast<double>(btn.width) * 0.5,
+        static_cast<double>(kAudioButtonTop) +
+            static_cast<double>(kAudioButtonHeight) * 0.5);
+    if (hit != btn.action)
+      van_audio_buttons_ok = false;
+    if (CountDistinctPixelsInRegion(
+            f_ld_van_fnt, kW, static_cast<std::uint32_t>(btn.x + 2U),
+            static_cast<std::uint32_t>(kAudioButtonTop + 2U),
+            static_cast<std::uint32_t>(btn.width - 4U),
+            static_cast<std::uint32_t>(kAudioButtonHeight - 4U)) <= 12U) {
+      van_audio_buttons_ok = false;
+    }
+  }
+  Check(van_audio_buttons_ok &&
+            LevelAudioHit(static_cast<double>(kLevelAudioButtons[1U].x) + 10.0,
+                          static_cast<double>(kAudioButtonTop) - 2.0) ==
+                LevelAudioAction::None,
+        "LevelDetailsView VanillaDisc aligns rendered audio preview buttons 1:1 with LevelAudioHit");
+}
 } // namespace
 
 int main() {
@@ -2348,6 +2659,7 @@ int main() {
   TestVanillaFntRendererStylesAndPage4UiStyle();
   TestWave60MouseHitAtParity();
   TestWave61PauseTab0HeaderBar();
+  TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";

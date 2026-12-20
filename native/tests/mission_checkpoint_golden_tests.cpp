@@ -3346,6 +3346,179 @@ void TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay()
     Check(saw_cliff_airborne,
         "Wave 60 stepping off steep cliff drop past ramp edge becomes airborne cleanly");
 }
+
+void TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity()
+{
+    // 1. Z-up .COL floor at z = 0.0F plus raised patrol deck at z = 2.0F.
+    SpatialMeshIR z_up_mesh{};
+    AppendQuadToSpatialMesh(
+        z_up_mesh,
+        {.x = -40.0F, .y = -20.0F, .z = 0.0F},
+        {.x = 40.0F, .y = -20.0F, .z = 0.0F},
+        {.x = 40.0F, .y = 40.0F, .z = 0.0F},
+        {.x = -40.0F, .y = 40.0F, .z = 0.0F});
+    AppendQuadToSpatialMesh(
+        z_up_mesh,
+        {.x = 10.0F, .y = 40.0F, .z = 2.0F},
+        {.x = 40.0F, .y = 40.0F, .z = 2.0F},
+        {.x = 40.0F, .y = 80.0F, .z = 2.0F},
+        {.x = 10.0F, .y = 80.0F, .z = 2.0F});
+    const std::array<SpatialMeshIR, 1U> z_up_meshes{z_up_mesh};
+
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F};
+    plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+
+    // Linked NOD: waypoints authored at floor surface height (z = 0.0F -> z = 2.0F).
+    pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 10U,
+        .position = Float3IR{.x = 18.0F, .y = 24.0F, .z = 0.0F},
+        .links = {omega::retail::PopNavLink{.neighbor = 1U, .weight = 1U}},
+    });
+    pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 11U,
+        .position = Float3IR{.x = 18.0F, .y = 52.0F, .z = 2.0F},
+        .links = {omega::retail::PopNavLink{.neighbor = 0U, .weight = 1U}},
+    });
+    pop.nav_node_count = 2U;
+
+    // NPC 0 authored at z = 0.0F (linked to raised NOD: 11 at z = 2.0F).
+    pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 100U,
+        .model = "arctic_guard.skl",
+        .position = Float3IR{.x = 18.0F, .y = 24.0F, .z = 0.0F},
+    });
+    pop.npc_section_count = 1U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, z_up_meshes, Float3IR{}, session);
+
+    Check(world.npcs().size() == 1U,
+        "Wave 62 InitializeFromPop populates floor-authored linked Z-up NPC");
+    if (world.npcs().size() == 1U)
+    {
+        const auto& npc0 = world.npcs()[0U];
+        const float npc0_feet_z = npc0.character.position.z - kMissionPlayerColliderRadius;
+        Check(std::fabs(npc0.character.position.z - kMissionPlayerColliderRadius) <= 1.0e-4F &&
+                  std::fabs(npc0_feet_z) <= 1.0e-4F &&
+                  std::fabs(npc0.patrol_a[2] - kMissionPlayerColliderRadius) <= 1.0e-4F &&
+                  std::fabs(npc0.patrol_b[2] - (2.0F + kMissionPlayerColliderRadius)) <= 1.0e-4F,
+            "Wave 62 Z-up .POP NPC: authored at floor height spawns at z=1.6F (feet flush at z=0) and snaps raised patrol_end to z=3.6F");
+    }
+
+    // Unlinked Z-up .POP NPC (empty nav_nodes -> default y + 8.0F patrol) also snaps both endpoints.
+    {
+        omega::retail::PopGameObjectsIR unlinked_pop{};
+        unlinked_pop.player_spawns.push_back(plr);
+        unlinked_pop.plr_section_count = 1U;
+        unlinked_pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = 101U,
+            .model = "arctic_scout.skl",
+            .position = Float3IR{.x = -24.0F, .y = 18.0F, .z = 0.0F},
+        });
+        unlinked_pop.npc_section_count = 1U;
+
+        TacticalMissionWorld unlinked_world;
+        TacticalGameplaySession unlinked_session;
+        unlinked_world.InitializeFromPop(unlinked_pop, z_up_meshes, Float3IR{}, unlinked_session);
+        Check(unlinked_world.npcs().size() == 1U,
+            "Wave 62 unlinked Z-up .POP populates 1 NPC");
+        if (unlinked_world.npcs().size() == 1U)
+        {
+            const auto& npc1 = unlinked_world.npcs()[0U];
+            const float npc1_feet_z = npc1.character.position.z - kMissionPlayerColliderRadius;
+            Check(std::fabs(npc1.character.position.z - kMissionPlayerColliderRadius) <= 1.0e-4F &&
+                      std::fabs(npc1_feet_z) <= 1.0e-4F &&
+                      std::fabs(npc1.patrol_a[2] - kMissionPlayerColliderRadius) <= 1.0e-4F &&
+                      std::fabs(npc1.patrol_b[2] - kMissionPlayerColliderRadius) <= 1.0e-4F,
+                "Wave 62 unlinked Z-up .POP NPC: snaps both start and default patrol_end to floor_z + 1.6F");
+        }
+    }
+
+    // 2. Mid-patrol checkpoint save/restore replays 20 steps bit-identically.
+    for (int i = 0; i < 5; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 50U}, {0.0F, 1.0F, 0.0F}, false));
+    }
+    Check(world.npcs().size() == 1U &&
+              world.npcs()[0U].character.position.z >= kMissionPlayerColliderRadius - 0.05F,
+        "Wave 62 floor-snapped NPC stays above Z-up floor during active patrol");
+
+    const TacticalWorldSnapshot mid_patrol_chk = world.CaptureCheckpoint(session);
+    auto run_patrol_replay =
+        [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(20U);
+        for (int i = 0; i < 20; ++i)
+        {
+            out.push_back(world.StepWorld(
+                session, TacticalStepInput{.step_ms = 50U}, {0.0F, 1.0F, 0.0F}, false));
+        }
+        return world.CaptureCheckpoint(session);
+    };
+
+    std::vector<TacticalWorldStepResult> run_a;
+    const TacticalWorldSnapshot snap_a = run_patrol_replay(run_a);
+    Check(world.RestoreCheckpoint(session, mid_patrol_chk),
+        "Wave 62 RestoreCheckpoint restores mid-patrol NPC floor-snap state");
+    std::vector<TacticalWorldStepResult> run_b;
+    const TacticalWorldSnapshot snap_b = run_patrol_replay(run_b);
+    Check(run_a == run_b && snap_a == snap_b,
+        "Wave 62 floor-snapped NPC patrol replays bit-identically across checkpoint restore");
+
+    // 3. Y-up synthetic fixture (XZ floor at y = 0, normal = +Y -> normal.z == 0) stays untouched.
+    SpatialMeshIR y_up_mesh{};
+    AppendQuadToSpatialMesh(
+        y_up_mesh,
+        {.x = -50.0F, .y = 0.0F, .z = -50.0F},
+        {.x = 50.0F, .y = 0.0F, .z = -50.0F},
+        {.x = 50.0F, .y = 0.0F, .z = 50.0F},
+        {.x = -50.0F, .y = 0.0F, .z = 50.0F});
+    const std::array<SpatialMeshIR, 1U> y_up_meshes{y_up_mesh};
+
+    omega::retail::PopGameObjectsIR y_up_pop{};
+    omega::retail::PopPlayerSpawn y_up_plr{};
+    y_up_plr.id = 1U;
+    y_up_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F};
+    y_up_pop.player_spawns.push_back(y_up_plr);
+    y_up_pop.plr_section_count = 1U;
+
+    y_up_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 20U,
+        .position = Float3IR{.x = 12.0F, .y = 0.0F, .z = 5.25F},
+        .links = {omega::retail::PopNavLink{.neighbor = 1U, .weight = 1U}},
+    });
+    y_up_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 21U,
+        .position = Float3IR{.x = 12.0F, .y = 0.0F, .z = 14.75F},
+        .links = {omega::retail::PopNavLink{.neighbor = 0U, .weight = 1U}},
+    });
+    y_up_pop.nav_node_count = 2U;
+
+    y_up_pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 200U,
+        .model = "yup_guard.skl",
+        .position = Float3IR{.x = 12.0F, .y = 0.0F, .z = 5.25F},
+    });
+    y_up_pop.npc_section_count = 1U;
+
+    TacticalMissionWorld y_up_world;
+    TacticalGameplaySession y_up_session;
+    y_up_world.InitializeFromPop(y_up_pop, y_up_meshes, Float3IR{}, y_up_session);
+
+    Check(y_up_world.npcs().size() == 1U &&
+              std::fabs(y_up_world.npcs()[0U].character.position.z - 5.25F) <= 1.0e-5F &&
+              std::fabs(y_up_world.npcs()[0U].patrol_a[2] - 5.25F) <= 1.0e-5F &&
+              std::fabs(y_up_world.npcs()[0U].patrol_b[2] - 14.75F) <= 1.0e-5F,
+        "Wave 62 Y-up synthetic fixture (normal.z == 0) leaves NPC spawn and patrol Z untouched");
+}
 } // namespace
 
 int main()
@@ -3370,6 +3543,7 @@ int main()
     TestWave51CoopRemoteNpcDamageAndSharedObjectiveMaskSync();
     TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint();
     TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay();
+    TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity();
 
     if (g_failures != 0)
     {

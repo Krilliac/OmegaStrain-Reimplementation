@@ -865,6 +865,7 @@ public:
         std::vector<runtime::RenderTextureHandle> textures{};
         std::uint32_t total_triangles = 0U;
         std::optional<asset::Matrix4x4IR> hand_grip_transform{};
+        bool active_clip_is_crouch = false;
 
         [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
     };
@@ -1768,6 +1769,7 @@ private:
             runtime::RenderDrawList details_draw_list{};
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
             bool player_aiming = false;
+            float aim_camera_blend = 0.0F;
             std::optional<std::size_t> locked_npc_index{};
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};

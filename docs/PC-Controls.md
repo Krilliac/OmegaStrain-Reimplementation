@@ -662,7 +662,7 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–61)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–62)
 
 In `--developer-diagnostics` mounted level play (both non-sandbox mounted level
 scenes and `--3d-sandbox`), the following overlays, progression views, and
@@ -812,13 +812,23 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   `LevelDetails`, and `RetailFrontEndFrame`.
 - **Non-sandbox `F1` Level Details & `F5` Indexed Audio Preview**: Press **F1**
   during non-sandbox mounted play to toggle `LevelDetailsView` (offline
-  asset/model inventory and up to 512 indexed `.VAG` short-clip audio entries).
-  While open, simulation pauses and the Enhanced HUD hides; use **`<`** /
-  **`>`** (or **Left / Right**) and **PLAY (`F5`)** to preview indexed clips,
-  **F3** to toggle **LOCAL / SHARED** model counts, and **Esc** or **F1** to
-  close and resume play. Title button routing and `omega_tool` screen surveys
-  share the single allowlist `kKnownFrontEndButtonIdentifiers` (`newagent`,
-  `loadagent`, `options`).
+  asset/model inventory and up to 512 indexed `.VAG` short-clip audio entries,
+  supporting both `CustomIpca` and `VanillaDisc` themes with non-sandbox
+  mode-accurate `F1`/`ESC`, `F3`, and `F5` key hints). While open, simulation
+  pauses and the Enhanced HUD hides; use **`<`** / **`>`** (or **Left / Right**)
+  and **PLAY (`F5`)** to preview indexed clips, **F3** to toggle **LOCAL /
+  SHARED** model counts, and **Esc** or **F1** to close and resume play. Title
+  button routing and `omega_tool` screen surveys share the single allowlist
+  `kKnownFrontEndButtonIdentifiers` (`newagent`, `loadagent`, `options`).
+- **Aim FOV zoom, dynamic HUD/reticle feedback & 3D actor/prop polish**:
+  Non-sandbox mounted play applies smooth **Aim** FOV zoom (`0.92 -> 0.72 rad`,
+  tightening to `0.58 rad` on `Marksman` weapons) with dynamic `.GUN`/recoil
+  reticle expansion. The Enhanced Tactical HUD surfaces live `CROUCH`/`COVER`
+  stance badges and a reload progress indicator, with matching `VanillaDisc`
+  reticle and hit-marker parity. Mounted 3D actors and props use directional
+  `PNT:` half-Lambert shading with highlight headroom, `.POP NPC:` Z-up
+  floor-snap grounding plus bind-pose `.SKM` normalization, and beveled
+  directionally-lit IPCA tactical supply cases.
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,
