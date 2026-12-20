@@ -14773,8 +14773,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             const auto* pointer = events.preview_pointer ? &*events.preview_pointer : nullptr;
             const bool fire_pressed = input_snapshot.WasPressed(kDebugFireAction);
             const bool mouse_press = pointer && pointer->pressed;
-            const bool on_create_agent_with_shortcuts =
-                retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
+            const bool creating = retail_nav_.screen == content::FrontEndScreenKey::CreateAgent;
+            const bool on_create_agent_with_shortcuts = creating &&
                 input_ != nullptr && input_->bindings().HasAction(kSandboxReloadAction);
             // A miss must consume the mouse's Fire alias. Keyboard/controller
             // Fire still accepts the highlighted button without a pointer, except
@@ -14790,8 +14790,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     .cancel_pressed =
                         input_snapshot.WasPressed(kFrontEndCancelAction),
                 },
-                input_snapshot.WasPressed(kDebugMoveLeftAction),
-                input_snapshot.WasPressed(kDebugMoveRightAction),
+                // In Create Agent horizontal input rotates the preview. Its
+                // first edge must not also move the vertical row selection.
+                !creating && input_snapshot.WasPressed(kDebugMoveLeftAction),
+                !creating && input_snapshot.WasPressed(kDebugMoveRightAction),
                 fire_pressed && !mouse_press && !on_create_agent_with_shortcuts,
                 input_snapshot.WasPressed(kDebugTargetAction));
             frontend::presentation::RetailFrontEndNavInput command{

@@ -1104,11 +1104,13 @@ using omega::retail::RetailStringTableIR;
 // Missing font/atlas exercises the text pass's existing fail-soft path.
 [[nodiscard]] FrontEndScreenBundle MakeGuiTextBundle(
     const FrontEndScreenKey key, std::vector<FrontendWidgetIR> widgets,
-    RetailStringTableIR strings = {}, const bool provide_font = true)
+    RetailStringTableIR strings = {}, const bool provide_font = true,
+    std::vector<FrontendVisualNodeIR> visuals = {})
 {
     FrontendVisualNodeIR root_visual = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{.red = 20U, .green = 40U, .blue = 60U,
             .alpha = 255U});
+    root_visual.children = std::move(visuals);
     omega::asset::FrontendVisualDocumentIR document{
         .root = std::move(root_visual)};
     auto scope = FrontEndScreenBundleTestAccess::MakeScope(std::move(document),
@@ -1164,6 +1166,40 @@ using omega::retail::RetailStringTableIR;
         std::move(strings), provide_font);
 }
 // Project-owned display labels use synthetic text, never claimed retail bytes.
+void CheckCreationKeyboardLegend()
+{
+    const FrontendColorRgba8IR color{255U, 20U, 25U, 255U};
+    auto shoulder = MakeQuad("left", 80.0F, 30.0F, color);
+    shoulder.texture_member = "l1_test.tdx";
+    auto footer = MakeQuad("ButtonSquare", 40.0F, 30.0F, color);
+    auto bracket = MakeQuad("bracket", 44.0F, 28.0F, color);
+    bracket.texture_member = "BRACKET.TDX";
+    auto unrelated = MakeQuad("keep", 8.0F, 8.0F, color);
+    unrelated.texture_member = "L10_test.tdx";
+    auto caption = MakePcLabelRow();
+    caption.kind = FrontendWidgetKind::Text;
+    caption.text_reference = "$SAVE";
+    RetailStringTableIR strings;
+    strings.entries.push_back({.key = "save", .value = "Save"});
+    const auto fixture = [&](FrontEndScreenKey key) {
+        return MakeGuiTextBundle(key, {caption}, strings, true, {shoulder, footer, bracket, unrelated});
+    };
+    const auto create = fixture(FrontEndScreenKey::CreateAgent);
+    RetailFrontEndFrameDiagnostics pc{}, original{}, title{};
+    const auto raw = ComposeRetailFrontEndFrame(create, {}, &original, {}, 0U, {}, {}, false);
+    const auto adapted = ComposeRetailFrontEndFrame(create, {}, &pc, {}, 0U, {}, {}, true);
+    const auto other = ComposeRetailFrontEndFrame(
+        fixture(FrontEndScreenKey::Title), {}, &title, {}, 0U, {}, {}, true);
+    const auto again = ComposeRetailFrontEndFrame(create, {}, nullptr, {}, 0U, {}, {}, false);
+    Check(raw && adapted && other && again && raw->pixels == again->pixels &&
+              original.ie_triangles_emitted == 10U && pc.ie_triangles_emitted == 4U &&
+              title.ie_triangles_emitted == original.ie_triangles_emitted,
+        "only adapted creation hides shoulder and footer art, preserving other quads");
+    Check(original.glyph_quads_emitted == 4U && pc.glyph_quads_emitted == 8U &&
+              title.glyph_quads_emitted == 7U && pc.text_layouts_failed == 0U,
+        "creation Save shows a single F4 hint and other screens retain their own binding");
+}
+
 void CheckPcProfileLabels()
 {
     const std::array<std::string_view, 1U> labels{"PC A"};
@@ -2968,7 +3004,10 @@ int main(int argc, char** argv)
     if (group.empty() || group == "--backdrops")
         CheckSharedBackdrops();
     if (group.empty() || group == "--pc-labels")
+    {
         CheckPcProfileLabels();
+        CheckCreationKeyboardLegend();
+    }
 
     if (failures != 0)
     {

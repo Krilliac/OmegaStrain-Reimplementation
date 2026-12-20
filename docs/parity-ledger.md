@@ -167,6 +167,21 @@ vertex processor or a matched original draw.
   Neither run bound weapons to textures, so the mounted check cannot establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Create Agent PC controls
+
+PC-adapted creation screens suppress the controller icons and animated
+brackets that overlapped keyboard captions and the Randomize row. The
+original prompt mode remains available. Horizontal input rotates without
+changing the selected row. The existing local preview input upgrade runs
+before the first SDL pump. The base table is unchanged. SDL event checks
+exercise E on the first frame, body and head changes, row selection and
+F4 deployment into the next free slot of a synthetic save database.
+
+In four 1280×896 Release captures the actor region was unchanged. With
+`graphics.pc_adapted_text=false` the before and after controller frames
+matched pixel for pixel. The original controller layout has its prior
+limitations, including the shoulder icons over the second row.
+
 ### Create Agent pose and transparency
 
 The turntable now requests the unique front-end idle for a creation preset.
@@ -268,6 +283,9 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Startup bindings | Two empty-manifest checks failed because adding four keyboard bindings at startup changed the 26-binding, 9-action base table. | Removed the startup additions. The original assertions and all nine Release checks passed, including SDL F4 deployment and slot metadata. |
+| 2026-12-20 | Creation legends | The PC menu drew shoulder icons behind captions and advertised E for Save. The first icon cleanup left the animated brackets over Randomize. | Filter the bracket and button art in PC creation only. Bind and show F4 for deployment, with E reserved for body selection. |
+| 2026-12-20 | Legend checks | The first layout probe used the wrong MSVC runtime. Review found the new test outside an unbraced group condition. | Matched the Release static runtime and braced both PC-label checks. |
 | 2026-12-20 | Preview diagnostic | MSVC rejected the initial temporary environment lookup with C4996. Overlapping patch context rejected the first correction. | Combined the hunks and used a checked lookup for the trial. Removed diagnostic switches before the production build. |
 | 2026-12-20 | Preview layers | A gameplay pose produced a leaning preview. Disabling alpha cutout made transparent regions look like a beard. A scene-wide threshold removed much of the menu, and the neutral bind pose spread both arms. | Use the front-end idle and exempt the opaque backdrop from actor cutout. Verified both preset screenshots. |
 | 2026-12-20 | Face rotation | The previous selector routed all alternate heads to the shared outfit catalog. Initial test build stopped before compilation at 1.2 GiB free RAM. | After memory recovered, Debug core and mounted actor tests passed. All 24 choices across the two creation presets kept their respective model, UVs, normals and range bindings while changing only the selected face material. |

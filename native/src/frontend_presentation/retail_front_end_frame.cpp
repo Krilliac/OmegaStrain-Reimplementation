@@ -194,6 +194,26 @@ struct VisualNodeClaim final
 using VisualNodeClaimMap =
     std::map<const asset::FrontendVisualNodeIR*, std::vector<VisualNodeClaim>>;
 
+// The decoded menu carries both free-standing shoulder icons and footer
+// button groups. In the PC legend these are replaced by keyboard captions.
+[[nodiscard]] bool IsCreationControllerArt(const asset::FrontendVisualNodeIR& node) noexcept
+{
+    using content::detail::FrontEndAsciiCaseEqual;
+    if (FrontEndAsciiCaseEqual(node.identifier, "buttondpad") ||
+        FrontEndAsciiCaseEqual(node.identifier, "buttontriangle") ||
+        FrontEndAsciiCaseEqual(node.identifier, "buttonsquare"))
+        return true;
+    if (!node.texture_member || !node.children.empty())
+        return false;
+    // The paired animated brackets follow the shoulder icons, independently
+    // of the selected row. The PC view already highlights the focused text.
+    if (FrontEndAsciiCaseEqual(*node.texture_member, "bracket.tdx"))
+        return true;
+    const auto prefix = std::string_view(*node.texture_member).substr(0U, 3U);
+    return FrontEndAsciiCaseEqual(prefix, "L1_") || FrontEndAsciiCaseEqual(prefix, "R1_") ||
+        FrontEndAsciiCaseEqual(prefix, "L2_") || FrontEndAsciiCaseEqual(prefix, "R2_");
+}
+
 // Depth-first preorder over the IE visual tree: each node emits its own
 // triangles under its accumulated world transform (parent_world * local), THEN
 // recurses into its children. This DFS, its mixed claimed/unclaimed sibling
@@ -226,7 +246,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const std::uint32_t animation_tick, VisualNodeClaimMap& claims,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out);
+    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation = false);
 
 // Emits claims belonging to this concrete parent-widget instance only. Claims
 // for another instance of the same shared parent remain pending until that
@@ -241,7 +261,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const std::uint32_t animation_tick, VisualNodeClaimMap& claims,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out)
+    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation)
 {
     if (budget.exceeded)
         return true;
@@ -257,7 +277,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
         if (!claim.drawn || claim.scope == nullptr)
             continue;
         AppendVisualNodeTriangles(*claim.scope, node, claim.world, depth,
-            claim.owner, animation_tick, claims, budget, diag, out);
+            claim.owner, animation_tick, claims, budget, diag, out, pc_creation);
         if (budget.exceeded)
             return true;
     }
@@ -293,11 +313,13 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const std::uint32_t animation_tick, VisualNodeClaimMap& claims,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out)
+    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation)
 {
     if (budget.exceeded || depth >= kMaximumVisualTreeDepth)
         return;
 
+    if (pc_creation && IsCreationControllerArt(node))
+        return;
     const AffineTransform12 local_transform{
         .column_vectors = node.transform_values,
     };
@@ -453,14 +475,14 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
         if (claim_entry == claims.end())
         {
             AppendVisualNodeTriangles(scope, child, *world, depth + 1U,
-                owner_context, animation_tick, claims, budget, diag, out);
+                owner_context, animation_tick, claims, budget, diag, out, pc_creation);
             continue;
         }
         if (!AppendClaimedVisualNode(child, claim_entry->second, depth + 1U,
-                owner_context, animation_tick, claims, budget, diag, out))
+                owner_context, animation_tick, claims, budget, diag, out, pc_creation))
         {
             AppendVisualNodeTriangles(scope, child, *world, depth + 1U,
-                owner_context, animation_tick, claims, budget, diag, out);
+                owner_context, animation_tick, claims, budget, diag, out, pc_creation);
         }
         if (budget.exceeded)
             return;
@@ -602,7 +624,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
     const std::uint32_t animation_tick,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out)
+    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation = false)
 {
     if (budget.exceeded || depth >= kMaximumVisualTreeDepth)
         return;
@@ -626,7 +648,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
                     const auto first = out.size();
                     AppendVisualNodeTriangles(*claim.scope, *node, claim.world,
                         0U, claim.owner, animation_tick, claims, budget, diag,
-                        out);
+                        out, pc_creation);
                     if (budget.exceeded)
                         return;
                     // Only consider the first nonempty group immediately
@@ -655,7 +677,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
     for (const auto& child : widget.children)
     {
         AppendWidgetVisualTriangles(bundle, child, depth + 1U, false, claims,
-            primary, animation_tick, budget, diag, out);
+            primary, animation_tick, budget, diag, out, pc_creation);
         if (budget.exceeded)
             return;
     }
@@ -813,6 +835,7 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
         std::string_view text;
         std::string adapted_text;
         bool supplied_by_pc = false;
+        float legend_extension = 0.0F;
         // Retail localization convention (matches game_data_service's validation):
         // a widget text reference is a "$name" key; the string-table lookup strips
         // the leading '$'. RetailStringTableIR::Find lowercases the query to match
@@ -824,8 +847,28 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
         {
             if (adapt_ps2_text_for_pc)
             {
-                adapted_text = AdaptPs2TextForPc(entry->value);
-                text = adapted_text;
+                using content::detail::FrontEndAsciiCaseEqual;
+                const bool legend = bundle.key() == content::FrontEndScreenKey::CreateAgent &&
+                    widget.kind == asset::FrontendWidgetKind::Text;
+                if (legend && FrontEndAsciiCaseEqual(entry->value, "modify"))
+                {
+                    text = "Body Q/E  Head H";
+                    legend_extension = 68.0F;
+                }
+                else if (legend && FrontEndAsciiCaseEqual(entry->value, "rotate"))
+                {
+                    text = "Rotate A/D";
+                    legend_extension = 24.0F;
+                }
+                else if (legend && FrontEndAsciiCaseEqual(entry->value, "navigate"))
+                    text = "Nav (W/S)";
+                else if (legend && FrontEndAsciiCaseEqual(entry->value, "save"))
+                    text = "Save (F4)";
+                else
+                {
+                    adapted_text = AdaptPs2TextForPc(entry->value);
+                    text = adapted_text;
+                }
             }
             else
             {
@@ -903,6 +946,10 @@ void AppendGuiTextTriangles(const content::FrontEndScreenBundle& bundle,
             // Reserve the middle quarter of the canvas for a centered PC
             // caption, without changing the hit box or any disc text.
             auto rect = widget.rectangle;
+            // Extend only replacement captions into the space freed by the
+            // shoulder icons. Original widget and hit rectangles stay intact.
+            rect.left -= legend_extension;
+            rect.width += legend_extension;
             constexpr float pc_column = kCanonicalRasterWidth * 0.25F;
             if (supplied_by_pc && rect.width > pc_column &&
                 widget.text_alignment == asset::FrontendTextAlignment::Center)
@@ -1080,7 +1127,8 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
         }
         PrimaryVisualGroup primary{*scope};
         AppendWidgetVisualTriangles(bundle, root_widget, 0U, true, claims,
-            primary, animation_tick, triangle_budget, diagnostics, triangles);
+            primary, animation_tick, triangle_budget, diagnostics, triangles,
+            adapt_ps2_text_for_pc && bundle.key() == content::FrontEndScreenKey::CreateAgent);
         if (triangle_budget.exceeded)
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
         // Phase 2 GUI text pass. The experimental PROJECT policy appends glyph

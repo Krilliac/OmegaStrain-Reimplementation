@@ -118,6 +118,20 @@ struct OmegaAppTestAccess final
         app.UpdateRetailFrontEndPresentation(input, pointer, elapsed);
     }
 
+    static bool HasCreationDeployKey(const OmegaApp& app) noexcept
+    {
+        if (!app.input_)
+            return false;
+        for (const auto& binding : app.input_->bindings().bindings())
+        {
+            if (binding.device == runtime::InputDevice::Keyboard &&
+                binding.code == SDL_SCANCODE_F4 &&
+                binding.action == OmegaApp::kSandboxBriefingDeployAction)
+                return true;
+        }
+        return false;
+    }
+
     static void SelectVariant(OmegaApp& app, const std::uint32_t variant) noexcept
     {
         app.active_agent_variant_index_ = variant;
@@ -1374,6 +1388,49 @@ void CheckPreviewOptionsRoutingBoundary()
     }
 }
 
+void CheckCreationKeysBeforeDeployment()
+{
+    using omega::content::FrontEndScreenKey;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "fresh diagnostic menu starts for keyboard checks");
+    if (!app)
+        return;
+    const ScopedOsPointerAndFocusEventsDisabled no_os_input;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true, false, true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, FrontEndScreenKey::CreateAgent, true);
+    const auto tap = [&](SDL_Scancode key) {
+        PumpOptionsKey(*app, key, true);
+        PumpOptionsKey(*app, key, false);
+    };
+    Check(!OmegaAppTestAccess::HasCreationDeployKey(*app),
+        "constructing the menu does not extend the base input table");
+    // The local preview upgrades input before its first SDL pump.
+    tap(SDL_SCANCODE_E);
+    Check(OmegaAppTestAccess::HasCreationDeployKey(*app) &&
+              app->active_agent_variant_index() == omega::content::PackAgentVariant(1U, 0U) &&
+              OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::CreateAgent,
+        "the first E press changes body and F4 is available before any level has been played");
+    tap(SDL_SCANCODE_D);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 0U,
+        "rotation does not advance the Create Agent row");
+    tap(SDL_SCANCODE_S);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 1U,
+        "S advances the Create Agent row");
+    tap(SDL_SCANCODE_A);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 1U,
+        "rotating left keeps the second row selected");
+    tap(SDL_SCANCODE_W);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 0U,
+        "W moves back up the Create Agent rows");
+    tap(SDL_SCANCODE_H);
+    tap(SDL_SCANCODE_Q);
+    Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(0U, 1U),
+        "H cycles the head and Q restores the body before deployment");
+}
+
 void CheckRetailNavigationCommitsOnlyAfterPublication()
 {
     using omega::content::FrontEndScreenKey;
@@ -2007,6 +2064,7 @@ int main(int argc, char** argv)
         CheckElapsedRetailAnimation();
         CheckRunPropagatesRetailAnimationElapsed();
         CheckRetailNavigationCommitsOnlyAfterPublication();
+        CheckCreationKeysBeforeDeployment();
         CheckRetailPointerNavigation();
         CheckDisabledRetailButtons();
         CheckStartScreenOverrideIsTransactional();

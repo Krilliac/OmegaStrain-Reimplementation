@@ -707,6 +707,48 @@ struct OmegaAppTestAccess final
         return app.TryLaunchPcSaveSlotFromLoadAgent(index);
     }
 
+    template <typename TapKeyFn>
+    [[nodiscard]] static bool ExerciseCreationDeployKey(OmegaApp& app, TapKeyFn&& tap)
+    {
+        // Seed a coherent preview on the isolated persistence fixture. The
+        // transition itself must come from the normal SDL key path.
+        if (!app.host_ || app.retail_front_end_texture_.valid())
+            return false;
+        constexpr std::array<std::byte, 64U> pixels{};
+        auto texture = app.host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+            .width = 4U, .height = 4U, .pixels = pixels});
+        if (!texture)
+            return false;
+        constexpr auto edge = runtime::kNormalizedRenderExtent;
+        const std::array commands{runtime::RenderTextureBlitCommand{
+            .texture = *texture, .source = {0U, 0U, edge, edge},
+            .destination = {0U, 0U, edge, edge}}};
+        auto list = runtime::RenderDrawList::Create(commands);
+        if (!list)
+        {
+            static_cast<void>(app.host_->ReleaseTexture(*texture));
+            return false;
+        }
+        app.retail_front_end_texture_ = *texture;
+        app.retail_front_end_texture_valid_ = true;
+        app.retail_front_end_draw_list_ = std::move(*list);
+        app.retail_front_end_ready_ = true;
+        app.retail_front_end_suppressed_ = false;
+        app.front_end_state_.mode = FrontEndMode::Title;
+        app.CommitPublishedRetailNavigation({.screen = content::FrontEndScreenKey::Title});
+        app.CommitPublishedRetailNavigation({.screen = content::FrontEndScreenKey::CreateAgent});
+        app.active_agent_variant_index_ = 2U;
+        const bool deployed = app.RetailPreviewActive() && tap(SDL_SCANCODE_F4) &&
+            !app.RetailPreviewActive() && !app.variant_before_new_agent_ &&
+            app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+            app.active_agent_variant_index() == 2U && app.textured_level_scene_active();
+        app.retail_front_end_draw_list_ = {};
+        app.retail_front_end_texture_valid_ = false;
+        app.retail_front_end_texture_ = {};
+        static_cast<void>(app.host_->ReleaseTexture(*texture));
+        return deployed;
+    }
+
     [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(
         OmegaApp& app, const std::uint32_t selected = 2U) noexcept
     {
@@ -7702,6 +7744,12 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                 "CreateAgent Save -> Deploy persists occupied PC Save Slot 0 with agent variant 2");
             if (slot0 && *slot0)
             {
+                Check(Access::ExerciseCreationDeployKey(app, tap),
+                    "F4 deploys the selected appearance through SDL");
+                const auto via_key = store.ReadSlot(1U);
+                Check(via_key && *via_key && (*via_key)->summary.occupied &&
+                          (*via_key)->summary.agent_variant_index == 2U,
+                    "F4 creates the next synthetic save with the selected appearance");
                 // This fixture deliberately has no actor materials. A request for a
                 // different appearance must not claim success on the previous one.
                 omega::persistence::PcSaveSlotStore writer(*db);

@@ -780,12 +780,14 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
 ### `CreateAgent` Customization, Sandbox Audio/Subtitles & Live Tactical Features
 
 - **Modular agent appearance (`CreateAgent`) & non-sandbox `LoadAgent` paging**:
-  When the decoded `VanillaDisc` `CreateAgent` preview is active, press **Q** /
-  **E** (or gamepad **LB**, or click the left `BODY` half of the top-right pill)
-  to step body variants `1–12`, **R** / **H** / **F** (keyboard fire, gamepad
-  **RB**, or click the right `HEAD` half of the pill) to step head variants
-  `1–12`, hold **Left / Right** or drag across the spotlight viewport with LMB
-  for smooth turntable rotation, and press **F4** to create and deploy. On
+  In the decoded Create Agent preview, **W/S** or **Up/Down** select a row.
+  Hold **A/D** or **Left/Right** to rotate without moving the selection.
+  **Q/E** step the body, **H** advances the head and **F4** saves and deploys.
+  These keys work before the first level loads. Click either half of the
+  top-right BODY / HEAD control to advance its value, or drag the character
+  with the left mouse button to rotate. With tactical bindings installed,
+  **R** and **F** also advance the head, and gamepad **LB/RB** advance the
+  body and head respectively. On
   non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
   across all 8 PC save slots (`1–3`, `4–6`, `7–8`).
   Entering New Agent from the title screen starts with the same body and
