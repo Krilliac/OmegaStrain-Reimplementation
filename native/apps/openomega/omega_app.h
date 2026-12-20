@@ -1734,6 +1734,18 @@ private:
             std::size_t tracer_count = 0U;
             std::uint32_t tracers_spawned = 0U;
             runtime::RenderMeshHandle tracer_mesh_handle{};
+            struct NonSandboxVisualThrowable final
+            {
+                gameplay::ProjectileHandle handle{};
+                asset::Float3IR position{};
+                asset::Float3IR velocity{};
+                float fuse_remaining_seconds = 0.0F;
+                bool is_remote = false;
+            };
+            static constexpr std::size_t kMaxNonSandboxVisualThrowables = 8U;
+            std::array<NonSandboxVisualThrowable, kMaxNonSandboxVisualThrowables>
+                visual_throwables{};
+            std::size_t visual_throwable_count = 0U;
             // Lazy 448x16 live HUD strip (uploaded only when F3 HUD or mission debrief is open).
             runtime::RenderTextureHandle hud_texture_handle{};
             std::vector<std::byte> hud_pixels{};
@@ -2044,6 +2056,9 @@ private:
         runtime::SubtitleQueue subtitle_queue{};
         std::unique_ptr<CaptionStripState> caption_strip;
         runtime::RenderDrawList caption_overlay_draw_list{};
+        std::vector<retail::SubCueIR> movie_subtitles{};
+        std::size_t next_movie_subtitle_index = 0U;
+        std::uint64_t movie_subtitle_elapsed_ms = 0ULL;
         std::optional<std::filesystem::path> resolved_input_profile_path{};
         std::optional<std::filesystem::path> resolved_runtime_config_path{};
         // Heap-owned per-frame packet scratch allocated once at startup so
@@ -2332,6 +2347,9 @@ private:
     void CommitSwappedNonSandboxPresentation(
         std::unique_ptr<DiagnosticScenePresentation> candidate) noexcept;
     void ResetTransientGameplayUiOnFrontEndExit() noexcept;
+    void LoadMovieSubtitlesForStem(std::string_view movie_stem) noexcept;
+    void AdvanceMovieSubtitles(std::uint64_t delta_ms) noexcept;
+    void ClearMovieSubtitles() noexcept;
     void ReleaseNonSandboxHudStrip(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
     void UpdateCreateAgentTurntable(

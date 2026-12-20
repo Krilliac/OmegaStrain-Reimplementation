@@ -537,6 +537,14 @@ public:
     LoadLevelSubtitles(std::string_view level_code, std::size_t max_cues = 64U) const;
 
     // [any worker thread after Open(); thread-safe]
+    // Normalizes `movie_stem` (rejecting empty or path-traversal inputs cleanly with an empty
+    // vector, stripping optional trailing .PSS/.SUB, ASCII uppercasing) and resolves an exact
+    // case-insensitive `<STEM>.SUB` cue script from ZMEDIA/ZMOVIES.HOG (with direct ZMEDIA/ and
+    // GAMEDATA/FRONTEND/ fallbacks), returning up to `max_cues` decoded cues.
+    [[nodiscard]] std::expected<std::vector<retail::SubCueIR>, GameDataError>
+    LoadMovieSubtitles(std::string_view movie_stem, std::size_t max_cues = 128U) const;
+
+    // [any worker thread after Open(); thread-safe]
     // Decodes level + shared .GUN rig tables via DecodeGunRig, computes ComputeGunRigBarrelSpan,
     // and maps clean-room geometry bands deterministically into up to `max_weapons` weapon curves.
     // Returns an empty vector cleanly when no decodable .GUN rigs are present.

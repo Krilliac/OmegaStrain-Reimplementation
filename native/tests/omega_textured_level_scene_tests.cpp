@@ -1310,6 +1310,86 @@ struct OmegaAppTestAccess final
         return peer_idx < slots.size() ? slots[peer_idx].active_clip_index : 0U;
     }
 
+    [[nodiscard]] static std::size_t NonSandboxActiveThrowableCount(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->active_throwable_count();
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxThrowablesSpawned(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->throwables_spawned();
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxThrowableDetonations(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->throwable_detonations();
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxThrowableSplashHits(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->throwable_splash_hits();
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle NonSandboxPickupMeshHandle(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return {};
+        return app.diagnostic_scene_presentation_->tactical_runtime->pickup_mesh_handle;
+    }
+
+    static void LoadMovieSubtitlesForStemForTest(
+        OmegaApp& app, const std::string_view stem) noexcept
+    {
+        app.LoadMovieSubtitlesForStem(stem);
+    }
+
+    static void AdvanceMovieSubtitlesForTest(
+        OmegaApp& app, const std::uint64_t delta_ms) noexcept
+    {
+        app.AdvanceMovieSubtitles(delta_ms);
+    }
+
+    static void ClearMovieSubtitlesForTest(OmegaApp& app) noexcept
+    {
+        app.ClearMovieSubtitles();
+    }
+
+    [[nodiscard]] static std::size_t MovieSubtitleCount(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr
+            ? app.telemetry_and_panel_state_->movie_subtitles.size()
+            : 0U;
+    }
+
     static void SeedNonSandboxLevelSubtitlesForTest(
         OmegaApp& app, std::vector<retail::SubCueIR> cues)
     {
@@ -13346,6 +13426,258 @@ void TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(
         }
     }
 }
+
+void TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave52_throwables_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        std::error_code dir_ec;
+        std::filesystem::create_directories(root / "ZMEDIA", dir_ec);
+        const std::string movie_sub_text =
+            "# synthetic wave 52 movie subtitle fixture\n"
+            "0:01:00 0:03:50 [OP_CTRL]\n"
+            "Signal lock confirmed.\n";
+        std::vector<std::byte> sub_bytes;
+        sub_bytes.reserve(movie_sub_text.size());
+        for (const char ch : movie_sub_text)
+            sub_bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        const std::vector<HogMember> zmovie_members{
+            {.name = "INTRO_W52.PSS", .payload = {std::byte{0x00}, std::byte{0x01}}},
+            {.name = "INTRO_W52.SUB", .payload = sub_bytes},
+        };
+        const bool wrote_zmovies =
+            WriteFileBytes(root / "ZMEDIA" / "ZMOVIES.HOG", MakeHog(zmovie_members));
+        Check(!copy_ec && !dir_ec && wrote_zmovies,
+            "Wave 52 isolated MINSK + ZMOVIES.HOG subtitle fixture writes cleanly");
+        if (copy_ec || dir_ec || !wrote_zmovies)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w52_settings = settings;
+    w52_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w52_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w52_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 52 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w52_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 52 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 52 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w52_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+
+    // Position player at (0, -9, 0) facing +Y (19m > 18m clear of extract_point at (0, 10, 0),
+    // and landing zone ~+11.6m lands right beside AGENT_A at (0, 12, 0)).
+    Access::SetNonSandboxPlayerPosition(
+        app, omega::asset::Float3IR{.x = 0.0F, .y = -9.0F, .z = 0.0F});
+    Check(Access::SetNonSandboxAimForward(app, {0.0F, 1.0F, 0.0F}) && step_one(),
+        "Wave 52 positions player facing AGENT_A cleanly");
+
+    // Capture baseline checkpoint (F6) and expire spawn-in Objective / checkpoint captions.
+    Check(tap_zero_sim(SDL_SCANCODE_F6), "Wave 52 F6 captures baseline checkpoint cleanly");
+    Access::AdvanceSubtitlesAndRefresh(app, 3500U);
+
+    // 1. Live G throw key spawns active throwable, emits GRENADE OUT caption, and draws 3D projectile.
+    Check(PushKey(SDL_SCANCODE_G, true) && step_one() && PushKey(SDL_SCANCODE_G, false),
+        "Wave 52 G throw key spawns non-sandbox arcing throwable");
+    const auto proj_mesh = Access::NonSandboxPickupMeshHandle(app);
+    bool saw_amber_throwable_draw = false;
+    for (const auto& cmd : Access::ActiveMeshDrawList(app).commands())
+    {
+        if (proj_mesh.valid() && cmd.mesh == proj_mesh &&
+            cmd.color.red == 255U && cmd.color.green == 196U && cmd.color.blue == 64U)
+        {
+            saw_amber_throwable_draw = true;
+            break;
+        }
+    }
+    Check(Access::NonSandboxActiveThrowableCount(app) == 1U &&
+              Access::NonSandboxThrowablesSpawned(app) == 1U &&
+              Access::CaptionStripLastLine(app).find("GRENADE OUT") != std::string_view::npos &&
+              saw_amber_throwable_draw,
+        "Wave 52 G throw spawns active throwable, emits GRENADE OUT caption, and draws 3D projectile");
+
+    // 2. F7 checkpoint restore clears mid-flight throwable immediately.
+    Check(tap_zero_sim(SDL_SCANCODE_F7) &&
+              Access::NonSandboxActiveThrowableCount(app) == 0U,
+        "Wave 52 F7 checkpoint restore clears mid-flight throwable immediately");
+
+    // 3. Loopback UDP ThrowableToss from client spawns remote visual throwable with 0 host NPC damage.
+    const std::size_t live_npcs_before = Access::NonSandboxLiveNpcCount(app);
+    Check(live_npcs_before >= 1U, "Wave 52 host has live AGENT_A prior to remote ThrowableToss");
+    auto app_host = std::make_unique<omega::multiplayer_net::MpSessionRunner>();
+    const omega::multiplayer_net::MpSessionRunnerHostConfig host_cfg{
+        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+        .session_id = 5201U,
+        .lobby_name = "W52TOSS",
+        .host_player_name = "AlphaHost",
+        .match_seed = 52U,
+        .tick_rate_hz = 60U,
+        .auto_start_when_ready = true,
+        .min_players_to_auto_start = 2U,
+    };
+    Check(app_host->StartHost(host_cfg, 0U).has_value() &&
+              app_host->SetReady(true, app_host->current_time_ms()).has_value(),
+        "Wave 52 loopback host starts cleanly");
+    const std::uint16_t host_port = app_host->bound_endpoint().port;
+
+    omega::multiplayer_net::MpSessionRunner ext_client;
+    const omega::multiplayer_net::MpSessionRunnerClientConfig client_cfg{
+        .host_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(host_port),
+        .bind_endpoint = omega::multiplayer_net::MpIpv4Endpoint::Loopback(0U),
+        .player_name = "BravoClient",
+        .client_nonce = 5277U,
+        .auto_ready = true,
+        .interpolation_delay_ms = 0U,
+    };
+    Check(ext_client.StartClient(client_cfg, 0U).has_value(),
+        "Wave 52 loopback client starts cleanly");
+    bool in_match = false;
+    for (int i = 0; i < 80 && !in_match; ++i)
+    {
+        static_cast<void>(app_host->Step(0.02, {}));
+        static_cast<void>(ext_client.Step(0.02, {}));
+        if (app_host->ViewModel().state == omega::multiplayer::MpSessionState::InMatch &&
+            ext_client.ViewModel().state == omega::multiplayer::MpSessionState::InMatch)
+        {
+            in_match = true;
+        }
+    }
+    Check(in_match && Access::AttachNonSandboxMpSessionForTest(app, std::move(app_host), true),
+        "Wave 52 loopback host attaches in InMatch state cleanly");
+
+    std::uint32_t client_tick = 1U;
+    const omega::multiplayer::CoopGameplayEvent remote_toss{
+        .peer_slot = 1U,
+        .event_seq = 1U,
+        .tick = 2U,
+        .kind = omega::multiplayer::CoopEventKind::ThrowableToss,
+        .flags = 0U,
+        .weapon_item_id = 0U,
+        .target_index = 0U,
+        .mask = 0U,
+        .vec_a = {0.0F, 11.5F, 1.5F},
+        .vec_b = {0.0F, 0.0F, 0.0F},
+        .scalar_a = 0.25F,
+        .scalar_b = 0.0F,
+    };
+    Check(ext_client.QueueLocalCoopEvent(remote_toss).has_value(),
+        "Wave 52 client queues OOCOOP01 ThrowableToss cleanly");
+    bool saw_remote_throwable = false;
+    for (int i = 0; i < 24 && !saw_remote_throwable; ++i)
+    {
+        const omega::multiplayer::SandboxActorPoseFrame peer_pose{
+            .peer_slot = 1U,
+            .tick = ++client_tick,
+            .pos = {4.0F, 6.0F, 0.0F},
+            .yaw_radians = 0.0F,
+            .anim_phase = 0.10F,
+            .hp = 100.0F,
+            .flags = omega::multiplayer::kSandboxPoseFlagMoving,
+            .objective_mask = 0U,
+        };
+        static_cast<void>(ext_client.Step(0.02, peer_pose));
+        Check(step_one(), "Wave 52 remote ThrowableToss delivery step succeeds");
+        if (Access::NonSandboxActiveThrowableCount(app) >= 1U)
+            saw_remote_throwable = true;
+    }
+    for (int i = 0; i < 24; ++i)
+        Check(step_one(), "Wave 52 remote visual throwable fuse step succeeds");
+    Check(saw_remote_throwable &&
+              Access::NonSandboxActiveThrowableCount(app) == 0U &&
+              Access::NonSandboxLiveNpcCount(app) == live_npcs_before,
+        "Wave 52 remote OOCOOP01 ThrowableToss spawns visual throwable and detonates without damaging host NPCs");
+
+    ext_client.Stop(ext_client.current_time_ms());
+
+    // 4. Local throws advance past 1.25s fuse -> detonate, neutralize AGENT_A, emit DETONATION caption.
+    Check(tap_zero_sim(SDL_SCANCODE_F7),
+        "Wave 52 restores checkpoint before local splash test so AGENT_A starts at origin");
+    Access::SetNonSandboxPlayerPosition(
+        app, omega::asset::Float3IR{.x = 0.0F, .y = -9.0F, .z = 0.0F});
+    Check(Access::SetNonSandboxAimForward(app, {0.0F, 1.0F, 0.0F}),
+        "Wave 52 resets player aim toward AGENT_A for splash test");
+    Access::AdvanceSubtitlesAndRefresh(app, 3500U);
+
+    const std::uint32_t det_before = Access::NonSandboxThrowableDetonations(app);
+    Check(PushKey(SDL_SCANCODE_G, true) && step_one() && PushKey(SDL_SCANCODE_G, false) &&
+              step_one() &&
+              PushKey(SDL_SCANCODE_G, true) && step_one() && PushKey(SDL_SCANCODE_G, false) &&
+              step_one() &&
+              PushKey(SDL_SCANCODE_G, true) && step_one() && PushKey(SDL_SCANCODE_G, false),
+        "Wave 52 launches three local arcing throwables toward AGENT_A");
+    for (int i = 0; i < 96; ++i)
+    {
+        Check(step_one(), "Wave 52 fuse flight step succeeds");
+        if (Access::NonSandboxThrowableDetonations(app) >= det_before + 3U)
+            break;
+    }
+    Check(Access::NonSandboxThrowableDetonations(app) >= det_before + 3U &&
+              Access::NonSandboxThrowableSplashHits(app) >= 2U &&
+              Access::NonSandboxLiveNpcCount(app) + 1U == live_npcs_before &&
+              Access::CaptionStripLastLine(app).find("DETONATION") != std::string_view::npos,
+        "Wave 52 local throwables detonate after 1.25s fuse, neutralize AGENT_A via splash, and emit DETONATION caption");
+
+    // 5. Part 2: Movie .SUB paired timed caption parity + stale-alert preemption + clean teardown.
+    Access::LoadMovieSubtitlesForStemForTest(app, "INTRO_W52.PSS");
+    Check(Access::MovieSubtitleCount(app) == 1U &&
+              !Access::HasCaptionStripTexture(app) &&
+              Access::CaptionStripLastLine(app).empty(),
+        "Wave 52 LoadMovieSubtitlesForStem clears stale DETONATION caption and loads INTRO_W52.SUB from ZMOVIES.HOG");
+    Access::AdvanceMovieSubtitlesForTest(app, 1200U);
+    Check(Access::HasCaptionStripTexture(app) &&
+              Access::CaptionStripLastLine(app).find("Signal lock confirmed.") !=
+                  std::string_view::npos &&
+              Access::CaptionStripLastLine(app).find("[[") == std::string_view::npos,
+        "Wave 52 AdvanceMovieSubtitles surfaces paired .SUB cue cleanly without double brackets");
+    Access::ClearMovieSubtitlesForTest(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::CaptionStripLastLine(app).empty() &&
+              Access::MovieSubtitleCount(app) == 0U,
+        "Wave 52 ClearMovieSubtitles releases caption strip and clears movie cues cleanly");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 52 tears down with 0 caption or GPU mesh leaks");
+}
 } // namespace
 
 int main()
@@ -13409,6 +13741,7 @@ int main()
         TestWave49PauseReturnToTitleClearsHudAndCaptionsParity(settings, work_dir);
         TestWave50DebriefExitAndPauseSubmenuCleanupParity(settings, work_dir);
         TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(settings, work_dir);
+        TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

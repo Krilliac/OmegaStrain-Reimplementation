@@ -323,6 +323,34 @@ struct TacticalWorldStepResult final
     [[nodiscard]] bool operator==(const TacticalWorldStepResult&) const = default;
 };
 
+struct NonSandboxThrowableSplashHit final
+{
+    std::uint32_t npc_index = 0U;
+    float damage_applied = 0.0F;
+    float remaining_hp = 0.0F;
+    bool neutralized = false;
+
+    [[nodiscard]] bool operator==(const NonSandboxThrowableSplashHit&) const = default;
+};
+
+struct NonSandboxThrowableStepResult final
+{
+    bool spawned = false;
+    gameplay::ProjectileHandle spawned_handle{};
+    std::uint32_t bounce_count = 0U;
+    std::uint32_t detonation_count = 0U;
+    std::uint32_t splash_npc_hits = 0U;
+    std::uint32_t splash_npc_neutralized = 0U;
+    asset::Float3IR launch_origin{};
+    asset::Float3IR launch_velocity{};
+    float fuse_seconds = 0.0F;
+    asset::Float3IR last_detonation_pos{};
+    std::array<NonSandboxThrowableSplashHit, 4U> hit_npcs{};
+    std::size_t hit_npc_count = 0U;
+
+    [[nodiscard]] bool operator==(const NonSandboxThrowableStepResult&) const = default;
+};
+
 // Externally serialized on the owning simulation/UI thread. Heap-allocated by
 // callers with tight stack budgets (e.g. via std::unique_ptr).
 class TacticalMissionWorld final
@@ -584,6 +612,11 @@ public:
         used_pop_player_spawn_ = false;
         nav_linked_npc_count_ = 0U;
         resolved_initial_yaw_radians_ = 0.0F;
+        projectiles_.Clear();
+        throwables_spawned_ = 0U;
+        throwable_bounces_ = 0U;
+        throwable_detonations_ = 0U;
+        throwable_splash_hits_ = 0U;
 
         BuildCollisionFromSpatialMeshes(spatial_meshes);
 
@@ -1149,6 +1182,257 @@ public:
         return static_cast<std::size_t>(std::popcount(newly_completed));
     }
 
+    // [simulation thread; zero-alloc] Spawns a visual/audio-only replicated
+    // remote co-op throwable (zero damage, zero splash radius).
+    [[nodiscard]] std::optional<gameplay::ProjectileHandle> SpawnRemoteThrowable(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& velocity,
+        const float fuse_seconds,
+        const std::uint32_t owner_id) noexcept
+    {
+        if (!IsFiniteFloat3(origin) || !IsFiniteFloat3(velocity))
+            return std::nullopt;
+        const float safe_fuse =
+            (std::isfinite(fuse_seconds) && fuse_seconds > 0.0F)
+                ? std::clamp(fuse_seconds, 0.05F, 10.0F)
+                : 1.25F;
+        return projectiles_.Spawn(gameplay::ProjectileDesc{
+            .kind = gameplay::ProjectileKind::ArcingThrowable,
+            .position = origin,
+            .velocity = velocity,
+            .gravity = 24.0F,
+            .max_lifetime_seconds = std::max(4.0F, safe_fuse + 1.0F),
+            .fuse_seconds = safe_fuse,
+            .restitution = 0.45F,
+            .max_bounces = 4U,
+            .splash_radius = 0.0F,
+            .damage = 0.0F,
+            .owner_id = owner_id,
+        });
+    }
+
+    // [simulation thread; zero-alloc] Spawns and steps zero-heap arcing
+    // throwables against `bvh_` with bounce/impact distraction noise and
+    // BVH-occluded detonation splash damage against live NPCs.
+    [[nodiscard]] NonSandboxThrowableStepResult StepThrowables(
+        TacticalGameplaySession& session,
+        const float dt_seconds,
+        const bool throw_pressed,
+        const std::array<float, 3>& aim_forward) noexcept
+    {
+        NonSandboxThrowableStepResult result{};
+
+        if (throw_pressed && session.active && session.health.alive &&
+            IsFiniteFloat3(session.character.position))
+        {
+            const asset::Float3IR fwd = NormalizeDirectionOrDefault(aim_forward);
+            const asset::Float3IR launch_origin{
+                .x = session.character.position.x +
+                     fwd.x * (kMissionPlayerColliderRadius + 0.5F),
+                .y = session.character.position.y +
+                     fwd.y * (kMissionPlayerColliderRadius + 0.5F),
+                .z = session.character.position.z + 1.0F,
+            };
+            const asset::Float3IR launch_velocity{
+                .x = fwd.x * 18.0F,
+                .y = fwd.y * 18.0F,
+                .z = 10.0F,
+            };
+            constexpr float kThrowableFuseSeconds = 1.25F;
+            if (const auto spawned = projectiles_.Spawn(gameplay::ProjectileDesc{
+                    .kind = gameplay::ProjectileKind::ArcingThrowable,
+                    .position = launch_origin,
+                    .velocity = launch_velocity,
+                    .gravity = 24.0F,
+                    .max_lifetime_seconds = 4.0F,
+                    .fuse_seconds = kThrowableFuseSeconds,
+                    .restitution = 0.45F,
+                    .max_bounces = 4U,
+                    .splash_radius = 12.0F,
+                    .damage = 65.0F,
+                    .owner_id = 1U,
+                }))
+            {
+                result.spawned = true;
+                result.spawned_handle = *spawned;
+                result.launch_origin = launch_origin;
+                result.launch_velocity = launch_velocity;
+                result.fuse_seconds = kThrowableFuseSeconds;
+                if (throwables_spawned_ < std::numeric_limits<std::uint32_t>::max())
+                    ++throwables_spawned_;
+            }
+        }
+
+        if (projectiles_.ActiveCount() == 0U || !std::isfinite(dt_seconds) || !(dt_seconds > 0.0F))
+            return result;
+
+        const float safe_dt = std::min(dt_seconds, 0.25F);
+        std::array<gameplay::ProjectileEvent, 32U> proj_events{};
+        const std::size_t event_count = projectiles_.StepProjectiles(
+            safe_dt, bvh_.empty() ? nullptr : &bvh_, proj_events);
+
+        auto propagate_noise = [&](const gameplay::StealthNoiseEvent& noise) noexcept {
+            for (MissionNpcEntry& npc : npcs_)
+            {
+                if (npc.defeated || !npc.health.alive)
+                    continue;
+                float attenuation = 1.0F;
+                const asset::Float3IR npc_los_pos{
+                    .x = npc.character.position.x,
+                    .y = npc.character.position.y,
+                    .z = npc.character.position.z +
+                         (kMissionActorLosTargetHeightAboveFeet - kMissionPlayerColliderRadius),
+                };
+                if (!bvh_.empty() && IsSegmentOccludedByBvh(noise.position, npc_los_pos))
+                    attenuation = kMissionOccludedNoiseAttenuation;
+
+                const gameplay::NoiseStimulusResult stimulus =
+                    gameplay::EvaluateNoiseStimulus(npc.character.position, noise, attenuation);
+                if (stimulus.triggers_investigation)
+                {
+                    npc.ai.last_seen_player_pos = noise.position;
+                    npc.ai.has_last_seen = true;
+                    if (npc.ai.state == gameplay::NpcState::Patrol)
+                    {
+                        npc.ai.state = gameplay::NpcState::Alerted;
+                        npc.ai.timer = 0.0F;
+                        npc.was_alerted = true;
+                    }
+                    else if (npc.ai.state == gameplay::NpcState::Searching)
+                    {
+                        npc.ai.state = gameplay::NpcState::Chasing;
+                        npc.ai.timer = 0.0F;
+                    }
+                }
+            }
+        };
+
+        for (std::size_t e = 0U; e < event_count; ++e)
+        {
+            const gameplay::ProjectileEvent& ev = proj_events[e];
+            const bool is_local = (ev.owner_id == 1U);
+            switch (ev.kind)
+            {
+            case gameplay::ProjectileEventKind::Bounce:
+                if (is_local)
+                {
+                    ++result.bounce_count;
+                    if (throwable_bounces_ < std::numeric_limits<std::uint32_t>::max())
+                        ++throwable_bounces_;
+                    propagate_noise(gameplay::StealthNoiseEvent{
+                        .kind = gameplay::StealthNoiseKind::Impact,
+                        .position = ev.position,
+                        .radius = gameplay::DefaultNoiseRadius(gameplay::StealthNoiseKind::Impact),
+                        .intensity_scale = 1.0F,
+                    });
+                }
+                break;
+            case gameplay::ProjectileEventKind::Impact:
+                if (is_local)
+                {
+                    propagate_noise(gameplay::StealthNoiseEvent{
+                        .kind = gameplay::StealthNoiseKind::Impact,
+                        .position = ev.position,
+                        .radius = gameplay::DefaultNoiseRadius(gameplay::StealthNoiseKind::Impact),
+                        .intensity_scale = 1.0F,
+                    });
+                }
+                break;
+            case gameplay::ProjectileEventKind::Detonated:
+            {
+                ++result.detonation_count;
+                result.last_detonation_pos = ev.position;
+                if (is_local && ev.splash_radius > 0.0F)
+                {
+                    if (throwable_detonations_ < std::numeric_limits<std::uint32_t>::max())
+                        ++throwable_detonations_;
+                    propagate_noise(gameplay::StealthNoiseEvent{
+                        .kind = gameplay::StealthNoiseKind::Distraction,
+                        .position = ev.position,
+                        .radius = 28.0F,
+                        .intensity_scale = 1.0F,
+                    });
+
+                    if (!npcs_.empty() && ev.damage > 0.0F)
+                    {
+                        std::array<asset::Float3IR, kMaxMissionNpcs> npc_positions{};
+                        const std::size_t npc_count = std::min(npcs_.size(), kMaxMissionNpcs);
+                        for (std::size_t i = 0U; i < npc_count; ++i)
+                            npc_positions[i] = npcs_[i].character.position;
+
+                        std::array<gameplay::SplashHit, kMaxMissionNpcs> splash_hits{};
+                        const std::size_t splash_count = gameplay::QuerySplashRadius(
+                            ev.position,
+                            ev.splash_radius,
+                            std::span<const asset::Float3IR>(npc_positions.data(), npc_count),
+                            bvh_.empty() ? nullptr : &bvh_,
+                            splash_hits);
+
+                        for (std::size_t h = 0U; h < splash_count; ++h)
+                        {
+                            const std::uint32_t idx = splash_hits[h].target_index;
+                            if (idx >= npcs_.size())
+                                continue;
+                            MissionNpcEntry& target = npcs_[idx];
+                            if (target.defeated || !target.health.alive)
+                                continue;
+                            const float applied = ev.damage * splash_hits[h].damage_scale;
+                            if (!(applied > 0.0F) || !std::isfinite(applied))
+                                continue;
+
+                            const float prev_hp = target.health.hitpoints;
+                            target.health = gameplay::ApplyDamageToHealth(target.health, applied);
+                            const float dmg_delta = std::max(0.0F, prev_hp - target.health.hitpoints);
+                            const bool newly_neutralized = !target.health.alive;
+                            if (newly_neutralized)
+                            {
+                                target.defeated = true;
+                                ReleaseNpcCover(target);
+                                if (npcs_neutralized_ < std::numeric_limits<std::uint32_t>::max())
+                                    ++npcs_neutralized_;
+                                ++result.splash_npc_neutralized;
+                            }
+                            ++result.splash_npc_hits;
+                            if (throwable_splash_hits_ < std::numeric_limits<std::uint32_t>::max())
+                                ++throwable_splash_hits_;
+                            if (result.hit_npc_count < result.hit_npcs.size())
+                            {
+                                result.hit_npcs[result.hit_npc_count++] =
+                                    NonSandboxThrowableSplashHit{
+                                        .npc_index = idx,
+                                        .damage_applied = dmg_delta,
+                                        .remaining_hp = target.health.hitpoints,
+                                        .neutralized = newly_neutralized,
+                                    };
+                            }
+                        }
+
+                        if (mission_graph_.has_value())
+                        {
+                            if (const auto neutralize_state =
+                                    mission_graph_->StateOf(kMissionNeutralizeObjectiveId);
+                                neutralize_state.has_value() &&
+                                *neutralize_state == gameplay::MissionObjectiveState::Active &&
+                                live_npc_count() == 0U)
+                            {
+                                (void)mission_graph_->NotifyGroupEliminated(
+                                    kMissionHostileGroupId);
+                            }
+                            if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
+                                session.mission_completed = true;
+                        }
+                    }
+                }
+                break;
+            }
+            case gameplay::ProjectileEventKind::Expired:
+                break;
+            }
+        }
+
+        return result;
+    }
+
     [[nodiscard]] TacticalWorldSnapshot CaptureCheckpoint(
         const TacticalGameplaySession& session) const
     {
@@ -1324,6 +1608,7 @@ public:
             (snapshot.total_damage_taken > 0.0F) ? snapshot.total_damage_taken : 0.0F;
         if (restored_graph.has_value())
             mission_graph_ = std::move(*restored_graph);
+        projectiles_.Clear();
 
         return true;
     }
@@ -1519,6 +1804,36 @@ public:
     [[nodiscard]] std::uint32_t npcs_neutralized() const noexcept { return npcs_neutralized_; }
 
     [[nodiscard]] float total_damage_taken() const noexcept { return total_damage_taken_; }
+
+    [[nodiscard]] const gameplay::BallisticProjectilePool& projectiles() const noexcept
+    {
+        return projectiles_;
+    }
+
+    [[nodiscard]] std::size_t active_throwable_count() const noexcept
+    {
+        return projectiles_.ActiveCount();
+    }
+
+    [[nodiscard]] std::uint32_t throwables_spawned() const noexcept
+    {
+        return throwables_spawned_;
+    }
+
+    [[nodiscard]] std::uint32_t throwable_bounces() const noexcept
+    {
+        return throwable_bounces_;
+    }
+
+    [[nodiscard]] std::uint32_t throwable_detonations() const noexcept
+    {
+        return throwable_detonations_;
+    }
+
+    [[nodiscard]] std::uint32_t throwable_splash_hits() const noexcept
+    {
+        return throwable_splash_hits_;
+    }
 
     [[nodiscard]] bool mission_completed() const noexcept
     {
@@ -4218,6 +4533,11 @@ private:
     std::uint32_t shots_hit_ = 0U;
     std::uint32_t npcs_neutralized_ = 0U;
     float total_damage_taken_ = 0.0F;
+    gameplay::BallisticProjectilePool projectiles_{};
+    std::uint32_t throwables_spawned_ = 0U;
+    std::uint32_t throwable_bounces_ = 0U;
+    std::uint32_t throwable_detonations_ = 0U;
+    std::uint32_t throwable_splash_hits_ = 0U;
     struct TransientSessionBinding final
     {
         TacticalGameplaySession* ptr = nullptr;

@@ -11596,6 +11596,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         std::move(telemetry_and_panel_state));
     app.accessibility_settings_ = settings.accessibility;
     app.graphics_settings_ = settings.graphics;
+    if (opening_movie_path.has_value() && app.opening_movie_player_ != nullptr)
+        app.LoadMovieSubtitlesForStem(opening_movie_path->stem().string());
     if (presentation_mode == runtime::FrontEndPresentationMode::DeveloperDiagnostics)
     {
 #if defined(_MSC_VER)
@@ -13013,6 +13015,7 @@ void OmegaApp::ReleaseOpeningMovieForFrontEnd()
 
     opening_movie_player_.reset();
     opening_movie_draw_list_ = {};
+    ClearMovieSubtitles();
     if (!opening_movie_texture_.valid())
         return;
 
@@ -13979,6 +13982,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     .source_completed = source_completed,
                 });
             boot_sequence_state_ = boot.state;
+            if (!boot.entered_front_end && IsBootSequenceActive(boot_sequence_state_))
+                AdvanceMovieSubtitles(elapsed_ticks / 1000ULL);
             if (boot.entered_front_end)
             {
                 if (boot.completion_cause == BootSequenceCompletionCause::SafetyTimeout)
@@ -15296,6 +15301,126 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 }
                             }
                         }
+                        const bool throw_pressed = (step == 0U) &&
+                            input_snapshot.WasPressed(kSandboxThrowProjectileAction);
+                        const NonSandboxThrowableStepResult throw_res =
+                            rt.mission_world->StepThrowables(
+                                rt.session, dt_seconds, throw_pressed, rt.aim_forward);
+                        if (throw_res.spawned)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Throw, 0.72F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "GRENADE OUT");
+                            if (rt.visual_throwable_count <
+                                DiagnosticScenePresentation::NonSandboxTacticalRuntime::
+                                    kMaxNonSandboxVisualThrowables)
+                            {
+                                rt.visual_throwables[rt.visual_throwable_count++] =
+                                    DiagnosticScenePresentation::NonSandboxTacticalRuntime::
+                                        NonSandboxVisualThrowable{
+                                            .handle = throw_res.spawned_handle,
+                                            .position = throw_res.launch_origin,
+                                            .velocity = throw_res.launch_velocity,
+                                            .fuse_remaining_seconds = throw_res.fuse_seconds,
+                                            .is_remote = false,
+                                        };
+                            }
+                            static_cast<void>(QueueNonSandboxCoopEventIfInMatch(rt,
+                                multiplayer::CoopGameplayEvent{
+                                    .kind = multiplayer::CoopEventKind::ThrowableToss,
+                                    .vec_a = {
+                                        throw_res.launch_origin.x,
+                                        throw_res.launch_origin.y,
+                                        throw_res.launch_origin.z,
+                                    },
+                                    .vec_b = {
+                                        throw_res.launch_velocity.x,
+                                        throw_res.launch_velocity.y,
+                                        throw_res.launch_velocity.z,
+                                    },
+                                    .scalar_a = throw_res.fuse_seconds,
+                                }));
+                        }
+                        if (rt.mission_world->active_throwable_count() == 0U)
+                        {
+                            rt.visual_throwable_count = 0U;
+                        }
+                        else
+                        {
+                            std::size_t write_idx = 0U;
+                            for (std::size_t vi = 0U; vi < rt.visual_throwable_count; ++vi)
+                            {
+                                auto entry = rt.visual_throwables[vi];
+                                if (entry.handle.generation != 0U)
+                                {
+                                    const auto live_pos =
+                                        rt.mission_world->projectiles().PositionOf(entry.handle);
+                                    if (!live_pos.has_value())
+                                        continue;
+                                    entry.position = *live_pos;
+                                    rt.visual_throwables[write_idx++] = entry;
+                                }
+                                else
+                                {
+                                    entry.fuse_remaining_seconds -= dt_seconds;
+                                    if (entry.fuse_remaining_seconds <= 0.0F)
+                                        continue;
+                                    entry.velocity.z -= 24.0F * dt_seconds;
+                                    entry.position.x += entry.velocity.x * dt_seconds;
+                                    entry.position.y += entry.velocity.y * dt_seconds;
+                                    entry.position.z = std::max(
+                                        rt.session.character.position.z -
+                                            kMissionPlayerColliderRadius + 0.15F,
+                                        entry.position.z + entry.velocity.z * dt_seconds);
+                                    rt.visual_throwables[write_idx++] = entry;
+                                }
+                            }
+                            rt.visual_throwable_count = write_idx;
+                        }
+                        if (throw_res.detonation_count > 0U)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Detonate, 0.90F);
+                            for (std::size_t h = 0U;
+                                 h < throw_res.hit_npc_count && h < throw_res.hit_npcs.size(); ++h)
+                            {
+                                const NonSandboxThrowableSplashHit& splash_hit =
+                                    throw_res.hit_npcs[h];
+                                static_cast<void>(QueueNonSandboxCoopEventIfInMatch(rt,
+                                    multiplayer::CoopGameplayEvent{
+                                        .kind = multiplayer::CoopEventKind::NpcDamaged,
+                                        .flags = splash_hit.neutralized
+                                            ? multiplayer::kCoopEventFlagNeutralized
+                                            : std::uint8_t{0U},
+                                        .weapon_item_id = 0U,
+                                        .target_index = splash_hit.npc_index,
+                                        .scalar_a = splash_hit.damage_applied,
+                                        .scalar_b = splash_hit.remaining_hp,
+                                    }));
+                            }
+                            if (throw_res.splash_npc_hits > 0U)
+                                hit_marker_remaining_seconds_ = 0.18F;
+                            if (throw_res.splash_npc_neutralized > 0U)
+                            {
+                                PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
+                                    "SQUAD", "HOSTILE DOWN");
+                                PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
+                                    "SFX", "DETONATION - HOSTILE DOWN");
+                            }
+                            else
+                            {
+                                PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
+                                    "SFX", "DETONATION");
+                            }
+                            if (rt.session.mission_completed && !rt.mission_debrief_open)
+                            {
+                                rt.mission_debrief_open = true;
+                                rt.debrief_tab = gameplay::DebriefTab::Completed;
+                                static_cast<void>(CompleteCurrentNonSandboxMission(
+                                    rt.mission_world->active_checkpoint_mask()));
+                                static_cast<void>(RefreshPcDebriefPanel());
+                            }
+                        }
+                        current_objective_mask = rt.mission_world->active_checkpoint_mask();
                     }
                     else
                     {
@@ -15515,6 +15640,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
 
                             std::array<bool, 5U> bucket_used{false, false, false, false, false};
                             std::array<bool, 5U> bucket_moving{false, false, false, false, false};
+                            std::array<std::size_t, 5U> bucket_weapon_slot{0U, 0U, 0U, 0U, 0U};
                             if (rt.mission_world != nullptr)
                             {
                                 const auto& npcs = rt.mission_world->npcs();
@@ -15525,6 +15651,18 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         continue;
                                     const std::uint8_t b =
                                         ClassifyMissionNpcAnimBucketIndex(npcs[ni], ni);
+                                    if (!bucket_used[b])
+                                    {
+                                        const std::size_t npc_slot =
+                                            gameplay::SelectNpcHeldWeaponSlotIndex(
+                                                ni,
+                                                diagnostic_scene_presentation_->player_weapon_count,
+                                                npcs[ni].in_cover);
+                                        bucket_weapon_slot[b] =
+                                            (npc_slot < rt.slot_weapon_archetypes.size())
+                                                ? npc_slot
+                                                : 0U;
+                                    }
                                     bucket_used[b] = true;
                                     if (npcs[ni].is_alive() && npcs[ni].is_moving())
                                         bucket_moving[b] = true;
@@ -15625,7 +15763,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         .aiming_or_firing = b_aiming,
                                         .reloading = false,
                                         .downed = b_downed,
-                                        .weapon_stance = gameplay::ActorWeaponStance::Rifle,
+                                        .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
+                                            static_cast<std::uint8_t>(
+                                                rt.slot_weapon_archetypes[bucket_weapon_slot[b]])),
                                     });
                                 const asset::CookedAnimationClipIR& clip =
                                     variant.bundle->clips[clip_idx];
@@ -15884,8 +16024,54 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.65F);
                                     break;
                                 case multiplayer::CoopEventKind::ThrowableToss:
+                                {
+                                    const auto clamp_ev_coord = [](const float v) noexcept -> float {
+                                        return std::clamp(SanitizeFiniteOrZero(v),
+                                            -multiplayer::kMpCoopMaxCoordinateAbs,
+                                            multiplayer::kMpCoopMaxCoordinateAbs);
+                                    };
+                                    const asset::Float3IR origin{
+                                        .x = clamp_ev_coord(ev.vec_a[0U]),
+                                        .y = clamp_ev_coord(ev.vec_a[1U]),
+                                        .z = clamp_ev_coord(ev.vec_a[2U]),
+                                    };
+                                    const asset::Float3IR velocity{
+                                        .x = clamp_ev_coord(ev.vec_b[0U]),
+                                        .y = clamp_ev_coord(ev.vec_b[1U]),
+                                        .z = clamp_ev_coord(ev.vec_b[2U]),
+                                    };
+                                    const float fuse = (std::isfinite(ev.scalar_a) && ev.scalar_a > 0.0F)
+                                        ? std::clamp(ev.scalar_a, 0.05F,
+                                              multiplayer::kMpCoopMaxFuseSeconds)
+                                        : 1.25F;
+                                    if (rt.mission_world != nullptr)
+                                    {
+                                        if (const auto handle =
+                                                rt.mission_world->SpawnRemoteThrowable(
+                                                    origin, velocity, fuse,
+                                                    100U + static_cast<std::uint32_t>(ev.peer_slot)))
+                                        {
+                                            if (rt.visual_throwable_count <
+                                                DiagnosticScenePresentation::
+                                                    NonSandboxTacticalRuntime::
+                                                        kMaxNonSandboxVisualThrowables)
+                                            {
+                                                rt.visual_throwables[rt.visual_throwable_count++] =
+                                                    DiagnosticScenePresentation::
+                                                        NonSandboxTacticalRuntime::
+                                                            NonSandboxVisualThrowable{
+                                                                .handle = *handle,
+                                                                .position = origin,
+                                                                .velocity = velocity,
+                                                                .fuse_remaining_seconds = fuse,
+                                                                .is_remote = true,
+                                                            };
+                                            }
+                                        }
+                                    }
                                     enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Throw, 0.65F);
                                     break;
+                                }
                                 case multiplayer::CoopEventKind::NpcDamaged:
                                 {
                                     const float clamped_dmg = std::isfinite(ev.scalar_a)
@@ -16540,9 +16726,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         render_packet.atmosphere = movie_is_active
             ? runtime::RenderSceneAtmosphere{}
             : CurrentRenderAtmosphere();
-        render_packet.draw_list = movie_is_active
-            ? opening_movie_draw_list_
-            : CurrentFrontEndDrawList();
+        const bool movie_captions_active = movie_is_active &&
+            telemetry_and_panel_state_ != nullptr &&
+            telemetry_and_panel_state_->caption_strip != nullptr &&
+            telemetry_and_panel_state_->caption_strip->texture.valid() &&
+            !telemetry_and_panel_state_->caption_overlay_draw_list.empty();
+        render_packet.draw_list = movie_captions_active
+            ? telemetry_and_panel_state_->caption_overlay_draw_list
+            : (movie_is_active ? opening_movie_draw_list_ : CurrentFrontEndDrawList());
         render_packet.mesh_draw_list = movie_is_active
             ? kEmptyMeshDrawList
             : CurrentFrontEndMeshDrawList();
@@ -19169,6 +19360,40 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         ? runtime::RenderMeshColorRgba8{76U, 224U, 138U, 255U}
                         : runtime::RenderMeshColorRgba8{242U, 192U, 78U, 255U},
                     .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                });
+            }
+        }
+    }
+
+    // Active non-sandbox arcing throwables (reuses pickup_mesh_handle, 0 extra GPU textures;
+    // skipped on minimal RetailPs2 geometry-only scenes with no actor or pickup mesh).
+    if (presentation.tactical_runtime != nullptr &&
+        presentation.tactical_runtime->mission_world != nullptr &&
+        presentation.tactical_runtime->visual_throwable_count > 0U &&
+        presentation.tactical_runtime->mission_world->active_throwable_count() > 0U &&
+        (graphics_settings_.enhanced_lighting ||
+            presentation.tactical_runtime->iso_actor_gpu.valid() ||
+            presentation.tactical_runtime->pickup_mesh_handle.valid()) &&
+        EnsureNonSandboxPickupMesh(*presentation.tactical_runtime))
+    {
+        const auto& rt = *presentation.tactical_runtime;
+        for (std::size_t vi = 0U; vi < rt.visual_throwable_count; ++vi)
+        {
+            if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                break;
+            const auto& v = rt.visual_throwables[vi];
+            if (const auto proj_clip = runtime::ComposeObjectToClip(
+                    oriented_camera,
+                    MakeSandboxTranslationScale(v.position, 0.36F, 0.36F, 0.36F)))
+            {
+                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                    .mesh = rt.pickup_mesh_handle,
+                    .object_to_clip = *proj_clip,
+                    .color = v.is_remote
+                        ? runtime::RenderMeshColorRgba8{96U, 228U, 255U, 255U}
+                        : runtime::RenderMeshColorRgba8{255U, 196U, 64U, 255U},
+                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .world_origin = SanitizeFloat3OrZero(v.position),
                 });
             }
         }
@@ -25835,6 +26060,7 @@ void OmegaApp::FinalizeNonSandboxCheckpointRestore(
     rt.recoil_kick_state = {};
     rt.player_reload_anim_remaining_seconds = 0.0F;
     rt.tracer_count = 0U;
+    rt.visual_throwable_count = 0U;
     muzzle_flash_remaining_seconds_ = 0.0F;
     hit_marker_remaining_seconds_ = 0.0F;
     rt.mission_debrief_open = rt.session.mission_completed;
@@ -26313,6 +26539,7 @@ bool OmegaApp::PlayPcMovie(const PcMovieBrowser& browser)
         opening_movie_player_ = std::move(player);
         opening_movie_skip_armed_ = false;
         opening_movie_audio_clock_ = {};
+        LoadMovieSubtitlesForStem(browser.entries[browser.selected].member_name);
         sdl_input_->RequestControlReset();
         return true;
     }
@@ -27424,9 +27651,14 @@ void OmegaApp::RefreshCaptionStrip() noexcept
             strip.last_high_contrast = high_contrast;
         }
 
-        // Compose active base DiagnosticPlay overlay commands + bottom-center caption strip.
+        // Compose active base movie / DiagnosticPlay overlay commands + bottom-center caption strip.
         std::vector<runtime::RenderTextureBlitCommand> commands;
-        if (enhanced_hud_active())
+        if (IsBootSequenceActive(boot_sequence_state_) && !opening_movie_draw_list_.empty())
+        {
+            const auto base_cmds = opening_movie_draw_list_.commands();
+            commands.assign(base_cmds.begin(), base_cmds.end());
+        }
+        else if (enhanced_hud_active())
         {
             const auto base_cmds = state.enhanced_hud->draw_list.commands();
             commands.assign(base_cmds.begin(), base_cmds.end());
@@ -31851,6 +32083,77 @@ void OmegaApp::ResetTransientGameplayUiOnFrontEndExit() noexcept
         telemetry_and_panel_state_->subtitle_queue.Clear();
     ReleaseCaptionStrip();
     ReleaseEnhancedTacticalHud();
+}
+
+void OmegaApp::LoadMovieSubtitlesForStem(const std::string_view movie_stem) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    auto& state = *telemetry_and_panel_state_;
+    state.movie_subtitles.clear();
+    state.next_movie_subtitle_index = 0U;
+    state.movie_subtitle_elapsed_ms = 0ULL;
+    state.subtitle_queue.Clear();
+    ReleaseCaptionStrip();
+    if (movie_stem.empty() || content_ == nullptr || !content_->game_data.has_value())
+        return;
+    try
+    {
+        if (auto cues = content_->game_data->LoadMovieSubtitles(movie_stem, 128U); cues.has_value())
+            state.movie_subtitles = std::move(*cues);
+    }
+    catch (...)
+    {
+        state.movie_subtitles.clear();
+    }
+}
+
+void OmegaApp::AdvanceMovieSubtitles(const std::uint64_t delta_ms) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    auto& state = *telemetry_and_panel_state_;
+    if (state.movie_subtitles.empty() && state.subtitle_queue.empty())
+        return;
+    state.movie_subtitle_elapsed_ms += delta_ms;
+    if (delta_ms > 0ULL && !state.subtitle_queue.empty())
+    {
+        const std::uint32_t clamped_delta = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(delta_ms, std::numeric_limits<std::uint32_t>::max()));
+        state.subtitle_queue.Advance(clamped_delta);
+    }
+    while (state.next_movie_subtitle_index < state.movie_subtitles.size() &&
+           state.movie_subtitles[state.next_movie_subtitle_index].start_ms <=
+               state.movie_subtitle_elapsed_ms)
+    {
+        const retail::SubCueIR& cue = state.movie_subtitles[state.next_movie_subtitle_index++];
+        if (!cue.text.empty() && accessibility_settings_.audio_cue_captions)
+        {
+            const std::uint32_t raw_dur =
+                (cue.end_ms > cue.start_ms) ? (cue.end_ms - cue.start_ms) : 2800U;
+            const std::uint32_t dur_ms = std::clamp(
+                raw_dur, 1000U, runtime::SubtitleQueue::kMaxDurationMs);
+            std::string_view speaker = cue.speaker_tag;
+            if (speaker.size() >= 2U && speaker.front() == '[' && speaker.back() == ']')
+                speaker = speaker.substr(1U, speaker.size() - 2U);
+            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                speaker.empty() ? std::string_view{"MOVIE"} : speaker,
+                cue.text, dur_ms);
+        }
+    }
+    RefreshCaptionStrip();
+}
+
+void OmegaApp::ClearMovieSubtitles() noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    auto& state = *telemetry_and_panel_state_;
+    state.movie_subtitles.clear();
+    state.next_movie_subtitle_index = 0U;
+    state.movie_subtitle_elapsed_ms = 0ULL;
+    state.subtitle_queue.Clear();
+    ReleaseCaptionStrip();
 }
 
 void OmegaApp::ClosePauseMenu(const bool refresh_hud) noexcept

@@ -7872,6 +7872,233 @@ GameDataService::LoadLevelSubtitles(
     }
 }
 
+std::expected<std::vector<retail::SubCueIR>, GameDataError>
+GameDataService::LoadMovieSubtitles(
+    const std::string_view movie_stem, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto normalize_movie_stem = [&to_upper_ascii](const std::string_view raw) -> std::string {
+        if (raw.empty() ||
+            raw.find('/') != std::string_view::npos ||
+            raw.find('\\') != std::string_view::npos ||
+            raw.find("..") != std::string_view::npos ||
+            raw.find('\0') != std::string_view::npos)
+        {
+            return {};
+        }
+        for (const char ch : raw)
+        {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (uch < 0x20U || uch >= 0x7FU)
+                return {};
+        }
+        std::string out = to_upper_ascii(raw);
+        if (out.ends_with(".PSS") || out.ends_with(".SUB"))
+            out.resize(out.size() - 4U);
+        if (out.empty() || out == ".")
+            return {};
+        return out;
+    };
+
+    const std::string target_stem = normalize_movie_stem(movie_stem);
+    if (target_stem.empty() || max_cues == 0U)
+        return std::vector<retail::SubCueIR>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 4096U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
+    struct SubRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<SubRef> sub_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".SUB" && stem == target_stem)
+        {
+            sub_refs.push_back(SubRef{vfs_path, off, sz});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool skip_opening_movie_hog) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            if (skip_opening_movie_hog && entry.game_path == kOpeningMovieArchiveGamePath)
+                continue;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U);
+            }
+            else
+            {
+                record_member(entry.game_path, 0U, entry.byte_size, entry.game_path);
+            }
+        }
+    };
+
+    try
+    {
+        if (impl_->opening_movie_archive_state == OpeningMovieArchiveState::Ready)
+        {
+            const auto mounted_entries =
+                impl_->files.ListFileEntries(kOpeningMovieArchiveMountRoot, kMaxScopeFiles);
+            if (mounted_entries)
+            {
+                for (const vfs::VfsFileEntry& entry : *mounted_entries)
+                {
+                    if (total_indexed >= kMaxIndexedMembers)
+                        break;
+                    record_member(entry.game_path, 0U, entry.byte_size, entry.game_path);
+                }
+            }
+        }
+
+        scan_scope("ZMEDIA", impl_->opening_movie_archive_state == OpeningMovieArchiveState::Ready);
+        scan_scope("GAMEDATA/FRONTEND", false);
+
+        if (sub_refs.empty())
+            return std::vector<retail::SubCueIR>{};
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        for (const SubRef& ref : sub_refs)
+        {
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                continue;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            const auto decoded = retail::DecodeSubScript(buf, decode_limits);
+            if (!decoded || decoded->cues.empty())
+                continue;
+            std::vector<retail::SubCueIR> cues;
+            const std::size_t count = std::min<std::size_t>(decoded->cues.size(), target_max);
+            cues.reserve(count);
+            for (std::size_t i = 0U; i < count; ++i)
+                cues.push_back(decoded->cues[i]);
+            return cues;
+        }
+
+        return std::vector<retail::SubCueIR>{};
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ReadFailed, "allocation failed while loading movie subtitles"));
+    }
+}
+
 std::expected<std::vector<LoadedWeaponCurve>, GameDataError>
 GameDataService::LoadLevelWeaponCurves(
     const std::string_view level_code, const std::size_t max_weapons) const

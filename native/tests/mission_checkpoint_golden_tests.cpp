@@ -3071,6 +3071,131 @@ void TestWave51CoopRemoteNpcDamageAndSharedObjectiveMaskSync()
     Check(step_a == step_b,
         "single-player StepWorld replay remains bit-exact after checkpoint restore");
 }
+
+void TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint()
+{
+    using omega::app::NonSandboxThrowableStepResult;
+    using omega::gameplay::ProjectileHandle;
+
+    const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(false, false)};
+    auto make_world = [&](TacticalMissionWorld& w, TacticalGameplaySession& s) {
+        w.BuildCollisionFromSpatialMeshes(meshes);
+        w.ConfigureDefaultMissionGraph(
+            {0.0F, 0.0F, kMissionPlayerColliderRadius},
+            {0.0F, 80.0F, kMissionPlayerColliderRadius});
+        // NPC stationary at y=22m (40 HP): inside bounce Impact noise radius and fuse detonation splash!
+        w.AddPatrolNpc(
+            {0.0F, 22.0F, kMissionPlayerColliderRadius},
+            {0.0F, 22.0F, kMissionPlayerColliderRadius}, 40.0F);
+        s.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+        // Complete Infiltrate so Neutralize (EliminateGroup) is Active when detonation lands.
+        Check(w.SyncSharedObjectiveMask(s, 0x1U) == 1U,
+            "pre-complete Infiltrate objective so Neutralize is Active");
+    };
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    make_world(world, session);
+
+    // 1. Spawn throwable on throw_pressed == true and verify launch params + active count.
+    const NonSandboxThrowableStepResult throw_step =
+        world.StepThrowables(session, 0.05F, true, {0.0F, 1.0F, 0.0F});
+    Check(throw_step.spawned && world.throwables_spawned() == 1U &&
+              world.active_throwable_count() == 1U &&
+              std::fabs(throw_step.fuse_seconds - 1.25F) <= 1.0e-5F &&
+              std::fabs(throw_step.launch_velocity.y - 18.0F) <= 1.0e-4F,
+        "StepThrowables spawns arcing throwable and tracks active count");
+
+    const TacticalWorldSnapshot midflight_snap = world.CaptureCheckpoint(session);
+
+    // 2. Step until bounce + fuse detonation; verify bounce distraction noise and splash kill.
+    bool saw_bounce_alert = false;
+    bool saw_detonation_kill = false;
+    for (int i = 0; i < 30; ++i)
+    {
+        const NonSandboxThrowableStepResult step =
+            world.StepThrowables(session, 0.05F, false, {0.0F, 1.0F, 0.0F});
+        if (step.bounce_count > 0U && world.npcs()[0U].ai.state == NpcState::Alerted &&
+            world.npcs()[0U].ai.has_last_seen)
+        {
+            saw_bounce_alert = true;
+        }
+        if (step.detonation_count > 0U && step.splash_npc_neutralized == 1U &&
+            step.hit_npc_count == 1U && step.hit_npcs[0U].neutralized)
+        {
+            saw_detonation_kill = true;
+            break;
+        }
+    }
+    Check(saw_bounce_alert && world.throwable_bounces() >= 1U,
+        "throwable bounce emits Impact noise stimulus alerting nearby patrolling NPC");
+    Check(saw_detonation_kill && world.throwable_detonations() == 1U &&
+              world.throwable_splash_hits() == 1U && world.active_throwable_count() == 0U &&
+              world.live_npc_count() == 0U && world.npcs_neutralized() == 1U &&
+              (world.active_checkpoint_mask() & 0x3U) == 0x3U,
+        "throwable detonation applies BVH-occluded splash kill and advances EliminateGroup objective");
+
+    // 3. RestoreCheckpoint clears mid-flight projectiles and restores live NPC cleanly.
+    Check(world.RestoreCheckpoint(session, midflight_snap) &&
+              world.active_throwable_count() == 0U &&
+              world.live_npc_count() == 1U && !world.npcs()[0U].defeated,
+        "RestoreCheckpoint clears active throwables and restores pre-detonation NPC state");
+
+    // 4. SpawnRemoteThrowable is visual/audio-only (0 damage, 0 splash, does not inflate local counters).
+    const std::optional<ProjectileHandle> remote_proj = world.SpawnRemoteThrowable(
+        {0.0F, 22.0F, 2.0F}, {0.0F, 0.0F, 0.0F}, 0.15F, 101U);
+    Check(remote_proj.has_value() && world.active_throwable_count() == 1U &&
+              world.throwables_spawned() == 1U,
+        "SpawnRemoteThrowable spawns remote projectile without incrementing local throwables_spawned");
+    bool remote_detonated = false;
+    for (int i = 0; i < 6; ++i)
+    {
+        const NonSandboxThrowableStepResult step =
+            world.StepThrowables(session, 0.05F, false, {0.0F, 1.0F, 0.0F});
+        if (step.detonation_count > 0U)
+        {
+            remote_detonated = true;
+            Check(step.splash_npc_hits == 0U && step.splash_npc_neutralized == 0U,
+                "remote throwable detonation deals zero splash damage");
+            break;
+        }
+    }
+    Check(remote_detonated && world.active_throwable_count() == 0U &&
+              world.live_npc_count() == 1U && world.throwable_detonations() == 1U,
+        "remote throwable detonates cleanly leaving local NPCs and local detonation counters untouched");
+
+    // 5. Bit-exact deterministic replay across two identical worlds stepping StepWorld + StepThrowables.
+    TacticalMissionWorld world_a;
+    TacticalGameplaySession session_a;
+    make_world(world_a, session_a);
+
+    TacticalMissionWorld world_b;
+    TacticalGameplaySession session_b;
+    make_world(world_b, session_b);
+
+    bool replay_match = true;
+    for (int i = 0; i < 30; ++i)
+    {
+        const TacticalWorldStepResult w_a = world_a.StepWorld(
+            session_a, TacticalStepInput{.step_ms = 50U}, {0.0F, 1.0F, 0.0F}, false);
+        const NonSandboxThrowableStepResult t_a =
+            world_a.StepThrowables(session_a, 0.05F, i == 0, {0.0F, 1.0F, 0.0F});
+
+        const TacticalWorldStepResult w_b = world_b.StepWorld(
+            session_b, TacticalStepInput{.step_ms = 50U}, {0.0F, 1.0F, 0.0F}, false);
+        const NonSandboxThrowableStepResult t_b =
+            world_b.StepThrowables(session_b, 0.05F, i == 0, {0.0F, 1.0F, 0.0F});
+
+        if (!(w_a == w_b) || !(t_a == t_b))
+        {
+            replay_match = false;
+            break;
+        }
+    }
+    Check(replay_match &&
+              world_a.CaptureCheckpoint(session_a) == world_b.CaptureCheckpoint(session_b),
+        "StepWorld + StepThrowables replay is bit-exact across identical worlds");
+}
 } // namespace
 
 int main()
@@ -3093,6 +3218,7 @@ int main()
     TestWave32DeterministicStaggeredNpcCoverPhasesAnimPosesAndReplay();
     TestWave32UndersideSlabSubFloorRescueTableStepOffAndDeadEndYawGuard();
     TestWave51CoopRemoteNpcDamageAndSharedObjectiveMaskSync();
+    TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint();
 
     if (g_failures != 0)
     {

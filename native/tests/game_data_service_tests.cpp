@@ -4661,6 +4661,110 @@ void RunWave36ModalUiScreenTests(const std::uint64_t nonce)
     std::filesystem::remove_all(root, dir_error);
     Check(!dir_error, "Wave 36 modal UI synthetic test tree is removed");
 }
+
+void RunWave52MovieSubtitleTests(const std::uint64_t nonce)
+{
+    const auto root =
+        std::filesystem::temp_directory_path() / ("openomega-wave52-sub-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+    std::filesystem::create_directories(root / "ZMEDIA", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_error);
+    Check(!dir_error, "Wave 52 movie subtitle test directories are created");
+    if (dir_error)
+        return;
+
+    const std::string intro_sub =
+        "# synthetic movie subtitle fixture\n"
+        "0:01:00 0:03:50 [OP_CTRL]\n"
+        "Signal lock confirmed.\n"
+        "0:04:00 0:07:25 [OP_LEAD]\n"
+        "Proceed to waypoint.\n";
+    const std::string other_sub =
+        "0:00:50 0:02:00 [OTHER]\n"
+        "Wrong stem cue.\n";
+    const std::string direct_sub =
+        "0:02:00 0:05:00 [DIRECT]\n"
+        "Direct folder subtitle.\n";
+    const std::string frontend_sub =
+        "0:01:25 0:04:00 [SHELL]\n"
+        "Frontend fallback subtitle.\n";
+
+    const auto zmovies_hog = MakeHog({
+        HogMember{.name = "INTRO.PSS", .payload = Bytes("synthetic-movie-bytes")},
+        HogMember{.name = "OTHER.SUB", .payload = Bytes(other_sub)},
+        HogMember{.name = "intro.sub", .payload = Bytes(intro_sub)},
+    });
+
+    const bool wrote =
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "ZMEDIA" / "ZMOVIES.HOG", zmovies_hog) &&
+        WriteText(root / "ZMEDIA" / "DIRECT_CLIP.SUB", direct_sub) &&
+        WriteText(root / "GAMEDATA" / "FRONTEND" / "MENU_CLIP.SUB", frontend_sub);
+    Check(wrote, "Wave 52 movie subtitle test fixture is written");
+    if (wrote)
+    {
+        auto svc = omega::content::GameDataService::Open({.root = root});
+        Check(svc.has_value(), "Wave 52 movie subtitle service opens");
+        if (svc)
+        {
+            const auto from_pss = svc->LoadMovieSubtitles("INTRO.PSS");
+            Check(from_pss.has_value() && from_pss->size() == 2U &&
+                      (*from_pss)[0].speaker_tag == "[OP_CTRL]" &&
+                      (*from_pss)[0].text == "Signal lock confirmed." &&
+                      (*from_pss)[1].speaker_tag == "[OP_LEAD]" &&
+                      (*from_pss)[1].text == "Proceed to waypoint.",
+                "LoadMovieSubtitles resolves INTRO.PSS to exact INTRO.SUB cues");
+
+            const auto from_stem = svc->LoadMovieSubtitles("intro");
+            Check(from_stem.has_value() && from_stem->size() == 2U && *from_stem == *from_pss,
+                "LoadMovieSubtitles resolves lowercase bare stem case-insensitively");
+
+            const auto clamped = svc->LoadMovieSubtitles("INTRO.SUB", 1U);
+            Check(clamped.has_value() && clamped->size() == 1U &&
+                      (*clamped)[0] == (*from_pss)[0],
+                "LoadMovieSubtitles strips .SUB suffix and clamps to max_cues");
+
+            const auto direct = svc->LoadMovieSubtitles("DIRECT_CLIP");
+            Check(direct.has_value() && direct->size() == 1U &&
+                      (*direct)[0].speaker_tag == "[DIRECT]" &&
+                      (*direct)[0].text == "Direct folder subtitle.",
+                "LoadMovieSubtitles falls back to direct ZMEDIA/ .SUB files");
+
+            const auto frontend = svc->LoadMovieSubtitles("menu_clip.pss");
+            Check(frontend.has_value() && frontend->size() == 1U &&
+                      (*frontend)[0].speaker_tag == "[SHELL]" &&
+                      (*frontend)[0].text == "Frontend fallback subtitle.",
+                "LoadMovieSubtitles falls back to GAMEDATA/FRONTEND/ .SUB files");
+
+            const auto missing = svc->LoadMovieSubtitles("MISSING_MOVIE");
+            Check(missing.has_value() && missing->empty(),
+                "LoadMovieSubtitles returns empty vector cleanly when stem is absent");
+
+            const auto zero_max = svc->LoadMovieSubtitles("INTRO", 0U);
+            Check(zero_max.has_value() && zero_max->empty(),
+                "LoadMovieSubtitles returns empty vector when max_cues is 0");
+
+            for (const std::string_view bad :
+                 {"", ".", "..", "../INTRO", "ZMEDIA/INTRO", "A\\INTRO", ".PSS", ".SUB"})
+            {
+                const auto rejected = svc->LoadMovieSubtitles(bad);
+                Check(rejected.has_value() && rejected->empty(),
+                    "LoadMovieSubtitles rejects empty and path-traversal movie stems cleanly");
+            }
+
+            omega::content::GameDataService moved_svc = std::move(*svc);
+            (void)moved_svc;
+            CheckError(svc->LoadMovieSubtitles("INTRO"),
+                omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadMovieSubtitles fails with ForeignService");
+        }
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 52 movie subtitle synthetic test tree is removed");
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -5888,6 +5992,7 @@ int GameDataServiceFailureCount()
     RunRichIsoLoaderTests(nonce);
     RunWave30ModularActorWeaponAndBnkTests(nonce);
     RunWave36ModalUiScreenTests(nonce);
+    RunWave52MovieSubtitleTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");
