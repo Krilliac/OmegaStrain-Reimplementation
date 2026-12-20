@@ -579,8 +579,9 @@ struct Ps2DirEntry final
         if (count > alloc_end)
             return std::nullopt;
         if (count == 0U)
-            return first == kPs2EndOfChain ? std::optional<std::vector<std::uint32_t>>{{}}
-                                           : std::nullopt;
+            return first == kPs2EndOfChain
+                       ? std::optional<std::vector<std::uint32_t>>{std::in_place}
+                       : std::nullopt;
         if (first == kPs2EndOfChain)
             return std::nullopt;
         std::vector<std::uint32_t> chain;

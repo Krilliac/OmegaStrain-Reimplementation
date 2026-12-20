@@ -3233,10 +3233,10 @@ struct SandboxSurface final
 [[nodiscard]] asset::Float3IR LiftDiagnosticVertexLightingColor(
     const asset::Float3IR& raw) noexcept
 {
-    constexpr float kPs2GsMaxOverbright = 255.0F / 128.0F;
-    constexpr float kShadowAmbientFloor = 0.075F;
-    constexpr float kShadowToeEnd = 0.30F;
     const auto lift_gs = [](const float v) noexcept -> float {
+        constexpr float kPs2GsMaxOverbright = 255.0F / 128.0F;
+        constexpr float kShadowAmbientFloor = 0.075F;
+        constexpr float kShadowToeEnd = 0.30F;
         if (!std::isfinite(v))
             return 1.0F;
         const float clamped = std::clamp(v, 0.0F, kPs2GsMaxOverbright);
