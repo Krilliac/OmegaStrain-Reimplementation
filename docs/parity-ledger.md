@@ -167,6 +167,26 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Controller focus in Create Agent
+
+The unadapted preview highlighted a label but submitted several unbound
+bracket and shoulder groups near Randomize. The bound Gender group was
+projected outside the left edge. For a nonempty controller selection,
+draw marker leaves in a bracket group relative to its own visible, enabled
+button. Place the group at the same GUI rectangle center as the text,
+preserving horizontal binding scale and child animation. Do not synthesize
+a second marker for a child that has its own widget claim. Standalone
+legend graphics and other screens keep the existing transform path.
+An empty selection still allows the original diagnostic visual walk.
+
+At animation ticks 5 and 30, the local 640 by 448 compositor rendered
+all five focus choices in both modes. In the list area the differences
+between modes stayed on the selected row, clear of the left edge.
+In 1280 by 896 captures of both starting presets, controller corrections
+stayed inside the Gender and Randomize area. Four keyboard captures
+matched the earlier build byte for byte. These results concern focus
+indicators only. Original submenu behavior and precise opacity are open.
+
 ### Create Agent framing
 
 The original no-save views show standing figures roughly 70 to 73 percent
@@ -391,6 +411,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Creation controller focus | Unbound markers overlapped Randomize and active markers fell off-screen. | Use the selected button center and skip unused templates. Six Release checks passed, with the three compositor checks repeated after adding invalid-coordinate and hidden-child coverage. |
 | 2026-12-20 | Create Agent framing | Fixed framing undersized the actor. Comparing different animation frames initially included changes across the backdrop. | Fit the rotated pose and compare matching frame numbers from the earlier install. All 20 pairs stayed inside the drag region. |
 | 2026-12-20 | Hair transparency | Hard cutout exposed scalp. Review caught that a later opaque actor could overwrite blended hair even after reordering the model's own groups. | Defer hair across the live actor and prop interval. The ordering helper matched stable reference order on 87,381 synthetic sequences. Targeted recheck passed. |
 | 2026-12-20 | Grip alignment | Preview centering moved the grip across the wrist. The first distance probe assumed a common axis and the initial captures used variable timing. | Repeated with the runtime eligibility check and fixed steps. Preserved wrist coordinates for 52 eligible slots. Six targeted Release checks passed. |

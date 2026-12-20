@@ -214,6 +214,29 @@ using VisualNodeClaimMap =
         FrontEndAsciiCaseEqual(prefix, "L2_") || FrontEndAsciiCaseEqual(prefix, "R2_");
 }
 
+struct CreationVisualMode
+{
+    bool keyboard = false;
+    std::optional<std::string_view> controller_selection;
+};
+
+[[nodiscard]] bool IsCreationBracket(const asset::FrontendVisualNodeIR& node) noexcept
+{
+    return node.children.empty() && node.texture_member &&
+           content::detail::FrontEndAsciiCaseEqual(*node.texture_member, "bracket.tdx");
+}
+
+[[nodiscard]] bool IsCreationRowMarker(const asset::FrontendVisualNodeIR& node) noexcept
+{
+    if (!node.children.empty() || !node.texture_member)
+        return false;
+    using content::detail::FrontEndAsciiCaseEqual;
+    const std::string_view member = *node.texture_member;
+    return IsCreationBracket(node) || FrontEndAsciiCaseEqual(member.substr(0, 3), "L1_") ||
+           FrontEndAsciiCaseEqual(member.substr(0, 3), "R1_") ||
+           FrontEndAsciiCaseEqual(member.substr(0, 8), "triangle");
+}
+
 // Depth-first preorder over the IE visual tree: each node emits its own
 // triangles under its accumulated world transform (parent_world * local), THEN
 // recurses into its children. This DFS, its mixed claimed/unclaimed sibling
@@ -246,7 +269,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const std::uint32_t animation_tick, VisualNodeClaimMap& claims,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation = false);
+    std::vector<RetailFrontEndRasterTriangle>& out, const CreationVisualMode& creation = {});
 
 // Emits claims belonging to this concrete parent-widget instance only. Claims
 // for another instance of the same shared parent remain pending until that
@@ -261,7 +284,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const std::uint32_t animation_tick, VisualNodeClaimMap& claims,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation)
+    std::vector<RetailFrontEndRasterTriangle>& out, const CreationVisualMode& creation)
 {
     if (budget.exceeded)
         return true;
@@ -277,7 +300,7 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
         if (!claim.drawn || claim.scope == nullptr)
             continue;
         AppendVisualNodeTriangles(*claim.scope, node, claim.world, depth,
-            claim.owner, animation_tick, claims, budget, diag, out, pc_creation);
+            claim.owner, animation_tick, claims, budget, diag, out, creation);
         if (budget.exceeded)
             return true;
     }
@@ -313,12 +336,12 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
     const std::uint32_t animation_tick, VisualNodeClaimMap& claims,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation)
+    std::vector<RetailFrontEndRasterTriangle>& out, const CreationVisualMode& creation)
 {
     if (budget.exceeded || depth >= kMaximumVisualTreeDepth)
         return;
 
-    if (pc_creation && IsCreationControllerArt(node))
+    if (creation.keyboard && IsCreationControllerArt(node))
         return;
     const AffineTransform12 local_transform{
         .column_vectors = node.transform_values,
@@ -469,20 +492,44 @@ void AppendVisualNodeTriangles(const content::FrontEndVisualScope& scope,
         }
     }
 
+    // The creation menu also contains unused marker templates. Only the
+    // bound button owns a live row. Its rectangle is in absolute GUI space,
+    // while the bracket and button icons are relative to the row center.
+    const bool marker_group = creation.controller_selection &&
+        std::any_of(node.children.begin(), node.children.end(), IsCreationBracket);
+    std::optional<AffineTransform12> marker_world;
+    if (marker_group && owner_context && IsSelectableRetailButton(*owner_context) &&
+        owner_context->identifier == *creation.controller_selection)
+    {
+        const auto group = claims.find(&node);
+        if (group != claims.end() &&
+            std::any_of(group->second.begin(), group->second.end(), [&](const auto& claim) {
+                return claim.owner == owner_context && claim.drawn;
+            }))
+        {
+            const auto& rect = owner_context->rectangle;
+            auto anchor = kInterfaceElementAxisBridge;
+            anchor.column_vectors[9] = rect.left + 0.5F * rect.width;
+            anchor.column_vectors[11] = rect.top - 0.5F * rect.height;
+            // The binding narrows the arrow rows relative to the shoulder rows.
+            if (owner_context->binding)
+                anchor.column_vectors[0] = std::abs(owner_context->binding->transform_values[0]);
+            marker_world = anchor;
+        }
+    }
+
     for (const auto& child : node.children)
     {
         const auto claim_entry = claims.find(&child);
-        if (claim_entry == claims.end())
+        const bool claimed = claim_entry != claims.end() &&
+            AppendClaimedVisualNode(child, claim_entry->second, depth + 1U,
+                owner_context, animation_tick, claims, budget, diag, out, creation);
+        if (!claimed)
         {
-            AppendVisualNodeTriangles(scope, child, *world, depth + 1U,
-                owner_context, animation_tick, claims, budget, diag, out, pc_creation);
-            continue;
-        }
-        if (!AppendClaimedVisualNode(child, claim_entry->second, depth + 1U,
-                owner_context, animation_tick, claims, budget, diag, out, pc_creation))
-        {
-            AppendVisualNodeTriangles(scope, child, *world, depth + 1U,
-                owner_context, animation_tick, claims, budget, diag, out, pc_creation);
+            const bool marker = marker_group && IsCreationRowMarker(child);
+            if (!marker || marker_world)
+                AppendVisualNodeTriangles(scope, child, marker ? *marker_world : *world,
+                    depth + 1U, owner_context, animation_tick, claims, budget, diag, out, creation);
         }
         if (budget.exceeded)
             return;
@@ -624,7 +671,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
     const std::uint32_t animation_tick,
     TriangleAppendBudget& budget,
     RetailFrontEndFrameDiagnostics* const diag,
-    std::vector<RetailFrontEndRasterTriangle>& out, const bool pc_creation = false)
+    std::vector<RetailFrontEndRasterTriangle>& out, const CreationVisualMode& creation = {})
 {
     if (budget.exceeded || depth >= kMaximumVisualTreeDepth)
         return;
@@ -648,7 +695,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
                     const auto first = out.size();
                     AppendVisualNodeTriangles(*claim.scope, *node, claim.world,
                         0U, claim.owner, animation_tick, claims, budget, diag,
-                        out, pc_creation);
+                        out, creation);
                     if (budget.exceeded)
                         return;
                     // Only consider the first nonempty group immediately
@@ -677,7 +724,7 @@ void AppendWidgetVisualTriangles(const content::FrontEndScreenBundle& bundle,
     for (const auto& child : widget.children)
     {
         AppendWidgetVisualTriangles(bundle, child, depth + 1U, false, claims,
-            primary, animation_tick, budget, diag, out, pc_creation);
+            primary, animation_tick, budget, diag, out, creation);
         if (budget.exceeded)
             return;
     }
@@ -1126,9 +1173,15 @@ RetailFrontEndFrameResult ComposeRetailFrontEndFrame(
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
         }
         PrimaryVisualGroup primary{*scope};
+        CreationVisualMode creation{};
+        if (bundle.key() == content::FrontEndScreenKey::CreateAgent)
+        {
+            creation.keyboard = adapt_ps2_text_for_pc;
+            if (!creation.keyboard && !selected_widget_identifier.empty())
+                creation.controller_selection = selected_widget_identifier;
+        }
         AppendWidgetVisualTriangles(bundle, root_widget, 0U, true, claims,
-            primary, animation_tick, triangle_budget, diagnostics, triangles,
-            adapt_ps2_text_for_pc && bundle.key() == content::FrontEndScreenKey::CreateAgent);
+            primary, animation_tick, triangle_budget, diagnostics, triangles, creation);
         if (triangle_budget.exceeded)
             return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
         // Phase 2 GUI text pass. The experimental PROJECT policy appends glyph
