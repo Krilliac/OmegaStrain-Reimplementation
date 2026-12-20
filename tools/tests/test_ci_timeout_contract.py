@@ -130,6 +130,7 @@ class WindowsCiTimeoutContractTests(unittest.TestCase):
         self.assertIn("          SDL_GPU_DRIVER: direct3d12\n", step_body)
         self.assertIn("          OPENOMEGA_HEADLESS: '1'\n", step_body)
         self.assertEqual(step_body.count("omega_sdl_gpu_texture_smoke.exe"), 1)
+        self.assertEqual(step_body.count("omega_sdl_gpu_mesh_smoke.exe"), 1)
         opening_movie = "omega_app_opening_movie_smoke.exe"
         composed_menu = "omega_app_capture_smoke.exe"
         self.assertEqual(step_body.count(opening_movie), 1)

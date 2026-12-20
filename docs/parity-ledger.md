@@ -58,10 +58,26 @@ respectively, 2853, 2712 and 1131 pixels changed in paired fixed-step captures.
 All differences fell within 108 pixels of (148, 748). Normal play screenshots
 were also inspected for MINSK and TORONTO1. Real-time simulation varied.
 
+### Material checks for P-06
+
+The opt-in `actor_bundle_disc_tests` run against the ISO found 252 bound
+part observations across 18 levels. All 252 had a triangle with nonzero UV
+area. For 54, the full UV span was at most one texel on both axes. Counts
+include repeated parts across levels. These CPU-side observations cannot
+establish which material was sampled at an individual screen pixel.
+
+The D3D12 mesh smoke confirmed both varied and constant UVs in Debug and
+Release. The synthetic pose test exposed a separate mismatch between single
+texture uploads and range lookup. After unifying their slot numbering, the
+three fixed-step Release views above matched the post-radar baseline from
+`1d5c670` pixel for pixel. The native outfit mismatch is still open.
+
 ## Failures
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Material range lookup | The synthetic pose replacement lost slot zero when only a standalone texture existed. | Reproduced one failing assertion before the fix. The sandbox, mesh and textured scene tests passed afterward. |
+| 2026-12-20 | Material coverage | Review found the first check rejected a valid constant UV material. The combined test filter also omitted the separately named disc test. | UV span and area are measurements only. Added positive and negative controls, ran the disc test directly and obtained a review pass. |
 | 2026-12-20 | Build and review | Long PATH exceeded cmd limits. Review caught a missing test forwarder and absent CI execution for the texture smoke. | Resolved with a process-local PATH, restored helper, explicit Windows GPU step and contract assertion. Independent follow-up review passed. |
 | 2026-12-20 | GPU readback | The 4×4 probe retained a preceding headless fence. | Reproduced before the wait. Four Debug GPU smokes passed after it. No pixel corruption inferred. |
 | 2026-12-20 | Input | Focus loss followed by queued key and pointer events restored held controls and masked the next key edge. | Reproduced in default mode. Release and Debug input tests passed with same-pump suppression. |

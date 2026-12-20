@@ -484,6 +484,41 @@ struct OmegaAppTestAccess final
         }
     }
 
+    // Exercise the single-texture representation with a real texture handle.
+    // Leave the existing untextured NPC fixture and its shared pose slots alone.
+    [[nodiscard]] static bool InstallSinglePlayerTexture(OmegaApp& app)
+    {
+        if (!app.host_ || !app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        if (!sb.iso_actor_bundle || sb.iso_actor_bundle->part_ranges.size() != 1U ||
+            !sb.iso_actor_bundle->part_textures.empty() || !sb.iso_player_gpu.textures.empty())
+            return false;
+        auto& bundle = *sb.iso_actor_bundle;
+        bundle.texture = content::OwnedRgba8Texture{
+            .width = 1U, .height = 1U, .rgba8_pixels = {16U, 160U, 240U, 255U}};
+        sb.iso_player_gpu.textures.reserve(1U);
+        auto handle = app.host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+            .width = 1U, .height = 1U,
+            .pixels = std::as_bytes(std::span{bundle.texture->rgba8_pixels})});
+        if (!handle)
+            return false;
+        sb.iso_player_gpu.textures.push_back(*handle);
+        bundle.part_ranges.front().texture_index = 0U;
+        sb.player_skin_dirty = true;
+        return true;
+    }
+
+    [[nodiscard]] static bool PlayerUsesSingleTexture(const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        const auto& gpu = app.diagnostic_scene_presentation_->sandbox->iso_player_gpu;
+        return gpu.parts.size() == 1U && gpu.parts.front().texture_index == 0U &&
+            gpu.textures.size() == 1U && gpu.textures.front().valid();
+    }
+
     [[nodiscard]] static std::size_t SandboxActivePlayerClipIndex(
         const OmegaApp& app) noexcept
     {
@@ -14773,9 +14808,13 @@ void TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(
         Check(Access::InstallSyntheticWave59ActorsAndPoseSlots(app),
             "Wave 59 --3d-sandbox installs synthetic 8-clip player + 4-slot NPC variant cleanly");
 
+        Check(Access::InstallSinglePlayerTexture(app),
+            "synthetic player installs a single texture without a multipart table");
         // 1. 4-slot NPC pose buckets: alive NPC 0 (bucket 0) and downed NPC 1 (bucket 4) isolate cleanly.
         Check(app.StepSandbox3D({}, kDt).has_value(),
             "Wave 59 --3d-sandbox steps 4-slot NPC pose buckets cleanly");
+        Check(Access::PlayerUsesSingleTexture(app),
+            "pose replacement retains texture zero for an explicit single-texture range");
         const std::uint8_t alive_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 0U);
         const std::uint8_t downed_slot = Access::SandboxNpcVariantBucketSlot(app, 0U, 4U);
         Check(alive_slot != downed_slot &&

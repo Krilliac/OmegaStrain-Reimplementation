@@ -398,6 +398,32 @@ enum class CheckerSwatch
     auto released_quad = host.ReleaseRenderMesh(*quad);
     if (!released_quad)
         return Fail("uv quad release failed", released_quad.error());
+
+    // Reuse the same mesh slot and texture. A constant nonzero UV must
+    // deliberately sample one green swatch, never the red origin or flat tint.
+    auto fixed_uvs = quad_uvs;
+    fixed_uvs.fill({0.75F, 0.25F});
+    auto fixed_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+        .uvs = fixed_uvs,
+    });
+    if (!fixed_quad)
+        return Fail("constant UV upload failed", fixed_quad.error());
+    auto fixed_commands = quad_commands;
+    fixed_commands.front().mesh = *fixed_quad;
+    auto fixed_draws = omega::runtime::RenderMeshDrawList::Create(fixed_commands);
+    if (!fixed_draws)
+        return Fail("constant UV draw-list creation failed");
+    packet.mesh_draw_list = *fixed_draws;
+    const auto fixed_pixels =
+        omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    if (!fixed_pixels || !std::ranges::all_of(*fixed_pixels, [](const auto pixel) {
+            return ClassifyCheckerPixel(pixel) == CheckerSwatch::Green;
+        }))
+        return Fail("constant UV did not sample the selected green swatch across the whole quad");
+    if (!host.ReleaseRenderMesh(*fixed_quad))
+        return Fail("constant UV quad release failed");
     auto released_checker = host.ReleaseTexture(*checker_texture);
     if (!released_checker)
         return Fail("uv checker texture release failed", released_checker.error());
@@ -413,7 +439,7 @@ enum class CheckerSwatch
         return Fail("uv checker idle wait failed", idle.error());
 
     std::cout << "omega_sdl_gpu_mesh_smoke: uv checker passed driver=" << driver
-              << " quadrants=" << CheckerSwatchName(quadrant[0]) << ','
+              << " constant_uv=green quadrants=" << CheckerSwatchName(quadrant[0]) << ','
               << CheckerSwatchName(quadrant[1]) << ',' << CheckerSwatchName(quadrant[2]) << ','
               << CheckerSwatchName(quadrant[3]) << '\n';
     return 0;

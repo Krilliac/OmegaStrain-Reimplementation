@@ -101,6 +101,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $smokeNames = @(
             'omega_sdl_gpu_texture_smoke.exe',
+            'omega_sdl_gpu_mesh_smoke.exe',
             'omega_app_opening_movie_smoke.exe',
             'omega_app_capture_smoke.exe'
           )

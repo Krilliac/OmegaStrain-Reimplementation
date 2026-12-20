@@ -4325,6 +4325,18 @@ struct EvaluatedIsoActorBundleMesh
     };
 }
 
+// Keep range resolution and GPU uploads on the same slot numbering. The
+// optional single material supplies slot zero only without a multipart table.
+[[nodiscard]] std::span<const content::OwnedRgba8Texture> ActorTextureSlots(
+    const content::LoadedSkinnedActorBundle& bundle) noexcept
+{
+    if (!bundle.part_textures.empty())
+        return bundle.part_textures;
+    if (bundle.texture)
+        return {&*bundle.texture, 1U};
+    return {};
+}
+
 // Bounded CPU linear-blend skinning helper for live ISO .SKM + .SKEL + .SKA actors.
 // Skins vertices FIRST, then computes the POST-SKINNING AABB so feet always sit flush
 // at z=0.0F at native world height (~5.26 units), preserves real decoded .SKM part UVs,
@@ -4799,21 +4811,19 @@ struct EvaluatedIsoActorBundleMesh
                 all_indices.begin() + static_cast<std::ptrdiff_t>(first + count));
         };
 
+        const auto texture_slots = ActorTextureSlots(bundle);
         if (!bundle.part_ranges.empty())
         {
             for (const content::LoadedActorPartRange& pr : bundle.part_ranges)
             {
                 const std::size_t resolved_tex =
-                    (pr.texture_index < bundle.part_textures.size()) ? pr.texture_index
-                                                                     : kUntexturedSlot;
+                    pr.texture_index < texture_slots.size() ? pr.texture_index : kUntexturedSlot;
                 append_range_to_group(resolved_tex, pr.first_index, pr.index_count);
             }
         }
         if (group_tex_order.empty())
         {
-            const std::size_t fallback_tex =
-                (!bundle.part_textures.empty() || bundle.texture.has_value()) ? 0U
-                                                                              : kUntexturedSlot;
+            const std::size_t fallback_tex = texture_slots.empty() ? kUntexturedSlot : 0U;
             append_range_to_group(fallback_tex, 0U, all_indices.size());
         }
 
@@ -4937,42 +4947,27 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
     try
     {
         constexpr std::size_t kMaxActorPartTextures = 24U;
-        if (!bundle.part_textures.empty())
+        const auto slots = ActorTextureSlots(bundle);
+        const auto tex_count = std::min(slots.size(), kMaxActorPartTextures);
+        gpu.textures.reserve(tex_count);
+        for (const auto& tex : slots.first(tex_count))
         {
-            const std::size_t tex_count =
-                std::min(bundle.part_textures.size(), kMaxActorPartTextures);
-            gpu.textures.reserve(tex_count);
-            for (std::size_t t = 0U; t < tex_count; ++t)
+            runtime::RenderTextureHandle handle{};
+            if (tex.width > 0U && tex.height > 0U && !tex.rgba8_pixels.empty())
             {
-                const auto& tex = bundle.part_textures[t];
-                runtime::RenderTextureHandle handle{};
-                if (tex.width > 0U && tex.height > 0U && !tex.rgba8_pixels.empty())
+                if (auto uploaded = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+                        .width = tex.width,
+                        .height = tex.height,
+                        .pixels = std::as_bytes(std::span<const std::uint8_t>{tex.rgba8_pixels}),
+                    }))
                 {
-                    if (auto uploaded = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-                            .width = tex.width,
-                            .height = tex.height,
-                            .pixels = std::as_bytes(
-                                std::span<const std::uint8_t>{tex.rgba8_pixels}),
-                        }))
-                    {
-                        handle = *uploaded;
-                    }
+                    handle = *uploaded;
                 }
+            }
+            // Preserve multipart indices on failure. A failed standalone
+            // upload has no other slots to keep aligned.
+            if (handle.valid() || !bundle.part_textures.empty())
                 gpu.textures.push_back(handle);
-            }
-        }
-        else if (bundle.texture.has_value() && bundle.texture->width > 0U &&
-                 bundle.texture->height > 0U && !bundle.texture->rgba8_pixels.empty())
-        {
-            if (auto uploaded = host.UploadRgba8Texture(runtime::Rgba8TextureUploadView{
-                    .width = bundle.texture->width,
-                    .height = bundle.texture->height,
-                    .pixels = std::as_bytes(
-                        std::span<const std::uint8_t>{bundle.texture->rgba8_pixels}),
-                }))
-            {
-                gpu.textures.push_back(*uploaded);
-            }
         }
 
         gpu.parts.reserve(evaluated->parts.size());
