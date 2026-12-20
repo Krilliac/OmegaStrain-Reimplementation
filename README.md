@@ -1577,7 +1577,7 @@ Architecture, completion criteria, and the compatibility-first engine/SDK direct
 [`ADR 0004`](docs/adr/0004-compatibility-first-engine-sdk.md). Research confidence is tracked in
 `analysis/evidence/ledger.jsonl`.
 
-## Developer-diagnostics mounted play & UI parity (Waves 36–60)
+## Developer-diagnostics mounted play & UI parity (Waves 36–61)
 
 When launched with `--developer-diagnostics` and an owner-supplied NTSC-U ISO or extracted disc
 root (`--data-root` / `content.data_root`), the native runtime composes the mounted tactical,
@@ -1639,16 +1639,21 @@ retail `.SO` modules remain passive structural descriptors that are never interp
   bit-exact **18/18** level checkpoint replay (including armor, danger level, `Gadget` slot, and
   `CreateAgent` modular body/head `1–12` variants) while clearing transient combat VFX and
   post-checkpoint captions on load.
-- **Non-Sandbox Camera/Ground Parity, Controller `R3` Prompt & Mouse UI Parity (Wave 60)**:
-  Non-sandbox mounted play unifies Codex-parity follow-camera visual-BVH occlusion
-  (`MountedCameraGeometry`) with foreground cutout dither-fading (`cutout_fade`), shallow downhill
-  ground-contact retention (`KeepMountedGroundContact`), and the unbound controller **R3** paused
-  checkpoint prompt (**South** Save / **West** Load / **East** Cancel, with HUD/caption
-  confirmation and focus-loss/disconnect cancel). Full PC mouse click parity covers `PcPauseMenu`
-  (menu options, Mission Select rows, 4 dossier tabs), `PcSaveSlots` (`Slot 1–8` rows + `AGENT`
-  badge), and `PcDebrief` (`Next`/`Replay`/`Briefing` buttons & summary/objectives tabs), joining
-  mouse-clickable `PcControls`, `PcMovieBrowser`, `PcMpLobby`, `LevelBrowser`, `LevelDetails`, and
-  `RetailFrontEndFrame`.
+- **Non-Sandbox Camera/Ground Parity, Controller `R3` Prompt, `F1`/`F5` Inspector & Mouse UI Parity (Waves 60–61)**:
+  Non-sandbox mounted play unifies Codex-parity follow-camera visual-BVH occlusion and dynamic far
+  plane (`MountedCameraGeometry` + `MountedCameraGeometry::FarPlane`) with foreground cutout
+  dither-fading (`cutout_fade`), shallow downhill ground-contact retention
+  (`KeepMountedGroundContact`), the unbound controller **R3** paused checkpoint prompt (**South**
+  Save / **West** Load / **East** Cancel, with HUD/caption confirmation and focus-loss/disconnect
+  cancel), and **`F1` `LevelDetailsView` + `F5` indexed `LevelAudioPreview`** (offline asset/model
+  inventory, **F3** LOCAL/SHARED toggle, and up to 512 indexed `.VAG` short-clip audio previews
+  with `<` / `PLAY (F5)` / `>`, pausing simulation and hiding Enhanced HUD until **Esc**/**F1**).
+  Full PC mouse click parity covers `PcPauseMenu` (menu options, Mission Select rows, always-visible
+  4-tab bar on Tab `0` in `CustomIpca`/WCAG and unmounted `VanillaDisc`), `PcSaveSlots` (`Slot 1–8`
+  rows + `AGENT` badge), and `PcDebrief` (`Next`/`Replay`/`Briefing` buttons & summary/objectives
+  tabs), joining mouse-clickable `PcControls`, `PcMovieBrowser`, `PcMpLobby`, `LevelBrowser`,
+  `LevelDetails`, and `RetailFrontEndFrame`, while Title button routing and `omega_tool` surveys
+  share `kKnownFrontEndButtonIdentifiers` (`newagent`, `loadagent`, `options`).
 - **Co-Op LAN Synchronization (`Shift+F2`) & Verification Baseline**: OpenOmega's clean-room UDP
   replacement protocols (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01`
   upper-nibble `LoadoutSlot` sync, `OODISC01` LAN discovery) replicate remote peer 3D weapon slot

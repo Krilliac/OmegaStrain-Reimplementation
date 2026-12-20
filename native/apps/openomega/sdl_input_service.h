@@ -70,6 +70,10 @@ struct InputPumpResult
     // Fresh non-repeat F1 only while Gameplay inspection panel collection is armed.
     // Pair with logical Confirm to distinguish the browser Back key from Enter.
     bool level_browser_back_key = false;
+    // Fresh non-repeat physical F1 key-down in Gameplay mode with no
+    // Ctrl/Alt/Shift/Gui modifiers. Distinct from logical Confirm (Enter/South)
+    // so non-sandbox gameplay can toggle LevelDetailsView without Enter/South conflicts.
+    bool level_details_toggle_pressed = false;
     // Fresh physical primary-pad West, only while Gameplay inspection panel collection
     // is armed. Consumes that press independently of the active binding profile.
     bool level_browser_view_pressed = false;

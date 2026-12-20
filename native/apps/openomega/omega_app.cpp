@@ -15,6 +15,7 @@
 #include "sandbox_start_view.h"
 #include "screenshot_capture.h"
 
+#include "omega/content/front_end_screen_survey.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/retail_level_table.h"
 #include "omega/gameplay/debug_locomotion.h"
@@ -3295,7 +3296,9 @@ struct NonSandboxShoulderPivot final
         if (std::isfinite(diag) && diag > 1.0F)
             max_diag = diag;
     }
-    const float far_plane = std::clamp(std::max(1500.0F, max_diag * 2.5F), 1500.0F, 50'000.0F);
+    float far_plane = std::clamp(std::max(1500.0F, max_diag * 2.5F), 1500.0F, 50'000.0F);
+    if (camera_geometry != nullptr && !camera_geometry->empty())
+        far_plane = camera_geometry->FarPlane(eye, far_plane);
     constexpr float kFollowFovRadians = 0.92F;
     const auto proj = runtime::PerspectiveProjection(
         kFollowFovRadians, aspect_ratio, 0.5F, far_plane);
@@ -7472,7 +7475,12 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     presentation->textured_level_scene = true;
     presentation->textured_draw_count = textured_draws;
     presentation->level_mip_texture_count = tex_upload.mip_textures;
+    presentation->level_mip_level_count = tex_upload.mip_levels;
+    presentation->level_omitted_mip_count = tex_upload.mip_omitted;
     presentation->level_fallback_batch_count = fallback_batches;
+    presentation->level_rendered_cell_count = assets.vum_rendered_cell_count;
+    presentation->level_requested_texture_count = assets.requested_texture_count;
+    presentation->level_total_visual_meshes = assets.vum_matched_mesh_count;
     presentation->vum_blended_batch_count = blended_batches;
     presentation->vum_fog_disabled_batch_count = fog_disabled_batches;
     presentation->vum_reflection_batch_count = reflection_batches;
@@ -12287,6 +12295,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
             presentation->tactical_runtime->audio_attached = false;
         }
         presentation->tactical_runtime->audio_stream.reset();
+        ReleaseNonSandboxLevelDetails(*presentation->tactical_runtime);
         if (host_ != nullptr)
         {
             for (auto& peer_slot : presentation->tactical_runtime->mp_remote_peer_pose_slots)
@@ -13530,6 +13539,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             controls_mode == ControlsInputMode::Gameplay &&
             diagnostic_scene_presentation_->sandbox->level_details_open &&
             diagnostic_scene_presentation_->sandbox->view_mode == Sandbox3DViewMode::LevelInfo;
+        const bool non_sandbox_details_input = local_controls &&
+            textured_level_scene_active() &&
+            diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+            front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive() &&
+            controls_mode == ControlsInputMode::Gameplay &&
+            !save_slots_panel_open() && !pause_menu_open() && !non_sandbox_debrief_open() &&
+            diagnostic_scene_presentation_->tactical_runtime->level_details_open;
         // Only the offline player can open this prompt. Inspection owns its
         // camera bookmarks and must never treat them as gameplay saves.
         const bool sandbox_checkpoint_available = editor_available && native_persistence_ &&
@@ -13542,7 +13558,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             diagnostic_scene_presentation_->tactical_runtime->mission_world != nullptr &&
             front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive() &&
             controls_mode == ControlsInputMode::Gameplay &&
-            !save_slots_panel_open() && !pause_menu_open() && !non_sandbox_debrief_open();
+            !save_slots_panel_open() && !pause_menu_open() && !non_sandbox_debrief_open() &&
+            !non_sandbox_level_details_open();
         const bool checkpoint_available =
             sandbox_checkpoint_available || non_sandbox_checkpoint_available;
         if (sandbox_checkpoint_available &&
@@ -13563,7 +13580,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             ? ControlsInputMode::TitleBrowsing : controls_mode;
         InputPumpResult events = sdl_input_->PumpEvents(
             *input_, *log_, pump_mode, pointer_preview,
-            browser_input || details_input || modal_mouse_input, checkpoint_available);
+            browser_input || details_input || modal_mouse_input || non_sandbox_details_input,
+            checkpoint_available);
         if (!events.quit_requested)
         {
             if (events.lobby_command == LobbyCommand::TogglePanel)
@@ -13600,7 +13618,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             controls_mode == ControlsInputMode::LobbyTextEdit ||
             events.lobby_command == LobbyCommand::TogglePanel;
         bool controls_modal = checkpoint_modal || lobby_modal ||
-            save_slots_panel_open() ||
+            save_slots_panel_open() || non_sandbox_level_details_open() ||
             controls_mode == ControlsInputMode::Browsing ||
             controls_mode == ControlsInputMode::MovieBrowser ||
             controls_mode == ControlsInputMode::Capturing ||
@@ -13846,9 +13864,89 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             result.quit_requested = true;
             break;
         }
+        bool non_sandbox_details_consumed_input = false;
+        if (non_sandbox_level_details_open())
+        {
+            non_sandbox_details_consumed_input = true;
+            controls_modal = true;
+            auto& rt_det = *diagnostic_scene_presentation_->tactical_runtime;
+            if (!local_controls || events.window_focus_lost || events.quit_requested ||
+                events.level_details_toggle_pressed ||
+                input_snapshot.WasPressed(kFrontEndCancelAction))
+            {
+                HideNonSandboxLevelDetails();
+            }
+            else
+            {
+                if (input_snapshot.WasPressed(kToggleTelemetryHudAction))
+                {
+                    rt_det.common_models_selected = !rt_det.common_models_selected;
+                    rt_det.details_dirty = true;
+                }
+                else
+                {
+                    const bool left = input_snapshot.WasPressed(kDebugMoveLeftAction);
+                    const bool right = input_snapshot.WasPressed(kDebugMoveRightAction);
+                    LevelAudioAction action = LevelAudioAction::None;
+                    if (left != right)
+                    {
+                        action = left ? LevelAudioAction::Previous : LevelAudioAction::Next;
+                    }
+                    else if (!left &&
+                             (input_snapshot.WasPressed(kSandboxReloadCookedPackageAction) ||
+                                 events.level_browser_view_pressed))
+                    {
+                        action = LevelAudioAction::Play;
+                    }
+                    else if (!left && events.preview_pointer && events.preview_pointer->pressed &&
+                             input_snapshot.WasPressed(kDebugFireAction))
+                    {
+                        if (const auto point = MapPanelPointer(
+                                *events.preview_pointer, kScreenshotWidth, kScreenshotHeight))
+                        {
+                            action = LevelAudioHit(point->x, point->y);
+                        }
+                    }
+                    if (rt_det.audio_preview.Handle(action,
+                            rt_det.audio_attached ? rt_det.audio_stream.get() : nullptr,
+                            [&](const std::size_t ordinal, const runtime::AudioClipHandle prior) {
+                                return LoadNonSandboxLevelAudioPreviewClip(rt_det, ordinal, prior);
+                            }))
+                    {
+                        ++rt_det.audio_enqueued;
+                    }
+                    if (rt_det.audio_preview.dirty)
+                        rt_det.details_dirty = true;
+                }
+                if (rt_det.details_dirty || !rt_det.details_texture.valid())
+                    static_cast<void>(RefreshNonSandboxLevelDetails());
+            }
+        }
+        else if (local_controls && !movie_was_active && !controls_modal &&
+                 !save_slots_consumed_input && !pause_menu_consumed_input &&
+                 !fixed_capture_step && !non_sandbox_debrief_open() &&
+                 front_end_state_.mode == FrontEndMode::DiagnosticPlay && !RetailPreviewActive() &&
+                 textured_level_scene_active() &&
+                 diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+                 events.level_details_toggle_pressed)
+        {
+            auto& rt_det = *diagnostic_scene_presentation_->tactical_runtime;
+            rt_det.level_details_open = true;
+            rt_det.details_dirty = true;
+            if (!RefreshNonSandboxLevelDetails())
+            {
+                HideNonSandboxLevelDetails();
+            }
+            else
+            {
+                non_sandbox_details_consumed_input = true;
+                controls_modal = true;
+                RefreshEnhancedTacticalHud();
+            }
+        }
         if (local_controls && !movie_was_active && !controls_modal && !title_panel_open &&
             !save_slots_consumed_input && !pause_menu_consumed_input &&
-            !events.window_focus_lost &&
+            !non_sandbox_details_consumed_input && !events.window_focus_lost &&
             front_end_state_.mode != FrontEndMode::DiagnosticPlay)
         {
             if (input_snapshot.WasPressed(kToggleUiThemeAction))
@@ -13894,7 +13992,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         std::optional<FrontEndReduction> project_front_end;
         if (!movie_was_active && !RetailPreviewActive())
         {
-            const bool mask_fe = save_slots_consumed_input || pause_menu_consumed_input;
+            const bool mask_fe = save_slots_consumed_input || pause_menu_consumed_input ||
+                non_sandbox_details_consumed_input;
             project_front_end = ReduceFrontEnd(front_end_state_,
                 ResolveFrontEndInputEdges(front_end_state_.mode,
                     FrontEndInputEdges{
@@ -17785,9 +17884,9 @@ std::vector<OmegaApp::RetailFrontEndButton> OmegaApp::RetailScreenSelectableButt
         if (frontend::presentation::IsSelectableRetailButton(widget))
         {
             std::optional<content::FrontEndScreenKey> target;
-            if (widget.identifier == "newagent")
+            if (widget.identifier == content::kKnownFrontEndNewAgentIdentifier)
                 target = content::FrontEndScreenKey::CreateAgent;
-            else if (widget.identifier == "loadagent")
+            else if (widget.identifier == content::kKnownFrontEndLoadAgentIdentifier)
                 target = content::FrontEndScreenKey::LoadAgent;
             buttons.push_back(RetailFrontEndButton{
                 .identifier = widget.identifier,
@@ -18137,7 +18236,8 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 const auto& button = buttons[proposed.selected];
                 button_target = button.target;
                 options = proposed.screen == content::FrontEndScreenKey::Title &&
-                    command.accept && !command.back && button.identifier == "options";
+                    command.accept && !command.back &&
+                    button.identifier == content::kKnownFrontEndOptionsIdentifier;
                 if (proposed.screen == content::FrontEndScreenKey::CreateAgent &&
                     command.accept && !command.back && !button.target.has_value())
                 {
@@ -19203,6 +19303,11 @@ const runtime::RenderDrawList &OmegaApp::CurrentFrontEndDrawList() const noexcep
             return telemetry_and_panel_state_->pc_controls->draw_list;
         if (pc_debrief_panel_active())
             return telemetry_and_panel_state_->pc_debrief->draw_list;
+        if (non_sandbox_level_details_open() &&
+            !diagnostic_scene_presentation_->tactical_runtime->details_draw_list.empty())
+        {
+            return diagnostic_scene_presentation_->tactical_runtime->details_draw_list;
+        }
         if (telemetry_and_panel_state_ && telemetry_and_panel_state_->caption_strip &&
             telemetry_and_panel_state_->caption_strip->texture.valid() &&
             !telemetry_and_panel_state_->caption_overlay_draw_list.empty() &&
@@ -19235,8 +19340,11 @@ const runtime::RenderMeshDrawList& OmegaApp::CurrentFrontEndMeshDrawList() const
     }
     if (ipca_preview_panel_active())
         return kEmpty;
-    if (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open)
+    if ((sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->level_details_open) ||
+        non_sandbox_level_details_open())
+    {
         return kEmpty;
+    }
     // A live full-frame preview owns the complete presentation except on CreateAgent
     // when the live 3D ISO turntable renders on top of the full-screen backdrop quad.
     if (RetailPreviewActive())
@@ -19298,7 +19406,37 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     {
         return {};
     }
-    const asset::SceneCameraIR oriented_camera = OrientMountedZUpCamera(updated_camera);
+    asset::SceneCameraIR effective_camera = updated_camera;
+    if (!presentation.camera_geometry.empty())
+    {
+        auto& pm = effective_camera.view_to_clip.row_major;
+        if (std::isfinite(pm[10U]) && std::isfinite(pm[11U]) && pm[10U] > 1.0F && pm[11U] < 0.0F &&
+            std::fabs(pm[14U] - 1.0F) < 1.0e-5F && std::fabs(pm[15U]) < 1.0e-5F)
+        {
+            const double near_plane = -static_cast<double>(pm[11U]) / static_cast<double>(pm[10U]);
+            const double current_far =
+                -static_cast<double>(pm[11U]) / (static_cast<double>(pm[10U]) - 1.0);
+            if (std::isfinite(near_plane) && std::isfinite(current_far) &&
+                near_plane > 0.0 && current_far > near_plane)
+            {
+                const asset::Float3IR cam_eye = ExtractCameraWorldPosition(effective_camera);
+                const float widened_far = presentation.camera_geometry.FarPlane(
+                    cam_eye, static_cast<float>(current_far));
+                if (std::isfinite(widened_far) &&
+                    static_cast<double>(widened_far) > current_far * 1.01)
+                {
+                    const double depth = static_cast<double>(widened_far) - near_plane;
+                    if (depth > 0.0)
+                    {
+                        pm[10U] = static_cast<float>(static_cast<double>(widened_far) / depth);
+                        pm[11U] = static_cast<float>(
+                            -(static_cast<double>(widened_far) * near_plane) / depth);
+                    }
+                }
+            }
+        }
+    }
+    const asset::SceneCameraIR oriented_camera = OrientMountedZUpCamera(effective_camera);
     const auto updated_clip = runtime::ComposeObjectToClip(
         oriented_camera, asset::kIdentityMatrix4x4IR);
     if (!updated_clip)
@@ -19944,7 +20082,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     {
         return std::unexpected(std::move(updated_draw_list.error()));
     }
-    presentation.camera = updated_camera;
+    presentation.camera = effective_camera;
     presentation.draw_list = presentation.staged_draw_list_scratch;
     return {};
 }
@@ -20706,7 +20844,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
             static_cast<std::uint32_t>(SdlAudioService::kSampleRate);
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = kStreamRate,
-            .max_clips = 24U,
+            .max_clips = 32U,
             .max_voices = 8U,
             .max_total_samples = 1'048'576ULL,
         });
@@ -20786,6 +20924,29 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             if (ambient_clip_pool.size() < kMaxAmbientVagClips)
                                 ambient_clip_pool.push_back(*loaded);
                         }
+                    }
+                }
+                std::optional<content::LevelAudioIndex> inspector_audio_index;
+                bool idx_truncated = false;
+                bool idx_failed = false;
+                IndexLevelAudioForInspector(*game_data, active_level_code, inspector_audio_index,
+                    idx_truncated, idx_failed);
+                runtime_state->audio_index_truncated = idx_truncated;
+                runtime_state->audio_index_read_failed = idx_failed;
+                if (inspector_audio_index)
+                {
+                    try
+                    {
+                        runtime_state->level_audio_index =
+                            std::make_unique<content::LevelAudioIndex>(
+                                std::move(*inspector_audio_index));
+                        runtime_state->audio_preview.SetCount(
+                            runtime_state->level_audio_index->size());
+                    }
+                    catch (const std::bad_alloc&)
+                    {
+                        runtime_state->level_audio_index.reset();
+                        runtime_state->audio_preview.SetCount(0U);
                     }
                 }
             }
@@ -28131,6 +28292,8 @@ void OmegaApp::ApplyAccessibilitySettingsLive(
     }
     if (enhanced_hud_active())
         RefreshEnhancedTacticalHud();
+    if (non_sandbox_level_details_open())
+        static_cast<void>(RefreshNonSandboxLevelDetails());
     if (!next.audio_cue_captions)
     {
         ReleaseCaptionStrip();
@@ -30522,6 +30685,215 @@ bool OmegaApp::non_sandbox_debrief_open() const noexcept
     return textured_level_scene_active() &&
         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
         diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open;
+}
+
+bool OmegaApp::non_sandbox_level_details_open() const noexcept
+{
+    return textured_level_scene_active() &&
+        diagnostic_scene_presentation_->tactical_runtime != nullptr &&
+        diagnostic_scene_presentation_->tactical_runtime->level_details_open;
+}
+
+void OmegaApp::ReleaseNonSandboxLevelDetails(
+    DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept
+{
+    rt.audio_preview.ResetSelection();
+    rt.level_details_open = false;
+    rt.common_models_selected = false;
+    rt.details_dirty = false;
+    rt.details_draw_list = {};
+    const runtime::RenderTextureHandle texture = rt.details_texture;
+    rt.details_texture = {};
+    if (host_ != nullptr && texture.valid())
+    {
+        try
+        {
+            static_cast<void>(host_->ReleaseTexture(texture));
+        }
+        catch (...)
+        {
+            // The GPU host retains and releases any surviving slot at shutdown.
+        }
+    }
+}
+
+void OmegaApp::HideNonSandboxLevelDetails() noexcept
+{
+    if (diagnostic_scene_presentation_ == nullptr ||
+        diagnostic_scene_presentation_->tactical_runtime == nullptr)
+    {
+        return;
+    }
+    ReleaseNonSandboxLevelDetails(*diagnostic_scene_presentation_->tactical_runtime);
+    RefreshEnhancedTacticalHud();
+}
+
+LevelAudioPreview::LoadResult OmegaApp::LoadNonSandboxLevelAudioPreviewClip(
+    DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
+    const std::size_t ordinal, const runtime::AudioClipHandle prior) noexcept
+{
+    using Status = LevelAudioStatus;
+    if (audio_ == nullptr || !rt.audio_stream || !rt.audio_attached ||
+        !rt.level_audio_index || content_ == nullptr || !content_->game_data.has_value())
+    {
+        return std::unexpected(Status::Unavailable);
+    }
+    runtime::AudioMixStream& stream = *rt.audio_stream;
+    try
+    {
+        auto pcm = content_->game_data->LoadIndexedLevelAudio(*rt.level_audio_index, ordinal);
+        if (!pcm)
+            return std::unexpected(Status::BadClip);
+        if (!content::IsShortLevelAudioCue(*pcm))
+            return std::unexpected(Status::TooLong);
+
+        if (!audio_->DetachRealtimeMixStream() && audio_->Snapshot().realtime_mix_attached)
+        {
+            static_cast<void>(audio_->AttachRealtimeMixStream(&stream));
+            return std::unexpected(Status::Unavailable);
+        }
+        rt.audio_attached = false;
+
+        if (!prior.IsNull() && stream.HasClip(prior))
+            static_cast<void>(stream.UnloadClip(prior));
+        std::expected<runtime::AudioClipHandle, runtime::AudioMixerError> loaded =
+            std::unexpected(runtime::AudioMixerError{
+                runtime::AudioMixerErrorCode::InvalidClip, "clip load did not run"});
+        try
+        {
+            loaded = stream.LoadClip(std::move(*pcm));
+        }
+        catch (const std::bad_alloc&)
+        {
+        }
+
+        rt.audio_attached = audio_->AttachRealtimeMixStream(&stream);
+        if (!rt.audio_attached)
+            return std::unexpected(Status::Unavailable);
+        if (!loaded)
+        {
+            const auto code = loaded.error().code;
+            return std::unexpected(code == runtime::AudioMixerErrorCode::ClipBankFull ||
+                    code == runtime::AudioMixerErrorCode::SampleBudgetExceeded
+                ? Status::NoRoom : Status::BadClip);
+        }
+        return *loaded;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Status::BadClip);
+    }
+}
+
+bool OmegaApp::RefreshNonSandboxLevelDetails() noexcept
+{
+    if (!non_sandbox_level_details_open() || host_ == nullptr)
+        return false;
+    auto& pres = *diagnostic_scene_presentation_;
+    auto& rt = *pres.tactical_runtime;
+    try
+    {
+        bool& attempted = rt.common_models_selected
+            ? rt.common_inventory_attempted : rt.model_inventory_attempted;
+        if (!attempted && content_ != nullptr && content_->game_data.has_value())
+        {
+            attempted = true;
+            if (rt.common_models_selected)
+            {
+                if (const auto result = content_->game_data->InspectCommonModels())
+                    rt.common_model_inventory = *result;
+            }
+            else if (!rt.active_level_code.empty())
+            {
+                if (const auto result =
+                        content_->game_data->InspectLevelModels(rt.active_level_code))
+                {
+                    rt.local_model_inventory = *result;
+                }
+            }
+        }
+        const auto& selected_models = rt.common_models_selected
+            ? rt.common_model_inventory : rt.local_model_inventory;
+        const auto models = selected_models.value_or(content::MountedModelInventory{});
+        const LevelDetailsData details{
+            .level = rt.active_level_code,
+            .visual = true,
+            .drawn = pres.level_rendered_cell_count,
+            .spatial = pres.level_rendered_cell_count,
+            .shared = 0U,
+            .triangles = rt.mission_world != nullptr
+                ? static_cast<std::uint32_t>(rt.mission_world->collision_triangle_count())
+                : 0U,
+            .textures = static_cast<std::uint32_t>(pres.level_texture_handles.size()),
+            .requested_textures = pres.level_requested_texture_count,
+            .mip_levels = pres.level_mip_level_count,
+            .omitted_mips = pres.level_omitted_mip_count,
+            .fallback_meshes = pres.level_fallback_batch_count,
+            .total_meshes = pres.level_total_visual_meshes,
+            .audio_examined = rt.level_audio_index != nullptr
+                ? static_cast<std::uint32_t>(rt.level_audio_index->size())
+                : 0U,
+            .audio_eligible = rt.mounted_audio_clips_loaded,
+            .audio_bound = rt.mounted_audio_clips_loaded,
+            .preview_count = static_cast<std::uint32_t>(rt.audio_preview.count),
+            .preview_selected = static_cast<std::uint32_t>(rt.audio_preview.selected),
+            .preview_status = rt.audio_attached
+                ? rt.audio_preview.status : LevelAudioStatus::Unavailable,
+            .gamepad = sdl_input_ != nullptr && sdl_input_->GamepadEnabled(),
+            .audio_truncated = rt.audio_index_truncated,
+            .audio_read_failed = rt.audio_index_read_failed,
+            .models_available = selected_models.has_value(),
+            .models_truncated = models.truncated,
+            .common_models = rt.common_models_selected,
+            .skm = models.skm, .ska = models.ska, .skas = models.skas, .skl = models.skl,
+            .model_failures = models.failed, .archive_failures = models.archive_failures,
+            .archive_skipped = models.archive_skipped,
+            .manifest_objectives = rt.mission_world != nullptr,
+            .high_contrast = accessibility_settings_.high_contrast_hud,
+        };
+        std::vector<std::byte> pixels(kScreenshotRgba8ByteCount);
+        RasterizeLevelDetails(pixels, details, SandboxHudGlyph5x7);
+        const runtime::Rgba8TextureUploadView upload{
+            .width = kScreenshotWidth, .height = kScreenshotHeight, .pixels = pixels,
+        };
+        if (rt.details_texture.valid())
+        {
+            if (rt.details_draw_list.empty() ||
+                !host_->UpdateRgba8Texture(rt.details_texture, upload).has_value())
+            {
+                return false;
+            }
+        }
+        else
+        {
+            auto texture = host_->UploadRgba8Texture(upload);
+            if (!texture)
+                return false;
+            constexpr auto edge = runtime::kNormalizedRenderExtent;
+            const std::array commands{runtime::RenderTextureBlitCommand{
+                .texture = *texture,
+                .source = {0U, 0U, edge, edge},
+                .destination = {0U, 0U, edge, edge},
+                .fit_mode = runtime::RenderTextureFitMode::Contain,
+                .filter_mode = runtime::RenderTextureFilterMode::Nearest,
+            }};
+            auto list = runtime::RenderDrawList::Create(commands);
+            if (!list)
+            {
+                static_cast<void>(host_->ReleaseTexture(*texture));
+                return false;
+            }
+            rt.details_texture = *texture;
+            rt.details_draw_list = std::move(*list);
+        }
+        rt.audio_preview.dirty = false;
+        rt.details_dirty = false;
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
 }
 
 bool OmegaApp::pc_debrief_panel_active() const noexcept
@@ -34377,6 +34749,7 @@ void OmegaApp::ResetTransientGameplayUiOnFrontEndExit() noexcept
         diagnostic_scene_presentation_->tactical_runtime != nullptr)
     {
         diagnostic_scene_presentation_->tactical_runtime->checkpoint_prompt_open = false;
+        ReleaseNonSandboxLevelDetails(*diagnostic_scene_presentation_->tactical_runtime);
     }
     if (telemetry_and_panel_state_ != nullptr)
     {
@@ -35992,7 +36365,8 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         textured_level_scene_active() &&
         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
         !diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open &&
-        !diagnostic_scene_presentation_->tactical_runtime->checkpoint_prompt_open;
+        !diagnostic_scene_presentation_->tactical_runtime->checkpoint_prompt_open &&
+        !diagnostic_scene_presentation_->tactical_runtime->level_details_open;
     const bool hud_requested =
         graphics_settings_.preset == runtime::RenderingPreset::EnhancedPc ||
         graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc ||

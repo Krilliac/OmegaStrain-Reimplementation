@@ -404,6 +404,31 @@ inline void AppendSquadLinkVitalsText(ipca_ui::StackText& out,
     }
 }
 
+inline void DrawPs2VanillaPauseTabStrip(const ipca_ui::Rgba8Surface s,
+    const float rx, const float rx_end, const VanillaBitmapFontView& vanilla_font,
+    const std::uint8_t active_tab, const ipca_ui::Rgba8 ps2_gold,
+    const ipca_ui::Rgba8 ps2_muted, const ipca_ui::Rgba8 ps2_hairline) noexcept
+{
+    using namespace ipca_ui;
+    const float rw = std::max(120.0F, rx_end - rx);
+    // 4-tab strip at top of right PDA pane (y=46..64), matching PcPauseMenuHitAt 1:1.
+    constexpr std::array<std::string_view, 4U> kTabLabels{
+        "1:OBJ", "2:BRIEF", "3:LOADOUT", "4:AGENCY"};
+    constexpr float kTabGap = 4.0F;
+    const float tab_w = (rw - kTabGap * 3.0F) * 0.25F;
+    for (std::size_t ti = 0U; ti < kTabLabels.size(); ++ti)
+    {
+        const float tx = rx + static_cast<float>(ti) * (tab_w + kTabGap);
+        const bool is_active = (static_cast<std::uint8_t>(ti) == active_tab);
+        FillRoundedRectAa(s, tx, 46.0F, tab_w, 16.5F, 1.8F,
+            is_active ? Rgba8{18U, 48U, 82U, 236U} : Rgba8{6U, 15U, 28U, 192U},
+            is_active ? Rgba8{118U, 204U, 255U, 240U} : Rgba8{72U, 108U, 146U, 150U}, 1.0F);
+        DrawVanillaBitmapTextRgba8(s, vanilla_font, kTabLabels[ti], tx + 5.0F, 50.0F, 8.0F,
+            is_active ? ps2_gold : ps2_muted, is_active, {0U, 0U, 0U, 0U}, tab_w - 8.0F);
+    }
+    DrawLineAa(s, rx, 66.5F, rx_end, 66.5F, 0.9F, ps2_hairline);
+}
+
 inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
     const float rx, const float rx_end, const PcPauseMenuViewData& data,
     const std::uint8_t active_tab) noexcept
@@ -422,22 +447,8 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
     const Rgba8 ps2_life{206U, 26U, 34U, 255U};
     const Rgba8 ps2_hairline{126U, 164U, 202U, 165U};
 
-    // 4-tab strip at top of right PDA pane (y=46..64).
-    constexpr std::array<std::string_view, 4U> kTabLabels{
-        "1:OBJ", "2:BRIEF", "3:LOADOUT", "4:AGENCY"};
-    const float tab_gap = 4.0F;
-    const float tab_w = (rw - tab_gap * 3.0F) * 0.25F;
-    for (std::size_t ti = 0U; ti < kTabLabels.size(); ++ti)
-    {
-        const float tx = rx + static_cast<float>(ti) * (tab_w + tab_gap);
-        const bool is_active = (static_cast<std::uint8_t>(ti) == active_tab);
-        FillRoundedRectAa(s, tx, 46.0F, tab_w, 16.5F, 1.8F,
-            is_active ? Rgba8{18U, 48U, 82U, 236U} : Rgba8{6U, 15U, 28U, 192U},
-            is_active ? Rgba8{118U, 204U, 255U, 240U} : Rgba8{72U, 108U, 146U, 150U}, 1.0F);
-        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, kTabLabels[ti], tx + 5.0F, 50.0F, 8.0F,
-            is_active ? ps2_gold : ps2_muted, is_active, {0U, 0U, 0U, 0U}, tab_w - 8.0F);
-    }
-    DrawLineAa(s, rx, 66.5F, rx_end, 66.5F, 0.9F, ps2_hairline);
+    DrawPs2VanillaPauseTabStrip(
+        s, rx, rx_end, data.vanilla_font, active_tab, ps2_gold, ps2_muted, ps2_hairline);
 
     const float val_x = rx + 106.0F;
     const float val_w = std::max(80.0F, rx_end - val_x);
@@ -951,10 +962,19 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             }
             else
             {
-            // Section A: CURRENT OBJECTIVES
-            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CURRENT OBJECTIVES", kRx, 48.0F, 10.0F,
-                ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
-            DrawLineAa(s, kRx, 62.5F, rx_end, 62.5F, 0.9F, ps2_hairline);
+            if (d.available)
+            {
+                // Always-visible 4-tab bar on Tab 0 (y=46..62.5), matching PcPauseMenuHitAt 1:1.
+                DrawPs2VanillaPauseTabStrip(
+                    s, kRx, rx_end, data.vanilla_font, 0U, ps2_gold, ps2_muted, ps2_hairline);
+            }
+            else
+            {
+                // Section A: CURRENT OBJECTIVES (standby header when dossier unavailable).
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CURRENT OBJECTIVES", kRx, 48.0F, 10.0F,
+                    ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+                DrawLineAa(s, kRx, 62.5F, rx_end, 62.5F, 0.9F, ps2_hairline);
+            }
 
             if (d.available)
             {
@@ -1558,9 +1578,10 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     const float iw = ir - ix;
 
     const std::uint8_t active_tab = dossier.dossier_tab < 4U ? dossier.dossier_tab : 0U;
-    if (active_tab != 0U)
+
+    // Always-visible crisp 4-tab header strip (1:OBJ, 2:BRIEF, 3:LOADOUT, 4:AGENCY)
+    // across Tabs 0..3, matching PcPauseMenuHitAt 1:1.
     {
-        // Crisp 4-tab header strip (1:OBJ, 2:BRIEF, 3:LOADOUT, 4:AGENCY).
         constexpr std::array<std::string_view, 4U> kTabLabels{
             "1:OBJ", "2:BRIEF", "3:LOADOUT", "4:AGENCY"};
         constexpr float kTabGap = 4.0F;
@@ -1585,6 +1606,10 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
                 tab_w - 9.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.4F);
         }
         DrawLineAa(s, ix, dy + 26.5F, ir, dy + 26.5F, 1.0F, WithAlpha(p.electric_blue, 160U));
+    }
+
+    if (active_tab != 0U)
+    {
 
         if (active_tab == 1U)
         {
@@ -2021,21 +2046,6 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         }
         return;
     }
-
-    // Header strip inside dossier card.
-    const Rgba8 hdr_bg = high_contrast ? Rgba8{20U, 20U, 0U, 255U} : Rgba8{16U, 40U, 72U, 216U};
-    FillRoundedRectAa(s, dx + 4.0F, dy + 4.0F, dw - 8.0F, 20.0F, 2.5F, hdr_bg);
-    DrawLineAa(s, dx + 9.0F, dy + 8.0F, dx + 9.0F, dy + 20.0F, 2.2F, p.cyan_bright);
-    DrawIpcaTextFitted(s, "TACTICAL MISSION DOSSIER", ix + 2.0F, dy + 9.6F, 8.8F,
-        high_contrast ? p.gold : p.cyan_bright, iw - 54.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 6.2F);
-
-    // Live indicator on right edge of header strip.
-    const float live_w = MeasureIpcaTextWidth("LIVE", 7.4F, 0.14F);
-    const float live_x = ir - live_w;
-    DrawFilledCircleAa(s, live_x - 6.5F, dy + 14.0F, 2.4F, p.green_ok);
-    DrawIpcaTextFitted(s, "LIVE", live_x, dy + 10.3F, 7.4F, p.green_ok,
-        std::max(24.0F, live_w + 2.0F), 0.14F, false, {0U, 0U, 0U, 0U}, 6.0F);
-    DrawLineAa(s, ix, dy + 26.0F, ir, dy + 26.0F, 1.0F, WithAlpha(p.electric_blue, 150U));
 
     // Section 1: MISSION STATUS (stage header, objective progress bar, BONUS badge).
     DrawIpcaTextFitted(s, "01 // MISSION STATUS", ix, dy + 32.0F, 7.2F, eyebrow_col,

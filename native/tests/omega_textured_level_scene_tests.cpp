@@ -1939,6 +1939,54 @@ struct OmegaAppTestAccess final
         }
         return app.telemetry_and_panel_state_->pc_save_slots->selected_slot;
     }
+
+    [[nodiscard]] static bool NonSandboxCommonModelsSelected(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        return app.diagnostic_scene_presentation_->tactical_runtime->common_models_selected;
+    }
+
+    [[nodiscard]] static const LevelAudioPreview* NonSandboxAudioPreview(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return nullptr;
+        return &app.diagnostic_scene_presentation_->tactical_runtime->audio_preview;
+    }
+
+    [[nodiscard]] static bool NonSandboxFireClipResident(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        return rt.audio_stream != nullptr && !rt.fire_clip.IsNull() &&
+            rt.audio_stream->HasClip(rt.fire_clip);
+    }
+
+    [[nodiscard]] static bool NonSandboxDetailsTextureValid(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        return app.diagnostic_scene_presentation_->tactical_runtime->details_texture.valid();
+    }
+
+    [[nodiscard]] static bool ApplyTexturedLevelSceneCameraForTest(
+        OmegaApp& app, const asset::SceneCameraIR& cam)
+    {
+        return app.ApplyTexturedLevelSceneCamera(cam).has_value();
+    }
+
+    [[nodiscard]] static double ActiveCameraProjectionFarPlane(const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return 0.0;
+        const auto& pm = app.diagnostic_scene_presentation_->camera.view_to_clip.row_major;
+        const double denom = static_cast<double>(pm[10U]) - 1.0;
+        if (!(denom > 0.0) || !std::isfinite(denom))
+            return 0.0;
+        return -static_cast<double>(pm[11U]) / denom;
+    }
 };
 } // namespace omega::app::detail
 
@@ -16573,6 +16621,255 @@ void TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(
         }
     }
 }
+
+void TestWave61NonSandboxLevelDetailsAndIndexedAudioPreviewParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave55_parity_root";
+    const std::filesystem::path root = work_dir / "wave61_details_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec &&
+                  WriteFileBytes(root / "GAMEDATA" / "MINSK" / "SOUND0.VAG",
+                      MakeSyntheticShortVag(0x12U, 4U)) &&
+                  WriteFileBytes(root / "GAMEDATA" / "MINSK" / "SOUND1.VAG",
+                      MakeSyntheticShortVag(0x34U, 4U)),
+            "Wave 61 isolated MINSK fixture with 2 short .VAG clips creates cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w61_settings = settings;
+    w61_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w61_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w61_settings.accessibility.audio_cue_captions = true;
+    w61_settings.accessibility.high_contrast_hud = false;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 61 resolves mounted MINSK startup cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w61_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, work_dir / "wave61_bindings.cfg");
+    Check(created.has_value(), "Wave 61 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 61 enters DiagnosticPlay cleanly");
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    const auto step_ms = [&](const int ms) {
+        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{ms});
+        return app.Run(1).has_value();
+    };
+    const auto tap_key = [&](const SDL_Scancode code, const int ms = 0) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        return step_ms(ms);
+    };
+
+    // Resolve active SDL window geometry for letterboxed LevelDetailsView mouse clicks.
+    struct ActiveWindowMetrics final
+    {
+        SDL_WindowID id = 0U;
+        int win_w = 0;
+        int win_h = 0;
+        int pix_w = 0;
+        int pix_h = 0;
+    };
+    ActiveWindowMetrics win{};
+    {
+        int count = 0;
+        SDL_Window** windows = SDL_GetWindows(&count);
+        if (windows != nullptr)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                if (windows[i] == nullptr)
+                    continue;
+                const SDL_WindowID wid = SDL_GetWindowID(windows[i]);
+                int lw = 0;
+                int lh = 0;
+                int pw = 0;
+                int ph = 0;
+                if (wid != 0U && SDL_GetWindowSize(windows[i], &lw, &lh) &&
+                    SDL_GetWindowSizeInPixels(windows[i], &pw, &ph) &&
+                    lw > 0 && lh > 0 && pw > 0 && ph > 0)
+                {
+                    win = ActiveWindowMetrics{wid, lw, lh, pw, ph};
+                    break;
+                }
+            }
+            SDL_free(windows);
+        }
+    }
+    Check(win.id != 0U, "Wave 61 resolves active SDL window geometry for details mouse clicks");
+    const auto click_panel_640x448 = [&](const float panel_x, const float panel_y) {
+        if (win.id == 0U)
+            return false;
+        const auto plan = omega::runtime::PlanTextureBlit(
+            {0U, 0U, 640U, 448U},
+            {0U, 0U, omega::runtime::kNormalizedRenderExtent,
+                omega::runtime::kNormalizedRenderExtent},
+            omega::runtime::RenderTextureFitMode::Contain,
+            static_cast<std::uint32_t>(win.pix_w),
+            static_cast<std::uint32_t>(win.pix_h));
+        if (!plan)
+            return false;
+        const double dest_x = plan->destination.left +
+            (static_cast<double>(panel_x) / 640.0) *
+                (plan->destination.right - plan->destination.left);
+        const double dest_y = plan->destination.top +
+            (static_cast<double>(panel_y) / 448.0) *
+                (plan->destination.bottom - plan->destination.top);
+        const float wx = static_cast<float>(
+            dest_x * static_cast<double>(win.win_w) / static_cast<double>(win.pix_w));
+        const float wy = static_cast<float>(
+            dest_y * static_cast<double>(win.win_h) / static_cast<double>(win.pix_h));
+        SDL_Event down{};
+        down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        down.button.windowID = win.id;
+        down.button.button = SDL_BUTTON_LEFT;
+        down.button.down = true;
+        down.button.x = wx;
+        down.button.y = wy;
+        SDL_Event up{};
+        up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        up.button.windowID = win.id;
+        up.button.button = SDL_BUTTON_LEFT;
+        up.button.down = false;
+        up.button.x = wx;
+        up.button.y = wy;
+        if (!SDL_PushEvent(&down) || !SDL_PushEvent(&up))
+            return false;
+        return step_ms(0);
+    };
+
+    // 1. Physical F1 opens LevelDetailsView in DiagnosticPlay cleanly.
+    Check(step_ms(50) && Access::NonSandboxMissionElapsedMs(app) > 0U &&
+              app.enhanced_hud_active() && !app.non_sandbox_level_details_open(),
+        "Wave 61 starts in live DiagnosticPlay with Enhanced HUD active");
+
+    const std::size_t tex_before_details = Access::HostGpuSnapshot(app).textures.resident_slots;
+    Check(tap_key(SDL_SCANCODE_F1, 50) && app.non_sandbox_level_details_open() &&
+              Access::NonSandboxDetailsTextureValid(app) &&
+              !app.enhanced_hud_active() &&
+              Access::ActiveMeshDrawList(app).empty() &&
+              Access::CurrentFrontEndMode(app) == omega::app::FrontEndMode::DiagnosticPlay &&
+              Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_details,
+        "Wave 61 F1 opens LevelDetailsView, uploads details texture, hides Enhanced HUD, and suppresses 3D mesh draws");
+
+    const std::uint32_t paused_elapsed = Access::NonSandboxMissionElapsedMs(app);
+    Check(step_ms(50) && step_ms(50) && app.non_sandbox_level_details_open() &&
+              Access::NonSandboxMissionElapsedMs(app) == paused_elapsed,
+        "Wave 61 LevelDetailsView pauses non-sandbox simulation while open");
+
+    const auto* preview = Access::NonSandboxAudioPreview(app);
+    Check(preview != nullptr && preview->count >= 2U && preview->selected == 0U &&
+              preview->scratch_ordinal == omega::app::LevelAudioPreview::kNone &&
+              preview->status == omega::app::LevelAudioStatus::Ready,
+        "Wave 61 LevelDetailsView lists >= 2 indexed .VAG clips with 0 eager decode");
+
+    // 2. F3 toggles LOCAL <-> SHARED models without toggling global telemetry HUD or leaking textures.
+    Check(!Access::NonSandboxCommonModelsSelected(app) && !app.telemetry_hud_enabled(),
+        "Wave 61 LevelDetailsView starts on LOCAL model inventory with telemetry HUD off");
+    Check(tap_key(SDL_SCANCODE_F3) && Access::NonSandboxCommonModelsSelected(app) &&
+              !app.telemetry_hud_enabled() &&
+              Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_details,
+        "Wave 61 F3 toggles LevelDetailsView to SHARED models without toggling telemetry HUD or leaking textures");
+    Check(tap_key(SDL_SCANCODE_F3) && !Access::NonSandboxCommonModelsSelected(app) &&
+              !app.telemetry_hud_enabled(),
+        "Wave 61 second F3 returns LevelDetailsView to LOCAL models cleanly");
+
+    // 3. Mouse click on NEXT & PLAY (F5) + keyboard F5 decodes/plays 1 scratch clip without clobbering combat audio.
+    const std::uint64_t audio_before = Access::NonSandboxAudioEnqueued(app);
+    Check(Access::NonSandboxFireClipResident(app) && Access::NonSandboxAudioAttached(app),
+        "Wave 61 combat fire clip is resident and AudioMixStream is attached prior to preview");
+    Check(click_panel_640x448(269.0F, 324.0F) && preview != nullptr && preview->selected == 1U &&
+              preview->scratch_ordinal == omega::app::LevelAudioPreview::kNone,
+        "Wave 61 clicking NEXT selects clip ordinal 1 without eager decode");
+    Check(click_panel_640x448(167.0F, 324.0F) && preview != nullptr &&
+              preview->status == omega::app::LevelAudioStatus::Queued &&
+              preview->scratch_ordinal == 1U &&
+              Access::NonSandboxAudioEnqueued(app) == audio_before + 1U &&
+              Access::NonSandboxAudioAttached(app) &&
+              Access::NonSandboxFireClipResident(app) &&
+              Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_details,
+        "Wave 61 clicking PLAY (F5) decodes and plays clip 1 via single scratch slot without clobbering combat audio or leaking textures");
+    Check(tap_key(SDL_SCANCODE_F5) && app.non_sandbox_level_details_open() &&
+              Access::NonSandboxAudioAttached(app) && Access::NonSandboxFireClipResident(app),
+        "Wave 61 F5 inside LevelDetailsView stays in details preview (never triggers cooked reload) and keeps combat audio intact");
+
+    // 4. Escape closes LevelDetailsView cleanly back to DiagnosticPlay (NOT BriefingRoom) with 0 leaks.
+    Check(tap_key(SDL_SCANCODE_ESCAPE) && !app.non_sandbox_level_details_open() &&
+              !Access::NonSandboxDetailsTextureValid(app) &&
+              Access::CurrentFrontEndMode(app) == omega::app::FrontEndMode::DiagnosticPlay &&
+              app.enhanced_hud_active() && !Access::ActiveMeshDrawList(app).empty() &&
+              Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_details,
+        "Wave 61 Escape closes LevelDetailsView back to DiagnosticPlay, restores Enhanced HUD, and releases details texture with 0 leaks");
+
+    // 5. F1 re-open + F1 close also restores cleanly with 0 leaks.
+    Check(tap_key(SDL_SCANCODE_F1) && app.non_sandbox_level_details_open() &&
+              Access::NonSandboxDetailsTextureValid(app) &&
+              !app.enhanced_hud_active() &&
+              tap_key(SDL_SCANCODE_F1) && !app.non_sandbox_level_details_open() &&
+              !Access::NonSandboxDetailsTextureValid(app) &&
+              app.enhanced_hud_active() &&
+              Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_details,
+        "Wave 61 F1 toggles LevelDetailsView open and closed cleanly with 0 texture leaks");
+
+    // 6. MountedCameraGeometry::FarPlane widens projection far plane for distant cameras cleanly.
+    Check(Access::InstallWave60VisualCameraWallAndCutoutForTest(app),
+        "Wave 61 installs MountedCameraGeometry for FarPlane widening verification");
+    const auto p = Access::NonSandboxPlayerPosition(app);
+    const omega::asset::Float3IR distant_eye{.x = p.x + 4000.0F, .y = p.y, .z = p.z + 50.0F};
+    const auto far_view = omega::runtime::LookAtViewMatrix(
+        distant_eye, p, omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F});
+    const auto far_proj = omega::runtime::PerspectiveProjection(0.92F, 4.0F / 3.0F, 0.5F, 1500.0F);
+    Check(far_view.has_value() && far_proj.has_value(),
+        "Wave 61 constructs distant camera matrices cleanly");
+    if (far_view && far_proj)
+    {
+        const omega::asset::SceneCameraIR distant_cam{
+            .world_to_view = *far_view,
+            .view_to_clip = *far_proj,
+        };
+        Check(Access::ApplyTexturedLevelSceneCameraForTest(app, distant_cam),
+            "Wave 61 ApplyTexturedLevelSceneCamera succeeds for distant camera");
+        const double widened_far = Access::ActiveCameraProjectionFarPlane(app);
+        Check(widened_far >= 6300.0 && widened_far <= 6500.0,
+            "Wave 61 MountedCameraGeometry::FarPlane widens distant camera far plane from 1500 to ~6400");
+    }
+
+    // 7. Enter in gameplay exits DiagnosticPlay normally without opening LevelDetailsView.
+    Check(tap_key(SDL_SCANCODE_RETURN) && !app.non_sandbox_level_details_open() &&
+              Access::CurrentFrontEndMode(app) != omega::app::FrontEndMode::DiagnosticPlay,
+        "Wave 61 Enter in gameplay leaves DiagnosticPlay normally without opening LevelDetailsView");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 61 tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main()
@@ -16645,6 +16942,7 @@ int main()
         TestWave58PauseSlotPreviewAndCommandCenterTelemetryParity(settings, work_dir);
         TestWave59CustomIpcaLoadoutEqModifyAndCommandCenterSubViewsParity(settings, work_dir);
         TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(settings, work_dir);
+        TestWave61NonSandboxLevelDetailsAndIndexedAudioPreviewParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

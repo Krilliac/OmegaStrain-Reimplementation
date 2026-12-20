@@ -1940,6 +1940,118 @@ void TestWave60MouseHitAtParity() {
           "PcDebriefHitAt matches VanillaDisc tabs, centered footer actions, and has_next_mission gating");
   }
 }
+
+void TestWave61PauseTab0HeaderBar() {
+  using namespace omega::app;
+  constexpr std::uint32_t kW = kPcPauseMenuWidth;
+  constexpr std::uint32_t kH = kPcPauseMenuHeight;
+  constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+
+  const auto render = [&](const PcPauseMenuViewData &d) {
+    std::vector<std::uint8_t> buf(kBytes, 0U);
+    RasterizePcPauseMenuRgba8(buf, kW, kH, d, TestBitmapGlyph);
+    return buf;
+  };
+
+  PcPauseMenuViewData base{};
+  base.active_level_code = "TORONTO1";
+  base.graphics_preset_label = "ENHANCED PC";
+  base.dossier.available = true;
+  base.dossier.dossier_tab = 0U;
+  base.dossier.stage_index = 1U;
+  base.dossier.stage_total = 3U;
+  base.dossier.stage_label = "PERIMETER ACCESS";
+  base.dossier.objectives_completed = 1U;
+  base.dossier.objectives_total = 3U;
+  base.dossier.health_percent = 90U;
+  base.dossier.armor_percent = 75U;
+
+  // 1. CustomIpca & WCAG high_contrast Tab 0 renders all 4 clickable tab pills
+  //    aligned 1:1 with PcPauseMenuHitAt and highlights 1:OBJ cleanly.
+  for (const bool hc : {false, true}) {
+    PcPauseMenuViewData t0 = base;
+    t0.high_contrast = hc;
+    PcPauseMenuViewData t1 = t0;
+    t1.dossier.dossier_tab = 1U;
+    const auto f0 = render(t0);
+    const auto f1 = render(t1);
+
+    bool all_tabs_hit_and_nonempty = true;
+    for (std::uint32_t ti = 0U; ti < 4U; ++ti) {
+      const std::uint32_t tx = 298U + ti * 79U;
+      const auto hit = PcPauseMenuHitAt(static_cast<float>(tx) + 37.5F, 88.0F, t0);
+      if (hit != PcPauseMenuHitResult{PcPauseMenuHitKind::DossierTab, ti})
+        all_tabs_hit_and_nonempty = false;
+      if (CountDistinctPixelsInRegion(f0, kW, tx + 2U, 80U, 71U, 16U) <= 12U)
+        all_tabs_hit_and_nonempty = false;
+    }
+
+    const std::size_t tab0_active_diff =
+        RegionDifferenceBytes(f0, f1, kW, 298U, 79U, 75U, 18U);
+    const std::size_t tab1_active_diff =
+        RegionDifferenceBytes(f0, f1, kW, 377U, 79U, 75U, 18U);
+    const auto tab0_bg = PixelAtRgba8(f0, kW, 302U, 81U);
+    const auto tab1_bg = PixelAtRgba8(f0, kW, 381U, 81U);
+    const bool highlight_distinct = hc
+        ? (tab0_bg[0U] == 255U && tab0_bg[1U] == 255U && tab0_bg[2U] == 0U &&
+           tab1_bg[0U] < 40U && tab1_bg[1U] < 40U && tab1_bg[2U] < 40U)
+        : (tab0_bg[2U] > tab1_bg[2U] + 25U && tab0_bg[1U] > tab1_bg[1U] + 15U);
+
+    const auto g_ref = PixelAtRgba8(f0, kW, 286U, 392U);
+    const auto r_ref = PixelAtRgba8(f0, kW, 622U, 392U);
+    bool bounds_clean = true;
+    for (std::uint32_t y = 74U; y <= 388U; ++y) {
+      if (PixelAtRgba8(f0, kW, 286U, y) != g_ref ||
+          PixelAtRgba8(f0, kW, 622U, y) != r_ref) {
+        bounds_clean = false;
+        break;
+      }
+    }
+
+    Check(all_tabs_hit_and_nonempty && tab0_active_diff > 100U &&
+              tab1_active_diff > 100U && highlight_distinct && bounds_clean,
+          hc ? "Pause Tab 0 renders always-visible 4-tab bar aligned with PcPauseMenuHitAt in WCAG high_contrast"
+             : "Pause Tab 0 renders always-visible 4-tab bar aligned with PcPauseMenuHitAt in CustomIpca");
+  }
+
+  // 2. Unmounted VanillaDisc Tab 0 renders the 4-tab strip at y=46..62.5 matching PcPauseMenuHitAt,
+  //    while dossier.available==false preserves the standby header without tab pills.
+  {
+    PcPauseMenuViewData v0 = base;
+    v0.vanilla_style = true;
+    PcPauseMenuViewData v1 = v0;
+    v1.dossier.dossier_tab = 1U;
+    PcPauseMenuViewData v_standby = v0;
+    v_standby.dossier.available = false;
+
+    const auto fv0 = render(v0);
+    const auto fv1 = render(v1);
+    const auto fv_standby = render(v_standby);
+
+    bool van_tabs_ok = true;
+    for (std::uint32_t ti = 0U; ti < 4U; ++ti) {
+      const std::uint32_t tx = 204U + ti * 104U;
+      const auto hit = PcPauseMenuHitAt(static_cast<float>(tx) + 50.0F, 54.0F, v0);
+      if (hit != PcPauseMenuHitResult{PcPauseMenuHitKind::DossierTab, ti})
+        van_tabs_ok = false;
+      if (CountDistinctPixelsInRegion(fv0, kW, tx + 2U, 47U, 96U, 15U) <= 12U)
+        van_tabs_ok = false;
+    }
+
+    const std::size_t v_tab0_diff =
+        RegionDifferenceBytes(fv0, fv1, kW, 204U, 46U, 100U, 17U);
+    const std::size_t v_tab1_diff =
+        RegionDifferenceBytes(fv0, fv1, kW, 308U, 46U, 100U, 17U);
+    const std::size_t v_standby_hdr_diff =
+        RegionDifferenceBytes(fv0, fv_standby, kW, 204U, 46U, 412U, 21U);
+    const auto v_tab0_bg = PixelAtRgba8(fv0, kW, 208U, 48U);
+    const auto v_tab1_bg = PixelAtRgba8(fv0, kW, 312U, 48U);
+    Check(van_tabs_ok && v_tab0_diff > 100U && v_tab1_diff > 100U &&
+              v_standby_hdr_diff > 500U &&
+              v_tab0_bg[2U] > v_tab1_bg[2U] + 20U,
+          "Pause Tab 0 renders always-visible 4-tab bar aligned with PcPauseMenuHitAt in unmounted VanillaDisc");
+  }
+}
 } // namespace
 
 int main() {
@@ -2235,6 +2347,7 @@ int main() {
   TestEnhancedHudWeaponSilhouettesAndAlliedRadar();
   TestVanillaFntRendererStylesAndPage4UiStyle();
   TestWave60MouseHitAtParity();
+  TestWave61PauseTab0HeaderBar();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";

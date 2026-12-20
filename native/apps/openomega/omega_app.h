@@ -753,6 +753,7 @@ public:
     void ResetCommandCenterSubViewTab() noexcept;
     void ToggleUiThemeLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
+    [[nodiscard]] bool non_sandbox_level_details_open() const noexcept;
     [[nodiscard]] bool pc_debrief_panel_active() const noexcept;
     [[nodiscard]] bool pause_menu_open() const noexcept;
     [[nodiscard]] bool enhanced_hud_active() const noexcept;
@@ -1695,7 +1696,12 @@ private:
         simulation::Position3 level_scene_last_locomotion{};
         std::uint32_t textured_draw_count = 0U;
         std::uint32_t level_mip_texture_count = 0U;
+        std::uint32_t level_mip_level_count = 0U;
+        std::uint32_t level_omitted_mip_count = 0U;
         std::uint32_t level_fallback_batch_count = 0U;
+        std::uint32_t level_rendered_cell_count = 0U;
+        std::uint32_t level_requested_texture_count = 0U;
+        std::uint32_t level_total_visual_meshes = 0U;
         std::uint32_t vum_blended_batch_count = 0U;
         std::uint32_t vum_fog_disabled_batch_count = 0U;
         std::uint32_t vum_reflection_batch_count = 0U;
@@ -1747,6 +1753,19 @@ private:
             std::uint32_t checkpoint_restores = 0U;
             bool checkpoint_prompt_open = false;
             bool checkpoint_shortcut_visible = false;
+            bool level_details_open = false;
+            bool common_models_selected = false;
+            bool details_dirty = false;
+            bool audio_index_truncated = false;
+            bool audio_index_read_failed = false;
+            std::unique_ptr<content::LevelAudioIndex> level_audio_index{};
+            LevelAudioPreview audio_preview{};
+            bool model_inventory_attempted = false;
+            std::optional<content::MountedModelInventory> local_model_inventory{};
+            bool common_inventory_attempted = false;
+            std::optional<content::MountedModelInventory> common_model_inventory{};
+            runtime::RenderTextureHandle details_texture{};
+            runtime::RenderDrawList details_draw_list{};
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
             bool player_aiming = false;
             std::optional<std::size_t> locked_npc_index{};
@@ -2574,6 +2593,13 @@ private:
     void HandlePcSaveSlotsInput(const runtime::InputSnapshot& input_snapshot,
         bool sandbox_mode,
         const std::optional<PreviewPointerSample>& pointer = std::nullopt);
+    [[nodiscard]] bool RefreshNonSandboxLevelDetails() noexcept;
+    void HideNonSandboxLevelDetails() noexcept;
+    void ReleaseNonSandboxLevelDetails(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
+    [[nodiscard]] LevelAudioPreview::LoadResult LoadNonSandboxLevelAudioPreviewClip(
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
+        std::size_t ordinal, runtime::AudioClipHandle prior) noexcept;
     void ReleaseDiagnosticScenePresentation(
         std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
 

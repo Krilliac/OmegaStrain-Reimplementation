@@ -662,7 +662,7 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–60)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–61)
 
 In `--developer-diagnostics` mounted level play (both non-sandbox mounted level
 scenes and `--3d-sandbox`), the following overlays, progression views, and
@@ -679,8 +679,11 @@ pause simulation and open the Pause Menu with the 4-Tab Mission Dossier.
   **Mission Select** (`MISSION SELECT` sector browser), **Save / Load** (`F8`),
   **Controls & Graphics** (`F2` Page 4), **Movies** (disc movie browser),
   **Co-Op LAN** (`Shift+F2`), **Return to Title**, and **Quit**.
-- **4-Tab Dossier**: Press **`[` / `]`** or **Left / Right** (**A / D**) to
-  cycle **`1:OBJ`**, **`2:BRIEF`**, **`3:LOADOUT`**, and **`4:AGENCY`**:
+- **4-Tab Dossier**: The 4-tab bar (**`1:OBJ`**, **`2:BRIEF`**,
+  **`3:LOADOUT`**, **`4:AGENCY`**) is always visible across all tabs (including
+  Tab `0` `1:OBJ`) in both `CustomIpca`/WCAG and unmounted `VanillaDisc`. Press
+  **`[` / `]`**, **Left / Right** (**A / D**), or click any tab directly to
+  switch:
   - **`3:LOADOUT`**: displays active weapon `.GUN` reload duration alongside
     RPM, damage, and range. Press **Q** / **E** while on **`3:LOADOUT`** to
     cycle a read-only weapon-slot preview (`PRIMARY` / `SIDEARM` / `GADGET`,
@@ -797,15 +800,25 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   `PcMovieBrowser` playback when captions are active.
 - **Non-sandbox follow-camera visual occlusion, downhill ground contact & full
   PC mouse UI parity**: Non-sandbox mounted play shares `--3d-sandbox`'s
-  visual-BVH follow-camera occlusion (`MountedCameraGeometry`) with foreground
+  visual-BVH follow-camera occlusion (`MountedCameraGeometry`, including
+  `MountedCameraGeometry::FarPlane` dynamic far-plane bounds) with foreground
   cutout dither-fading (`cutout_fade`), shallow downhill ground-contact
   retention (`KeepMountedGroundContact`), and unbound controller **R3** paused
   checkpoint prompts. Full PC mouse click support spans `PcPauseMenu` (menu
-  options, Mission Select rows, 4 dossier tabs), `PcSaveSlots` (`Slot 1–8` rows
-  and the `AGENT` badge), and `PcDebrief` (`Next`/`Replay`/`Briefing` buttons
-  and summary/objectives tabs), alongside mouse-clickable `PcControls`,
-  `PcMovieBrowser`, `PcMpLobby`, `LevelBrowser`, `LevelDetails`, and
-  `RetailFrontEndFrame`.
+  options, Mission Select rows, always-visible 4 dossier tabs), `PcSaveSlots`
+  (`Slot 1–8` rows and the `AGENT` badge), and `PcDebrief`
+  (`Next`/`Replay`/`Briefing` buttons and summary/objectives tabs), alongside
+  mouse-clickable `PcControls`, `PcMovieBrowser`, `PcMpLobby`, `LevelBrowser`,
+  `LevelDetails`, and `RetailFrontEndFrame`.
+- **Non-sandbox `F1` Level Details & `F5` Indexed Audio Preview**: Press **F1**
+  during non-sandbox mounted play to toggle `LevelDetailsView` (offline
+  asset/model inventory and up to 512 indexed `.VAG` short-clip audio entries).
+  While open, simulation pauses and the Enhanced HUD hides; use **`<`** /
+  **`>`** (or **Left / Right**) and **PLAY (`F5`)** to preview indexed clips,
+  **F3** to toggle **LOCAL / SHARED** model counts, and **Esc** or **F1** to
+  close and resume play. Title button routing and `omega_tool` screen surveys
+  share the single allowlist `kKnownFrontEndButtonIdentifiers` (`newagent`,
+  `loadagent`, `options`).
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,

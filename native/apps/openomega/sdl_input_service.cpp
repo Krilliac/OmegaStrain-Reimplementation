@@ -1241,6 +1241,7 @@ InputPumpResult SdlInputService::PumpEvents(
             result.controls_pointer.reset();
             controls_pointer_disarmed = true;
             result.level_browser_back_key = false;
+            result.level_details_toggle_pressed = false;
             result.level_browser_view_pressed = false;
             browser_view_disarmed = true;
             preview_disarmed = true;
@@ -1252,6 +1253,14 @@ InputPumpResult SdlInputService::PumpEvents(
             event.key.scancode == SDL_SCANCODE_F1)
         {
             result.level_browser_back_key = true;
+        }
+        if (mode == ControlsInputMode::Gameplay && !suppress &&
+            !result.window_focus_lost && !result.quit_requested &&
+            event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+            event.key.scancode == SDL_SCANCODE_F1 &&
+            (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_SHIFT | SDL_KMOD_GUI)) == 0U)
+        {
+            result.level_details_toggle_pressed = true;
         }
         if (!preview_disarmed &&
             (!result.preview_pointer || !result.preview_pointer->pressed))
