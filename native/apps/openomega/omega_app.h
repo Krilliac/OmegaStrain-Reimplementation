@@ -1705,6 +1705,8 @@ private:
         std::vector<retail::PopCameraPlacement> pop_cameras{};
         std::vector<retail::PopPointLight> pop_point_lights{};
         std::optional<std::size_t> active_pop_camera_index{};
+        MountedCameraGeometry camera_geometry{};
+        std::vector<std::uint16_t> environment_texture_slots{};
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.
@@ -1743,6 +1745,8 @@ private:
             std::array<float, 3U> slot_weapon_reload_durations{0.0F, 0.0F, 0.0F};
             std::uint32_t checkpoint_captures = 0U;
             std::uint32_t checkpoint_restores = 0U;
+            bool checkpoint_prompt_open = false;
+            bool checkpoint_shortcut_visible = false;
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
             bool player_aiming = false;
             std::optional<std::size_t> locked_npc_index{};
@@ -2063,6 +2067,7 @@ private:
             runtime::RenderDrawList draw_list{};
             std::uint64_t last_state_hash = 0ULL;
             bool has_hash = false;
+            bool last_disc_composed = false;
             bool dirty = true;
         };
         std::unique_ptr<PcPauseMenuPanel> pc_pause_menu;
@@ -2494,8 +2499,10 @@ private:
     void ClosePauseMenu(bool refresh_hud = true) noexcept;
     [[nodiscard]] bool RefreshPcPauseMenuPanel() noexcept;
     void HandlePcPauseMenuInput(const runtime::InputSnapshot& input_snapshot,
-        bool& quit_requested_out);
+        bool& quit_requested_out,
+        const std::optional<PreviewPointerSample>& pointer = std::nullopt);
     [[nodiscard]] bool RefreshPcDebriefPanel() noexcept;
+    void HandleNonSandboxDebriefMouseClick(const PreviewPointerSample& pointer) noexcept;
     void ReleasePcDebriefPanel() noexcept;
     [[nodiscard]] bool RefreshIpcaPreviewPanel() noexcept;
     void ReleaseIpcaPreviewPanel() noexcept;
@@ -2565,7 +2572,8 @@ private:
     void TickPcMpLobby(double dt_seconds);
     [[nodiscard]] bool RefreshPcSaveSlotsPanel();
     void HandlePcSaveSlotsInput(const runtime::InputSnapshot& input_snapshot,
-        bool sandbox_mode);
+        bool sandbox_mode,
+        const std::optional<PreviewPointerSample>& pointer = std::nullopt);
     void ReleaseDiagnosticScenePresentation(
         std::unique_ptr<DiagnosticScenePresentation>& presentation) noexcept;
 

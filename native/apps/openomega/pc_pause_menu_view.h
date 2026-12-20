@@ -106,9 +106,69 @@ struct PcPauseMenuViewData
     std::span<const std::uint8_t> disc_composed_rgba8{};
 };
 
+enum class PcPauseMenuHitKind : std::uint8_t
+{
+    None = 0U,
+    MainOption,
+    MissionRow,
+    DossierTab,
+    LoadoutSlotPrev,
+    LoadoutSlotNext,
+    LoadoutToggleModify,
+    ToggleUiStyle,
+};
+
+struct PcPauseMenuHitResult
+{
+    PcPauseMenuHitKind kind = PcPauseMenuHitKind::None;
+    std::size_t index = 0U;
+
+    [[nodiscard]] constexpr bool operator==(const PcPauseMenuHitResult&) const = default;
+};
+
+struct PcPauseMenuHitLayout
+{
+    PcPauseMenuMode mode = PcPauseMenuMode::Main;
+    bool dossier_available = false;
+    std::uint8_t dossier_tab = 0U; // 0=Objectives, 1=Briefing, 2=Loadout, 3=Agency
+    bool vanilla_disc_layout = false;
+    bool disc_composed = false;
+    std::size_t mission_count = 0U;
+    std::size_t mission_scroll_offset = 0U;
+};
+
 namespace pc_pause_menu_detail
 {
 inline constexpr std::size_t kVisibleMissionRows = 10U;
+
+[[nodiscard]] constexpr std::size_t ComputeMissionScrollOffset(
+    const std::size_t mission_count, const std::size_t selected_mission_index) noexcept
+{
+    if (mission_count <= kVisibleMissionRows)
+        return 0U;
+    const std::size_t selected = std::min(selected_mission_index, mission_count - 1U);
+    const std::size_t half = kVisibleMissionRows / 2U;
+    const std::size_t max_start = mission_count - kVisibleMissionRows;
+    return selected > half ? std::min(selected - half, max_start) : 0U;
+}
+
+[[nodiscard]] constexpr bool RectContainsF(const float px, const float py,
+    const float rx, const float ry, const float rw, const float rh) noexcept
+{
+    return px >= rx && px < rx + rw && py >= ry && py < ry + rh;
+}
+
+[[nodiscard]] inline float KeyLegendPillAdvance(
+    const std::string_view key_text, const std::string_view action_text) noexcept
+{
+    constexpr float kKeyH = 8.5F;
+    constexpr float kTrack = 0.14F;
+    const float pill_w = ipca_ui::MeasureIpcaTextWidth(key_text, kKeyH, kTrack) + 10.0F;
+    float adv = pill_w + 5.0F;
+    if (!action_text.empty())
+        adv += ipca_ui::MeasureIpcaTextWidth(action_text, kKeyH, kTrack) + 12.0F;
+    return adv;
+}
 
 [[nodiscard]] constexpr std::string_view MainOptionLabel(const PcPauseMenuOption option) noexcept
 {
@@ -2394,6 +2454,190 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     }
 }
 } // namespace pc_pause_menu_detail
+
+// [any thread; pure, allocation-free] Half-open hit test over the 640x448 PC Pause Menu.
+// Matches Main option rows (0..7), MissionSelect visible rows (scroll-offset aware), the
+// 4 Dossier tabs (1:OBJ..4:AGENCY), Tab 2 Loadout Q/E/R controls, and the [TAB] UI style
+// pill in both CustomIpca/WCAG and VanillaDisc layouts. Out-of-bounds/non-finite -> None.
+[[nodiscard]] inline PcPauseMenuHitResult PcPauseMenuHitAt(
+    const float x, const float y, const PcPauseMenuHitLayout& layout) noexcept
+{
+    using namespace pc_pause_menu_detail;
+    if (!(std::isfinite(x) && std::isfinite(y)) || x < 0.0F || y < 0.0F ||
+        x >= static_cast<float>(kPcPauseMenuWidth) || y >= static_cast<float>(kPcPauseMenuHeight))
+    {
+        return {};
+    }
+
+    constexpr float kFw = static_cast<float>(kPcPauseMenuWidth);
+    const std::uint8_t active_tab = layout.dossier_tab < 4U ? layout.dossier_tab : 0U;
+
+    if (layout.mode == PcPauseMenuMode::Main)
+    {
+        constexpr std::size_t kOptionCount = static_cast<std::size_t>(PcPauseMenuOption::Count);
+        if (layout.vanilla_disc_layout)
+        {
+            if (layout.disc_composed && active_tab != 0U)
+            {
+                // Retail full-screen sub-view (no left-column MainOptions): expose Tab 2 Q/E/R footer zones.
+                if (layout.dossier_available && active_tab == 2U && y >= 371.0F && y < 428.0F)
+                {
+                    if (x >= 210.0F && x < 280.0F)
+                        return {PcPauseMenuHitKind::LoadoutSlotPrev, 0U};
+                    if (x >= 280.0F && x < 350.0F)
+                        return {PcPauseMenuHitKind::LoadoutSlotNext, 0U};
+                    if (x >= 354.0F && x < 470.0F)
+                        return {PcPauseMenuHitKind::LoadoutToggleModify, 0U};
+                }
+                return {};
+            }
+
+            // Left PDA option column (x=18..184, row_y = 52 + i * 36.5).
+            if (x >= 18.0F && x < 184.0F)
+            {
+                const std::size_t max_opts = layout.disc_composed ? 7U : kOptionCount;
+                for (std::size_t i = 0U; i < max_opts; ++i)
+                {
+                    const float row_y = 52.0F + static_cast<float>(i) * 36.5F;
+                    if (y >= row_y - 8.0F && y < row_y + 22.0F)
+                        return {PcPauseMenuHitKind::MainOption, i};
+                }
+            }
+
+            // Right PDA 4-tab strip (rx=204..616, tab_w=100, gap=4, y=46..62.5).
+            if (layout.dossier_available && !layout.disc_composed)
+            {
+                if (y >= 46.0F && y < 62.5F)
+                {
+                    for (std::size_t ti = 0U; ti < 4U; ++ti)
+                    {
+                        const float tx = 204.0F + static_cast<float>(ti) * 104.0F;
+                        if (x >= tx && x < tx + 100.0F)
+                            return {PcPauseMenuHitKind::DossierTab, ti};
+                    }
+                }
+                if (active_tab == 2U && y >= 371.0F && y < 392.0F)
+                {
+                    if (x >= 290.0F && x < 346.0F)
+                        return {PcPauseMenuHitKind::LoadoutSlotPrev, 0U};
+                    if (x >= 346.0F && x < 404.0F)
+                        return {PcPauseMenuHitKind::LoadoutSlotNext, 0U};
+                    if (x >= 408.0F && x < 520.0F)
+                        return {PcPauseMenuHitKind::LoadoutToggleModify, 0U};
+                }
+            }
+
+            // Bottom-right [TAB] UI: VANILLA toggle pill ([372..604) x [400..424)).
+            if (!layout.disc_composed && RectContainsF(x, y, 372.0F, 400.0F, 232.0F, 24.0F))
+                return {PcPauseMenuHitKind::ToggleUiStyle, 0U};
+            return {};
+        }
+
+        // CustomIpca / WCAG Main layout (content_w=592, split menu_w=256 when dossier shown).
+        constexpr float kContentW = kFw - 48.0F;
+        const float menu_w = layout.dossier_available ? 256.0F : kContentW;
+        if (x >= 24.0F && x < 24.0F + menu_w)
+        {
+            for (std::size_t i = 0U; i < kOptionCount; ++i)
+            {
+                const float row_y = 74.0F + static_cast<float>(i) * 39.0F;
+                if (y >= row_y && y < row_y + 34.0F)
+                    return {PcPauseMenuHitKind::MainOption, i};
+            }
+        }
+
+        if (layout.dossier_available)
+        {
+            // Right dossier 4-tab strip (dx=292, dy=74, dw=324 -> strip_x=298, tab_w=75, gap=4, y=78.5..97.5).
+            if (y >= 78.5F && y < 97.5F)
+            {
+                for (std::size_t ti = 0U; ti < 4U; ++ti)
+                {
+                    const float tx = 298.0F + static_cast<float>(ti) * 79.0F;
+                    if (x >= tx && x < tx + 75.0F)
+                        return {PcPauseMenuHitKind::DossierTab, ti};
+                }
+            }
+            // Tab 2 Loadout footer action strip (ix=306..602, foot_y=370.5, y=366.5..386).
+            if (active_tab == 2U && y >= 366.5F && y < 386.0F)
+            {
+                if (x >= 372.0F && x < 405.0F)
+                    return {PcPauseMenuHitKind::LoadoutSlotPrev, 0U};
+                if (x >= 405.0F && x < 442.0F)
+                    return {PcPauseMenuHitKind::LoadoutSlotNext, 0U};
+                if (x >= 442.0F && x < 602.0F)
+                    return {PcPauseMenuHitKind::LoadoutToggleModify, 0U};
+            }
+        }
+
+        // Bottom footer [TAB] UI: CUSTOM / VANILLA key-legend pill (y=398..426).
+        if (y >= 398.0F && y < 426.0F)
+        {
+            float kx = 34.0F;
+            kx += KeyLegendPillAdvance("UP/DN", "SELECT");
+            kx += KeyLegendPillAdvance("ENTER", "CONFIRM");
+            kx += KeyLegendPillAdvance("P/ESC", "RESUME");
+            const float tab_end = std::min(
+                24.0F + kContentW, kx + KeyLegendPillAdvance("TAB", "UI: VANILLA") - 6.0F);
+            if (x >= kx && x < tab_end)
+                return {PcPauseMenuHitKind::ToggleUiStyle, 0U};
+        }
+        return {};
+    }
+
+    // MissionSelect mode (scroll-offset aware).
+    if (layout.mission_count == 0U || layout.mission_scroll_offset >= layout.mission_count)
+        return {};
+    const std::size_t visible =
+        std::min(kVisibleMissionRows, layout.mission_count - layout.mission_scroll_offset);
+    const bool needs_scroll = layout.mission_count > kVisibleMissionRows;
+
+    if (layout.vanilla_disc_layout)
+    {
+        constexpr float kListX = 30.0F;
+        constexpr float kListW = kFw - 68.0F;
+        const float row_w = needs_scroll ? (kListW - 14.0F) : kListW;
+        if (x >= kListX && x < kListX + row_w)
+        {
+            for (std::size_t row = 0U; row < visible; ++row)
+            {
+                const float row_y = 54.0F + static_cast<float>(row) * 33.0F;
+                if (y >= row_y - 5.0F && y < row_y + 23.0F)
+                    return {PcPauseMenuHitKind::MissionRow, layout.mission_scroll_offset + row};
+            }
+        }
+        return {};
+    }
+
+    constexpr float kContentW = kFw - 48.0F;
+    const float row_w = needs_scroll ? (kContentW - 14.0F) : kContentW;
+    if (x >= 24.0F && x < 24.0F + row_w)
+    {
+        for (std::size_t row = 0U; row < visible; ++row)
+        {
+            const float row_y = 74.0F + static_cast<float>(row) * 31.0F;
+            if (y >= row_y && y < row_y + 28.0F)
+                return {PcPauseMenuHitKind::MissionRow, layout.mission_scroll_offset + row};
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] inline PcPauseMenuHitResult PcPauseMenuHitAt(
+    const float x, const float y, const PcPauseMenuViewData& data) noexcept
+{
+    const PcPauseMenuHitLayout layout{
+        .mode = data.mode,
+        .dossier_available = data.dossier.available,
+        .dossier_tab = data.dossier.dossier_tab,
+        .vanilla_disc_layout = data.vanilla_style && !data.high_contrast,
+        .disc_composed = !data.disc_composed_rgba8.empty(),
+        .mission_count = data.missions.size(),
+        .mission_scroll_offset = pc_pause_menu_detail::ComputeMissionScrollOffset(
+            data.missions.size(), data.selected_mission_index),
+    };
+    return PcPauseMenuHitAt(x, y, layout);
+}
 
 // [game/main/render thread; pure, allocation-free] Rasterizes the 640x448 IPCA Agency
 // pause menu (Main + scrollable 18-level Mission Select) with translucent deep-navy

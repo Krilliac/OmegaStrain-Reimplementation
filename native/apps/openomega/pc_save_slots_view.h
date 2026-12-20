@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -30,6 +31,69 @@ struct PcSaveSlotsRenderData
     std::uint32_t disc_backdrop_height = 0U;
 };
 using PcSaveSlotsViewData = PcSaveSlotsRenderData;
+
+enum class PcSaveSlotsHitKind : std::uint8_t
+{
+    None = 0U,
+    SlotRow,
+    AgentBadge,
+};
+
+struct PcSaveSlotsHitResult
+{
+    PcSaveSlotsHitKind kind = PcSaveSlotsHitKind::None;
+    std::size_t slot_index = 0U;
+
+    [[nodiscard]] constexpr bool operator==(const PcSaveSlotsHitResult&) const = default;
+};
+
+// [any thread; pure, allocation-free] Half-open hit test over the 640x448 PC Save Slots panel.
+// Matches the exact Slot 1..8 row geometry and top-right AGENT badge in both CustomIpca/WCAG
+// and VanillaDisc layouts. Out-of-bounds and non-finite coordinates return None.
+[[nodiscard]] inline PcSaveSlotsHitResult PcSaveSlotsHitAt(
+    const float x, const float y, const bool vanilla_disc_layout) noexcept
+{
+    if (!(std::isfinite(x) && std::isfinite(y)) || x < 0.0F || y < 0.0F ||
+        x >= static_cast<float>(kSaveSlotsWidth) || y >= static_cast<float>(kSaveSlotsHeight))
+    {
+        return {};
+    }
+
+    if (vanilla_disc_layout)
+    {
+        // Top-right AGENT badge inside VanillaDisc header (x=440..618, y=17..40).
+        if (x >= 440.0F && x < 618.0F && y >= 17.0F && y < 40.0F)
+            return {PcSaveSlotsHitKind::AgentBadge, 0U};
+
+        // 8 save slot rows (y = 68 + i * 37, row hit height = 30px cleanly above y=370 divider).
+        if (x >= 24.0F && x < 616.0F)
+        {
+            for (std::size_t i = 0U; i < persistence::kMaxPcSaveSlots; ++i)
+            {
+                const float row_y = 68.0F + static_cast<float>(i) * 37.0F;
+                if (y >= row_y && y < row_y + 30.0F)
+                    return {PcSaveSlotsHitKind::SlotRow, i};
+            }
+        }
+        return {};
+    }
+
+    // Top-right AGENT badge inside CustomIpca/WCAG header (x=476..616, y=20..46).
+    if (x >= 476.0F && x < 616.0F && y >= 20.0F && y < 46.0F)
+        return {PcSaveSlotsHitKind::AgentBadge, 0U};
+
+    // 8 save slot rows in CustomIpca/WCAG (x=24..616, y = 74 + i * 39.5, height = 34px).
+    if (x >= 24.0F && x < 616.0F)
+    {
+        for (std::size_t i = 0U; i < persistence::kMaxPcSaveSlots; ++i)
+        {
+            const float row_y = 74.0F + static_cast<float>(i) * 39.5F;
+            if (y >= row_y && y < row_y + 34.0F)
+                return {PcSaveSlotsHitKind::SlotRow, i};
+        }
+    }
+    return {};
+}
 
 // [game/main/render thread; pure, allocation-free] Rasterizes the 640x448 IPCA Agency
 // Native PC Save Slots (1..8) panel with translucent deep-navy glass (alpha=216 standard,

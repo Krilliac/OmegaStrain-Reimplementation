@@ -2,6 +2,8 @@
 #include "level_scene_framing.h"
 #include "omega_app.h"
 #include "pc_controls_view.h"
+#include "pc_debrief_view.h"
+#include "pc_pause_menu_view.h"
 #include "pc_save_slots_view.h"
 
 #include "omega/asset/cooked_asset_container.h"
@@ -1741,6 +1743,201 @@ struct OmegaAppTestAccess final
             return {};
         }
         return app.telemetry_and_panel_state_->enhanced_hud->texture;
+    }
+
+    static void ClearCameraGeometryForTest(OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return;
+        app.diagnostic_scene_presentation_->camera_geometry = {};
+        app.diagnostic_scene_presentation_->active_pop_camera_index.reset();
+        if (app.diagnostic_scene_presentation_->tactical_runtime != nullptr)
+        {
+            app.diagnostic_scene_presentation_->tactical_runtime->aim_forward = {0.0F, 1.0F, 0.0F};
+            app.diagnostic_scene_presentation_->tactical_runtime->player_aiming = false;
+        }
+    }
+
+    [[nodiscard]] static bool InstallWave60VisualCameraWallAndCutoutForTest(OmegaApp& app)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime == nullptr ||
+            app.diagnostic_scene_presentation_->environment_texture_slots.empty())
+        {
+            return false;
+        }
+        auto& pres = *app.diagnostic_scene_presentation_;
+        auto& rt = *pres.tactical_runtime;
+        rt.aim_forward = {0.0F, 1.0F, 0.0F};
+        rt.player_aiming = false;
+        pres.active_pop_camera_index.reset();
+        const asset::Float3IR p = rt.session.character.position;
+
+        struct TestVisualSurfaceBase final
+        {
+            std::uint32_t width = 4U;
+            std::uint32_t height = 4U;
+            std::vector<std::uint8_t> rgba8_pixels{};
+        };
+        struct TestVisualSurface final
+        {
+            TestVisualSurfaceBase base{};
+        };
+        struct TestVisualBatch final
+        {
+            std::vector<asset::Float3IR> positions{};
+            std::vector<std::array<float, 2>> uvs{};
+            std::vector<std::uint32_t> indices{};
+            std::uint16_t texture_slot = 0U;
+        };
+
+        std::vector<TestVisualSurface> surfaces(2U);
+        surfaces[0U].base.rgba8_pixels.assign(4U * 4U * 4U, 255U); // Slot 0: solid opaque
+        surfaces[1U].base.rgba8_pixels.assign(4U * 4U * 4U, 255U); // Slot 1: cutout (alpha=0 corner)
+        surfaces[1U].base.rgba8_pixels[3U] = 0U;
+
+        const float wall_y = p.y - 5.5F;
+        std::vector<TestVisualBatch> batches(1U);
+        batches[0U].texture_slot = 0U;
+        batches[0U].positions = {
+            asset::Float3IR{.x = p.x - 10.0F, .y = wall_y, .z = p.z - 10.0F},
+            asset::Float3IR{.x = p.x + 10.0F, .y = wall_y, .z = p.z - 10.0F},
+            asset::Float3IR{.x = p.x + 10.0F, .y = wall_y, .z = p.z + 10.0F},
+            asset::Float3IR{.x = p.x - 10.0F, .y = wall_y, .z = p.z + 10.0F},
+        };
+        batches[0U].uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+        batches[0U].indices = {0U, 1U, 2U, 0U, 2U, 3U};
+
+        pres.camera_geometry = MountedCameraGeometry::Build(batches, surfaces, 2U);
+        if (pres.camera_geometry.empty() || !pres.camera_geometry.IsCutout(1U) ||
+            pres.camera_geometry.IsCutout(0U))
+        {
+            return false;
+        }
+        pres.environment_texture_slots[0U] = 1U;
+        if (pres.environment_texture_slots.size() > 1U)
+            pres.environment_texture_slots[1U] = 0U;
+        return true;
+    }
+
+    [[nodiscard]] static float ActiveCameraDistanceToNonSandboxPlayer(
+        const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            app.diagnostic_scene_presentation_->tactical_runtime == nullptr)
+        {
+            return 0.0F;
+        }
+        const auto& m = app.diagnostic_scene_presentation_->camera.world_to_view.row_major;
+        const asset::Float3IR& p =
+            app.diagnostic_scene_presentation_->tactical_runtime->session.character.position;
+        const float vx = m[0U] * p.x + m[1U] * p.y + m[2U] * p.z + m[3U];
+        const float vy = m[4U] * p.x + m[5U] * p.y + m[6U] * p.z + m[7U];
+        const float vz = m[8U] * p.x + m[9U] * p.y + m[10U] * p.z + m[11U];
+        return std::hypot(vx, vy, vz);
+    }
+
+    [[nodiscard]] static asset::Float3IR NonSandboxPlayerPosition(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return {};
+        return app.diagnostic_scene_presentation_->tactical_runtime->session.character.position;
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxEnvironmentSlotCount(
+        const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return 0U;
+        return app.diagnostic_scene_presentation_->environment_texture_slots.size();
+    }
+
+    [[nodiscard]] static bool SetNonSandboxEnvironmentTextureSlotForTest(
+        OmegaApp& app, const std::size_t index, const std::uint16_t slot) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            index >= app.diagnostic_scene_presentation_->environment_texture_slots.size())
+        {
+            return false;
+        }
+        app.diagnostic_scene_presentation_->environment_texture_slots[index] = slot;
+        return true;
+    }
+
+    [[nodiscard]] static bool CycleNonSandboxPopCameraForTest(OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return false;
+        auto& pres = *app.diagnostic_scene_presentation_;
+        if (pres.pop_cameras.empty())
+        {
+            const asset::Float3IR p = HasNonSandboxTacticalRuntime(app)
+                ? pres.tactical_runtime->session.character.position
+                : asset::Float3IR{};
+            retail::PopCameraPlacement cam{};
+            cam.id = 1U;
+            cam.params = {
+                p.x + 12.0F, p.y + 12.0F, p.z + 8.0F,
+                1.0F, 0.0F, 0.0F,
+                0.0F, 0.0F, 1.0F,
+                0.0F, 1.0F, 0.0F,
+            };
+            pres.pop_cameras.push_back(cam);
+        }
+        return app.CycleNonSandboxPopCameraPreset();
+    }
+
+    [[nodiscard]] static std::optional<std::size_t> NonSandboxActivePopCameraIndex(
+        const OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return std::nullopt;
+        return app.diagnostic_scene_presentation_->active_pop_camera_index;
+    }
+
+    static void ClearNonSandboxPopCameraIndexForTest(OmegaApp& app) noexcept
+    {
+        if (app.diagnostic_scene_presentation_ != nullptr)
+            app.diagnostic_scene_presentation_->active_pop_camera_index.reset();
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxAvailableLevelCount(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0U;
+        return app.diagnostic_scene_presentation_->tactical_runtime->available_level_codes.size();
+    }
+
+    [[nodiscard]] static bool NonSandboxCheckpointPromptOpen(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        return app.diagnostic_scene_presentation_->tactical_runtime->checkpoint_prompt_open;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxMissionElapsedMs(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0U;
+        return app.diagnostic_scene_presentation_->tactical_runtime->session.mission_elapsed_ms;
+    }
+
+    static void SetNonSandboxMuzzleFlashForTest(OmegaApp& app, const float seconds) noexcept
+    {
+        app.muzzle_flash_remaining_seconds_ = seconds;
+    }
+
+    [[nodiscard]] static std::size_t PcSaveSlotsSelectedSlot(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_save_slots == nullptr)
+        {
+            return 0U;
+        }
+        return app.telemetry_and_panel_state_->pc_save_slots->selected_slot;
     }
 };
 } // namespace omega::app::detail
@@ -15951,6 +16148,431 @@ void TestWave59CustomIpcaLoadoutEqModifyAndCommandCenterSubViewsParity(
             "Wave 59 Part 3 tears down with 0 GPU mesh or caption leaks");
     }
 }
+
+void TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave55_parity_root";
+    omega::runtime::RuntimeSettings w60_settings = settings;
+    w60_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w60_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w60_settings.accessibility.audio_cue_captions = true;
+    w60_settings.accessibility.high_contrast_hud = false;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    // 1. Track A (visual-BVH follow-camera occlusion + cutout_fade gating) &
+    //    Track D (letterbox-aware mouse click routing for Pause, SaveSlots, and Debrief).
+    {
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 60 Part 1 resolves mounted MINSK startup cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), w60_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, work_dir / "wave60_mouse_bindings.cfg");
+        Check(created.has_value(), "Wave 60 Track A/D non-sandbox app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 60 Track A/D enters DiagnosticPlay cleanly");
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+        const auto step_zero = [&]() {
+            Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+            return app.Run(1).has_value();
+        };
+        const auto tap_key = [&](const SDL_Scancode code) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            return step_zero();
+        };
+
+        // --- Track A: visual-only VUM wall shortens arm + cutout_fade gated by IsCutout & follow mode ---
+        Access::ClearCameraGeometryForTest(app);
+        Check(step_zero(), "Wave 60 Track A baseline follow-camera frame runs");
+        const float dist_unoccluded = Access::ActiveCameraDistanceToNonSandboxPlayer(app);
+        Check(dist_unoccluded > 6.5F,
+            "Wave 60 Track A unoccluded non-sandbox follow camera sits at full third-person arm distance");
+
+        Check(Access::InstallWave60VisualCameraWallAndCutoutForTest(app) && step_zero(),
+            "Wave 60 Track A installs visual-only VUM wall and cutout texture slot cleanly");
+        const float dist_occluded = Access::ActiveCameraDistanceToNonSandboxPlayer(app);
+        Check(dist_occluded > 3.5F && dist_occluded < dist_unoccluded - 1.5F,
+            "Wave 60 Track A visual-BVH ShortenArm pulls follow camera forward in front of visual-only wall");
+
+        const auto player_pos = Access::NonSandboxPlayerPosition(app);
+        const auto& follow_cmds = Access::ActiveMeshDrawList(app).commands();
+        const bool has_cutout_cmd = !follow_cmds.empty();
+        Check(has_cutout_cmd &&
+                  follow_cmds[0U].cutout_fade.radius == 4.0F &&
+                  std::fabs(follow_cmds[0U].cutout_fade.center.x - player_pos.x) < 1.0e-3F &&
+                  std::fabs(follow_cmds[0U].cutout_fade.center.y - player_pos.y) < 1.0e-3F &&
+                  std::fabs(follow_cmds[0U].cutout_fade.center.z - player_pos.z) < 1.0e-3F,
+            "Wave 60 Track A sets cutout_fade radius=4.0 centered on player for cutout material in follow mode");
+
+        // Unconditionally prove opaque (non-cutout) material slot leaves cutout_fade at 0.0F, then restore slot 1.
+        Check(Access::SetNonSandboxEnvironmentTextureSlotForTest(app, 0U, 0U) && step_zero() &&
+                  !Access::ActiveMeshDrawList(app).commands().empty() &&
+                  Access::ActiveMeshDrawList(app).commands()[0U].cutout_fade.radius == 0.0F,
+            "Wave 60 Track A leaves cutout_fade disabled (0.0) on opaque non-cutout material");
+        Check(Access::SetNonSandboxEnvironmentTextureSlotForTest(app, 0U, 1U) && step_zero() &&
+                  !Access::ActiveMeshDrawList(app).commands().empty() &&
+                  Access::ActiveMeshDrawList(app).commands()[0U].cutout_fade.radius == 4.0F,
+            "Wave 60 Track A re-enables cutout_fade (4.0) when slot 0 is restored to cutout material");
+
+        Check(Access::CycleNonSandboxPopCameraForTest(app) &&
+                  Access::NonSandboxActivePopCameraIndex(app).has_value(),
+            "Wave 60 Track A switches into F11 POP CAM preset cleanly");
+        const auto& pop_cmds = Access::ActiveMeshDrawList(app).commands();
+        Check(!pop_cmds.empty() && pop_cmds[0U].cutout_fade.radius == 0.0F,
+            "Wave 60 Track A disables foreground cutout_fade (0.0) in F11 POP CAM preset");
+
+        Access::ClearNonSandboxPopCameraIndexForTest(app);
+        Check(step_zero() && !Access::ActiveMeshDrawList(app).commands().empty() &&
+                  Access::ActiveMeshDrawList(app).commands()[0U].cutout_fade.radius == 4.0F,
+            "Wave 60 Track A restores foreground cutout_fade (4.0) when returning to follow mode");
+
+        // --- Track D: Letterbox-aware mouse click routing for Pause, SaveSlots, and Debrief ---
+        struct ActiveWindowMetrics final
+        {
+            SDL_WindowID id = 0U;
+            int win_w = 0;
+            int win_h = 0;
+            int pix_w = 0;
+            int pix_h = 0;
+        };
+        ActiveWindowMetrics win{};
+        {
+            int count = 0;
+            SDL_Window** windows = SDL_GetWindows(&count);
+            if (windows != nullptr)
+            {
+                for (int i = 0; i < count; ++i)
+                {
+                    if (windows[i] == nullptr)
+                        continue;
+                    const SDL_WindowID wid = SDL_GetWindowID(windows[i]);
+                    int lw = 0;
+                    int lh = 0;
+                    int pw = 0;
+                    int ph = 0;
+                    if (wid != 0U && SDL_GetWindowSize(windows[i], &lw, &lh) &&
+                        SDL_GetWindowSizeInPixels(windows[i], &pw, &ph) &&
+                        lw > 0 && lh > 0 && pw > 0 && ph > 0)
+                    {
+                        win = ActiveWindowMetrics{wid, lw, lh, pw, ph};
+                        break;
+                    }
+                }
+                SDL_free(windows);
+            }
+        }
+        Check(win.id != 0U, "Wave 60 Track D resolves active SDL window geometry for mouse clicks");
+        const auto click_panel_640x448 = [&](const float panel_x, const float panel_y) {
+            if (win.id == 0U)
+                return false;
+            const auto plan = omega::runtime::PlanTextureBlit(
+                {0U, 0U, 640U, 448U},
+                {0U, 0U, omega::runtime::kNormalizedRenderExtent,
+                    omega::runtime::kNormalizedRenderExtent},
+                omega::runtime::RenderTextureFitMode::Contain,
+                static_cast<std::uint32_t>(win.pix_w),
+                static_cast<std::uint32_t>(win.pix_h));
+            if (!plan)
+                return false;
+            const double dest_x = plan->destination.left +
+                (static_cast<double>(panel_x) / 640.0) *
+                    (plan->destination.right - plan->destination.left);
+            const double dest_y = plan->destination.top +
+                (static_cast<double>(panel_y) / 448.0) *
+                    (plan->destination.bottom - plan->destination.top);
+            const float wx = static_cast<float>(
+                dest_x * static_cast<double>(win.win_w) / static_cast<double>(win.pix_w));
+            const float wy = static_cast<float>(
+                dest_y * static_cast<double>(win.win_h) / static_cast<double>(win.pix_h));
+            SDL_Event down{};
+            down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+            down.button.windowID = win.id;
+            down.button.button = SDL_BUTTON_LEFT;
+            down.button.down = true;
+            down.button.x = wx;
+            down.button.y = wy;
+            SDL_Event up{};
+            up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            up.button.windowID = win.id;
+            up.button.button = SDL_BUTTON_LEFT;
+            up.button.down = false;
+            up.button.x = wx;
+            up.button.y = wy;
+            if (!SDL_PushEvent(&down) || !SDL_PushEvent(&up))
+                return false;
+            return step_zero();
+        };
+
+        // 1) PcPauseMenu mouse clicks: DossierTab -> Loadout Next/Prev -> EQMODIFY -> SaveLoad
+        // OpenPauseMenu() issues RequestControlReset() so held gameplay fire/move inputs do not
+        // leak into the opening frame; step one settle frame before injecting modal clicks.
+        Check(tap_key(SDL_SCANCODE_P) && app.pause_menu_open() && step_zero(),
+            "Wave 60 Track D opens CustomIpca Pause Menu cleanly");
+        Check(click_panel_640x448(493.0F, 88.0F) && Access::PauseMenuDossierTab(app) == 2U,
+            "Wave 60 Track D clicking Pause Tab 2 switches dossier to Loadout");
+        Check(click_panel_640x448(423.0F, 376.0F) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{1U}} &&
+                  Access::NonSandboxActiveLoadoutSlot(app) == omega::gameplay::LoadoutSlot::Primary,
+            "Wave 60 Track D clicking Loadout Next previews slot 1 without mutating live slot");
+        Check(click_panel_640x448(388.0F, 376.0F) &&
+                  Access::PauseMenuLoadoutPreviewSlot(app) ==
+                      std::optional<std::uint8_t>{std::uint8_t{0U}},
+            "Wave 60 Track D clicking Loadout Prev returns preview to slot 0");
+        Check(click_panel_640x448(500.0F, 376.0F) && Access::PauseMenuLoadoutModifySubview(app),
+            "Wave 60 Track D clicking EQMODIFY toggles Loadout modify sub-view");
+        Check(click_panel_640x448(120.0F, 169.0F) && !app.pause_menu_open() &&
+                  app.save_slots_panel_open(),
+            "Wave 60 Track D clicking Pause MainOption 2 (SaveLoad) opens Save Slots modal");
+
+        // 2) PcSaveSlots mouse clicks: SlotRow 2 + AgentBadge body cycle + Esc close
+        Check(Access::PcSaveSlotsSelectedSlot(app) == 0U &&
+                  click_panel_640x448(320.0F, 170.0F) &&
+                  Access::PcSaveSlotsSelectedSlot(app) == 2U,
+            "Wave 60 Track D clicking Save Slots row 2 selects slot 2");
+        const std::uint32_t variant_before = app.active_agent_variant_index();
+        Check(click_panel_640x448(546.0F, 33.0F) &&
+                  app.active_agent_variant_index() != variant_before,
+            "Wave 60 Track D clicking Save Slots AgentBadge cycles active agent variant live");
+        Check(tap_key(SDL_SCANCODE_ESCAPE) && !app.save_slots_panel_open(),
+            "Wave 60 Track D Esc closes Save Slots modal cleanly");
+
+        // 3) PcDebrief mouse clicks: TabObjectives -> TabSummary -> ReturnBriefing
+        Access::TriggerNonSandboxDebrief(app);
+        Check(Access::RefreshDebriefDirect(app) && app.non_sandbox_debrief_open() &&
+                  app.pc_debrief_panel_active() &&
+                  Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Completed,
+            "Wave 60 Track D opens non-sandbox Debrief on Completed summary tab");
+        Check(click_panel_640x448(562.0F, 56.0F) &&
+                  Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Failed &&
+                  app.non_sandbox_debrief_open(),
+            "Wave 60 Track D clicking Debrief Objectives tab switches to Failed without exiting");
+        Check(click_panel_640x448(463.0F, 56.0F) &&
+                  Access::NonSandboxDebriefTab(app) == omega::gameplay::DebriefTab::Completed &&
+                  app.non_sandbox_debrief_open(),
+            "Wave 60 Track D clicking Debrief Summary tab returns to Completed cleanly");
+
+        const bool has_next_mission = Access::NonSandboxAvailableLevelCount(app) > 1U;
+        std::optional<float> return_briefing_x{};
+        for (float probe_x = 40.0F; probe_x <= 600.0F; probe_x += 4.0F)
+        {
+            if (omega::app::PcDebriefHitAt(probe_x, 390.0F, has_next_mission, false).kind ==
+                omega::app::PcDebriefHitKind::ReturnBriefing)
+            {
+                return_briefing_x = probe_x;
+                break;
+            }
+        }
+        Check(return_briefing_x.has_value(),
+            "Wave 60 Track D locates ReturnBriefing footer pill via PcDebriefHitAt");
+        if (return_briefing_x.has_value())
+        {
+            Check(click_panel_640x448(*return_briefing_x, 390.0F) &&
+                      !app.non_sandbox_debrief_open() && !app.pc_debrief_panel_active(),
+                "Wave 60 Track D clicking Debrief ReturnBriefing closes Debrief and exits play");
+        }
+
+        Access::ReleaseDiagnosticScene(app);
+        Check(!Access::HasCaptionStripTexture(app) &&
+                  Access::HostMeshSnapshot(app).resident_slots == 0U,
+            "Wave 60 Part 1 tears down with 0 GPU mesh or caption leaks");
+    }
+
+    // 2. Track C: Non-sandbox unbound R3 controller checkpoint prompt (pause, Save, Load, Cancel, Focus-Loss).
+    {
+        struct Wave60VirtualPadFixture final
+        {
+            std::optional<std::string> previous_filter{};
+            std::optional<std::string> previous_background{};
+            SDL_JoystickID id = 0U;
+            bool initialized = false;
+
+            Wave60VirtualPadFixture()
+            {
+                if (const char* value = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT))
+                    previous_filter = value;
+                if (const char* value = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS))
+                    previous_background = value;
+                SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+                    "0xF00D/0x0001", SDL_HINT_OVERRIDE);
+                SDL_SetHintWithPriority(
+                    SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
+                initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+                if (!initialized)
+                    return;
+                SDL_VirtualJoystickDesc desc{};
+                SDL_INIT_INTERFACE(&desc);
+                desc.type = static_cast<Uint16>(SDL_JOYSTICK_TYPE_GAMEPAD);
+                desc.vendor_id = static_cast<Uint16>(0xF00DU);
+                desc.product_id = static_cast<Uint16>(0x0001U);
+                desc.naxes = static_cast<Uint16>(SDL_GAMEPAD_AXIS_COUNT);
+                desc.nbuttons = static_cast<Uint16>(SDL_GAMEPAD_BUTTON_COUNT);
+                desc.name = "OpenOmega Wave 60 virtual gamepad";
+                id = SDL_AttachVirtualJoystick(&desc);
+            }
+
+            ~Wave60VirtualPadFixture()
+            {
+                if (SDL_WasInit(SDL_INIT_GAMEPAD) != 0U)
+                {
+                    if (id != 0U && SDL_IsJoystickVirtual(id))
+                        SDL_DetachVirtualJoystick(id);
+                    if (initialized)
+                        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+                }
+                if (previous_filter)
+                {
+                    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
+                        previous_filter->c_str(), SDL_HINT_OVERRIDE);
+                }
+                else
+                {
+                    SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
+                }
+                if (previous_background)
+                {
+                    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
+                        previous_background->c_str(), SDL_HINT_OVERRIDE);
+                }
+                else
+                {
+                    SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+                }
+            }
+        };
+
+        Wave60VirtualPadFixture pad;
+        Check(pad.initialized && pad.id != 0U,
+            "Wave 60 Track C isolated virtual gamepad initializes cleanly");
+        if (pad.initialized && pad.id != 0U)
+        {
+            auto started = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText(
+                "log.minimum_severity=warning\ninput.gamepad_enabled=true\n");
+            Check(started.has_value() && cfg.has_value(),
+                "Wave 60 Track C resolves mounted MINSK with gamepad enabled");
+            if (started && cfg)
+            {
+                omega::runtime::RuntimeSettings r3_settings = w60_settings;
+                r3_settings.gamepad_enabled = true;
+                auto created = Access::CreateNonSandbox(
+                    std::move(*cfg), r3_settings, std::move(*started), false,
+                    omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                    {}, std::nullopt, work_dir / "wave60_r3_bindings.cfg");
+                Check(created.has_value(), "Wave 60 Track C non-sandbox app creates cleanly");
+                if (created)
+                {
+                    auto app = std::move(*created);
+                    Check(SDL_GetGamepadFromID(pad.id) != nullptr &&
+                              app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                                  .has_value(),
+                        "Wave 60 Track C owns primary virtual gamepad in DiagnosticPlay");
+                    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+                    const auto step_ms = [&](const int ms) {
+                        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{ms});
+                        return app.Run(1).has_value();
+                    };
+                    const auto push_pad = [&](const SDL_GamepadButton btn, const bool down) {
+                        SDL_Event ev{};
+                        ev.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+                        ev.gbutton.which = pad.id;
+                        ev.gbutton.button = static_cast<Uint8>(btn);
+                        ev.gbutton.down = down;
+                        return SDL_PushEvent(&ev);
+                    };
+                    const auto tap_pad = [&](const SDL_GamepadButton btn, const int ms = 0) {
+                        return push_pad(btn, true) && step_ms(ms) &&
+                            push_pad(btn, false) && step_ms(0);
+                    };
+
+                    Check(step_ms(50) && Access::NonSandboxMissionElapsedMs(app) > 0U &&
+                              app.enhanced_hud_active(),
+                        "Wave 60 Track C non-sandbox mission clock advances with Enhanced HUD active before R3 prompt");
+
+                    // Open R3 prompt and verify simulation freezes + Enhanced HUD yields to prompt strip.
+                    Check(tap_pad(SDL_GAMEPAD_BUTTON_RIGHT_STICK, 50) &&
+                              Access::NonSandboxCheckpointPromptOpen(app) &&
+                              !app.enhanced_hud_active(),
+                        "Wave 60 Track C unbound R3 opens non-sandbox checkpoint prompt and hides Enhanced HUD");
+                    const std::uint32_t paused_elapsed = Access::NonSandboxMissionElapsedMs(app);
+                    Check(step_ms(50) && step_ms(50) &&
+                              Access::NonSandboxCheckpointPromptOpen(app) &&
+                              !app.enhanced_hud_active() &&
+                              Access::NonSandboxMissionElapsedMs(app) == paused_elapsed,
+                        "Wave 60 Track C non-sandbox simulation remains paused while R3 prompt is open");
+
+                    // South saves checkpoint, closes prompt, and restores Enhanced HUD.
+                    Check(tap_pad(SDL_GAMEPAD_BUTTON_SOUTH) &&
+                              !Access::NonSandboxCheckpointPromptOpen(app) &&
+                              app.enhanced_hud_active() &&
+                              Access::NonSandboxCheckpointCaptures(app) == 1U,
+                        "Wave 60 Track C South saves non-sandbox checkpoint, closes prompt, and restores Enhanced HUD");
+
+                    // Advance clock + inject transient muzzle flash, then restore via R3 -> West.
+                    Check(step_ms(100) && Access::NonSandboxMissionElapsedMs(app) > paused_elapsed,
+                        "Wave 60 Track C simulation resumes after prompt closes");
+                    Access::SetNonSandboxMuzzleFlashForTest(app, 0.25F);
+                    Check(Access::NonSandboxMuzzleFlashRemainingSeconds(app) > 0.0F,
+                        "Wave 60 Track C transient muzzle flash is active prior to West load");
+                    Check(tap_pad(SDL_GAMEPAD_BUTTON_RIGHT_STICK) &&
+                              Access::NonSandboxCheckpointPromptOpen(app) &&
+                              tap_pad(SDL_GAMEPAD_BUTTON_WEST) &&
+                              !Access::NonSandboxCheckpointPromptOpen(app) &&
+                              Access::NonSandboxCheckpointRestores(app) == 1U &&
+                              Access::NonSandboxMissionElapsedMs(app) == paused_elapsed &&
+                              Access::NonSandboxMuzzleFlashRemainingSeconds(app) == 0.0F,
+                        "Wave 60 Track C R3+West restores checkpoint via FinalizeNonSandboxCheckpointRestore and clears transient VFX");
+
+                    // East cancels without saving or restoring.
+                    Check(tap_pad(SDL_GAMEPAD_BUTTON_RIGHT_STICK) &&
+                              Access::NonSandboxCheckpointPromptOpen(app) &&
+                              tap_pad(SDL_GAMEPAD_BUTTON_EAST) &&
+                              !Access::NonSandboxCheckpointPromptOpen(app) &&
+                              Access::NonSandboxCheckpointCaptures(app) == 1U &&
+                              Access::NonSandboxCheckpointRestores(app) == 1U,
+                        "Wave 60 Track C East cancels prompt without mutating checkpoint counts");
+
+                    // Focus loss cancels prompt cleanly.
+                    Check(tap_pad(SDL_GAMEPAD_BUTTON_RIGHT_STICK) &&
+                              Access::NonSandboxCheckpointPromptOpen(app),
+                        "Wave 60 Track C re-opens R3 prompt for focus-loss cancellation test");
+                    SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, true);
+                    SDL_Event focus_lost{};
+                    focus_lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+                    const bool focus_pushed = SDL_PushEvent(&focus_lost);
+                    const bool focus_stepped = step_ms(0);
+                    SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, false);
+                    Check(focus_pushed && focus_stepped &&
+                              !Access::NonSandboxCheckpointPromptOpen(app),
+                        "Wave 60 Track C window focus loss cancels open non-sandbox R3 prompt");
+
+                    Access::ReleaseDiagnosticScene(app);
+                    Check(!Access::HasCaptionStripTexture(app) &&
+                              Access::HostMeshSnapshot(app).resident_slots == 0U,
+                        "Wave 60 Part 2 tears down with 0 GPU mesh or caption leaks");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -16022,6 +16644,7 @@ int main()
         TestWave57PauseLoadoutModifyAndCommandCenterRanksParity(settings, work_dir);
         TestWave58PauseSlotPreviewAndCommandCenterTelemetryParity(settings, work_dir);
         TestWave59CustomIpcaLoadoutEqModifyAndCommandCenterSubViewsParity(settings, work_dir);
+        TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

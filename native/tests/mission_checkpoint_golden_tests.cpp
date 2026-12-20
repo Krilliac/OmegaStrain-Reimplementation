@@ -3196,6 +3196,156 @@ void TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint()
               world_a.CaptureCheckpoint(session_a) == world_b.CaptureCheckpoint(session_b),
         "StepWorld + StepThrowables replay is bit-exact across identical worlds");
 }
+
+void TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay()
+{
+    // Build a synthetic Z-up .COL mesh:
+    //   - Entry flat deck: y in [-10, 0], z = 10.0
+    //   - Shallow downhill ramp: y in [0, 40], z descends linearly 10.0 -> 4.0 (slope = 0.15, ~8.5 deg)
+    //   - Cliff drop at y = 40 onto lower floor at z = -20.0 (24.0-unit drop)
+    SpatialMeshIR ramp_mesh{};
+    AppendQuadToSpatialMesh(
+        ramp_mesh,
+        {.x = -20.0F, .y = -10.0F, .z = 10.0F},
+        {.x = 20.0F, .y = -10.0F, .z = 10.0F},
+        {.x = 20.0F, .y = 0.0F, .z = 10.0F},
+        {.x = -20.0F, .y = 0.0F, .z = 10.0F});
+    AppendQuadToSpatialMesh(
+        ramp_mesh,
+        {.x = -20.0F, .y = 0.0F, .z = 10.0F},
+        {.x = 20.0F, .y = 0.0F, .z = 10.0F},
+        {.x = 20.0F, .y = 40.0F, .z = 4.0F},
+        {.x = -20.0F, .y = 40.0F, .z = 4.0F});
+    AppendQuadToSpatialMesh(
+        ramp_mesh,
+        {.x = -20.0F, .y = 40.0F, .z = -20.0F},
+        {.x = 20.0F, .y = 40.0F, .z = -20.0F},
+        {.x = 20.0F, .y = 90.0F, .z = -20.0F},
+        {.x = -20.0F, .y = 90.0F, .z = -20.0F});
+    const std::array<SpatialMeshIR, 1U> meshes{ramp_mesh};
+
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(meshes);
+
+    TacticalGameplaySession session;
+    session.Initialize({0.0F, -2.0F, 10.0F + kMissionPlayerColliderRadius});
+
+    // 1. Settle on entry flat deck.
+    for (int i = 0; i < 3; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+    }
+    Check(session.character.grounded &&
+              std::fabs(session.character.position.z - (10.0F + kMissionPlayerColliderRadius)) <=
+                  0.05F,
+        "Wave 60 downhill setup settles grounded on entry flat deck");
+
+    // 2. Walk onto the shallow downhill ramp for 20 steps (16ms each) -> stays grounded every step.
+    bool entry_ramp_all_grounded = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        const TacticalWorldStepResult step_res = world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
+            {0.0F, 1.0F, 0.0F}, false);
+        if (!session.character.grounded || !step_res.player_stepped_on_ground)
+        {
+            entry_ramp_all_grounded = false;
+            break;
+        }
+    }
+    Check(entry_ramp_all_grounded && session.character.position.y > 8.0F &&
+              session.character.position.z < 10.0F + kMissionPlayerColliderRadius - 1.0F,
+        "Wave 60 walking onto shallow downhill ramp retains ground contact on every 16ms step");
+
+    // 3. Mid-ramp checkpoint save/restore replays 25 further downhill steps bit-identically.
+    const TacticalWorldSnapshot mid_ramp_chk = world.CaptureCheckpoint(session);
+    auto run_downhill_segment =
+        [&](std::vector<TacticalWorldStepResult>& out, bool& all_grounded) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        out.reserve(25U);
+        all_grounded = true;
+        for (int i = 0; i < 25; ++i)
+        {
+            const TacticalWorldStepResult res = world.StepWorld(
+                session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
+                {0.0F, 1.0F, 0.0F}, false);
+            out.push_back(res);
+            if (!session.character.grounded || !res.player_stepped_on_ground)
+                all_grounded = false;
+        }
+        return world.CaptureCheckpoint(session);
+    };
+
+    std::vector<TacticalWorldStepResult> run_a;
+    bool run_a_grounded = false;
+    const TacticalWorldSnapshot snap_a = run_downhill_segment(run_a, run_a_grounded);
+    const float ramp_y_after_a = session.character.position.y;
+    const float expected_surface_z = 10.0F - 0.15F * ramp_y_after_a;
+    const float expected_center_z =
+        expected_surface_z + kMissionPlayerColliderRadius * std::hypot(1.0F, 0.15F);
+    Check(run_a_grounded && ramp_y_after_a > 24.0F && ramp_y_after_a < 38.0F &&
+              std::fabs(session.character.position.z - expected_center_z) <= 0.12F,
+        "Wave 60 25-step downhill ramp walk stays grounded and tracks sloped surface height");
+
+    Check(world.RestoreCheckpoint(session, mid_ramp_chk),
+        "Wave 60 RestoreCheckpoint restores mid-ramp state");
+    std::vector<TacticalWorldStepResult> run_b;
+    bool run_b_grounded = false;
+    const TacticalWorldSnapshot snap_b = run_downhill_segment(run_b, run_b_grounded);
+    Check(run_b_grounded && run_a == run_b && snap_a == snap_b,
+        "Wave 60 downhill ramp walk replays bit-identically across checkpoint save/restore");
+
+    // 4. Larger multi-substep (50ms) downhill walk also preserves ground contact every step.
+    Check(world.RestoreCheckpoint(session, mid_ramp_chk),
+        "Wave 60 RestoreCheckpoint restores mid-ramp state for 50ms substep check");
+    bool substep_all_grounded = true;
+    for (int i = 0; i < 10; ++i)
+    {
+        const TacticalWorldStepResult res = world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 50U},
+            {0.0F, 1.0F, 0.0F}, false);
+        if (!session.character.grounded || !res.player_stepped_on_ground)
+        {
+            substep_all_grounded = false;
+            break;
+        }
+    }
+    Check(substep_all_grounded && session.character.position.y > 28.0F &&
+              session.character.position.y < 39.0F,
+        "Wave 60 multi-substep 50ms downhill ramp walk retains ground contact on every step");
+
+    // 5. Pressing Jump mid-ramp still launches airborne cleanly.
+    Check(world.RestoreCheckpoint(session, mid_ramp_chk),
+        "Wave 60 RestoreCheckpoint restores mid-ramp state for jump check");
+    const TacticalWorldStepResult jump_res = world.StepWorld(
+        session,
+        TacticalStepInput{.move_forward = 1.0F, .jump_pressed = true, .step_ms = 16U},
+        {0.0F, 1.0F, 0.0F}, false);
+    Check(!session.character.grounded && !jump_res.player_stepped_on_ground &&
+              session.character.velocity.z > 0.0F,
+        "Wave 60 pressing Jump on shallow downhill ramp still launches airborne cleanly");
+
+    // 6. Walking off the steep cliff drop at y = 40.0 still becomes airborne cleanly.
+    Check(world.RestoreCheckpoint(session, snap_a),
+        "Wave 60 RestoreCheckpoint restores near-ledge state for cliff drop check");
+    bool saw_cliff_airborne = false;
+    for (int i = 0; i < 40; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
+            {0.0F, 1.0F, 0.0F}, false));
+        if (session.character.position.y > 41.0F && !session.character.grounded &&
+            session.character.velocity.z < 0.0F)
+        {
+            saw_cliff_airborne = true;
+            break;
+        }
+    }
+    Check(saw_cliff_airborne,
+        "Wave 60 stepping off steep cliff drop past ramp edge becomes airborne cleanly");
+}
 } // namespace
 
 int main()
@@ -3219,6 +3369,7 @@ int main()
     TestWave32UndersideSlabSubFloorRescueTableStepOffAndDeadEndYawGuard();
     TestWave51CoopRemoteNpcDamageAndSharedObjectiveMaskSync();
     TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint();
+    TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay();
 
     if (g_failures != 0)
     {

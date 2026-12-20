@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mounted_ground.h"
 #include "tactical_gameplay_session.h"
 
 #include "omega/gameplay/character_controller.h"
@@ -1008,7 +1009,7 @@ public:
                 .jump_requested = input.jump_pressed && !session.crouching,
             };
             session.character = StepCharacterSubstepped(
-                pre_step_character, char_input, player_params, nearby_triangles_, dt);
+                pre_step_character, char_input, player_params, nearby_triangles_, dt, &bvh_);
         }
         last_player_position_ = session.character.position;
 
@@ -2004,7 +2005,8 @@ private:
         const gameplay::CharacterInput& input,
         const gameplay::CharacterControllerParams& params,
         const std::span<const gameplay::CollisionTriangle> triangles,
-        const float dt) noexcept
+        const float dt,
+        const gameplay::SpatialBvh* const ground_follow_bvh = nullptr) noexcept
     {
         if (triangles.empty() || !std::isfinite(dt) || !(dt > 0.0F) ||
             !std::isfinite(params.radius) || !(params.radius > 0.0F))
@@ -2046,7 +2048,13 @@ private:
                 .move = input.move,
                 .jump_requested = (s == 0U) && input.jump_requested,
             };
-            state = gameplay::StepCharacter(state, sub_input, params, triangles, sub_dt);
+            const gameplay::CharacterState before_sub = state;
+            const gameplay::CharacterState stepped_sub =
+                gameplay::StepCharacter(before_sub, sub_input, params, triangles, sub_dt);
+            state = (ground_follow_bvh != nullptr && !ground_follow_bvh->empty())
+                ? KeepMountedGroundContact(
+                      *ground_follow_bvh, before_sub, stepped_sub, sub_input, params, triangles)
+                : stepped_sub;
         }
         return state;
     }

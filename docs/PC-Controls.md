@@ -662,7 +662,7 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–59)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–60)
 
 In `--developer-diagnostics` mounted level play (both non-sandbox mounted level
 scenes and `--3d-sandbox`), the following overlays, progression views, and
@@ -693,8 +693,10 @@ pause simulation and open the Pause Menu with the 4-Tab Mission Dossier.
     `CustomIpca` / WCAG styles.
   - **`4:AGENCY`**: displays persistent Agency Rank, campaign progress/best
     time, clean-room Agency Medals, and live Co-Op peer vitals.
-- **Live UI switch**: Press **Tab** or **Home** on the Pause Menu main screen
-  to toggle `Custom IPCA` <-> `Vanilla Disc` in place.
+- **Live UI switch & mouse clicks**: Press **Tab** or **Home** on the Pause
+  Menu main screen to toggle `Custom IPCA` <-> `Vanilla Disc` in place. Mouse
+  clicks directly activate Pause menu options, Mission Select rows, and all 4
+  Dossier tabs.
 
 ### Command Center 4-Tab Sub-Views (`BriefingRoom`)
 
@@ -721,7 +723,8 @@ Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
 ### PC Save Slots (`F8`) & Quick Checkpoints (`F6` / `F7`)
 
 - Press **F8** during non-sandbox mounted play (or **Shift+F8** in
-  `--3d-sandbox`, where **F8** cycles levels) to open `PcSaveSlotsPanel`:
+  `--3d-sandbox`, where **F8** cycles levels) to open `PcSaveSlotsPanel`
+  (mouse clicks select `Slot 1–8` rows and step the top-right `AGENT` badge):
   - **Up / Down** (or **W / S**): select slot
   - **Enter**: save to selected slot
   - **L** (or **F7**): load selected slot
@@ -730,7 +733,12 @@ Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
   - **Home**: toggle `Custom IPCA` <-> `Vanilla Disc` live
   - **F8** or **Esc**: close panel
 - **F6** / **F7** remain active during play for direct quicksave / quickload of
-  the current level checkpoint.
+  the current level checkpoint. With an enabled controller, clicking an unbound
+  **R3** (right stick) opens the paused checkpoint prompt (**South** Save /
+  **West** Load / **East** Cancel) in **both** non-sandbox mounted play and
+  `--3d-sandbox`, routing to the active level's quick checkpoint with HUD and
+  caption confirmation and cancelling cleanly on window focus loss or
+  controller disconnect.
 
 ### Co-Op LAN Lobby (`Shift+F2`) & Live Squad Telemetry
 
@@ -757,6 +765,8 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   briefing hub when a single level is mounted).
 - **R**: replay the current mission.
 - **Esc** (or **Backspace**): return to the briefing hub / front-end.
+- **Mouse clicks**: click the **Next**, **Replay**, or **Briefing** action
+  buttons or the summary/objectives tabs directly in `PcDebrief`.
 
 ### `CreateAgent` Customization, Sandbox Audio/Subtitles & Live Tactical Features
 
@@ -785,6 +795,17 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   stereo panning, and render trimmed archive-backed `.SUB` subtitle captions
   during opening movies (including post-`AdoptLevelContent` startup movies) and
   `PcMovieBrowser` playback when captions are active.
+- **Non-sandbox follow-camera visual occlusion, downhill ground contact & full
+  PC mouse UI parity**: Non-sandbox mounted play shares `--3d-sandbox`'s
+  visual-BVH follow-camera occlusion (`MountedCameraGeometry`) with foreground
+  cutout dither-fading (`cutout_fade`), shallow downhill ground-contact
+  retention (`KeepMountedGroundContact`), and unbound controller **R3** paused
+  checkpoint prompts. Full PC mouse click support spans `PcPauseMenu` (menu
+  options, Mission Select rows, 4 dossier tabs), `PcSaveSlots` (`Slot 1–8` rows
+  and the `AGENT` badge), and `PcDebrief` (`Next`/`Replay`/`Briefing` buttons
+  and summary/objectives tabs), alongside mouse-clickable `PcControls`,
+  `PcMovieBrowser`, `PcMpLobby`, `LevelBrowser`, `LevelDetails`, and
+  `RetailFrontEndFrame`.
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,

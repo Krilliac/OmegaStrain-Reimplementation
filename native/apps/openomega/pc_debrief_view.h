@@ -47,6 +47,121 @@ struct PcDebriefSummary
     std::string_view agency_medals_line{};
 };
 
+enum class PcDebriefHitKind : std::uint8_t
+{
+    None = 0U,
+    NextMission,
+    ReplayMission,
+    ReturnBriefing,
+    TabSummary,
+    TabObjectives,
+};
+
+struct PcDebriefHitResult
+{
+    PcDebriefHitKind kind = PcDebriefHitKind::None;
+
+    [[nodiscard]] constexpr bool operator==(const PcDebriefHitResult&) const = default;
+};
+
+// [any thread; pure, allocation-free] Half-open hit test over the 640x448 PC Debrief panel.
+// Matches the 01 COMPLETED / 02 FAILED tab pills and footer action zones in both
+// CustomIpca/WCAG and VanillaDisc layouts. Out-of-bounds and non-finite coordinates return None.
+[[nodiscard]] inline PcDebriefHitResult PcDebriefHitAt(
+    const float x, const float y, const bool has_next_mission,
+    const bool vanilla_disc_layout) noexcept
+{
+    if (!(std::isfinite(x) && std::isfinite(y)) || x < 0.0F || y < 0.0F ||
+        x >= static_cast<float>(kPcDebriefWidth) || y >= static_cast<float>(kPcDebriefHeight))
+    {
+        return {};
+    }
+
+    if (vanilla_disc_layout)
+    {
+        // Header 01 COMPLETED / 02 FAILED tabs (y=68..87).
+        if (y >= 68.0F && y < 87.0F)
+        {
+            if (x >= 368.0F && x < 494.0F)
+                return {PcDebriefHitKind::TabSummary};
+            if (x >= 500.0F && x < 602.0F)
+                return {PcDebriefHitKind::TabObjectives};
+        }
+
+        // Centered footer prompt strip below y=368 rule (text at y=392, clickable y=374..418).
+        if (y >= 374.0F && y < 418.0F)
+        {
+            constexpr float kFootH = 9.2F;
+            constexpr float kTrack = 0.14F;
+            constexpr float kTrackPx = kFootH * kTrack;
+            const std::string_view p0 = "[L/R] TABS   ";
+            const std::string_view p1 = has_next_mission ? "[ENTER] NEXT" : "[ENTER] BRIEFING";
+            const std::string_view sep = "   ";
+            const std::string_view p2 = "[R] REPLAY";
+            const std::string_view p3 = "[ESC] BRIEFING";
+            const float w0 = ipca_ui::MeasureIpcaTextWidth(p0, kFootH, kTrack);
+            const float w1 = ipca_ui::MeasureIpcaTextWidth(p1, kFootH, kTrack);
+            const float wsep = ipca_ui::MeasureIpcaTextWidth(sep, kFootH, kTrack);
+            const float w2 = ipca_ui::MeasureIpcaTextWidth(p2, kFootH, kTrack);
+            const float w3 = ipca_ui::MeasureIpcaTextWidth(p3, kFootH, kTrack);
+            const float total_w = std::min(
+                560.0F, w0 + w1 + wsep + w2 + wsep + w3 + kTrackPx * 5.0F);
+            const float start_x = 320.0F - total_w * 0.5F;
+            const float x1 = start_x + w0 + kTrackPx;
+            const float x2 = x1 + w1 + wsep + kTrackPx * 2.0F;
+            const float x3 = x2 + w2 + wsep + kTrackPx * 2.0F;
+            if (x >= x1 && x < x1 + w1 + 4.0F)
+            {
+                return {has_next_mission ? PcDebriefHitKind::NextMission
+                                         : PcDebriefHitKind::ReturnBriefing};
+            }
+            if (x >= x2 - 4.0F && x < x2 + w2 + 4.0F)
+                return {PcDebriefHitKind::ReplayMission};
+            if (x >= x3 - 4.0F && x < x3 + w3 + 4.0F)
+                return {PcDebriefHitKind::ReturnBriefing};
+        }
+        return {};
+    }
+
+    // CustomIpca/WCAG 01 COMPLETED (412..514) / 02 FAILED (520..604) header tab pills (y=47..66).
+    if (y >= 47.0F && y < 66.0F)
+    {
+        if (x >= 412.0F && x < 514.0F)
+            return {PcDebriefHitKind::TabSummary};
+        if (x >= 520.0F && x < 604.0F)
+            return {PcDebriefHitKind::TabObjectives};
+    }
+
+    // CustomIpca/WCAG footer key-badge pill bar (fx=36, fy=368, fw=568, fh=44; pills at y=382.5..397.5).
+    if (y >= 372.0F && y < 408.0F)
+    {
+        const auto pill_advance = [](const std::string_view key,
+                                     const std::string_view act) noexcept {
+            constexpr float kKeyH = 8.5F;
+            constexpr float kTrack = 0.14F;
+            const float kw = ipca_ui::MeasureIpcaTextWidth(key, kKeyH, kTrack);
+            const float aw = ipca_ui::MeasureIpcaTextWidth(act, kKeyH, kTrack);
+            return (kw + 10.0F) + 5.0F + aw + 12.0F;
+        };
+        const std::string_view primary_act = has_next_mission ? "NEXT" : "BRIEFING";
+        const float x0 = 50.0F;
+        const float x1 = x0 + pill_advance("L/R", "TABS");
+        const float x2 = x1 + pill_advance("ENTER", primary_act);
+        const float x3 = x2 + pill_advance("R", "REPLAY");
+        const float x4 = x3 + pill_advance("ESC", "BRIEFING");
+        if (x >= x1 && x < x2 - 4.0F)
+        {
+            return {has_next_mission ? PcDebriefHitKind::NextMission
+                                     : PcDebriefHitKind::ReturnBriefing};
+        }
+        if (x >= x2 && x < x3 - 4.0F)
+            return {PcDebriefHitKind::ReplayMission};
+        if (x >= x3 && x < std::min(604.0F, x4 - 4.0F))
+            return {PcDebriefHitKind::ReturnBriefing};
+    }
+    return {};
+}
+
 namespace pc_debrief_detail
 {
 struct DebriefRating

@@ -1721,6 +1721,225 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
     }
   }
 }
+
+void TestWave60MouseHitAtParity() {
+  using namespace omega::app;
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+
+  // 1. PcPauseMenuHitAt: Main (CustomIpca & VanillaDisc), Dossier tabs, Tab 2 Q/E/R,
+  //    ToggleUiStyle, MissionSelect scroll offset, disc_composed, and OOB/non-finite guards.
+  {
+    const PcPauseMenuHitLayout custom_main{
+        .mode = PcPauseMenuMode::Main,
+        .dossier_available = true,
+        .dossier_tab = 2U,
+        .vanilla_disc_layout = false,
+        .disc_composed = false,
+    };
+    const PcPauseMenuHitResult kNone{};
+    Check(PcPauseMenuHitAt(-1.0F, 100.0F, custom_main) == kNone &&
+              PcPauseMenuHitAt(640.0F, 100.0F, custom_main) == kNone &&
+              PcPauseMenuHitAt(100.0F, -0.5F, custom_main) == kNone &&
+              PcPauseMenuHitAt(100.0F, 448.0F, custom_main) == kNone &&
+              PcPauseMenuHitAt(kNaN, 100.0F, custom_main) == kNone &&
+              PcPauseMenuHitAt(100.0F, kInf, custom_main) == kNone,
+          "PcPauseMenuHitAt rejects out-of-bounds and non-finite coordinates");
+
+    bool custom_opts_ok = true;
+    for (std::size_t i = 0U; i < static_cast<std::size_t>(PcPauseMenuOption::Count); ++i) {
+      const auto hit = PcPauseMenuHitAt(120.0F, 74.0F + static_cast<float>(i) * 39.0F + 17.0F,
+                                        custom_main);
+      if (hit != PcPauseMenuHitResult{PcPauseMenuHitKind::MainOption, i})
+        custom_opts_ok = false;
+    }
+    bool custom_tabs_ok = true;
+    for (std::size_t ti = 0U; ti < 4U; ++ti) {
+      const auto hit = PcPauseMenuHitAt(298.0F + static_cast<float>(ti) * 79.0F + 37.5F, 88.0F,
+                                        custom_main);
+      if (hit != PcPauseMenuHitResult{PcPauseMenuHitKind::DossierTab, ti})
+        custom_tabs_ok = false;
+    }
+    PcPauseMenuHitLayout custom_tab0 = custom_main;
+    custom_tab0.dossier_tab = 0U;
+    PcPauseMenuHitLayout custom_no_dossier = custom_main;
+    custom_no_dossier.dossier_available = false;
+    Check(custom_opts_ok && custom_tabs_ok &&
+              PcPauseMenuHitAt(286.0F, 90.0F, custom_main) == kNone &&
+              PcPauseMenuHitAt(388.0F, 376.0F, custom_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutSlotPrev, 0U} &&
+              PcPauseMenuHitAt(420.0F, 376.0F, custom_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutSlotNext, 0U} &&
+              PcPauseMenuHitAt(500.0F, 376.0F, custom_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutToggleModify, 0U} &&
+              PcPauseMenuHitAt(500.0F, 376.0F, custom_tab0) == kNone &&
+              PcPauseMenuHitAt(420.0F, 412.0F, custom_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::ToggleUiStyle, 0U} &&
+              PcPauseMenuHitAt(605.0F, 412.0F, custom_main) == kNone &&
+              PcPauseMenuHitAt(400.0F, 90.0F, custom_no_dossier) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::MainOption, 0U},
+          "PcPauseMenuHitAt matches CustomIpca MainOptions, 4 DossierTabs, Tab 2 Q/E/R, "
+          "ToggleUiStyle, and wide-row fallback when dossier is unavailable");
+
+    const PcPauseMenuHitLayout van_main{
+        .mode = PcPauseMenuMode::Main,
+        .dossier_available = true,
+        .dossier_tab = 2U,
+        .vanilla_disc_layout = true,
+        .disc_composed = false,
+    };
+    bool van_opts_ok = true;
+    for (std::size_t i = 0U; i < static_cast<std::size_t>(PcPauseMenuOption::Count); ++i) {
+      const auto hit = PcPauseMenuHitAt(100.0F, 52.0F + static_cast<float>(i) * 36.5F + 5.0F,
+                                        van_main);
+      if (hit != PcPauseMenuHitResult{PcPauseMenuHitKind::MainOption, i})
+        van_opts_ok = false;
+    }
+    bool van_tabs_ok = true;
+    for (std::size_t ti = 0U; ti < 4U; ++ti) {
+      const auto hit = PcPauseMenuHitAt(204.0F + static_cast<float>(ti) * 104.0F + 50.0F, 54.0F,
+                                        van_main);
+      if (hit != PcPauseMenuHitResult{PcPauseMenuHitKind::DossierTab, ti})
+        van_tabs_ok = false;
+    }
+    PcPauseMenuHitLayout van_disc_sub = van_main;
+    van_disc_sub.disc_composed = true;
+    Check(van_opts_ok && van_tabs_ok &&
+              PcPauseMenuHitAt(320.0F, 380.0F, van_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutSlotPrev, 0U} &&
+              PcPauseMenuHitAt(375.0F, 380.0F, van_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutSlotNext, 0U} &&
+              PcPauseMenuHitAt(450.0F, 380.0F, van_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutToggleModify, 0U} &&
+              PcPauseMenuHitAt(490.0F, 412.0F, van_main) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::ToggleUiStyle, 0U} &&
+              PcPauseMenuHitAt(100.0F, 57.0F, van_disc_sub) == kNone &&
+              PcPauseMenuHitAt(400.0F, 400.0F, van_disc_sub) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::LoadoutToggleModify, 0U},
+          "PcPauseMenuHitAt matches VanillaDisc MainOptions, 4 DossierTabs, Tab 2 Q/E/R, "
+          "ToggleUiStyle, and disc_composed full-screen sub-view gating");
+
+    // MissionSelect scroll_offset mapping in both CustomIpca and VanillaDisc + ViewData overload.
+    const PcPauseMenuHitLayout custom_ms{
+        .mode = PcPauseMenuMode::MissionSelect,
+        .vanilla_disc_layout = false,
+        .mission_count = 18U,
+        .mission_scroll_offset = 6U,
+    };
+    const PcPauseMenuHitLayout van_ms{
+        .mode = PcPauseMenuMode::MissionSelect,
+        .vanilla_disc_layout = true,
+        .mission_count = 18U,
+        .mission_scroll_offset = 6U,
+    };
+    bool ms_rows_ok = true;
+    for (std::size_t row = 0U; row < pc_pause_menu_detail::kVisibleMissionRows; ++row) {
+      if (PcPauseMenuHitAt(300.0F, 74.0F + static_cast<float>(row) * 31.0F + 14.0F, custom_ms) !=
+          PcPauseMenuHitResult{PcPauseMenuHitKind::MissionRow, 6U + row})
+        ms_rows_ok = false;
+      if (PcPauseMenuHitAt(300.0F, 54.0F + static_cast<float>(row) * 33.0F + 8.0F, van_ms) !=
+          PcPauseMenuHitResult{PcPauseMenuHitKind::MissionRow, 6U + row})
+        ms_rows_ok = false;
+    }
+    std::array<PcPauseMissionEntry, 18U> ms_entries{};
+    PcPauseMenuViewData ms_view{};
+    ms_view.mode = PcPauseMenuMode::MissionSelect;
+    ms_view.missions = ms_entries;
+    ms_view.selected_mission_index = 11U; // half=5 -> scroll_offset = 11 - 5 = 6
+    Check(ms_rows_ok &&
+              PcPauseMenuHitAt(300.0F, 88.0F, ms_view) ==
+                  PcPauseMenuHitResult{PcPauseMenuHitKind::MissionRow, 6U} &&
+              PcPauseMenuHitAt(300.0F, 88.0F,
+                               PcPauseMenuHitLayout{.mode = PcPauseMenuMode::MissionSelect,
+                                                    .mission_count = 0U}) == kNone,
+          "PcPauseMenuHitAt maps MissionSelect rows with scroll_offset in CustomIpca & VanillaDisc");
+  }
+
+  // 2. PcSaveSlotsHitAt: Slot 1..8 rows + AGENT badge in CustomIpca vs VanillaDisc + OOB guards.
+  {
+    const PcSaveSlotsHitResult kNone{};
+    Check(PcSaveSlotsHitAt(-1.0F, 100.0F, false) == kNone &&
+              PcSaveSlotsHitAt(640.0F, 100.0F, true) == kNone &&
+              PcSaveSlotsHitAt(100.0F, 448.0F, false) == kNone &&
+              PcSaveSlotsHitAt(kNaN, 100.0F, false) == kNone &&
+              PcSaveSlotsHitAt(100.0F, kInf, true) == kNone,
+          "PcSaveSlotsHitAt rejects out-of-bounds and non-finite coordinates");
+
+    bool custom_slots_ok = true;
+    bool van_slots_ok = true;
+    for (std::size_t i = 0U; i < omega::persistence::kMaxPcSaveSlots; ++i) {
+      if (PcSaveSlotsHitAt(320.0F, 74.0F + static_cast<float>(i) * 39.5F + 17.0F, false) !=
+          PcSaveSlotsHitResult{PcSaveSlotsHitKind::SlotRow, i})
+        custom_slots_ok = false;
+      if (PcSaveSlotsHitAt(320.0F, 68.0F + static_cast<float>(i) * 37.0F + 15.0F, true) !=
+          PcSaveSlotsHitResult{PcSaveSlotsHitKind::SlotRow, i})
+        van_slots_ok = false;
+    }
+    Check(custom_slots_ok && van_slots_ok &&
+              PcSaveSlotsHitAt(550.0F, 33.0F, false) ==
+                  PcSaveSlotsHitResult{PcSaveSlotsHitKind::AgentBadge, 0U} &&
+              PcSaveSlotsHitAt(550.0F, 28.0F, true) ==
+                  PcSaveSlotsHitResult{PcSaveSlotsHitKind::AgentBadge, 0U} &&
+              // Layout offset proof: y=365 hits Slot 7 in CustomIpca (350.5..384.5), None in VanillaDisc (ends 357).
+              PcSaveSlotsHitAt(320.0F, 365.0F, false) ==
+                  PcSaveSlotsHitResult{PcSaveSlotsHitKind::SlotRow, 7U} &&
+              PcSaveSlotsHitAt(320.0F, 365.0F, true) == kNone &&
+              PcSaveSlotsHitAt(320.0F, 405.0F, true) == kNone,
+          "PcSaveSlotsHitAt matches Slot 1..8 stride offsets and AGENT badge across CustomIpca & VanillaDisc");
+  }
+
+  // 3. PcDebriefHitAt: TabSummary / TabObjectives + NextMission / ReplayMission / ReturnBriefing
+  //    with has_next_mission gating in both CustomIpca and VanillaDisc + OOB guards.
+  {
+    const PcDebriefHitResult kNone{};
+    Check(PcDebriefHitAt(-1.0F, 200.0F, true, false) == kNone &&
+              PcDebriefHitAt(640.0F, 200.0F, true, true) == kNone &&
+              PcDebriefHitAt(200.0F, 448.0F, false, false) == kNone &&
+              PcDebriefHitAt(kNaN, 200.0F, true, false) == kNone &&
+              PcDebriefHitAt(200.0F, -kInf, true, true) == kNone,
+          "PcDebriefHitAt rejects out-of-bounds and non-finite coordinates");
+
+    // CustomIpca header tabs & footer actions (with and without next mission).
+    Check(PcDebriefHitAt(460.0F, 56.0F, true, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::TabSummary} &&
+              PcDebriefHitAt(560.0F, 56.0F, true, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::TabObjectives} &&
+              PcDebriefHitAt(517.0F, 56.0F, true, false) == kNone &&
+              PcDebriefHitAt(175.0F, 390.0F, true, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::NextMission} &&
+              PcDebriefHitAt(263.0F, 390.0F, true, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReplayMission} &&
+              PcDebriefHitAt(358.0F, 390.0F, true, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReturnBriefing} &&
+              PcDebriefHitAt(190.0F, 390.0F, false, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReturnBriefing} &&
+              PcDebriefHitAt(292.0F, 390.0F, false, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReplayMission} &&
+              PcDebriefHitAt(386.0F, 390.0F, false, false) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReturnBriefing},
+          "PcDebriefHitAt matches CustomIpca tabs, footer actions, and has_next_mission gating");
+
+    // VanillaDisc header tabs & centered footer actions (with and without next mission).
+    Check(PcDebriefHitAt(430.0F, 78.0F, true, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::TabSummary} &&
+              PcDebriefHitAt(550.0F, 78.0F, true, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::TabObjectives} &&
+              PcDebriefHitAt(430.0F, 56.0F, true, true) == kNone &&
+              PcDebriefHitAt(255.0F, 396.0F, true, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::NextMission} &&
+              PcDebriefHitAt(361.0F, 396.0F, true, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReplayMission} &&
+              PcDebriefHitAt(474.0F, 396.0F, true, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReturnBriefing} &&
+              PcDebriefHitAt(255.0F, 396.0F, false, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReturnBriefing} &&
+              PcDebriefHitAt(376.0F, 396.0F, false, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReplayMission} &&
+              PcDebriefHitAt(489.0F, 396.0F, false, true) ==
+                  PcDebriefHitResult{PcDebriefHitKind::ReturnBriefing},
+          "PcDebriefHitAt matches VanillaDisc tabs, centered footer actions, and has_next_mission gating");
+  }
+}
 } // namespace
 
 int main() {
@@ -2015,6 +2234,7 @@ int main() {
   TestPcPauseMenuMissionDossier();
   TestEnhancedHudWeaponSilhouettesAndAlliedRadar();
   TestVanillaFntRendererStylesAndPage4UiStyle();
+  TestWave60MouseHitAtParity();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";
