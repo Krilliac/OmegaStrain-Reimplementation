@@ -814,32 +814,55 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         const std::size_t blip_count = std::min(data.radar_blip_count, data.radar_blips.size());
         const float max_blip_radius = vanilla_mode ? 43.0F : 45.0F;
         const float meters_to_pixels = max_blip_radius / kRadarRangeMeters;
-        const auto project_blip = [&](const EnhancedHudRadarBlip& blip, float& out_x, float& out_y) noexcept -> bool {
-            if (!std::isfinite(blip.right_meters) || !std::isfinite(blip.forward_meters))
-                return false;
-            float rx = blip.right_meters * meters_to_pixels;
-            float ry = -blip.forward_meters * meters_to_pixels; // +forward is UP
-            const float dist = std::hypot(rx, ry);
-            if (dist > max_blip_radius)
-            {
-                const float inv = max_blip_radius / dist;
-                rx *= inv;
-                ry *= inv;
-            }
-            out_x = kCx + rx;
-            out_y = kCy + ry;
-            return true;
+        struct Marker
+        {
+            float x = 0.0F;
+            float y = 0.0F;
+            std::uint8_t kind = 0U;
+            std::uint32_t count = 1U;
+            bool distant_enemy = false;
         };
-
+        std::array<Marker, std::tuple_size_v<decltype(data.radar_blips)>> markers{};
+        std::size_t marker_count = 0U;
         for (std::size_t i = 0U; i < blip_count; ++i)
         {
-            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
+            const auto& blip = data.radar_blips[i];
+            const float dist = std::hypot(blip.right_meters, blip.forward_meters);
+            if (!std::isfinite(dist))
+                continue;
+            const bool distant = dist > kRadarRangeMeters;
+            const float scale = distant ? max_blip_radius / dist : meters_to_pixels;
+            const float x = kCx + blip.right_meters * scale;
+            const float y = kCy - blip.forward_meters * scale;
+            const bool distant_enemy = !vanilla_mode && distant && blip.kind <= 2U;
+            if (distant_enemy)
+            {
+                // Group only contacts clamped to the rim. Keep the first bearing
+                // and the highest alert state. Leave room for a two-digit badge.
+                constexpr float kSpacing = 14.0F;
+                auto placed = std::span{markers}.first(marker_count);
+                const auto match = std::find_if(placed.begin(), placed.end(), [&](const Marker& m) {
+                    const float dx = m.x - x;
+                    const float dy = m.y - y;
+                    return m.distant_enemy && dx * dx + dy * dy < kSpacing * kSpacing;
+                });
+                if (match != placed.end())
+                {
+                    ++match->count;
+                    match->kind = std::max(match->kind, blip.kind);
+                    continue;
+                }
+            }
+            markers[marker_count++] = Marker{x, y, blip.kind, 1U, distant_enemy};
+        }
+
+        const auto active = std::span{markers}.first(marker_count);
+        for (const auto& blip : active)
+        {
             if (blip.kind == 4U)
                 continue;
-            float bx = 0.0F;
-            float by = 0.0F;
-            if (!project_blip(blip, bx, by))
-                continue;
+            const float bx = blip.x;
+            const float by = blip.y;
             if (blip.kind == 3U)
             {
                 // Pickup dot (emerald green).
@@ -851,8 +874,24 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 const Rgba8 blip_col = blip.kind >= 2U
                     ? p.danger_red
                     : (blip.kind == 1U ? p.amber_warn : p.gold);
-                DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by + 2.8F, bx + 3.2F, by + 2.8F,
-                    blip_col);
+                const std::uint32_t count = blip.count;
+                if (count == 1U)
+                {
+                    DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by + 2.8F, bx + 3.2F, by + 2.8F,
+                        blip_col);
+                    continue;
+                }
+                StackText label;
+                label.AppendU32(count);
+                constexpr float kHeight = 6.8F;
+                const float w = MeasureIpcaTextWidth(label.View(), kHeight, 0.0F);
+                const float radius = count < 10U ? 5.6F : 7.2F;
+                const float inset = (kRadius - radius - 3.0F) / max_blip_radius;
+                const float cx = kCx + (bx - kCx) * inset;
+                const float cy = kCy + (by - kCy) * inset;
+                DrawFilledCircleAa(s, cx, cy, radius, blip_col);
+                DrawIpcaTextRgba8(s, label.View(), cx - w * 0.5F, cy - kHeight * 0.5F,
+                    kHeight, Rgba8{3U, 9U, 18U, 255U}, 0.0F, false);
             }
         }
 
@@ -864,15 +903,12 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             data.high_contrast ? Rgba8{0U, 220U, 255U, 125U} : Rgba8{36U, 186U, 255U, 130U};
         const Rgba8 ally_center =
             data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : Rgba8{224U, 252U, 255U, 255U};
-        for (std::size_t i = 0U; i < blip_count; ++i)
+        for (const auto& blip : active)
         {
-            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
             if (blip.kind != 4U)
                 continue;
-            float bx = 0.0F;
-            float by = 0.0F;
-            if (!project_blip(blip, bx, by))
-                continue;
+            const float bx = blip.x;
+            const float by = blip.y;
             // Allied Co-Op Teammate: glowing cyan halo ring + filled diamond + bright center gleam.
             DrawGlowingCircleRingAa(s, bx, by, 4.8F, data.high_contrast ? 1.2F : 1.0F,
                 ally_ring, ally_glow, 1.8F);

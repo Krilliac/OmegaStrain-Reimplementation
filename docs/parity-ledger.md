@@ -27,10 +27,47 @@ Every failure (build, test, review BLOCKING item, refused step) gets a row under
 | P-13 | M8 ship | Accessibility, clean-machine release verification | in-progress | Added bounded `AccessibilitySettings` (`accessibility.ui_scale_percent` 100–200, `high_contrast_hud`, `toggle_aim`, `toggle_crouch`, `toggle_sprint`, `audio_cue_captions`) in `omega_runtime` + atomic symlink-safe `SaveRuntimeAccessibilitySettingsAtomically` + zero-heap `SubtitleQueue` (`omega_subtitle_queue_tests`, 0.04 s), `OmegaApp` (Q16 clamped HUD scaling, WCAG AAA high-contrast palettes for HUD/`PcControlsView`/`LevelDetailsView`, edge-latched toggles with focus/modal/switch/death reset, zero-startup-overhead lazy 448×16 bottom-center prioritized timed caption strip releasing its GPU texture immediately on TTL expiry/toggle-off, interactive `PcControlsView` Page 3/3 live editing & persistence; defaults bit-exact), `openomega_launcher` (`LauncherPreferences` non-default persistence + interactive Direct2D/DirectWrite High Contrast / Captions / Toggle Aim / HUD Scale controls within the 6 allowed Win32 DLLs), `docs/PC-Controls.md`, and `README.md`. Synced `.github/workflows/native-ci.yml` clean-VM consumer to the 11-entry ZIP allowlist + current `LaunchUsage()`, extended `cmake/openomega_windows_package_contract.cmake` (`TIMEOUT 630`), and added cross-platform (`--zip` & `--install-tree`) `tools/verify_clean_machine_release.py` (+ 12/12 unit tests). Independent review PASS. Verified Debug (0 warnings, all tests PASS), Release static-CRT build (0 warnings), Release `openomega_windows_portable_package_contract` PASS (4.14 s), and `verify_clean_machine_release.py --with-gpu-smoke` PASS (`entries_verified=11`, `sha256_verified=true`, `gpu_smoke_ok=true`, 6/6 isolated stripped-PATH cases PASS). External clean-machine host / hosted CI push verification remains pending until merge (re-verified Wave 33/34 Release static-CRT `0` warnings, `6.37s` portable contract, `6/6` clean-machine `--zip` & `--install-tree --with-gpu-smoke`) |
 | P-14 | M8 ship | PC controls parity: full key and controller remapping ([PC-Controls.md](PC-Controls.md)) | done | Expanded `NeutralKeyCode` by 33 non-Fn PC keys (84 total: right modifiers, nav cluster, punctuation, numpad) with bijective `SDL_SCANCODE_*` mapping and unique display tokens; added `InputTuningProfile` (`gamepad.deadzone_percent` 0–50, `gamepad.look_sensitivity_percent` 25–400, `gamepad.invert_y`, `gamepad.swap_sticks`, `mouse.sensitivity_percent` 25–400, `mouse.invert_y`) with default-omission `.cfg` persistence, fail-closed `InvalidSetting` validation, and live `SdlInputService::SetInputTuning`; completed `InteractiveControlsEditor` slot/rebind/clear/conflict helpers; added Page 2 UI (`[`/`]`/RB/button) exposing all 22 `LogicalInputAction` entries while preserving Page 1 hitboxes; wired F2 controls modal into non-sandbox `textured_level_scene_active()` and updated `docs/PC-Controls.md`. Independent review PASS. Verified Debug (0 warnings): `omega_input_bindings_tests` (0.15 s), `omega_briefing_controls_panel_tests` (0.27 s), `omega_front_end_tests` (0.42 s), `omega_sdl_input_tests` (0.17 s), `omega_textured_level_scene_tests` (3.89 s), `#131` (8.28 s), `#130` (10.73 s), `#132` (14.96 s), `#134` (50.00 s), `#135` (14.82 s) all PASS |
 
+## 2026-12-20 follow-up after #123
+
+**P-06 remains open.** The earlier “arctic” label describes a white hooded
+silhouette in native captures. It does not identify a retail starting outfit.
+The [first Create Agent preview](https://www.youtube.com/watch?v=5nS2hSF63Ts&t=1470s)
+and [second recording](https://www.youtube.com/watch?v=W-uDkGzMHIk&t=206s)
+show uncovered heads, dark shirts and trousers. The latter shows Body Shape
+and Skin Tone in the Body submenu. The [training view](https://www.youtube.com/watch?v=W-uDkGzMHIk&t=419s)
+also has an uncovered head. These recordings are visual references only.
+
+The native app initializes `active_agent_variant_index_` to zero. In developer
+diagnostics `OPENOMEGA_AGENT_VARIANT` can override it. With no explicit stem,
+`GameDataService::LoadSkinnedActorBundle` tries eligible shared full-body
+models in stable tier order for head zero. Eligibility checks assembly and
+coverage, without establishing starter availability. A fresh MINSK fixed-step
+capture (Enhanced PC, 1280×896, frame 5 of 6) with no override was byte-identical
+to an explicit `0:0` run. Each had a separate temporary profile and only the
+ISO as the mounted data source. `1:0` changed the silhouette and `1:2` changed
+the head and coat. Neither established a matching recruit. No PCSX2 save was
+needed to reproduce this. The correct initial selection and cause of the white
+shading still need independent evidence. No outfit mapping changed.
+
+**P-05 and P-13.** Frame comparisons now reject a flat reference and can
+enforce an explicit histogram minimum. This measures brightness distribution
+only. The existing portable ZIP passed six clean-machine checks including
+both confirmed headless runs. That archive predates this branch. The enhanced
+radar change is a PC readability adjustment. For MINSK, TORONTO1 and TRAINING,
+respectively, 2853, 2712 and 1131 pixels changed in paired fixed-step captures.
+All differences fell within 108 pixels of (148, 748). Normal play screenshots
+were also inspected for MINSK and TORONTO1. Real-time simulation varied.
+
 ## Failures
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Build and review | Long PATH exceeded cmd limits. Review caught a missing test forwarder and absent CI execution for the texture smoke. | Resolved with a process-local PATH, restored helper, explicit Windows GPU step and contract assertion. Independent follow-up review passed. |
+| 2026-12-20 | GPU readback | The 4×4 probe retained a preceding headless fence. | Reproduced before the wait. Four Debug GPU smokes passed after it. No pixel corruption inferred. |
+| 2026-12-20 | Input | Focus loss followed by queued key and pointer events restored held controls and masked the next key edge. | Reproduced in default mode. Release and Debug input tests passed with same-pump suppression. |
+| 2026-12-20 | Radar | Crowded rim markers overlapped. First iteration left adjacent count badges touching. | Fixed with spacing and highest-alert color in enhanced mode. Verified by synthetic tests and repeated captures. |
+| 2026-12-20 | Automation | Missing requested summaries, inherited opt-in, empty package smoke results and flat reference images could go undetected. An initial environment test checked after its mock ended. | Fixed the test scope and added negative coverage. All 631 Python tests passed. |
+| 2026-12-20 | P-06 | Initial browser verification was blocked. The native white outfit differs from both Create Agent recordings. | Video verified in Zen. Native mismatch remains open as documented above. |
 | 2026-12-17 | P-01 | Codex turn stopped on the OpenAI usage limit before the disc comparison ran | handed to Claude session; open |
 | 2026-12-17 | suite | Debug `omega_app_preview_options_smoke` fails 5 checks (title Options navigation, Enter/Escape/F2), alone and under load; `omega_core_tests` passes with the P-01 diff | diagnosed: not a code regression. The test's visible SDL window takes real OS mouse motion, which hover-selects button 0 (`omega_app.cpp` hover on idle frames, since c956fe0). Passes with a still cursor, fails 5/5 checks with the cursor nudged. Fixed on branch `fix/options-smoke-os-pointer-events` (`2e321b5`), reviewed PASS and merged into `ag/native-compat-parity` (`f05fb7d`), plus `CheckBoundaryAfterMovie` (`--preview`) guarded against armed-skip OS clicks; `#130` 2/2 PASS (10.68 s / 10.58 s) and `#131` 2/2 PASS (8.52 s / 8.51 s) |
 | 2026-12-17 | suite | Full Debug run at -j 8 with ~2.3 GB free RAM: 9 tests timed out (all pass alone); #130 timed out once alone at 15 s (12.0 s before the fix, 12.5 s after) | resolved: `#130` measured solo 15.13 s TIMEOUT / 15.08 s TIMEOUT / 13.70 s PASS (16 sequential `OmegaApp` startups), `#134` measured solo 51.66 s–53.78 s vs 60 s, `#138` measured solo 3.20 s vs 5 s; 7 non-serial `-j 8` timeouts diagnosed as NTFS `FlushFileBuffers` lockstep contention (`#29` 0.28 s solo, `#128` 0.12 s solo). Added `RESOURCE_LOCK fs_persistence` on 12 persistence/FS-heavy tests, `RUN_SERIAL TRUE` on 4 SDL/app tests (`omega_sdl_audio_tests`, `omega_sdl_audio_mix_stream_tests`, `omega_sdl_input_tests`, `openomega_process_contract`), and raised measured timeouts (`#130/#131` 15->45 s, `#134/#135` 60->120 s, `#138` 5->15 s). Full Debug CTest `-j 8`: 100% tests passed out of 181 (180 passed, 0 failed, 0 timeouts, 1 opt-in disc test skipped) in 156.52 s |

@@ -1491,7 +1491,9 @@ InputPumpResult SdlInputService::PumpEvents(
                     chosen = CheckpointCommand::Cancel;
             }
         }
-        if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
+        // Direct delivery in Disabled mode must also stay disarmed until the
+        // next pump, even if more input was queued after the focus event.
+        if (result.window_focus_lost)
         {
             disarmed = true;
             suppress = true;

@@ -238,6 +238,20 @@ class VerifyCleanMachineReleaseTests(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertTrue(payload["errors"])
 
+    def test_gpu_smoke_rejects_missing_duplicate_or_windowed_results(self) -> None:
+        menu = {"mode": "menu", "ok": True, "diagnostic": {"headless": True}}
+        sandbox = dict(menu, mode="sandbox")
+        for modes in ([], [menu], [menu, menu], [menu, dict(sandbox, ok=False)],
+                      [menu, dict(sandbox, diagnostic={})],
+                      [menu, dict(sandbox, diagnostic={"headless": "false"})],
+                      [menu, dict(sandbox, diagnostic={"headless": False})]):
+            proc = mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "modes": modes}).encode())
+            with self.subTest(modes=modes), mock.patch.object(
+                    verifier.subprocess, "run", return_value=proc):
+                with self.assertRaises(verifier.ReleaseVerificationError):
+                    verifier.run_gpu_smoke(Path("synthetic.exe"), Path("out"), {}, 15.0,
+                                           gpu_driver="direct3d12")
+
     def test_run_gpu_smoke_argv_matches_launch_openomega_smoke_parser(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -250,16 +264,27 @@ class VerifyCleanMachineReleaseTests(unittest.TestCase):
                 captured["env"] = dict(kwargs["env"])  # type: ignore[arg-type]
                 proc = mock.Mock()
                 proc.returncode = 0
-                proc.stdout = json.dumps({"ok": True, "modes": []}).encode("utf-8")
+                proc.stdout = json.dumps({"ok": True, "modes": [
+                    {"mode": mode, "ok": True, "diagnostic": {"headless": True}}
+                    for mode in ("menu", "sandbox")
+                ]}).encode("utf-8")
                 proc.stderr = b""
                 return proc
 
-            with mock.patch.object(verifier.subprocess, "run", side_effect=fake_run):
-                ok = verifier.run_gpu_smoke(
-                    exe_path, out_dir, {"PATH": "synthetic"}, 15.0, gpu_driver="direct3d12"
-                )
+            for inherited_headless in (None, "0"):
+                with self.subTest(inherited_headless=inherited_headless):
+                    base_env = {"PATH": "synthetic"}
+                    if inherited_headless is not None:
+                        base_env["OPENOMEGA_HEADLESS"] = inherited_headless
+                    original_env = dict(base_env)
+                    with mock.patch.object(verifier.subprocess, "run", side_effect=fake_run):
+                        ok = verifier.run_gpu_smoke(
+                            exe_path, out_dir, base_env, 15.0, gpu_driver="direct3d12"
+                        )
+                    self.assertTrue(ok)
+                    self.assertEqual(base_env, original_env)
+                    self.assertEqual(captured["env"]["OPENOMEGA_HEADLESS"], "1")
 
-            self.assertTrue(ok)
             cmd = captured["cmd"]
             assert isinstance(cmd, list)
             smoke_argv = cmd[3:]
@@ -267,6 +292,7 @@ class VerifyCleanMachineReleaseTests(unittest.TestCase):
             self.assertEqual(parsed.exe, exe_path)
             self.assertEqual(parsed.out_dir, out_dir)
             self.assertEqual(parsed.modes, ["menu", "sandbox"])
+            self.assertTrue(parsed.diagnostic_summary)
             env = captured["env"]
             assert isinstance(env, dict)
             self.assertEqual(env["SDL_AUDIO_DRIVER"], "dummy")

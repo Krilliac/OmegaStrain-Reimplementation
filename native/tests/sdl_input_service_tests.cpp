@@ -1654,6 +1654,23 @@ int main()
                   !rmb_focus_pump.keyboard_or_mouse_pressed,
             "SDL_EVENT_WINDOW_FOCUS_LOST clears right_mouse_held and sets window_focus_lost without modal-input press");
 
+        Check(PushEvent(rmb_focus_lost) && PushKey(true) &&
+                  PushMouseButton(true, pointer_window_id, 100.0F, 100.0F, SDL_BUTTON_RIGHT) &&
+                  PushMouseMotion(pointer_window_id, 120.0F, 100.0F, 20.0F, 0.0F),
+            "late keyboard and mouse events queue after focus loss");
+        const auto interrupted = keyboard_mouse_only->PumpEvents(tracker, log);
+        const auto interrupted_frame = tracker.EndFrame();
+        Check(interrupted.window_focus_lost && !interrupted.right_mouse_held &&
+                  !interrupted.keyboard_or_mouse_pressed && interrupted.mouse_delta_x == 0.0F &&
+                  !interrupted_frame.pointer_position() && !interrupted_frame.IsHeld(kKeyboardAction) &&
+                  !interrupted_frame.WasPressed(kKeyboardAction),
+            "default input pump cannot re-arm keys or pointer after focus loss");
+        Check(PushKey(true), "fresh key queues on the next pump");
+        (void)keyboard_mouse_only->PumpEvents(tracker, log);
+        Check(tracker.EndFrame().WasPressed(kKeyboardAction),
+            "fresh keyboard input resumes on the next pump");
+        Check(PushKey(false), "fresh key release queues");
+
         Check(PushMouseButton(true, pointer_window_id, 100.0F, 100.0F, SDL_BUTTON_RIGHT) &&
                   PushMouseButton(false, pointer_window_id, 100.0F, 100.0F, SDL_BUTTON_RIGHT),
             "RMB press+release pair enters the SDL queue");

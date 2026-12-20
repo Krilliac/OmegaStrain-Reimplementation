@@ -711,6 +711,8 @@ def run_mode_smoke(
                 child_env["OPENOMEGA_HEADLESS"] = "1"
             if diagnostic_summary:
                 child_env["OPENOMEGA_DIAGNOSTIC_SUMMARY"] = "1"
+            else:
+                child_env.pop("OPENOMEGA_DIAGNOSTIC_SUMMARY", None)
             if hires:
                 child_env["OPENOMEGA_HIRES_SCREENSHOT"] = "1"
 
@@ -747,6 +749,8 @@ def run_mode_smoke(
             elif native_play:
                 _validate_native_play_launch(proc.stdout, frames)
             diagnostic = _parse_diagnostic_summary(proc.stdout)
+            if diagnostic_summary and diagnostic is None:
+                raise SmokeHarnessError("requested diagnostic summary missing")
 
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:

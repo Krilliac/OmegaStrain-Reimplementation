@@ -458,6 +458,58 @@ void TestPcPauseMenuMainMissionSelectAndHighContrast()
         "MissionSelect high-contrast mode renders black glass backdrop and distinct palette");
 }
 
+void TestEnhancedRadarCrowding()
+{
+    using namespace omega::app;
+    EnhancedTacticalHudData data{};
+    const auto render = [&]() {
+        std::vector<std::uint8_t> pixels(kEnhancedHudWidth * kEnhancedHudHeight * 4U);
+        RasterizeEnhancedHudPanelRgba8(pixels, kEnhancedHudWidth, kEnhancedHudHeight, data, TestGlyph);
+        return pixels;
+    };
+    data.radar_blips.fill({.right_meters = 90.0F});
+    data.radar_blip_count = 1U;
+    const auto single = render();
+    data.radar_blip_count = 2U;
+    const auto pair = render();
+    data.radar_blips[1U].forward_meters = 4.0F;
+    Check(render() == pair, "nearby out-of-range contacts share one stable count");
+    data.radar_blips[1U].forward_meters = 22.0F;
+    Check(render() == pair, "adjacent count badges reserve their full diameter on the rim");
+    data.radar_blips[1U].forward_meters = 40.0F;
+    Check(render() != pair, "separate rim bearings keep individual markers");
+    data.radar_blips[1U] = {.right_meters = 90.0F, .kind = 2U};
+    const auto mixed = render();
+    data.radar_blips[0U].kind = 2U;
+    Check(mixed != pair && render() == mixed, "the highest alert controls a mixed badge");
+    data.radar_blips[0U].kind = 0U;
+    data.radar_blips[1U].forward_meters = std::numeric_limits<float>::quiet_NaN();
+    Check(render() == single, "invalid radar contacts do not contribute to counts");
+    data.radar_blips.fill({.right_meters = 90.0F});
+    data.radar_blips[1U].right_meters = 44.0F;
+    Check(render() != pair, "an in-range contact keeps its own marker near the rim");
+    data.radar_blips[1U] = data.radar_blips[0U];
+    data.vanilla_style = true;
+    const auto vanilla = render();
+    data.radar_blips[1U].forward_meters = 8.0F;
+    Check(render() != vanilla, "classic presentation retains separate contact bearings");
+    data.vanilla_style = false;
+    data.radar_blips[1U] = data.radar_blips[0U];
+    data.radar_blip_count = data.radar_blips.size();
+    const auto full = render();
+    data.radar_blip_count = std::numeric_limits<std::size_t>::max();
+    Check(render() == full && full != pair, "radar count is capped at the contact array size");
+    // A count is taller than a single triangle. Verify visible ink above its tip.
+    bool above_tip = false;
+    for (std::uint32_t x = 112U; x <= 122U; ++x)
+    {
+        if (PixelAtU8(pair, kEnhancedHudWidth, x, 369U) !=
+            PixelAtU8(single, kEnhancedHudWidth, x, 369U))
+            above_tip = true;
+    }
+    Check(above_tip, "overlapping rim triangles are replaced by a visible count badge");
+}
+
 void TestEnhancedTacticalHudSubRectsAndStates()
 {
     using namespace omega::app;
@@ -691,6 +743,7 @@ int main()
     TestRasterizeLiveLobbyStates();
     TestRasterizeDiscoveredServerList();
     TestPcPauseMenuMainMissionSelectAndHighContrast();
+    TestEnhancedRadarCrowding();
     TestEnhancedTacticalHudSubRectsAndStates();
 
     if (g_failures != 0)

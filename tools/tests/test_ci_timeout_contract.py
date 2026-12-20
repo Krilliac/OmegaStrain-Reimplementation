@@ -116,12 +116,10 @@ class WindowsCiTimeoutContractTests(unittest.TestCase):
             "CMake install subprocess timed out after",
         )
 
-    def test_windows_native_executes_generated_movie_and_menu_gpu_acceptances(
-        self,
-    ) -> None:
+    def test_windows_native_executes_synthetic_headless_gpu_acceptances(self) -> None:
         job_body = self._workflow_job_body("windows-native")
         step_match = re.search(
-            r"(?ms)^      - name: Run generated movie and menu GPU acceptances\n"
+            r"(?ms)^      - name: Run synthetic headless GPU acceptances\n"
             r"(?P<body>.*?)(?=^      - name:|\Z)",
             job_body,
         )
@@ -130,6 +128,8 @@ class WindowsCiTimeoutContractTests(unittest.TestCase):
         self.assertIn("        timeout-minutes: 5\n", step_body)
         self.assertIn("          SDL_AUDIO_DRIVER: dummy\n", step_body)
         self.assertIn("          SDL_GPU_DRIVER: direct3d12\n", step_body)
+        self.assertIn("          OPENOMEGA_HEADLESS: '1'\n", step_body)
+        self.assertEqual(step_body.count("omega_sdl_gpu_texture_smoke.exe"), 1)
         opening_movie = "omega_app_opening_movie_smoke.exe"
         composed_menu = "omega_app_capture_smoke.exe"
         self.assertEqual(step_body.count(opening_movie), 1)

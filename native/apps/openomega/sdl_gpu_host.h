@@ -175,6 +175,9 @@ public:
 private:
     friend struct detail::SdlGpuHostTestAccess;
 
+    // Observe ownership without polling the GPU or exposing a backend handle.
+    [[nodiscard]] bool HasHeadlessFenceForTesting() const noexcept;
+
     // [main/render thread, test access only] Returns four owned pixels from a temporary synthetic
     // 2x2 RGBA8 clear target. No backend resource, production counter, or residency escapes.
     [[nodiscard]] std::expected<

@@ -3119,6 +3119,11 @@ std::expected<void, std::string> SdlGpuHost::WaitForIdle()
         });
 }
 
+bool SdlGpuHost::HasHeadlessFenceForTesting() const noexcept
+{
+    return impl_->headless_in_flight_fence != nullptr;
+}
+
 std::expected<std::array<runtime::RenderClearColorRgba8, 4U>, std::string>
 SdlGpuHost::ReadbackClearForTesting(const runtime::RenderFramePacket& packet)
 {
@@ -3387,6 +3392,9 @@ SdlGpuHost::ReadbackBlitsForTesting(const runtime::RenderFramePacket& packet)
         const std::span<const PreparedTextureBlit> active_blits{
             prepared_blits.data(), draw_commands.size()};
 
+        // The probe reuses the same overlay buffers as headless RenderFrame.
+        if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+            return std::unexpected(std::move(waited.error()));
         OverlayAlphaContext overlay_alpha_ctx{};
         std::uint32_t overlay_uv_bytes = 0U;
         if (!impl_->PrepareOverlayAlpha(format, draw_commands,

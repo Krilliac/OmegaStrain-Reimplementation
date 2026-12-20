@@ -24,6 +24,11 @@ namespace omega::app::detail
 {
 struct SdlGpuHostTestAccess final
 {
+    [[nodiscard]] static bool HasHeadlessFence(const SdlGpuHost& host) noexcept
+    {
+        return host.HasHeadlessFenceForTesting();
+    }
+
     [[nodiscard]] static std::expected<
         std::array<runtime::RenderClearColorRgba8, 4U>, std::string>
         ReadbackClearForTesting(
@@ -952,6 +957,40 @@ int main()
                 return Fail("headless CaptureScaledFrameRgba8 pixel mismatch");
             }
         }
+
+        // Submit an alpha overlay, then reuse its buffers in the 4x4 probe without
+        // an intervening capture or idle wait. Pixel equality alone cannot prove
+        // that the probe retired the previous submission's fence.
+        using Access = omega::app::detail::SdlGpuHostTestAccess;
+        auto overlay_commands = h_commands;
+        overlay_commands.front().alpha_blend = true;
+        auto overlay_list = omega::runtime::RenderDrawList::Create(overlay_commands);
+        if (!overlay_list)
+            return Fail("headless overlay draw-list creation failed");
+        h_packet.rendered_frame_index = 2U;
+        h_packet.draw_list = *overlay_list;
+        auto rendered_overlay = headless_host.RenderFrame(h_packet);
+        if (!rendered_overlay)
+            return Fail("headless overlay submission failed", rendered_overlay.error());
+        if (!Access::HasHeadlessFence(headless_host))
+            return Fail("headless overlay submission did not retain a fence");
+        const auto before_probe = headless_host.Snapshot();
+        h_packet.draw_list = {};
+        if (Access::ReadbackBlitsForTesting(headless_host, h_packet) ||
+            !Access::HasHeadlessFence(headless_host))
+        {
+            return Fail("invalid blit probe must reject before retiring the fence");
+        }
+        h_packet.draw_list = *overlay_list;
+        auto probe = Access::ReadbackBlitsForTesting(headless_host, h_packet);
+        if (!probe)
+            return Fail("headless overlay probe failed", probe.error());
+        if (Access::HasHeadlessFence(headless_host))
+            return Fail("headless blit probe retained the previous frame fence");
+        if (std::ranges::count(*probe, kHeadlessTexColor) != 16)
+            return Fail("headless overlay probe pixel mismatch");
+        if (headless_host.Snapshot() != before_probe)
+            return Fail("headless blit probes changed counters or residency");
 
         auto released_h = headless_host.ReleaseTexture(*uploaded_h);
         if (!released_h)

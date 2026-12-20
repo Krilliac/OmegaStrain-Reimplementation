@@ -878,7 +878,17 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   single-line path-free JSON telemetry summary (`OpenOmega diagnostic summary:
   {...}`). `tools/launch_openomega_smoke.py` defaults to `OPENOMEGA_HEADLESS=1`
   (pass `--windowed` to show a visible window, and `--diagnostic-summary` to
-  parse and attach the JSON summary).
+  parse and attach the JSON summary). A missing requested summary fails the
+  smoke run. The harness clears inherited diagnostic opt-in for other runs.
+  The portable package GPU check requires both menu and sandbox runs to report
+  `headless=true`.
+- **Enhanced radar** — A number at the rim counts distant enemies with nearby
+  bearings. Its color reflects the highest alert level in that group. In-range
+  contacts, teammates and pickups keep their individual markers. The classic
+  radar keeps separate markers.
+- **Focus changes** — Losing window focus clears held controls. Later key
+  or mouse events in that same event batch cannot restore a held action.
+  Fresh presses work on the next input pump.
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,

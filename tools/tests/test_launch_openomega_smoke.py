@@ -1039,6 +1039,50 @@ class NativeLevelSmokeTests(unittest.TestCase):
             self.assertNotIn("diagnostic", summary["modes"][0])
             self.assertTrue((out / "native-play-ITALY.png").is_file())
 
+    def test_requested_diagnostic_summary_missing_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls: list[dict[str, object]] = []
+            with mock.patch.object(smoke.subprocess, "run",
+                    side_effect=self._runner(calls,
+                        stdout="OpenOmega native shell: rendered_frames=6\n", stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                    "--diagnostic-summary",
+                ])
+            self.assertEqual(rc, 1, output)
+            summary = json.loads(output)
+            self.assertFalse(summary["ok"])
+            self.assertEqual(summary["modes"][0]["errors"],
+                ["requested diagnostic summary missing"])
+            self.assertFalse((root / "out/native-play-ITALY.png").exists())
+
+    def test_inherited_diagnostic_summary_is_cleared_without_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls: list[dict[str, object]] = []
+            with mock.patch.dict(os.environ,
+                    {"OPENOMEGA_DIAGNOSTIC_SUMMARY": "1"}, clear=False), \
+                    mock.patch.object(smoke.subprocess, "run",
+                        side_effect=self._runner(calls,
+                            stdout="OpenOmega native shell: rendered_frames=6\n", stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                ])
+                self.assertEqual(os.environ["OPENOMEGA_DIAGNOSTIC_SUMMARY"], "1")
+            self.assertEqual(rc, 0, output)
+            self.assertNotIn("OPENOMEGA_DIAGNOSTIC_SUMMARY", calls[0]["env"],
+                "child inherited diagnostics without an explicit request")
+            self.assertNotIn("diagnostic", json.loads(output)["modes"][0])
+
     def test_headless_default_windowed_opt_out_and_diagnostic_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
