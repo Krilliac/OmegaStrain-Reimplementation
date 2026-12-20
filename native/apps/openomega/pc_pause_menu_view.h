@@ -90,22 +90,6 @@ struct PcPauseMissionDossier
     std::string weapon_barrel_label{};
 };
 
-struct PcPauseMenuViewData
-{
-    PcPauseMenuMode mode = PcPauseMenuMode::Main;
-    std::size_t selected_main_index = 0U;
-    std::size_t selected_mission_index = 0U;
-    std::string active_level_code;
-    std::string graphics_preset_label;
-    bool movies_available = false;
-    bool high_contrast = false;
-    std::span<const PcPauseMissionEntry> missions{};
-    PcPauseMissionDossier dossier{};
-    bool vanilla_style = false;
-    VanillaBitmapFontView vanilla_font{};
-    std::span<const std::uint8_t> disc_composed_rgba8{};
-};
-
 enum class PcPauseMenuHitKind : std::uint8_t
 {
     None = 0U,
@@ -124,6 +108,23 @@ struct PcPauseMenuHitResult
     std::size_t index = 0U;
 
     [[nodiscard]] constexpr bool operator==(const PcPauseMenuHitResult&) const = default;
+};
+
+struct PcPauseMenuViewData
+{
+    PcPauseMenuMode mode = PcPauseMenuMode::Main;
+    std::size_t selected_main_index = 0U;
+    std::size_t selected_mission_index = 0U;
+    std::string active_level_code;
+    std::string graphics_preset_label;
+    bool movies_available = false;
+    bool high_contrast = false;
+    std::span<const PcPauseMissionEntry> missions{};
+    PcPauseMissionDossier dossier{};
+    bool vanilla_style = false;
+    VanillaBitmapFontView vanilla_font{};
+    std::span<const std::uint8_t> disc_composed_rgba8{};
+    PcPauseMenuHitResult hover{};
 };
 
 struct PcPauseMenuHitLayout
@@ -407,7 +408,8 @@ inline void AppendSquadLinkVitalsText(ipca_ui::StackText& out,
 inline void DrawPs2VanillaPauseTabStrip(const ipca_ui::Rgba8Surface s,
     const float rx, const float rx_end, const VanillaBitmapFontView& vanilla_font,
     const std::uint8_t active_tab, const ipca_ui::Rgba8 ps2_gold,
-    const ipca_ui::Rgba8 ps2_muted, const ipca_ui::Rgba8 ps2_hairline) noexcept
+    const ipca_ui::Rgba8 ps2_muted, const ipca_ui::Rgba8 ps2_hairline,
+    const PcPauseMenuHitResult hover = {}) noexcept
 {
     using namespace ipca_ui;
     const float rw = std::max(120.0F, rx_end - rx);
@@ -420,11 +422,18 @@ inline void DrawPs2VanillaPauseTabStrip(const ipca_ui::Rgba8Surface s,
     {
         const float tx = rx + static_cast<float>(ti) * (tab_w + kTabGap);
         const bool is_active = (static_cast<std::uint8_t>(ti) == active_tab);
+        const bool is_hovered = !is_active &&
+            hover.kind == PcPauseMenuHitKind::DossierTab && hover.index == ti;
         FillRoundedRectAa(s, tx, 46.0F, tab_w, 16.5F, 1.8F,
-            is_active ? Rgba8{18U, 48U, 82U, 236U} : Rgba8{6U, 15U, 28U, 192U},
-            is_active ? Rgba8{118U, 204U, 255U, 240U} : Rgba8{72U, 108U, 146U, 150U}, 1.0F);
+            is_active ? Rgba8{18U, 48U, 82U, 236U}
+                      : (is_hovered ? Rgba8{14U, 38U, 66U, 224U} : Rgba8{6U, 15U, 28U, 192U}),
+            is_active ? Rgba8{118U, 204U, 255U, 240U}
+                      : (is_hovered ? Rgba8{148U, 214U, 252U, 232U}
+                                    : Rgba8{72U, 108U, 146U, 150U}),
+            is_hovered ? 1.2F : 1.0F);
         DrawVanillaBitmapTextRgba8(s, vanilla_font, kTabLabels[ti], tx + 5.0F, 50.0F, 8.0F,
-            is_active ? ps2_gold : ps2_muted, is_active, {0U, 0U, 0U, 0U}, tab_w - 8.0F);
+            is_active ? ps2_gold : (is_hovered ? Rgba8{238U, 246U, 255U, 255U} : ps2_muted),
+            is_active, {0U, 0U, 0U, 0U}, tab_w - 8.0F);
     }
     DrawLineAa(s, rx, 66.5F, rx_end, 66.5F, 0.9F, ps2_hairline);
 }
@@ -448,7 +457,7 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
     const Rgba8 ps2_hairline{126U, 164U, 202U, 165U};
 
     DrawPs2VanillaPauseTabStrip(
-        s, rx, rx_end, data.vanilla_font, active_tab, ps2_gold, ps2_muted, ps2_hairline);
+        s, rx, rx_end, data.vanilla_font, active_tab, ps2_gold, ps2_muted, ps2_hairline, data.hover);
 
     const float val_x = rx + 106.0F;
     const float val_w = std::max(80.0F, rx_end - val_x);
@@ -834,6 +843,21 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
     DrawLineAa(s, rx, 369.0F, rx_end, 369.0F, 0.9F, ps2_hairline);
     if (active_tab == 2U)
     {
+        if (data.hover.kind == PcPauseMenuHitKind::LoadoutSlotPrev)
+        {
+            FillRoundedRectAa(s, 290.0F, 373.0F, 56.0F, 16.0F, 2.0F,
+                Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
+        }
+        else if (data.hover.kind == PcPauseMenuHitKind::LoadoutSlotNext)
+        {
+            FillRoundedRectAa(s, 346.0F, 373.0F, 58.0F, 16.0F, 2.0F,
+                Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
+        }
+        else if (data.hover.kind == PcPauseMenuHitKind::LoadoutToggleModify)
+        {
+            FillRoundedRectAa(s, 408.0F, 373.0F, 112.0F, 16.0F, 2.0F,
+                Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
+        }
         const std::string_view tab2_footer = d.loadout_modify_subview
             ? "[ / ] TAB  Q/E: SLOT  R: SETUP"
             : "[ / ] TAB  Q/E: SLOT  R: MODIFY";
@@ -914,6 +938,8 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             const auto opt = static_cast<PcPauseMenuOption>(i);
             const bool is_selected = (i == selected);
             const bool is_disabled = (opt == PcPauseMenuOption::Movies && !data.movies_available);
+            const bool is_hovered = !is_selected && !is_disabled &&
+                data.hover.kind == PcPauseMenuHitKind::MainOption && data.hover.index == i;
 
             StackText label;
             label.Append(VanillaMainOptionLabel(opt));
@@ -929,11 +955,18 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             const float tx = std::max(26.0F, kColCenter - eff_w * 0.5F);
 
             if (is_selected)
+            {
                 vanilla_fnt_detail::DrawPs2SelectionBrackets(s, tx, row_y, eff_w, row_h);
+            }
+            else if (is_hovered)
+            {
+                FillRoundedRectAa(s, 20.0F, row_y - 5.0F, 162.0F, row_h + 10.0F, 2.0F,
+                    Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+            }
 
             const Rgba8 col = is_selected
                 ? Rgba8{248U, 252U, 255U, 255U}
-                : (is_disabled ? ps2_dim : ps2_silver);
+                : (is_disabled ? ps2_dim : (is_hovered ? ps2_white : ps2_silver));
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label.View(), tx, row_y, row_h,
                 col, true, is_selected ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, kMaxColTextW);
         }
@@ -966,7 +999,7 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             {
                 // Always-visible 4-tab bar on Tab 0 (y=46..62.5), matching PcPauseMenuHitAt 1:1.
                 DrawPs2VanillaPauseTabStrip(
-                    s, kRx, rx_end, data.vanilla_font, 0U, ps2_gold, ps2_muted, ps2_hairline);
+                    s, kRx, rx_end, data.vanilla_font, 0U, ps2_gold, ps2_muted, ps2_hairline, data.hover);
             }
             else
             {
@@ -1386,8 +1419,11 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             const float tab_w = std::min(198.0F, measure_txt(tab_txt, 8.8F));
             const float pill_w = std::min(220.0F, tab_w + 18.0F);
             const float pill_x = std::clamp(604.0F - pill_w, 372.0F, 604.0F - pill_w);
+            const bool tab_hovered = data.hover.kind == PcPauseMenuHitKind::ToggleUiStyle;
             FillRoundedRectAa(s, pill_x, 403.5F, pill_w, 17.5F, 1.5F,
-                Rgba8{12U, 34U, 56U, 224U}, Rgba8{104U, 188U, 244U, 232U}, 1.0F);
+                tab_hovered ? Rgba8{22U, 62U, 102U, 242U} : Rgba8{12U, 34U, 56U, 224U},
+                tab_hovered ? ps2_ice : Rgba8{104U, 188U, 244U, 232U},
+                tab_hovered ? 1.4F : 1.0F);
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab_txt,
                 pill_x + 9.0F, 407.8F, 8.8F, ps2_gold, false, {0U, 0U, 0U, 0U}, pill_w - 16.0F);
         }
@@ -1443,6 +1479,8 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             const std::size_t idx = window_start + row;
             const PcPauseMissionEntry& entry = data.missions[idx];
             const bool is_selected = (idx == selected);
+            const bool is_hovered = !is_selected &&
+                data.hover.kind == PcPauseMenuHitKind::MissionRow && data.hover.index == idx;
             const bool is_active =
                 !data.active_level_code.empty() && entry.code == data.active_level_code;
             const float row_y = 54.0F + static_cast<float>(row) * 33.0F;
@@ -1485,6 +1523,11 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
                 vanilla_fnt_detail::DrawPs2SelectionBrackets(
                     s, list_x + 4.0F, row_y, std::max(80.0F, row_w - 8.0F), text_h);
             }
+            else if (is_hovered)
+            {
+                FillRoundedRectAa(s, list_x, row_y - 4.0F, row_w, 24.0F, 2.0F,
+                    Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+            }
             else
             {
                 DrawLineAa(s, list_x, row_y + 21.0F, list_x + row_w, row_y + 21.0F, 0.7F,
@@ -1493,7 +1536,8 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
 
             const Rgba8 main_col = is_selected
                 ? Rgba8{248U, 252U, 255U, 255U}
-                : (is_active ? ps2_ice : (entry.completed ? ps2_green : ps2_silver));
+                : (is_hovered ? ps2_white
+                              : (is_active ? ps2_ice : (entry.completed ? ps2_green : ps2_silver)));
             const Rgba8 tag_col = is_selected
                 ? ps2_gold
                 : (is_active ? ps2_gold : (entry.completed ? ps2_green : ps2_muted));
@@ -1541,7 +1585,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     const PcPauseMissionDossier& dossier, const bool high_contrast,
     const bool vanilla_mode = false,
     const VanillaBitmapFontView& vanilla_font = {},
-    const std::string_view active_level_code = {}) noexcept
+    const std::string_view active_level_code = {},
+    const PcPauseMenuHitResult hover = {}) noexcept
 {
     (void)vanilla_mode;
     (void)vanilla_font;
@@ -1592,16 +1637,22 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         {
             const float tx = tab_strip_x + static_cast<float>(ti) * (tab_w + kTabGap);
             const bool is_active = (static_cast<std::uint8_t>(ti) == active_tab);
+            const bool is_hovered = !is_active &&
+                hover.kind == PcPauseMenuHitKind::DossierTab && hover.index == ti;
             const Rgba8 tab_fill = is_active
                 ? (high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{20U, 54U, 92U, 240U})
-                : (high_contrast ? Rgba8{12U, 12U, 12U, 250U} : Rgba8{10U, 22U, 40U, 212U});
+                : (is_hovered ? p.row_hover
+                              : (high_contrast ? Rgba8{12U, 12U, 12U, 250U}
+                                               : Rgba8{10U, 22U, 40U, 212U}));
             const Rgba8 tab_bd = is_active
                 ? (high_contrast ? Rgba8{255U, 255U, 255U, 255U} : accent_fg)
-                : WithAlpha(border_col, 155U);
+                : (is_hovered ? (high_contrast ? gold_col : accent_fg) : WithAlpha(border_col, 155U));
             const Rgba8 tab_fg = is_active
                 ? (high_contrast ? Rgba8{0U, 0U, 0U, 255U} : gold_col)
-                : (high_contrast ? primary_ink : p.muted);
-            FillRoundedRectAa(s, tx, dy + 4.5F, tab_w, 19.0F, 2.5F, tab_fill, tab_bd, 1.0F);
+                : (is_hovered ? (high_contrast ? gold_col : primary_ink)
+                              : (high_contrast ? primary_ink : p.muted));
+            FillRoundedRectAa(s, tx, dy + 4.5F, tab_w, 19.0F, 2.5F, tab_fill, tab_bd,
+                is_hovered ? 1.3F : 1.0F);
             DrawIpcaTextFitted(s, kTabLabels[ti], tx + 4.5F, dy + 10.2F, 7.2F, tab_fg,
                 tab_w - 9.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.4F);
         }
@@ -2031,6 +2082,22 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
         DrawLineAa(s, ix, foot_y - 4.0F, ir, foot_y - 4.0F, 1.0F, div_col);
         if (active_tab == 2U)
         {
+            const Rgba8 foot_hl_bd = high_contrast ? gold_col : accent_fg;
+            if (hover.kind == PcPauseMenuHitKind::LoadoutSlotPrev)
+            {
+                FillRoundedRectAa(s, 372.0F, foot_y - 2.0F, 33.0F, 14.0F, 2.0F,
+                    p.row_hover, foot_hl_bd, 1.1F);
+            }
+            else if (hover.kind == PcPauseMenuHitKind::LoadoutSlotNext)
+            {
+                FillRoundedRectAa(s, 405.0F, foot_y - 2.0F, 37.0F, 14.0F, 2.0F,
+                    p.row_hover, foot_hl_bd, 1.1F);
+            }
+            else if (hover.kind == PcPauseMenuHitKind::LoadoutToggleModify)
+            {
+                FillRoundedRectAa(s, 442.0F, foot_y - 2.0F, 160.0F, 14.0F, 2.0F,
+                    p.row_hover, foot_hl_bd, 1.1F);
+            }
             const std::string_view tab2_hint = dossier.loadout_modify_subview
                 ? "[ / ] TAB  Q/E: SLOT  R: SETUP"
                 : "[ / ] TAB  Q/E: SLOT  R: MODIFY";
@@ -2671,6 +2738,40 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
         {
             std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(),
                 rgba8_out.begin());
+            if (data.hover.kind != PcPauseMenuHitKind::None && data.mode == PcPauseMenuMode::Main)
+            {
+                const std::uint8_t active_tab =
+                    data.dossier.dossier_tab < 4U ? data.dossier.dossier_tab : 0U;
+                constexpr Rgba8 kDiscHoverFill{46U, 148U, 236U, 54U};
+                constexpr Rgba8 kDiscHoverBorder{148U, 214U, 252U, 215U};
+                if (active_tab == 0U && data.hover.kind == PcPauseMenuHitKind::MainOption &&
+                    data.hover.index < 7U && data.hover.index != data.selected_main_index &&
+                    !(data.hover.index == static_cast<std::size_t>(PcPauseMenuOption::Movies) &&
+                        !data.movies_available))
+                {
+                    const float ry = 52.0F + static_cast<float>(data.hover.index) * 36.5F - 6.0F;
+                    FillRoundedRectAa(s, 18.0F, ry, 166.0F, 26.0F, 2.5F,
+                        kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                }
+                else if (active_tab == 2U && data.dossier.available)
+                {
+                    if (data.hover.kind == PcPauseMenuHitKind::LoadoutSlotPrev)
+                    {
+                        FillRoundedRectAa(s, 210.0F, 374.0F, 68.0F, 48.0F, 2.5F,
+                            kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                    }
+                    else if (data.hover.kind == PcPauseMenuHitKind::LoadoutSlotNext)
+                    {
+                        FillRoundedRectAa(s, 280.0F, 374.0F, 68.0F, 48.0F, 2.5F,
+                            kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                    }
+                    else if (data.hover.kind == PcPauseMenuHitKind::LoadoutToggleModify)
+                    {
+                        FillRoundedRectAa(s, 354.0F, 374.0F, 114.0F, 48.0F, 2.5F,
+                            kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                    }
+                }
+            }
             return;
         }
         pc_pause_menu_detail::DrawPs2VanillaPauseMenu(s, width, height, data);
@@ -2723,6 +2824,8 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             const bool is_selected = (i == selected);
             const bool is_disabled =
                 (opt == PcPauseMenuOption::Movies && !data.movies_available);
+            const bool is_hovered = !is_selected && !is_disabled &&
+                data.hover.kind == PcPauseMenuHitKind::MainOption && data.hover.index == i;
 
             if (is_selected)
             {
@@ -2730,8 +2833,10 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             }
             else
             {
-                FillRoundedRectAa(s, 24.0F, row_y, menu_w, 34.0F, 3.0F, p.row_bg,
-                    WithAlpha(is_disabled ? p.dimmed : p.border, 160U), 1.0F);
+                FillRoundedRectAa(s, 24.0F, row_y, menu_w, 34.0F, 3.0F,
+                    is_hovered ? p.row_hover : p.row_bg,
+                    is_hovered ? p.cyan_bright : WithAlpha(is_disabled ? p.dimmed : p.border, 160U),
+                    is_hovered ? 1.4F : 1.0F);
             }
 
             StackText line;
@@ -2757,7 +2862,7 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
         {
             pc_pause_menu_detail::DrawPauseMissionDossier(
                 s, 292.0F, 74.0F, 324.0F, 314.0F, data.dossier, data.high_contrast,
-                false, {}, data.active_level_code);
+                false, {}, data.active_level_code, data.hover);
         }
 
         if (height >= 428U)
@@ -2770,6 +2875,18 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "UP/DN", "SELECT", data.high_contrast);
             kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "ENTER", "CONFIRM", data.high_contrast);
             kx = DrawIpcaKeyLegendPill(s, kx, 404.5F, "P/ESC", "RESUME", data.high_contrast);
+            if (data.hover.kind == PcPauseMenuHitKind::ToggleUiStyle)
+            {
+                const float avail_w = std::max(0.0F, 24.0F + content_w - kx - 2.0F);
+                const float tab_w = std::min(
+                    avail_w,
+                    pc_pause_menu_detail::KeyLegendPillAdvance("TAB", ui_style_label) - 6.0F);
+                if (tab_w > 0.0F)
+                {
+                    FillRoundedRectAa(s, kx - 3.0F, 401.0F, tab_w + 6.0F, 22.0F, 3.0F,
+                        p.row_hover, p.cyan_bright, 1.2F);
+                }
+            }
             (void)DrawIpcaKeyLegendPill(s, kx, 404.5F, "TAB", ui_style_label, data.high_contrast);
         }
         return;
@@ -2822,6 +2939,8 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             const std::size_t idx = window_start + row;
             const PcPauseMissionEntry& entry = data.missions[idx];
             const bool is_selected = (idx == selected);
+            const bool is_hovered = !is_selected &&
+                data.hover.kind == PcPauseMenuHitKind::MissionRow && data.hover.index == idx;
             const bool is_active =
                 !data.active_level_code.empty() && entry.code == data.active_level_code;
             const float row_y = 74.0F + static_cast<float>(row) * 31.0F;
@@ -2832,9 +2951,11 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             }
             else
             {
-                FillRoundedRectAa(s, 24.0F, row_y, row_w, 28.0F, 3.0F, p.row_bg,
-                    WithAlpha(is_active ? p.gold : (entry.completed ? p.green_ok : p.border), 170U),
-                    1.0F);
+                FillRoundedRectAa(s, 24.0F, row_y, row_w, 28.0F, 3.0F,
+                    is_hovered ? p.row_hover : p.row_bg,
+                    is_hovered ? p.cyan_bright
+                               : WithAlpha(is_active ? p.gold : (entry.completed ? p.green_ok : p.border), 170U),
+                    is_hovered ? 1.4F : 1.0F);
             }
 
             StackText line;

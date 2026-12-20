@@ -17,21 +17,6 @@ namespace omega::app
 inline constexpr std::uint32_t kSaveSlotsWidth = 640U;
 inline constexpr std::uint32_t kSaveSlotsHeight = 448U;
 
-struct PcSaveSlotsRenderData
-{
-    std::span<const persistence::PcSaveSlotSummary> slots{};
-    std::size_t selected_slot = 0U;
-    std::string_view status_line{};
-    bool high_contrast = false;
-    std::uint32_t active_agent_variant_index = 0U;
-    bool vanilla_disc_style = false;
-    VanillaBitmapFontView vanilla_font{};
-    const std::uint8_t* disc_backdrop_rgba8 = nullptr;
-    std::uint32_t disc_backdrop_width = 0U;
-    std::uint32_t disc_backdrop_height = 0U;
-};
-using PcSaveSlotsViewData = PcSaveSlotsRenderData;
-
 enum class PcSaveSlotsHitKind : std::uint8_t
 {
     None = 0U,
@@ -46,6 +31,22 @@ struct PcSaveSlotsHitResult
 
     [[nodiscard]] constexpr bool operator==(const PcSaveSlotsHitResult&) const = default;
 };
+
+struct PcSaveSlotsRenderData
+{
+    std::span<const persistence::PcSaveSlotSummary> slots{};
+    std::size_t selected_slot = 0U;
+    std::string_view status_line{};
+    bool high_contrast = false;
+    std::uint32_t active_agent_variant_index = 0U;
+    bool vanilla_disc_style = false;
+    VanillaBitmapFontView vanilla_font{};
+    const std::uint8_t* disc_backdrop_rgba8 = nullptr;
+    std::uint32_t disc_backdrop_width = 0U;
+    std::uint32_t disc_backdrop_height = 0U;
+    PcSaveSlotsHitResult hover{};
+};
+using PcSaveSlotsViewData = PcSaveSlotsRenderData;
 
 // [any thread; pure, allocation-free] Half-open hit test over the 640x448 PC Save Slots panel.
 // Matches the exact Slot 1..8 row geometry and top-right AGENT badge in both CustomIpca/WCAG
@@ -157,6 +158,11 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, status,
             28.0F, 42.0F, 8.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, header_max_w);
 
+        if (data.hover.kind == PcSaveSlotsHitKind::AgentBadge)
+        {
+            FillRoundedRectAa(s, bx - 6.0F, 18.0F, bw + 12.0F, 19.0F, 2.0F,
+                Rgba8{18U, 52U, 86U, 215U}, ps2_ice, 1.2F);
+        }
         vanilla_fnt_detail::DrawPs2SelectionBrackets(s, bx, 23.0F, bw, 9.2F);
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, agent_badge.View(),
             bx, 23.0F, 9.2F, ps2_gold, true, {0U, 0U, 0U, 0U}, 156.0F);
@@ -169,9 +175,16 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
         {
             const float row_y = 68.0F + static_cast<float>(i) * 37.0F;
             const bool selected = (i == data.selected_slot);
+            const bool hovered = !selected &&
+                data.hover.kind == PcSaveSlotsHitKind::SlotRow && data.hover.slot_index == i;
             if (selected)
             {
                 vanilla_fnt_detail::DrawPs2SelectionBrackets(s, 32.0F, row_y + 7.0F, 576.0F, 11.5F);
+            }
+            else if (hovered)
+            {
+                FillRoundedRectAa(s, 26.0F, row_y + 1.0F, 588.0F, 26.0F, 2.0F,
+                    Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
             }
             else
             {
@@ -209,7 +222,9 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
             }
 
             const bool occupied = (i < data.slots.size() && data.slots[i].occupied);
-            const Rgba8 text_col = selected ? ps2_gold : (occupied ? ps2_silver : ps2_muted);
+            const Rgba8 text_col = selected
+                ? ps2_gold
+                : (hovered ? ps2_white : (occupied ? ps2_silver : ps2_muted));
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, line.View(),
                 38.0F, row_y + 8.0F, 9.6F, text_col, true,
                 selected ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 564.0F);
@@ -269,9 +284,12 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
             {0U, 0U, 0U, 0U}, sub_max_w);
     }
 
+    const bool badge_hovered = data.hover.kind == PcSaveSlotsHitKind::AgentBadge;
     FillRoundedRectAa(s, badge_x, 22.0F, badge_w, 22.0F, 3.0F,
-        data.high_contrast ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{18U, 48U, 82U, 232U},
-        p.cyan_bright, 1.1F);
+        badge_hovered
+            ? (data.high_contrast ? Rgba8{44U, 44U, 0U, 255U} : Rgba8{30U, 76U, 124U, 248U})
+            : (data.high_contrast ? Rgba8{20U, 20U, 20U, 255U} : Rgba8{18U, 48U, 82U, 232U}),
+        badge_hovered ? p.gold : p.cyan_bright, badge_hovered ? 1.5F : 1.1F);
     DrawIpcaTextRgba8(s, agent_badge.View(), badge_x + 9.0F, 28.0F, 10.0F, p.gold, 0.14F, false);
 
     const std::size_t slot_count = std::min<std::size_t>(
@@ -281,14 +299,17 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
     {
         const float row_y = 74.0F + static_cast<float>(i) * 39.5F;
         const bool selected = (i == data.selected_slot);
+        const bool hovered = !selected &&
+            data.hover.kind == PcSaveSlotsHitKind::SlotRow && data.hover.slot_index == i;
         if (selected)
         {
             DrawIpcaSelectionBrackets(s, 24.0F, row_y, 592.0F, 34.0F, data.high_contrast);
         }
         else
         {
-            FillRoundedRectAa(s, 24.0F, row_y, 592.0F, 34.0F, 3.0F, p.row_bg,
-                WithAlpha(p.border, 165U), 1.0F);
+            FillRoundedRectAa(s, 24.0F, row_y, 592.0F, 34.0F, 3.0F,
+                hovered ? p.row_hover : p.row_bg,
+                hovered ? p.cyan_bright : WithAlpha(p.border, 165U), hovered ? 1.4F : 1.0F);
         }
 
         StackText line;
@@ -322,7 +343,7 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
         }
 
         const bool occupied = (i < data.slots.size() && data.slots[i].occupied);
-        const Rgba8 text_col = selected ? p.gold : (occupied ? p.ink : p.muted);
+        const Rgba8 text_col = selected ? p.gold : ((occupied || hovered) ? p.ink : p.muted);
         const float row_measured = MeasureIpcaTextWidth(line.View(), 11.0F, 0.13F);
         const float row_text_h = (row_measured > 564.0F && row_measured > 1.0e-3F)
             ? std::max(7.0F, 11.0F * (564.0F / row_measured))

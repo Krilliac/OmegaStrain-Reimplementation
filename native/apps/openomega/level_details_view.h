@@ -34,6 +34,7 @@ struct LevelDetailsData
     bool vanilla_style = false;
     bool non_sandbox_mode = false;
     VanillaBitmapFontView vanilla_font{};
+    LevelAudioAction hover_audio_action = LevelAudioAction::None;
 };
 using LevelDetailsViewData = LevelDetailsData;
 
@@ -223,20 +224,26 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
             {
                 const bool play = button.action == LevelAudioAction::Play;
                 const bool enabled = play ? !silent : data.preview_count > 1U;
+                const bool hovered = enabled && data.hover_audio_action == button.action;
                 FillRoundedRectAa(s, static_cast<float>(button.x),
                     static_cast<float>(kAudioButtonTop), static_cast<float>(button.width),
                     static_cast<float>(kAudioButtonHeight), 2.0F,
-                    play && enabled ? Rgba8{18U, 52U, 86U, 238U} : Rgba8{7U, 20U, 34U, 224U},
-                    enabled ? (play ? ps2_ice : ps2_card_bd) : Rgba8{66U, 88U, 110U, 180U},
-                    play && enabled ? 1.4F : 1.0F);
+                    hovered ? (play ? Rgba8{28U, 78U, 126U, 248U} : Rgba8{18U, 52U, 86U, 240U})
+                            : (play && enabled ? Rgba8{18U, 52U, 86U, 238U}
+                                               : Rgba8{7U, 20U, 34U, 224U}),
+                    hovered ? (play ? ps2_gold : ps2_ice)
+                            : (enabled ? (play ? ps2_ice : ps2_card_bd)
+                                       : Rgba8{66U, 88U, 110U, 180U}),
+                    hovered ? 1.6F : (play && enabled ? 1.4F : 1.0F));
                 const float bh = play ? 9.6F : 8.4F;
                 const float max_bw = static_cast<float>(button.width) - 8.0F;
                 const float lw = std::min(max_bw, measure_v(button.label, bh));
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, button.label,
                     static_cast<float>(button.x) + (static_cast<float>(button.width) - lw) * 0.5F,
                     static_cast<float>(kAudioButtonTop) + (static_cast<float>(kAudioButtonHeight) - bh) * 0.5F,
-                    bh, enabled ? (play ? ps2_gold : ps2_white) : ps2_muted, true,
-                    {0U, 0U, 0U, 0U}, max_bw);
+                    bh, hovered ? (play ? ps2_gold : ps2_ice)
+                                : (enabled ? (play ? ps2_gold : ps2_white) : ps2_muted),
+                    true, {0U, 0U, 0U, 0U}, max_bw);
             }
         }
         else
@@ -457,7 +464,7 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
         clip_lbl.AppendU32(data.preview_selected + 1U);
         clip_lbl.AppendChar('/');
         clip_lbl.AppendU32(data.preview_count);
-        DrawIpcaTextRgba8(s, clip_lbl.View(), 124.0F, 254.5F, 8.0F, p.cyan_bright, 0.11F, false);
+        DrawIpcaTextRgba8(s, clip_lbl.View(), 140.0F, 254.5F, 8.0F, p.cyan_bright, 0.11F, false);
 
         const bool silent = data.preview_status == LevelAudioStatus::Unavailable;
         std::string_view status = "READY";
@@ -482,25 +489,30 @@ void RasterizeLevelDetails(const std::span<std::byte> pixels,
         {
             const bool play = button.action == LevelAudioAction::Play;
             const bool enabled = play ? !silent : data.preview_count > 1U;
-            const Rgba8 btn_fill = play && enabled
-                ? (hc ? p.gold : Rgba8{24U, 88U, 134U, 255U})
-                : (hc ? Rgba8{18U, 18U, 18U, 255U} : Rgba8{16U, 34U, 54U, 240U});
-            const Rgba8 btn_border = enabled
-                ? (play ? p.cyan_bright : p.electric_blue)
-                : WithAlpha(p.dimmed, 160U);
+            const bool hovered = enabled && data.hover_audio_action == button.action;
+            const Rgba8 btn_fill = hovered
+                ? (play ? (hc ? Rgba8{255U, 255U, 96U, 255U} : Rgba8{36U, 114U, 168U, 255U})
+                        : p.row_hover)
+                : (play && enabled
+                          ? (hc ? p.gold : Rgba8{24U, 88U, 134U, 255U})
+                          : (hc ? Rgba8{18U, 18U, 18U, 255U} : Rgba8{16U, 34U, 54U, 240U}));
+            const Rgba8 btn_border = hovered
+                ? (hc ? p.ink : (play ? p.gold : p.cyan_bright))
+                : (enabled ? (play ? p.cyan_bright : p.electric_blue)
+                           : WithAlpha(p.dimmed, 160U));
             FillRoundedRectAa(s, static_cast<float>(button.x),
                 static_cast<float>(kAudioButtonTop), static_cast<float>(button.width),
                 static_cast<float>(kAudioButtonHeight), 3.0F, btn_fill, btn_border,
-                play && enabled ? 1.5F : 1.0F);
+                hovered ? 1.7F : (play && enabled ? 1.5F : 1.0F));
             const float bh = play ? 11.0F : 8.5F;
             const float lw = MeasureIpcaTextWidth(button.label, bh, 0.13F);
             const float lx = static_cast<float>(button.x) +
                 (static_cast<float>(button.width) - lw) * 0.5F;
             const float ly = static_cast<float>(kAudioButtonTop) +
                 (static_cast<float>(kAudioButtonHeight) - bh) * 0.5F;
-            const Rgba8 text_col = enabled
-                ? (play ? (hc ? p.dark_ink : p.gold) : p.ink)
-                : p.dimmed;
+            const Rgba8 text_col = hovered
+                ? (play ? (hc ? p.dark_ink : p.gold) : (hc ? p.gold : p.cyan_bright))
+                : (enabled ? (play ? (hc ? p.dark_ink : p.gold) : p.ink) : p.dimmed);
             DrawIpcaTextRgba8(s, button.label, lx, ly, bh, text_col, 0.13F, false);
         }
     }

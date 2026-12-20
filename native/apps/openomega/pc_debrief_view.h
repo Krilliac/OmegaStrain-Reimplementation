@@ -17,6 +17,23 @@ namespace omega::app
 inline constexpr std::uint32_t kPcDebriefWidth = 640U;
 inline constexpr std::uint32_t kPcDebriefHeight = 448U;
 
+enum class PcDebriefHitKind : std::uint8_t
+{
+    None = 0U,
+    NextMission,
+    ReplayMission,
+    ReturnBriefing,
+    TabSummary,
+    TabObjectives,
+};
+
+struct PcDebriefHitResult
+{
+    PcDebriefHitKind kind = PcDebriefHitKind::None;
+
+    [[nodiscard]] constexpr bool operator==(const PcDebriefHitResult&) const = default;
+};
+
 struct PcDebriefSummary
 {
     std::string level_code;
@@ -45,23 +62,7 @@ struct PcDebriefSummary
     std::span<const std::string_view> completed_objectives{};
     std::span<const std::string_view> failed_objectives{};
     std::string_view agency_medals_line{};
-};
-
-enum class PcDebriefHitKind : std::uint8_t
-{
-    None = 0U,
-    NextMission,
-    ReplayMission,
-    ReturnBriefing,
-    TabSummary,
-    TabObjectives,
-};
-
-struct PcDebriefHitResult
-{
-    PcDebriefHitKind kind = PcDebriefHitKind::None;
-
-    [[nodiscard]] constexpr bool operator==(const PcDebriefHitResult&) const = default;
+    PcDebriefHitResult hover{};
 };
 
 // [any thread; pure, allocation-free] Half-open hit test over the 640x448 PC Debrief panel.
@@ -365,6 +366,64 @@ inline void DrawDebriefText(const ipca_ui::Rgba8Surface s, const std::string_vie
     return "FIELD AGENT";
 }
 
+struct VanillaDebriefFooterSpans final
+{
+    float x1 = 0.0F, w1 = 0.0F;
+    float x2 = 0.0F, w2 = 0.0F;
+    float x3 = 0.0F, w3 = 0.0F;
+};
+
+[[nodiscard]] inline VanillaDebriefFooterSpans ComputeVanillaDebriefFooterSpans(
+    const bool has_next_mission) noexcept
+{
+    constexpr float kFootH = 9.2F;
+    constexpr float kTrack = 0.14F;
+    constexpr float kTrackPx = kFootH * kTrack;
+    const std::string_view p0 = "[L/R] TABS   ";
+    const std::string_view p1 = has_next_mission ? "[ENTER] NEXT" : "[ENTER] BRIEFING";
+    const std::string_view sep = "   ";
+    const std::string_view p2 = "[R] REPLAY";
+    const std::string_view p3 = "[ESC] BRIEFING";
+    const float w0 = ipca_ui::MeasureIpcaTextWidth(p0, kFootH, kTrack);
+    const float w1 = ipca_ui::MeasureIpcaTextWidth(p1, kFootH, kTrack);
+    const float wsep = ipca_ui::MeasureIpcaTextWidth(sep, kFootH, kTrack);
+    const float w2 = ipca_ui::MeasureIpcaTextWidth(p2, kFootH, kTrack);
+    const float w3 = ipca_ui::MeasureIpcaTextWidth(p3, kFootH, kTrack);
+    const float total_w = std::min(560.0F, w0 + w1 + wsep + w2 + wsep + w3 + kTrackPx * 5.0F);
+    const float start_x = 320.0F - total_w * 0.5F;
+    const float x1 = start_x + w0 + kTrackPx;
+    const float x2 = x1 + w1 + wsep + kTrackPx * 2.0F;
+    const float x3 = x2 + w2 + wsep + kTrackPx * 2.0F;
+    return {.x1 = x1, .w1 = w1, .x2 = x2, .w2 = w2, .x3 = x3, .w3 = w3};
+}
+
+inline void DrawVanillaDebriefFooterHoverHighlight(const ipca_ui::Rgba8Surface s,
+    const PcDebriefHitKind hover_kind, const bool has_next_mission,
+    const float y, const float h, const ipca_ui::Rgba8 fill, const ipca_ui::Rgba8 border,
+    const float stroke) noexcept
+{
+    if (hover_kind != PcDebriefHitKind::NextMission &&
+        hover_kind != PcDebriefHitKind::ReplayMission &&
+        hover_kind != PcDebriefHitKind::ReturnBriefing)
+    {
+        return;
+    }
+    const VanillaDebriefFooterSpans sp = ComputeVanillaDebriefFooterSpans(has_next_mission);
+    if ((hover_kind == PcDebriefHitKind::NextMission && has_next_mission) ||
+        (hover_kind == PcDebriefHitKind::ReturnBriefing && !has_next_mission))
+    {
+        ipca_ui::FillRoundedRectAa(s, sp.x1 - 4.0F, y, sp.w1 + 8.0F, h, 2.5F, fill, border, stroke);
+    }
+    if (hover_kind == PcDebriefHitKind::ReplayMission)
+    {
+        ipca_ui::FillRoundedRectAa(s, sp.x2 - 4.0F, y, sp.w2 + 8.0F, h, 2.5F, fill, border, stroke);
+    }
+    if (hover_kind == PcDebriefHitKind::ReturnBriefing)
+    {
+        ipca_ui::FillRoundedRectAa(s, sp.x3 - 4.0F, y, sp.w3 + 8.0F, h, 2.5F, fill, border, stroke);
+    }
+}
+
 inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
     const std::uint32_t width, const std::uint32_t height,
     const PcDebriefSummary& data, const DebriefRating& rating) noexcept
@@ -462,16 +521,31 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
         const float t2_w = std::min(88.0F, measure_txt(tab2_lbl, kTabH));
         const float t2_x = 594.0F - t2_w;
         const float t1_x = t2_x - 24.0F - t1_w;
+        const bool t1_hovered =
+            data.show_failed_tab && data.hover.kind == PcDebriefHitKind::TabSummary;
+        const bool t2_hovered =
+            !data.show_failed_tab && data.hover.kind == PcDebriefHitKind::TabObjectives;
+        if (t1_hovered)
+        {
+            FillRoundedRectAa(s, t1_x - 6.0F, 69.0F, t1_w + 12.0F, 16.0F, 2.0F,
+                Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
+        }
+        if (t2_hovered)
+        {
+            FillRoundedRectAa(s, t2_x - 6.0F, 69.0F, t2_w + 12.0F, 16.0F, 2.0F,
+                Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
+        }
         if (!data.show_failed_tab)
             vanilla_fnt_detail::DrawPs2SelectionBrackets(s, t1_x, 73.5F, t1_w, kTabH);
         else
             vanilla_fnt_detail::DrawPs2SelectionBrackets(s, t2_x, 73.5F, t2_w, kTabH);
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab1_lbl, t1_x, 73.5F, kTabH,
-            !data.show_failed_tab ? ps2_gold : ps2_muted, true,
+            !data.show_failed_tab ? ps2_gold : (t1_hovered ? ps2_white : ps2_muted), true,
             !data.show_failed_tab ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 110.0F);
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, tab2_lbl, t2_x, 73.5F, kTabH,
-            data.show_failed_tab ? Rgba8{255U, 152U, 108U, 255U} : ps2_muted, true,
-            data.show_failed_tab ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 88.0F);
+            data.show_failed_tab ? Rgba8{255U, 152U, 108U, 255U}
+                                 : (t2_hovered ? ps2_white : ps2_muted),
+            true, data.show_failed_tab ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 88.0F);
     }
     DrawLineAa(s, 38.0F, 87.5F, 602.0F, 87.5F, 0.9F, ps2_hairline);
 
@@ -757,6 +831,8 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
 
     // 6. Clean PS2 footer prompts below metallic rule (y=368).
     vanilla_fnt_detail::DrawPs2MetallicRule(s, 30.0F, 610.0F, 368.0F);
+    DrawVanillaDebriefFooterHoverHighlight(s, data.hover.kind, data.has_next_mission,
+        385.5F, 21.0F, Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
     StackText footer;
     if (data.gamepad_mode)
     {
@@ -800,6 +876,27 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         {
             std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(),
                 rgba8_out.begin());
+            if (data.hover.kind != PcDebriefHitKind::None)
+            {
+                constexpr Rgba8 kDiscHoverFill{46U, 148U, 236U, 54U};
+                constexpr Rgba8 kDiscHoverBorder{148U, 214U, 252U, 215U};
+                if (data.hover.kind == PcDebriefHitKind::TabSummary)
+                {
+                    FillRoundedRectAa(s, 368.0F, 68.0F, 126.0F, 19.0F, 2.5F,
+                        kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                }
+                else if (data.hover.kind == PcDebriefHitKind::TabObjectives)
+                {
+                    FillRoundedRectAa(s, 500.0F, 68.0F, 102.0F, 19.0F, 2.5F,
+                        kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                }
+                else
+                {
+                    pc_debrief_detail::DrawVanillaDebriefFooterHoverHighlight(
+                        s, data.hover.kind, data.has_next_mission, 384.0F, 24.0F,
+                        kDiscHoverFill, kDiscHoverBorder, 1.4F);
+                }
+            }
             return;
         }
         pc_debrief_detail::DrawPs2VanillaDebrief(s, width, height, data, rating);
@@ -929,21 +1026,27 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
 
         // Interactive 01 COMPLETED / 02 FAILED tab pills inside header right band.
         const auto draw_tab_pill = [&](const float tx, const float tw, const std::string_view lbl,
-                                       const bool active, const bool failed_accent) noexcept {
+                                       const bool active, const bool failed_accent,
+                                       const bool hovered) noexcept {
             const Rgba8 active_bd = failed_accent ? (hc ? p.gold : p.amber_warn)
                                                   : (hc ? p.gold : p.cyan_bright);
             const Rgba8 fill = active
                 ? (hc ? Rgba8{36U, 36U, 0U, 248U}
                       : (failed_accent ? Rgba8{66U, 32U, 24U, 232U} : Rgba8{18U, 54U, 88U, 232U}))
-                : (hc ? Rgba8{12U, 12U, 12U, 236U} : Rgba8{10U, 24U, 42U, 200U});
+                : (hovered ? p.row_hover
+                           : (hc ? Rgba8{12U, 12U, 12U, 236U} : Rgba8{10U, 24U, 42U, 200U}));
             FillRoundedRectAa(s, tx, 47.0F, tw, 19.0F, 2.5F, fill,
-                active ? active_bd : WithAlpha(ui_border, 165U), active ? 1.3F : 0.9F);
+                active ? active_bd : (hovered ? (hc ? p.gold : p.cyan_bright) : WithAlpha(ui_border, 165U)),
+                (active || hovered) ? 1.3F : 0.9F);
             pc_debrief_detail::DrawCenteredText(s, lbl, tx + tw * 0.5F, 52.5F, 8.0F,
-                active ? (failed_accent ? (hc ? p.gold : p.amber_warn) : ui_gold) : ui_muted,
+                active ? (failed_accent ? (hc ? p.gold : p.amber_warn) : ui_gold)
+                       : (hovered ? ui_ink : ui_muted),
                 0.11F, false, {0U, 0U, 0U, 0U}, false, {}, tw - 8.0F);
         };
-        draw_tab_pill(412.0F, 102.0F, "01 COMPLETED", !data.show_failed_tab, false);
-        draw_tab_pill(520.0F, 84.0F, "02 FAILED", data.show_failed_tab, true);
+        draw_tab_pill(412.0F, 102.0F, "01 COMPLETED", !data.show_failed_tab, false,
+            data.hover.kind == PcDebriefHitKind::TabSummary);
+        draw_tab_pill(520.0F, 84.0F, "02 FAILED", data.show_failed_tab, true,
+            data.hover.kind == PcDebriefHitKind::TabObjectives);
     }
 
     // 4. Mission Timing & Record Strip.
@@ -1338,20 +1441,46 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
 
         const std::string_view primary_act =
             data.has_next_mission ? "NEXT" : "BRIEFING";
+        const auto pill_advance = [](const std::string_view key,
+                                     const std::string_view act) noexcept {
+            constexpr float kKeyH = 8.5F;
+            constexpr float kTrack = 0.14F;
+            const float kw = MeasureIpcaTextWidth(key, kKeyH, kTrack);
+            const float aw = MeasureIpcaTextWidth(act, kKeyH, kTrack);
+            return (kw + 10.0F) + 5.0F + aw + 12.0F;
+        };
+        const auto draw_footer_pill = [&](const float x, const std::string_view key,
+                                          const std::string_view act,
+                                          const bool hovered) noexcept -> float {
+            if (hovered)
+            {
+                const float adv = pill_advance(key, act);
+                const float max_w = std::max(0.0F, (fx + fw - 4.0F) - (x - 3.0F));
+                const float hl_w = std::min(max_w, adv - 6.0F);
+                FillRoundedRectAa(s, x - 3.0F, fy + 10.5F, hl_w, 23.0F, 3.0F,
+                    p.row_hover, hc ? p.gold : p.cyan_bright, 1.2F);
+            }
+            return DrawIpcaKeyLegendPill(s, x, fy + 14.5F, key, act, hc);
+        };
+        const bool primary_hovered =
+            (data.has_next_mission && data.hover.kind == PcDebriefHitKind::NextMission) ||
+            (!data.has_next_mission && data.hover.kind == PcDebriefHitKind::ReturnBriefing);
+        const bool replay_hovered = data.hover.kind == PcDebriefHitKind::ReplayMission;
+        const bool briefing_hovered = data.hover.kind == PcDebriefHitKind::ReturnBriefing;
         float kx = fx + 14.0F;
         if (data.gamepad_mode)
         {
             kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "L/R", "TABS", hc);
-            kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "SOUTH", primary_act, hc);
-            kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "WEST", "REPLAY", hc);
-            (void)DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "EAST", "BRIEFING", hc);
+            kx = draw_footer_pill(kx, "SOUTH", primary_act, primary_hovered);
+            kx = draw_footer_pill(kx, "WEST", "REPLAY", replay_hovered);
+            (void)draw_footer_pill(kx, "EAST", "BRIEFING", briefing_hovered);
         }
         else
         {
             kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "L/R", "TABS", hc);
-            kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "ENTER", primary_act, hc);
-            kx = DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "R", "REPLAY", hc);
-            (void)DrawIpcaKeyLegendPill(s, kx, fy + 14.5F, "ESC", "BRIEFING", hc);
+            kx = draw_footer_pill(kx, "ENTER", primary_act, primary_hovered);
+            kx = draw_footer_pill(kx, "R", "REPLAY", replay_hovered);
+            (void)draw_footer_pill(kx, "ESC", "BRIEFING", briefing_hovered);
         }
     }
 }

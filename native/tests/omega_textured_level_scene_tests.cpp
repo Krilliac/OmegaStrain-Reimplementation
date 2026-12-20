@@ -2037,6 +2037,108 @@ struct OmegaAppTestAccess final
         return app.EnsureNonSandboxPickupMesh(
             *app.diagnostic_scene_presentation_->tactical_runtime);
     }
+
+    [[nodiscard]] static float NonSandboxCameraStanceHeightOffset(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return 0.0F;
+        return app.diagnostic_scene_presentation_->tactical_runtime->camera_stance_height_offset;
+    }
+
+    [[nodiscard]] static bool OpenPauseMenuForTest(OmegaApp& app) noexcept
+    {
+        return app.OpenPauseMenu();
+    }
+
+    static void ClosePauseMenuForTest(OmegaApp& app) noexcept
+    {
+        app.ClosePauseMenu();
+    }
+
+    static void SetPauseMenuHoverForTest(
+        OmegaApp& app, const PcPauseMenuHitResult hover) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return;
+        }
+        app.telemetry_and_panel_state_->pc_pause_menu->hover = hover;
+        app.telemetry_and_panel_state_->pc_pause_menu->dirty = false;
+    }
+
+    [[nodiscard]] static PcPauseMenuHitResult PauseMenuHoverForTest(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->hover;
+    }
+
+    static void SetSaveSlotsHoverForTest(
+        OmegaApp& app, const PcSaveSlotsHitResult hover) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_save_slots == nullptr)
+        {
+            return;
+        }
+        app.telemetry_and_panel_state_->pc_save_slots->hover = hover;
+        app.telemetry_and_panel_state_->pc_save_slots->dirty = true;
+        static_cast<void>(app.RefreshPcSaveSlotsPanel());
+    }
+
+    [[nodiscard]] static PcSaveSlotsHitResult SaveSlotsHoverForTest(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_save_slots == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_save_slots->hover;
+    }
+
+    [[nodiscard]] static std::span<const std::byte> PcSaveSlotsPixelsForTest(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_save_slots == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_save_slots->pixels;
+    }
+
+    static void HandleDebriefHoverForTest(
+        OmegaApp& app, const std::optional<PreviewPointerSample>& pointer,
+        const bool clear_hover) noexcept
+    {
+        app.HandleNonSandboxDebriefMouseHover(pointer, clear_hover);
+    }
+
+    [[nodiscard]] static PcDebriefHitResult DebriefHoverForTest(
+        const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_debrief == nullptr)
+        {
+            return {};
+        }
+        return app.telemetry_and_panel_state_->pc_debrief->hover;
+    }
+
+    static void ClearNonSandboxDebriefForTest(OmegaApp& app) noexcept
+    {
+        if (HasNonSandboxTacticalRuntime(app))
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_debrief_open = false;
+        app.ReleasePcDebriefPanel();
+        app.RefreshEnhancedTacticalHud();
+    }
 };
 } // namespace omega::app::detail
 
@@ -17203,6 +17305,217 @@ void TestWave62SupplyCaseSmoothAimFovHudAndLevelDetailsVanillaParity(
             "Wave 62 Part 2 tears down with 0 GPU mesh or caption leaks");
     }
 }
+
+void TestWave63SkyOrderHoverPreviewTokensAndGameplayParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    using Mode = omega::app::OmegaApp::IpcaPreviewViewMode;
+    using CcTab = omega::gameplay::CommandCenterSubViewTab;
+
+    // 1. OPENOMEGA_PREVIEW_IPCA_VIEW tokens for Controls pages 1-4 + CommandCenterTabHitAt.
+    Check(omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls") == Mode::Controls &&
+              omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls_page2") == Mode::ControlsPage2 &&
+              omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls-p2") == Mode::ControlsPage2 &&
+              omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls_page3") == Mode::ControlsPage3 &&
+              omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls-p3") == Mode::ControlsPage3 &&
+              omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls_page4") == Mode::ControlsPage4 &&
+              omega::app::OmegaApp::ParseIpcaPreviewViewSpec("controls-p4") == Mode::ControlsPage4 &&
+              omega::app::OmegaApp::IsControlsPreviewMode(Mode::ControlsPage2) &&
+              omega::app::OmegaApp::ControlsPreviewPageIndex(Mode::Controls) == 0U &&
+              omega::app::OmegaApp::ControlsPreviewPageIndex(Mode::ControlsPage2) == 1U &&
+              omega::app::OmegaApp::ControlsPreviewPageIndex(Mode::ControlsPage3) == 2U &&
+              omega::app::OmegaApp::ControlsPreviewPageIndex(Mode::ControlsPage4) == 3U,
+        "Wave 63 ParseIpcaPreviewViewSpec resolves controls_page2..4 and ControlsPreviewPageIndex");
+
+    Check(omega::app::OmegaApp::CommandCenterTabHitAt(560.0, 160.0, false) == CcTab::Hub &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(650.0, 160.0, false) == CcTab::Briefing &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(740.0, 160.0, false) == CcTab::Medals &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(830.0, 160.0, false) == CcTab::Dossier &&
+              !omega::app::OmegaApp::CommandCenterTabHitAt(400.0, 160.0, false).has_value() &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(40.0, 96.0, true) == CcTab::Hub &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(110.0, 96.0, true) == CcTab::Briefing &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(180.0, 96.0, true) == CcTab::Medals &&
+              omega::app::OmegaApp::CommandCenterTabHitAt(250.0, 96.0, true) == CcTab::Dossier &&
+              !omega::app::OmegaApp::CommandCenterTabHitAt(320.0, 96.0, true).has_value(),
+        "Wave 63 CommandCenterTabHitAt resolves all 4 tabs in CustomIpca and VanillaDisc layouts");
+
+    // 2. Enhanced PC non-sandbox: frame-0 HUD creation, unlit_sky dome draw ordering,
+    //    modal hover dirty-hash + keyboard clear, and Track C weapon-switch / stance parity.
+    const std::filesystem::path root = work_dir / "wave61_details_root";
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    omega::runtime::RuntimeSettings w63_settings = settings;
+    w63_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w63_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w63_settings.accessibility.audio_cue_captions = true;
+    w63_settings.accessibility.high_contrast_hud = false;
+
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 63 resolves mounted MINSK startup cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w63_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, work_dir / "wave63_bindings.cfg");
+    Check(created.has_value(), "Wave 63 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 63 enters DiagnosticPlay cleanly");
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+    // 2A. Frame-0 Enhanced Tactical HUD is initialized immediately on entering DiagnosticPlay
+    //     (before any simulation step fires).
+    Check(Access::EnhancedHudTextureHandle(app).valid() &&
+              !Access::EnhancedHudPixels(app).empty(),
+        "Wave 63 initializes Enhanced Tactical HUD immediately on DiagnosticPlay entry");
+
+    // 2B. Enhanced PC sky dome sets unlit_sky=true and sits before AlphaBlend draws.
+    {
+        const auto cmds = Access::ActiveMeshDrawList(app).commands();
+        std::optional<std::size_t> sky_idx;
+        std::optional<std::size_t> first_blend_idx;
+        for (std::size_t i = 0U; i < cmds.size(); ++i)
+        {
+            if (cmds[i].unlit_sky)
+                sky_idx = i;
+            if (!first_blend_idx.has_value() &&
+                cmds[i].blend_mode != omega::runtime::RenderMeshBlendMode::OpaqueCutout)
+            {
+                first_blend_idx = i;
+            }
+        }
+        Check(sky_idx.has_value() &&
+                  (!first_blend_idx.has_value() || *sky_idx < *first_blend_idx),
+            "Wave 63 Enhanced PC emits unlit_sky dome before AlphaBlend/Additive draws");
+        const auto cam_eye = Access::CurrentRenderAtmosphere(app).camera_world_position;
+        Check(std::isfinite(cam_eye.x) && std::isfinite(cam_eye.y) && std::isfinite(cam_eye.z) &&
+                  cam_eye.z >= 3.4F,
+            "Wave 63 open-air follow camera stays at or above chest/shoulder height (>=3.4m) with visual-pocket guard");
+    }
+
+    // 2C. Modal hover highlight FNV-1a dirty hashes + zero-leak teardown (Pause, SaveSlots, Debrief).
+    const std::size_t tex_before_modals = Access::HostGpuSnapshot(app).textures.resident_slots;
+    {
+        Check(Access::OpenPauseMenuForTest(app), "Wave 63 opens Pause menu for hover check");
+        const auto pause_base_sp = Access::PcPauseMenuPixels(app);
+        const std::vector<std::uint8_t> pause_base(pause_base_sp.begin(), pause_base_sp.end());
+        Access::SetPauseMenuHoverForTest(
+            app, omega::app::PcPauseMenuHitResult{omega::app::PcPauseMenuHitKind::MainOption, 1U});
+        Check(Access::RefreshPauseMenuDirectForTest(app),
+            "Wave 63 Pause menu refreshes cleanly on hover change");
+        const auto pause_hov_sp = Access::PcPauseMenuPixels(app);
+        const std::vector<std::uint8_t> pause_hov(pause_hov_sp.begin(), pause_hov_sp.end());
+        Check(!pause_base.empty() && pause_hov != pause_base,
+            "Wave 63 Pause menu FNV-1a hash updates pixels on MainOption hover");
+        Access::SetPauseMenuHoverForTest(app, omega::app::PcPauseMenuHitResult{});
+        Check(Access::RefreshPauseMenuDirectForTest(app),
+            "Wave 63 Pause menu clears hover cleanly");
+        const auto pause_cleared_sp = Access::PcPauseMenuPixels(app);
+        Check(std::equal(pause_cleared_sp.begin(), pause_cleared_sp.end(),
+                  pause_base.begin(), pause_base.end()),
+            "Wave 63 Pause menu hover clear restores bit-exact baseline pixels");
+        Access::ClosePauseMenuForTest(app);
+        Check(Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_modals,
+            "Wave 63 Pause modal hover round-trip leaks 0 GPU textures");
+    }
+    {
+        Check(Access::OpenSaveSlotsForTest(app), "Wave 63 opens SaveSlots for hover check");
+        const auto slots_base_sp = Access::PcSaveSlotsPixelsForTest(app);
+        const std::vector<std::byte> slots_base(slots_base_sp.begin(), slots_base_sp.end());
+        Access::SetSaveSlotsHoverForTest(
+            app, omega::app::PcSaveSlotsHitResult{omega::app::PcSaveSlotsHitKind::SlotRow, 2U});
+        const auto slots_hov_sp = Access::PcSaveSlotsPixelsForTest(app);
+        const std::vector<std::byte> slots_hov(slots_hov_sp.begin(), slots_hov_sp.end());
+        Check(!slots_base.empty() && slots_hov != slots_base,
+            "Wave 63 SaveSlots updates pixels on SlotRow hover");
+        Access::SetSaveSlotsHoverForTest(app, omega::app::PcSaveSlotsHitResult{});
+        const auto slots_cleared_sp = Access::PcSaveSlotsPixelsForTest(app);
+        Check(std::equal(slots_cleared_sp.begin(), slots_cleared_sp.end(),
+                  slots_base.begin(), slots_base.end()),
+            "Wave 63 SaveSlots hover clear restores bit-exact baseline pixels");
+        Access::CloseSaveSlotsForTest(app);
+        Check(Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_modals,
+            "Wave 63 SaveSlots modal hover round-trip leaks 0 GPU textures");
+    }
+    {
+        Access::TriggerNonSandboxDebrief(app);
+        Check(Access::RefreshDebriefDirect(app), "Wave 63 opens Debrief for hover check");
+        const auto deb_base_sp = Access::PcDebriefPixels(app);
+        const std::vector<std::uint8_t> deb_base(deb_base_sp.begin(), deb_base_sp.end());
+        const omega::app::PreviewPointerSample tab_ptr{
+            .position = omega::runtime::PointerPositionQ16{
+                .x = static_cast<std::uint32_t>(
+                    (550.0 / static_cast<double>(omega::app::kPcDebriefWidth)) *
+                    static_cast<double>(omega::runtime::kNormalizedInputExtent)),
+                .y = static_cast<std::uint32_t>(
+                    (56.0 / static_cast<double>(omega::app::kPcDebriefHeight)) *
+                    static_cast<double>(omega::runtime::kNormalizedInputExtent)),
+            },
+            .width_pixels = omega::app::kPcDebriefWidth,
+            .height_pixels = omega::app::kPcDebriefHeight,
+            .pressed = false,
+        };
+        Access::HandleDebriefHoverForTest(app, tab_ptr, /*clear_hover=*/false);
+        const auto deb_hov_sp = Access::PcDebriefPixels(app);
+        const std::vector<std::uint8_t> deb_hov(deb_hov_sp.begin(), deb_hov_sp.end());
+        Check(Access::DebriefHoverForTest(app).kind == omega::app::PcDebriefHitKind::TabObjectives &&
+                  !deb_base.empty() && deb_hov != deb_base,
+            "Wave 63 Debrief hover hit-tests TabObjectives and updates FNV-1a rendered pixels");
+        Access::HandleDebriefHoverForTest(app, std::nullopt, /*clear_hover=*/false);
+        Check(Access::DebriefHoverForTest(app).kind == omega::app::PcDebriefHitKind::TabObjectives,
+            "Wave 63 Debrief hover persists across stationary-mouse idle frames");
+        Access::HandleDebriefHoverForTest(app, std::nullopt, /*clear_hover=*/true);
+        const auto deb_cleared_sp = Access::PcDebriefPixels(app);
+        Check(Access::DebriefHoverForTest(app).kind == omega::app::PcDebriefHitKind::None &&
+                  std::equal(deb_cleared_sp.begin(), deb_cleared_sp.end(),
+                      deb_base.begin(), deb_base.end()),
+            "Wave 63 Debrief hover clear restores bit-exact baseline pixels");
+        Access::ClearNonSandboxDebriefForTest(app);
+    }
+    Check(Access::HostGpuSnapshot(app).textures.resident_slots == tex_before_modals &&
+              Access::EnhancedHudTextureHandle(app).valid(),
+        "Wave 63 modal hover round-trip leaks 0 GPU textures");
+
+    // 2D. Track C non-sandbox: WeaponSwitch audio fires ONLY on actual slot change,
+    //     and Crouch smoothly lowers camera_stance_height_offset without altering snapshot.
+    const auto step_ms = [&](const int ms) {
+        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{ms});
+        return app.Run(1).has_value();
+    };
+    const std::uint64_t audio_before_same = Access::NonSandboxAudioEnqueued(app);
+    Check(PushKey(SDL_SCANCODE_1, true) && PushKey(SDL_SCANCODE_1, false) && step_ms(20),
+        "Wave 63 taps Primary (1) while Primary is already active");
+    const std::uint64_t audio_after_same = Access::NonSandboxAudioEnqueued(app);
+    Check(PushKey(SDL_SCANCODE_2, true) && PushKey(SDL_SCANCODE_2, false) && step_ms(20),
+        "Wave 63 taps Sidearm (2) to trigger WeaponSwitch cue");
+    const std::uint64_t audio_after_switch = Access::NonSandboxAudioEnqueued(app);
+    Check(audio_after_same == audio_before_same && audio_after_switch > audio_after_same,
+        "Wave 63 non-sandbox emits WeaponSwitch audio ONLY on actual active_slot change");
+
+    Check(PushKey(SDL_SCANCODE_LCTRL, true) && step_ms(50) && step_ms(50) && step_ms(50),
+        "Wave 63 steps with Crouch held");
+    const float crouched_stance = Access::NonSandboxCameraStanceHeightOffset(app);
+    Check(PushKey(SDL_SCANCODE_LCTRL, false) && step_ms(20),
+        "Wave 63 releases Crouch cleanly");
+    Check(crouched_stance < -0.15F && crouched_stance >= -0.56F,
+        "Wave 63 non-sandbox follow camera lowers camera_stance_height_offset smoothly on crouch");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 63 tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main()
@@ -17277,6 +17590,7 @@ int main()
         TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(settings, work_dir);
         TestWave61NonSandboxLevelDetailsAndIndexedAudioPreviewParity(settings, work_dir);
         TestWave62SupplyCaseSmoothAimFovHudAndLevelDetailsVanillaParity(settings, work_dir);
+        TestWave63SkyOrderHoverPreviewTokensAndGameplayParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

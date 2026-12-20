@@ -150,6 +150,7 @@ void CheckContractAndErrors()
     static_assert(static_cast<int>(RenderMeshDrawListErrorCode::InvalidMeshHandle) == 1);
     static_assert(static_cast<int>(RenderMeshDrawListErrorCode::NonFiniteTransform) == 2);
     static_assert(static_cast<int>(RenderMeshDrawListErrorCode::InvalidRasterMode) == 3);
+    static_assert(sizeof(RenderMeshDrawCommand) == 160U);
     static_assert(std::is_trivially_copyable_v<RenderMeshDrawCommand>);
     static_assert(std::is_standard_layout_v<RenderMeshDrawCommand>);
     static_assert(std::is_trivially_copyable_v<RenderMeshDrawList>);
@@ -260,6 +261,7 @@ void CheckCapacityOwnershipAndZeroTail()
     constexpr RenderMeshDrawCommand kZeroInactiveCommand = []() constexpr noexcept {
         RenderMeshDrawCommand cmd{};
         cmd.fog_enabled = false;
+        cmd.unlit_sky = false;
         return cmd;
     }();
     {
@@ -506,6 +508,121 @@ void CheckFrustumPredicate()
         }
     }
 }
+void CheckBlendAddressWorldAndSky()
+{
+    static_assert(sizeof(RenderMeshBlendMode) == 1U);
+    static_assert(sizeof(RenderMeshAddressMode) == 1U);
+    Check(RenderMeshDrawCommand{}.blend_mode == RenderMeshBlendMode::OpaqueCutout &&
+              RenderMeshDrawCommand{}.address_mode == RenderMeshAddressMode::Repeat &&
+              RenderMeshDrawCommand{}.fog_enabled,
+        "default draw command selects OpaqueCutout blend, Repeat addressing, and fog enabled");
+
+    RenderMeshDrawCommand alpha_cmd = Command(1U);
+    alpha_cmd.blend_mode = RenderMeshBlendMode::AlphaBlend;
+    alpha_cmd.address_mode = RenderMeshAddressMode::Clamp;
+    RenderMeshDrawCommand additive_cmd = Command(2U);
+    additive_cmd.blend_mode = RenderMeshBlendMode::Additive;
+    additive_cmd.address_mode = RenderMeshAddressMode::Repeat;
+    RenderMeshDrawCommand subtractive_cmd = Command(3U);
+    subtractive_cmd.blend_mode = RenderMeshBlendMode::Subtractive;
+    subtractive_cmd.address_mode = RenderMeshAddressMode::Clamp;
+    subtractive_cmd.fog_enabled = false;
+    const std::array valid_cmds{alpha_cmd, additive_cmd, subtractive_cmd};
+
+    auto list = std::make_unique<RenderMeshDrawList>();
+    Check(list->Assign(valid_cmds).has_value() &&
+              std::ranges::equal(list->commands(), valid_cmds) &&
+              list->commands()[0].blend_mode == RenderMeshBlendMode::AlphaBlend &&
+              list->commands()[0].address_mode == RenderMeshAddressMode::Clamp &&
+              list->commands()[0].fog_enabled &&
+              list->commands()[1].blend_mode == RenderMeshBlendMode::Additive &&
+              list->commands()[1].address_mode == RenderMeshAddressMode::Repeat &&
+              list->commands()[1].fog_enabled &&
+              list->commands()[2].blend_mode == RenderMeshBlendMode::Subtractive &&
+              list->commands()[2].address_mode == RenderMeshAddressMode::Clamp &&
+              !list->commands()[2].fog_enabled,
+        "AlphaBlend, Additive, Subtractive, Clamp, and fog_enabled commands round-trip cleanly");
+
+    auto bad_blend = valid_cmds;
+    bad_blend[1].blend_mode = static_cast<RenderMeshBlendMode>(99U);
+    CheckError(list->Assign(bad_blend), RenderMeshDrawListErrorCode::InvalidBlendMode,
+        "invalid blend_mode fails closed with InvalidBlendMode");
+    Check(std::ranges::equal(list->commands(), valid_cmds),
+        "rejected blend_mode leaves prior draw list intact");
+    {
+        std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> rejected(
+            new auto(RenderMeshDrawList::Create(bad_blend)));
+        CheckError(*rejected, RenderMeshDrawListErrorCode::InvalidBlendMode,
+            "Create rejects invalid blend_mode");
+    }
+
+    auto bad_address = valid_cmds;
+    bad_address[0].address_mode = static_cast<RenderMeshAddressMode>(77U);
+    CheckError(list->Assign(bad_address), RenderMeshDrawListErrorCode::InvalidAddressMode,
+        "invalid address_mode fails closed with InvalidAddressMode");
+    Check(std::ranges::equal(list->commands(), valid_cmds),
+        "rejected address_mode leaves prior draw list intact");
+    {
+        std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> rejected(
+            new auto(RenderMeshDrawList::Create(bad_address)));
+        CheckError(*rejected, RenderMeshDrawListErrorCode::InvalidAddressMode,
+            "Create rejects invalid address_mode");
+    }
+
+    // Wave 31 world_origin, normal_yaw_radians, and spherical_reflection_uv round-trip & validation,
+    // plus Wave 63 unlit_sky default-false and round-trip preservation.
+    Check(RenderMeshDrawCommand{}.world_origin == Float3IR{} &&
+              RenderMeshDrawCommand{}.normal_yaw_radians == 0.0F &&
+              !RenderMeshDrawCommand{}.spherical_reflection_uv &&
+              !RenderMeshDrawCommand{}.unlit_sky,
+        "default draw command zero-initializes world_origin, normal_yaw_radians, spherical_reflection_uv, and unlit_sky");
+
+    auto world_cmds = valid_cmds;
+    world_cmds[0].world_origin = Float3IR{.x = 12.5F, .y = -8.25F, .z = 3.0F};
+    world_cmds[0].normal_yaw_radians = 1.5707963F;
+    world_cmds[1].spherical_reflection_uv = true;
+    world_cmds[2].unlit_sky = true;
+    Check(list->Assign(world_cmds).has_value() &&
+              std::ranges::equal(list->commands(), world_cmds) &&
+              list->commands()[0].world_origin == Float3IR{.x = 12.5F, .y = -8.25F, .z = 3.0F} &&
+              list->commands()[0].normal_yaw_radians == 1.5707963F &&
+              list->commands()[1].spherical_reflection_uv &&
+              !list->commands()[0].unlit_sky &&
+              !list->commands()[1].unlit_sky &&
+              list->commands()[2].unlit_sky,
+        "finite world_origin, normal_yaw_radians, spherical_reflection_uv, and unlit_sky round-trip cleanly");
+    {
+        std::unique_ptr<std::expected<RenderMeshDrawList, RenderMeshDrawListError>> created_sky(
+            new auto(RenderMeshDrawList::Create(world_cmds)));
+        Check(created_sky->has_value() && (*created_sky)->size() == world_cmds.size() &&
+                  (*created_sky)->commands()[2].unlit_sky &&
+                  !(*created_sky)->commands()[0].unlit_sky,
+            "RenderMeshDrawList::Create preserves unlit_sky flag");
+    }
+
+    const auto check_nonfinite = [&](auto mutate, const std::string_view msg) {
+        auto bad = world_cmds;
+        mutate(bad[0]);
+        CheckError(list->Assign(bad), RenderMeshDrawListErrorCode::NonFiniteTransform, msg);
+        Check(std::ranges::equal(list->commands(), world_cmds),
+            "rejected non-finite world_origin/yaw leaves prior draw list intact");
+    };
+    check_nonfinite([](RenderMeshDrawCommand& c) {
+        c.world_origin.x = std::numeric_limits<float>::quiet_NaN();
+    }, "NaN world_origin.x fails closed with NonFiniteTransform");
+    check_nonfinite([](RenderMeshDrawCommand& c) {
+        c.world_origin.y = std::numeric_limits<float>::infinity();
+    }, "infinite world_origin.y fails closed with NonFiniteTransform");
+    check_nonfinite([](RenderMeshDrawCommand& c) {
+        c.world_origin.z = -std::numeric_limits<float>::infinity();
+    }, "negative-infinite world_origin.z fails closed with NonFiniteTransform");
+    check_nonfinite([](RenderMeshDrawCommand& c) {
+        c.normal_yaw_radians = std::numeric_limits<float>::quiet_NaN();
+    }, "NaN normal_yaw_radians fails closed with NonFiniteTransform");
+    check_nonfinite([](RenderMeshDrawCommand& c) {
+        c.normal_yaw_radians = std::numeric_limits<float>::infinity();
+    }, "infinite normal_yaw_radians fails closed with NonFiniteTransform");
+}
 } // namespace
 
 int main()
@@ -517,100 +634,7 @@ int main()
     CheckOptionalTexture();
     CheckCutoutFade();
     CheckFrustumPredicate();
-    {
-        static_assert(sizeof(RenderMeshBlendMode) == 1U);
-        static_assert(sizeof(RenderMeshAddressMode) == 1U);
-        Check(RenderMeshDrawCommand{}.blend_mode == RenderMeshBlendMode::OpaqueCutout &&
-                  RenderMeshDrawCommand{}.address_mode == RenderMeshAddressMode::Repeat &&
-                  RenderMeshDrawCommand{}.fog_enabled,
-            "default draw command selects OpaqueCutout blend, Repeat addressing, and fog enabled");
-
-        RenderMeshDrawCommand alpha_cmd = Command(1U);
-        alpha_cmd.blend_mode = RenderMeshBlendMode::AlphaBlend;
-        alpha_cmd.address_mode = RenderMeshAddressMode::Clamp;
-        RenderMeshDrawCommand additive_cmd = Command(2U);
-        additive_cmd.blend_mode = RenderMeshBlendMode::Additive;
-        additive_cmd.address_mode = RenderMeshAddressMode::Repeat;
-        RenderMeshDrawCommand subtractive_cmd = Command(3U);
-        subtractive_cmd.blend_mode = RenderMeshBlendMode::Subtractive;
-        subtractive_cmd.address_mode = RenderMeshAddressMode::Clamp;
-        subtractive_cmd.fog_enabled = false;
-        const std::array valid_cmds{alpha_cmd, additive_cmd, subtractive_cmd};
-
-        auto list = std::make_unique<RenderMeshDrawList>();
-        Check(list->Assign(valid_cmds).has_value() &&
-                  std::ranges::equal(list->commands(), valid_cmds) &&
-                  list->commands()[0].blend_mode == RenderMeshBlendMode::AlphaBlend &&
-                  list->commands()[0].address_mode == RenderMeshAddressMode::Clamp &&
-                  list->commands()[0].fog_enabled &&
-                  list->commands()[1].blend_mode == RenderMeshBlendMode::Additive &&
-                  list->commands()[1].address_mode == RenderMeshAddressMode::Repeat &&
-                  list->commands()[1].fog_enabled &&
-                  list->commands()[2].blend_mode == RenderMeshBlendMode::Subtractive &&
-                  list->commands()[2].address_mode == RenderMeshAddressMode::Clamp &&
-                  !list->commands()[2].fog_enabled,
-            "AlphaBlend, Additive, Subtractive, Clamp, and fog_enabled commands round-trip cleanly");
-
-        auto bad_blend = valid_cmds;
-        bad_blend[1].blend_mode = static_cast<RenderMeshBlendMode>(99U);
-        CheckError(list->Assign(bad_blend), RenderMeshDrawListErrorCode::InvalidBlendMode,
-            "invalid blend_mode fails closed with InvalidBlendMode");
-        Check(std::ranges::equal(list->commands(), valid_cmds),
-            "rejected blend_mode leaves prior draw list intact");
-        CheckError(RenderMeshDrawList::Create(bad_blend),
-            RenderMeshDrawListErrorCode::InvalidBlendMode,
-            "Create rejects invalid blend_mode");
-
-        auto bad_address = valid_cmds;
-        bad_address[0].address_mode = static_cast<RenderMeshAddressMode>(77U);
-        CheckError(list->Assign(bad_address), RenderMeshDrawListErrorCode::InvalidAddressMode,
-            "invalid address_mode fails closed with InvalidAddressMode");
-        Check(std::ranges::equal(list->commands(), valid_cmds),
-            "rejected address_mode leaves prior draw list intact");
-        CheckError(RenderMeshDrawList::Create(bad_address),
-            RenderMeshDrawListErrorCode::InvalidAddressMode,
-            "Create rejects invalid address_mode");
-
-        // Wave 31 world_origin, normal_yaw_radians, and spherical_reflection_uv round-trip & validation.
-        Check(RenderMeshDrawCommand{}.world_origin == Float3IR{} &&
-                  RenderMeshDrawCommand{}.normal_yaw_radians == 0.0F &&
-                  !RenderMeshDrawCommand{}.spherical_reflection_uv,
-            "default draw command zero-initializes world_origin, normal_yaw_radians, and spherical_reflection_uv");
-
-        auto world_cmds = valid_cmds;
-        world_cmds[0].world_origin = Float3IR{.x = 12.5F, .y = -8.25F, .z = 3.0F};
-        world_cmds[0].normal_yaw_radians = 1.5707963F;
-        world_cmds[1].spherical_reflection_uv = true;
-        Check(list->Assign(world_cmds).has_value() &&
-                  std::ranges::equal(list->commands(), world_cmds) &&
-                  list->commands()[0].world_origin == Float3IR{.x = 12.5F, .y = -8.25F, .z = 3.0F} &&
-                  list->commands()[0].normal_yaw_radians == 1.5707963F &&
-                  list->commands()[1].spherical_reflection_uv,
-            "finite world_origin, normal_yaw_radians, and spherical_reflection_uv round-trip cleanly");
-
-        const auto check_nonfinite = [&](auto mutate, const std::string_view msg) {
-            auto bad = world_cmds;
-            mutate(bad[0]);
-            CheckError(list->Assign(bad), RenderMeshDrawListErrorCode::NonFiniteTransform, msg);
-            Check(std::ranges::equal(list->commands(), world_cmds),
-                "rejected non-finite world_origin/yaw leaves prior draw list intact");
-        };
-        check_nonfinite([](RenderMeshDrawCommand& c) {
-            c.world_origin.x = std::numeric_limits<float>::quiet_NaN();
-        }, "NaN world_origin.x fails closed with NonFiniteTransform");
-        check_nonfinite([](RenderMeshDrawCommand& c) {
-            c.world_origin.y = std::numeric_limits<float>::infinity();
-        }, "infinite world_origin.y fails closed with NonFiniteTransform");
-        check_nonfinite([](RenderMeshDrawCommand& c) {
-            c.world_origin.z = -std::numeric_limits<float>::infinity();
-        }, "negative-infinite world_origin.z fails closed with NonFiniteTransform");
-        check_nonfinite([](RenderMeshDrawCommand& c) {
-            c.normal_yaw_radians = std::numeric_limits<float>::quiet_NaN();
-        }, "NaN normal_yaw_radians fails closed with NonFiniteTransform");
-        check_nonfinite([](RenderMeshDrawCommand& c) {
-            c.normal_yaw_radians = std::numeric_limits<float>::infinity();
-        }, "infinite normal_yaw_radians fails closed with NonFiniteTransform");
-    }
+    CheckBlendAddressWorldAndSky();
     if (failures == 0)
         std::cout << "omega_render_mesh_draw_list_tests: all checks passed\n";
     return failures == 0 ? 0 : 1;

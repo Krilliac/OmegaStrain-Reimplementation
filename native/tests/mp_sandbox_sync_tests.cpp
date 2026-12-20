@@ -188,17 +188,46 @@ int main()
                       MpSandboxSyncError::NonZeroReserved,
                   "non-zero reserved field rejected with NonZeroReserved");
 
-            // Invalid flags bits (0x40, 0x80) and reserved weapon slot 3 (0x30) with recomputed CRC -> InvalidFlags.
+            // Reserved weapon slot 3 (0x30) alone or combined with valid flags -> InvalidFlags.
             for (const std::uint8_t bad_flag_byte :
-                 {std::uint8_t{0x40U}, std::uint8_t{0x80U}, std::uint8_t{0x30U},
-                  static_cast<std::uint8_t>(kSandboxPoseFlagMoving | 0x30U)})
+                 {std::uint8_t{0x30U},
+                  static_cast<std::uint8_t>(kSandboxPoseFlagMoving | 0x30U),
+                  static_cast<std::uint8_t>(kSandboxPoseFlagAiming | 0x30U),
+                  static_cast<std::uint8_t>(kSandboxPoseFlagReloading | 0x30U)})
             {
                 auto bad_flags = *valid;
                 bad_flags[kMpPoseHeaderBytes + 1U] = static_cast<std::byte>(bad_flag_byte);
                 RecomputePoseCrc(bad_flags);
                 Check(DecodeSandboxActorPoseBatchPacket(bad_flags).error() ==
                           MpSandboxSyncError::InvalidFlags,
-                      "invalid or reserved weapon-slot flag rejected with InvalidFlags");
+                      "reserved weapon-slot flag rejected with InvalidFlags");
+            }
+
+            // Wave 63: kSandboxPoseFlagAiming (0x40) and kSandboxPoseFlagReloading (0x80)
+            // round-trip cleanly with zero wire-size change (60 bytes) and preserve weapon slot.
+            for (const std::uint8_t action_flags :
+                 {kSandboxPoseFlagAiming,
+                  kSandboxPoseFlagReloading,
+                  static_cast<std::uint8_t>(
+                      kSandboxPoseFlagMoving | kSandboxPoseFlagCrouching |
+                      kSandboxPoseFlagAiming | kSandboxPoseFlagReloading |
+                      PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotSidearm))})
+            {
+                const auto action_pose = MakePose(
+                    1U, 77U, 1.5F, -3.5F, 2.0F, 0.25F, 0.5F, 85.0F, action_flags, 0x05U);
+                const auto action_wire =
+                    EncodeSandboxActorPosePacket(0x55AA1122U, action_pose);
+                Check(action_wire.has_value() &&
+                          action_wire->size() == kMpPoseHeaderBytes + kMpPoseRecordBytes,
+                      "aiming/reloading pose encodes cleanly at 60-byte wire size");
+                if (action_wire)
+                {
+                    const auto decoded_action = DecodeSandboxActorPosePacket(*action_wire);
+                    Check(decoded_action.has_value() &&
+                              decoded_action->frame == action_pose &&
+                              decoded_action->frame.flags == action_flags,
+                          "aiming/reloading pose flags round-trip identically over OOPOSE01");
+                }
             }
 
             // Weapon slot pack/unpack + round-trip (Primary, Sidearm, Gadget) and clamp on >= 3.
@@ -312,6 +341,25 @@ int main()
                   !InterpolateSandboxActorPose(a, b, 1.1F).has_value() &&
                   !InterpolateSandboxActorPose(a, b, std::numeric_limits<float>::quiet_NaN()).has_value(),
               "invalid alpha values are rejected");
+
+        // Wave 63: interpolation preserves discrete Aiming / Reloading pose flags across midpoint.
+        const auto aim_a = MakePose(2U, 30U, 0.0F, 0.0F, 0.0F, 0.0F, 0.1F, 100.0F,
+            static_cast<std::uint8_t>(kSandboxPoseFlagCrouching | kSandboxPoseFlagAiming), 0x01U);
+        const auto reload_b = MakePose(2U, 40U, 2.0F, 0.0F, 0.0F, 0.5F, 0.5F, 100.0F,
+            static_cast<std::uint8_t>(kSandboxPoseFlagReloading |
+                PackSandboxPoseWeaponSlotFlag(kSandboxPoseWeaponSlotSidearm)),
+            0x01U);
+        const auto interp_before = InterpolateSandboxActorPose(aim_a, reload_b, 0.25F);
+        const auto interp_after = InterpolateSandboxActorPose(aim_a, reload_b, 0.75F);
+        Check(interp_before.has_value() &&
+                  (interp_before->flags & kSandboxPoseFlagAiming) != 0U &&
+                  (interp_before->flags & kSandboxPoseFlagReloading) == 0U &&
+                  interp_after.has_value() &&
+                  (interp_after->flags & kSandboxPoseFlagReloading) != 0U &&
+                  (interp_after->flags & kSandboxPoseFlagAiming) == 0U &&
+                  UnpackSandboxPoseWeaponSlot(interp_after->flags) ==
+                      kSandboxPoseWeaponSlotSidearm,
+              "interpolation preserves Aiming and Reloading pose flags across midpoint");
     }
 
     // 5. SandboxPeerPoseHistory monotonic push, stale drop, wraparound, and interpolation.

@@ -1098,7 +1098,7 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                     filmic_strength, RenderColorChannelToFloat(draw.color.alpha)},
                 .point_light_pos_inner = point_light_pos_inner,
                 .point_light_color_outer = point_light_color_outer,
-                .camera_world_pos_and_rim = {cam_x, cam_y, cam_z, 0.0F},
+                .camera_world_pos_and_rim = {cam_x, cam_y, cam_z, draw.unlit_sky ? 1.0F : 0.0F},
             };
             SDL_PushGPUFragmentUniformData(commands, 0U, &frag_uniforms,
                 static_cast<std::uint32_t>(sizeof(frag_uniforms)));

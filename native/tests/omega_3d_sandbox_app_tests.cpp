@@ -1446,6 +1446,53 @@ struct OmegaAppTestAccess final
         sb.recoil_kick_state.pitch_radians = recoil_pitch;
         sb.recoil_kick_state.yaw_jitter_radians = 0.0F;
     }
+
+    [[nodiscard]] static std::string SandboxAudioCaptionBadgeForTest(
+        const OmegaApp& app)
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return {};
+        return std::string{app.diagnostic_scene_presentation_->sandbox->audio_caption_badge};
+    }
+
+    static void SandboxDrainActiveMagazineForTest(OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return;
+        auto& loadout = app.diagnostic_scene_presentation_->sandbox->loadout;
+        while (auto fired = gameplay::FireActiveWeapon(loadout))
+            loadout = fired->loadout;
+    }
+
+    static bool InjectSyntheticRemotePeerPoseForTest(
+        OmegaApp& app, const std::uint8_t flags) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return false;
+        auto& sb = *app.diagnostic_scene_presentation_->sandbox;
+        sb.mp_remote_peer_count = 1U;
+        sb.mp_remote_peers[0U].has_pose = true;
+        sb.mp_remote_peers[0U].interpolated_pose = multiplayer::SandboxActorPoseFrame{
+            .peer_slot = 1U,
+            .tick = 10U,
+            .pos = {sb.player_state.position.x + 2.5F, sb.player_state.position.y, sb.player_state.position.z},
+            .yaw_radians = 0.0F,
+            .anim_phase = 0.25F,
+            .hp = 100.0F,
+            .flags = flags,
+            .objective_mask = 0U,
+        };
+        return app.RefreshSandbox3DDrawList().has_value();
+    }
+
+    [[nodiscard]] static std::size_t SandboxRemotePeerActiveClipIndexForTest(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return 999U;
+        return app.diagnostic_scene_presentation_->sandbox->mp_remote_peer_pose_slots[0U]
+            .active_clip_index;
+    }
 };
 } // namespace omega::app::detail
 
@@ -15039,6 +15086,98 @@ void TestWave62SandboxBindPoseCrouchGuardAndHudParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 62 --3d-sandbox tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave63SandboxWeaponAudioDryFireAndCoopPoseParity(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    constexpr float kDt = 1.0F / 60.0F;
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "Wave 63 sandbox config parses");
+    if (!cfg)
+        return;
+
+    omega::runtime::RuntimeSettings sb_settings = settings;
+    sb_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    sb_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    sb_settings.accessibility.audio_cue_captions = true;
+    auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "Wave 63 --3d-sandbox boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 63 --3d-sandbox enters DiagnosticPlay cleanly");
+    Check(Access::InstallSyntheticWave59ActorsAndPoseSlots(app),
+        "Wave 63 --3d-sandbox installs synthetic 8-clip actor bundle cleanly");
+
+    // 1. Weapon-switch audio fires ONLY on actual slot change.
+    const auto s0 = app.sandbox_3d_snapshot();
+    Check(s0.has_value(), "Wave 63 baseline sandbox snapshot succeeds");
+    if (!s0)
+        return;
+    Check(app.StepSandbox3D(
+                  omega::app::Sandbox3DInput{.select_slot = omega::gameplay::LoadoutSlot::Primary}, kDt)
+                  .has_value(),
+        "Wave 63 selecting already-active Primary succeeds");
+    const auto s_same = app.sandbox_3d_snapshot();
+    Check(s_same && s_same->audio_weapon_switch_cues_triggered == 0U &&
+              s_same->audio_voices_triggered == s0->audio_voices_triggered,
+        "Wave 63 --3d-sandbox emits 0 WeaponSwitch cues when re-selecting active slot");
+
+    Check(app.StepSandbox3D(
+                  omega::app::Sandbox3DInput{.select_slot = omega::gameplay::LoadoutSlot::Sidearm}, kDt)
+                  .has_value(),
+        "Wave 63 switching to Sidearm succeeds");
+    const auto s_sw = app.sandbox_3d_snapshot();
+    Check(s_sw && s_sw->audio_weapon_switch_cues_triggered == 1U &&
+              s_sw->audio_voices_triggered > s_same->audio_voices_triggered,
+        "Wave 63 --3d-sandbox emits WeaponSwitch cue and plays AudioMixer voice on slot change");
+
+    // 2. Dry-fire audio & caption badge parity on EmptyMagazine, plus AudioMixer reload parity.
+    Access::SandboxDrainActiveMagazineForTest(app);
+    const auto s_pre_dry = app.sandbox_3d_snapshot();
+    Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.fire_held = true}, kDt).has_value(),
+        "Wave 63 empty-magazine fire step succeeds");
+    const auto s_dry = app.sandbox_3d_snapshot();
+    Check(s_pre_dry && s_dry &&
+              s_dry->blocked_empty_shots > s_pre_dry->blocked_empty_shots &&
+              s_dry->audio_dry_fire_cues_triggered == 1U &&
+              s_dry->audio_voices_triggered > s_pre_dry->audio_voices_triggered &&
+              Access::SandboxAudioCaptionBadgeForTest(app) == "SFX:EMPTY",
+        "Wave 63 --3d-sandbox plays dry-fire audio + SFX:EMPTY caption badge on EmptyMagazine");
+
+    Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.reload_pressed = true}, kDt).has_value(),
+        "Wave 63 reload step succeeds");
+    const auto s_reload = app.sandbox_3d_snapshot();
+    Check(s_reload &&
+              s_reload->reload_count > s_dry->reload_count &&
+              s_reload->audio_voices_triggered > s_dry->audio_voices_triggered,
+        "Wave 63 --3d-sandbox plays reload cue through AudioMixer in parity with non-sandbox");
+
+    // 3. Co-op remote peer Aiming (0x40) and Reloading (0x80) flags drive SelectActorClipIndex.
+    Check(Access::InjectSyntheticRemotePeerPoseForTest(app, 0U),
+        "Wave 63 injects idle remote peer pose");
+    const std::size_t clip_idle = Access::SandboxRemotePeerActiveClipIndexForTest(app);
+    Check(Access::InjectSyntheticRemotePeerPoseForTest(
+              app, omega::multiplayer::kSandboxPoseFlagAiming),
+        "Wave 63 injects Aiming remote peer pose");
+    const std::size_t clip_aim = Access::SandboxRemotePeerActiveClipIndexForTest(app);
+    Check(Access::InjectSyntheticRemotePeerPoseForTest(
+              app, omega::multiplayer::kSandboxPoseFlagReloading),
+        "Wave 63 injects Reloading remote peer pose");
+    const std::size_t clip_reload = Access::SandboxRemotePeerActiveClipIndexForTest(app);
+    Check(clip_idle != 999U && clip_aim != clip_idle && clip_reload != clip_aim &&
+              clip_reload != clip_idle,
+        "Wave 63 remote peer OOPOSE01 Aiming (0x40) and Reloading (0x80) flags select distinct actor clips");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::SandboxHasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 63 --3d-sandbox tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -15115,6 +15254,7 @@ int main(int argc, char** argv)
     TestWave58SandboxPauseDossierAndNpcReloadParity(settings);
     TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(settings);
     TestWave62SandboxBindPoseCrouchGuardAndHudParity(settings);
+    TestWave63SandboxWeaponAudioDryFireAndCoopPoseParity(settings);
 
     if (failures != 0)
     {

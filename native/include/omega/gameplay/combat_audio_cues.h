@@ -30,9 +30,10 @@ enum class CombatAudioCueKind : std::uint8_t
     UiSwitch = 8U,
     Throw = 9U,
     Detonate = 10U,
+    WeaponSwitch = 11U,
 };
 
-inline constexpr std::size_t kCombatAudioCueCount = 11U;
+inline constexpr std::size_t kCombatAudioCueCount = 12U;
 inline constexpr std::size_t kCombatAudioClipSlotCount = 7U;
 
 // Canonical slot indices matching runtime_state combat/UI clip handles:
@@ -74,6 +75,8 @@ struct CombatAudioSlotSpec final
         return CombatAudioSlotSpec{.primary_slot = 5U, .fallback_slot = 6U, .default_gain = 0.65F};
     case CombatAudioCueKind::Detonate:
         return CombatAudioSlotSpec{.primary_slot = 0U, .fallback_slot = 1U, .default_gain = 0.90F};
+    case CombatAudioCueKind::WeaponSwitch:
+        return CombatAudioSlotSpec{.primary_slot = 6U, .fallback_slot = 3U, .default_gain = 0.42F};
     }
     return CombatAudioSlotSpec{};
 }
@@ -105,6 +108,8 @@ struct CombatAudioSlotSpec final
         return 0.180F;
     case CombatAudioCueKind::Detonate:
         return 0.120F;
+    case CombatAudioCueKind::WeaponSwitch:
+        return 0.100F;
     }
     return 0.100F;
 }
@@ -523,5 +528,53 @@ inline constexpr float kMaxGunSpreadDegrees = 45.0F;
         deg,
         static_cast<double>(kMinPositiveGunSpreadDegrees),
         static_cast<double>(kMaxGunSpreadDegrees)));
+}
+
+struct FootstepCadenceSpec final
+{
+    float cooldown_seconds = 0.36F;
+    float stride_distance = 4.0F;
+    float gain = 0.28F;
+
+    [[nodiscard]] friend constexpr bool operator==(
+        const FootstepCadenceSpec&, const FootstepCadenceSpec&) noexcept = default;
+};
+
+// [any thread; reentrant; zero-alloc] Shared crouch/walk/sprint footstep
+// cadence, stride distance, and gain policy for non-sandbox and --3d-sandbox.
+// Crouching takes precedence over sprinting if both flags are asserted.
+[[nodiscard]] constexpr FootstepCadenceSpec ComputeFootstepCadence(
+    const bool sprinting, const bool crouching) noexcept
+{
+    if (crouching)
+    {
+        return FootstepCadenceSpec{
+            .cooldown_seconds = 0.50F,
+            .stride_distance = 5.0F,
+            .gain = 0.18F,
+        };
+    }
+    if (sprinting)
+    {
+        return FootstepCadenceSpec{
+            .cooldown_seconds = 0.25F,
+            .stride_distance = 3.2F,
+            .gain = 0.40F,
+        };
+    }
+    return FootstepCadenceSpec{
+        .cooldown_seconds = 0.36F,
+        .stride_distance = 4.0F,
+        .gain = 0.28F,
+    };
+}
+
+// [any thread; reentrant; zero-alloc] Shared stance-aware recoil recovery rate
+// (radians/sec decay multiplier) for non-sandbox and --3d-sandbox camera/HUD
+// recoil recovery outside TacticalWorldSnapshot.
+[[nodiscard]] constexpr float ComputeRecoilRecoveryRate(
+    const bool crouching, const bool aiming) noexcept
+{
+    return 10.0F + (crouching ? 2.5F : 0.0F) + (aiming ? 1.5F : 0.0F);
 }
 } // namespace omega::gameplay

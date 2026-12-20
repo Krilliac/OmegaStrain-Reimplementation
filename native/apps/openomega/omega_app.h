@@ -12,8 +12,10 @@
 #include "opening_movie_audio_fault.h"
 #include "pc_agent_menu.h"
 #include "pc_controls_view.h"
+#include "pc_debrief_view.h"
 #include "pc_movie_browser.h"
 #include "pc_mp_lobby_view.h"
+#include "pc_pause_menu_view.h"
 #include "pc_save_slots_view.h"
 #include "run_capture.h"
 #include "sandbox_checkpoint.h"
@@ -219,6 +221,8 @@ struct Sandbox3DSnapshot
     std::uint32_t audio_land_cues_triggered = 0U;
     std::uint32_t audio_footstep_cues_triggered = 0U;
     std::uint32_t audio_hit_cues_triggered = 0U;
+    std::uint32_t audio_weapon_switch_cues_triggered = 0U;
+    std::uint32_t audio_dry_fire_cues_triggered = 0U;
     bool uses_cooked_audio_clip = false;
     bool realtime_audio_attached = false;
     std::uint64_t realtime_audio_enqueued = 0U;
@@ -642,6 +646,9 @@ public:
         PauseLoadout,
         PauseEqModify,
         Controls,
+        ControlsPage2,
+        ControlsPage3,
+        ControlsPage4,
         SaveSlots,
         MpLobby,
         HudDynamic,
@@ -654,6 +661,25 @@ public:
         return mode == IpcaPreviewViewMode::Pause ||
             mode == IpcaPreviewViewMode::PauseLoadout ||
             mode == IpcaPreviewViewMode::PauseEqModify;
+    }
+    [[nodiscard]] static constexpr bool IsControlsPreviewMode(
+        const IpcaPreviewViewMode mode) noexcept
+    {
+        return mode == IpcaPreviewViewMode::Controls ||
+            mode == IpcaPreviewViewMode::ControlsPage2 ||
+            mode == IpcaPreviewViewMode::ControlsPage3 ||
+            mode == IpcaPreviewViewMode::ControlsPage4;
+    }
+    [[nodiscard]] static constexpr std::uint8_t ControlsPreviewPageIndex(
+        const IpcaPreviewViewMode mode) noexcept
+    {
+        switch (mode)
+        {
+        case IpcaPreviewViewMode::ControlsPage2: return 1U;
+        case IpcaPreviewViewMode::ControlsPage3: return 2U;
+        case IpcaPreviewViewMode::ControlsPage4: return 3U;
+        default: return 0U;
+        }
     }
     [[nodiscard]] static constexpr bool IsBriefingPreviewMode(
         const IpcaPreviewViewMode mode) noexcept
@@ -715,6 +741,15 @@ public:
             return IpcaPreviewViewMode::PauseEqModify;
         if (eq_ci(spec, "controls") || eq_ci(spec, "settings"))
             return IpcaPreviewViewMode::Controls;
+        if (eq_ci(spec, "controls_page2") || eq_ci(spec, "controls-page2") ||
+            eq_ci(spec, "controls_p2") || eq_ci(spec, "controls-p2"))
+            return IpcaPreviewViewMode::ControlsPage2;
+        if (eq_ci(spec, "controls_page3") || eq_ci(spec, "controls-page3") ||
+            eq_ci(spec, "controls_p3") || eq_ci(spec, "controls-p3"))
+            return IpcaPreviewViewMode::ControlsPage3;
+        if (eq_ci(spec, "controls_page4") || eq_ci(spec, "controls-page4") ||
+            eq_ci(spec, "controls_p4") || eq_ci(spec, "controls-p4"))
+            return IpcaPreviewViewMode::ControlsPage4;
         if (eq_ci(spec, "save_slots") || eq_ci(spec, "saves"))
             return IpcaPreviewViewMode::SaveSlots;
         if (eq_ci(spec, "mp_lobby") || eq_ci(spec, "lobby"))
@@ -747,6 +782,8 @@ public:
     [[nodiscard]] bool vanilla_command_center_active() const noexcept;
     [[nodiscard]] bool command_center_panel_active() const noexcept;
     [[nodiscard]] gameplay::CommandCenterSubViewTab command_center_sub_view_tab() const noexcept;
+    [[nodiscard]] static std::optional<gameplay::CommandCenterSubViewTab>
+    CommandCenterTabHitAt(double x, double y, bool vanilla_disc_layout) noexcept;
     [[nodiscard]] bool command_center_show_ranks() const noexcept;
     void StepCommandCenterSubViewTabLive(int delta) noexcept;
     void ToggleCommandCenterRanksViewLive() noexcept;
@@ -1303,6 +1340,8 @@ private:
         std::uint32_t audio_land_cues_triggered = 0U;
         std::uint32_t audio_footstep_cues_triggered = 0U;
         std::uint32_t audio_hit_cues_triggered = 0U;
+        std::uint32_t audio_weapon_switch_cues_triggered = 0U;
+        std::uint32_t audio_dry_fire_cues_triggered = 0U;
         float footstep_distance_accum = 0.0F;
         bool footstep_left_next = true;
         bool uses_cooked_audio_clip = false;
@@ -1322,6 +1361,7 @@ private:
         bool realtime_audio_attached = false;
         std::uint64_t realtime_audio_enqueued = 0U;
         LevelAudioPreview audio_preview{};
+        LevelAudioAction level_details_hover_action = LevelAudioAction::None;
         // Directory-only references bound to the mount that made them. Rebuilt with the
         // scene on every level switch; the service rejects a foreign or re-mounted source.
         std::optional<content::LevelAudioIndex> audio_index{};
@@ -1761,6 +1801,7 @@ private:
             bool audio_index_read_failed = false;
             std::unique_ptr<content::LevelAudioIndex> level_audio_index{};
             LevelAudioPreview audio_preview{};
+            LevelAudioAction level_details_hover_action = LevelAudioAction::None;
             bool model_inventory_attempted = false;
             std::optional<content::MountedModelInventory> local_model_inventory{};
             bool common_inventory_attempted = false;
@@ -1770,6 +1811,8 @@ private:
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
             bool player_aiming = false;
             float aim_camera_blend = 0.0F;
+            float camera_stance_height_offset = 0.0F;
+            float cover_peek_shoulder_blend = 0.0F;
             std::optional<std::size_t> locked_npc_index{};
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};
@@ -2008,6 +2051,7 @@ private:
     {
         std::array<persistence::PcSaveSlotSummary, persistence::kMaxPcSaveSlots> slots{};
         std::size_t selected_slot = 0U;
+        PcSaveSlotsHitResult hover{};
         std::string status{};
         std::vector<std::byte> pixels;
         runtime::RenderTextureHandle texture{};
@@ -2074,6 +2118,7 @@ private:
             std::uint8_t dossier_tab = 0U; // PauseDossierTab (0=Obj, 1=Brief, 2=Loadout, 3=Agency)
             bool loadout_modify_subview = false; // Loadout tab: false=EQSETUP, true=EQMODIFY
             std::optional<std::uint8_t> loadout_preview_slot{}; // Read-only slot preview (0..2)
+            PcPauseMenuHitResult hover{};
             struct MissionRow final
             {
                 std::string code{};
@@ -2097,6 +2142,7 @@ private:
             std::vector<std::uint8_t> pixels;
             runtime::RenderTextureHandle texture{};
             runtime::RenderDrawList draw_list{};
+            PcDebriefHitResult hover{};
             std::uint64_t last_state_hash = 0ULL;
             bool has_hash = false;
         };
@@ -2523,7 +2569,11 @@ private:
         bool& quit_requested_out,
         const std::optional<PreviewPointerSample>& pointer = std::nullopt);
     [[nodiscard]] bool RefreshPcDebriefPanel() noexcept;
+    void HandleNonSandboxDebriefMouseHover(
+        const std::optional<PreviewPointerSample>& pointer, bool clear_hover) noexcept;
     void HandleNonSandboxDebriefMouseClick(const PreviewPointerSample& pointer) noexcept;
+    [[nodiscard]] bool HandleBriefingRoomMouseClick(
+        const PreviewPointerSample& pointer) noexcept;
     void ReleasePcDebriefPanel() noexcept;
     [[nodiscard]] bool RefreshIpcaPreviewPanel() noexcept;
     void ReleaseIpcaPreviewPanel() noexcept;

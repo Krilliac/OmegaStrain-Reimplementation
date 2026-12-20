@@ -2363,6 +2363,425 @@ void TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity() {
                 LevelAudioAction::None,
         "LevelDetailsView VanillaDisc aligns rendered audio preview buttons 1:1 with LevelAudioHit");
 }
+
+void TestWave63ControlsPolishAndHoverHighlights() {
+  using namespace omega::app;
+  constexpr std::uint32_t kW = 640U;
+  constexpr std::uint32_t kH = 448U;
+  constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+
+  // Build synthetic 64x16 .FNT atlas + 64x48 disc backdrop + 640x448 disc_composed buffer.
+  constexpr std::uint32_t kAtlasW = 64U;
+  constexpr std::uint32_t kAtlasH = 16U;
+  std::vector<std::uint8_t> indices(kAtlasW * kAtlasH, 0U);
+  for (std::uint32_t cell = 0U; cell < 8U; ++cell) {
+    const std::uint32_t x0 = cell * 8U;
+    for (std::uint32_t gy = 2U; gy < 12U; ++gy) {
+      for (std::uint32_t gx = 1U; gx < 7U; ++gx) {
+        if (gx == 1U || gx == 6U || gy == 2U || gy == 11U || ((gx + gy + cell) % 3U == 0U))
+          indices[gy * kAtlasW + (x0 + gx)] = 1U;
+      }
+    }
+  }
+  const std::array<std::uint8_t, 8U> gs_palette{{
+      0U, 0U, 0U, 0x00U,
+      255U, 255U, 255U, 0x80U,
+  }};
+  std::vector<std::uint8_t> atlas_rgba;
+  Check(ExpandIndexedFontAtlasToRgba8(kAtlasW, kAtlasH, indices, gs_palette, true, atlas_rgba),
+        "Wave 63 test expands synthetic .FNT atlas");
+  std::vector<VanillaGlyphUvRect> glyphs(0x5AU - 0x21U + 1U);
+  for (std::size_t i = 0U; i < glyphs.size(); ++i) {
+    const std::uint32_t cell = static_cast<std::uint32_t>(i % 8U);
+    glyphs[i] = VanillaGlyphUvRect{
+        .u_left = static_cast<float>(cell * 8U) / static_cast<float>(kAtlasW),
+        .u_right = static_cast<float>((cell + 1U) * 8U) / static_cast<float>(kAtlasW),
+        .v_top = 0.0F,
+        .v_bottom = 14.0F / static_cast<float>(kAtlasH),
+    };
+  }
+  const VanillaBitmapFontView font_view{
+      .glyphs = glyphs,
+      .space_advance_px = 6.0F,
+      .atlas_rgba8 = atlas_rgba,
+      .atlas_width = kAtlasW,
+      .atlas_height = kAtlasH,
+  };
+  std::vector<std::uint8_t> synth_disc_bg(64U * 48U * 4U, 0U);
+  for (std::uint32_t y = 0U; y < 48U; ++y) {
+    for (std::uint32_t x = 0U; x < 64U; ++x) {
+      const std::size_t off = (static_cast<std::size_t>(y) * 64U + x) * 4U;
+      synth_disc_bg[off + 0U] = 10U;
+      synth_disc_bg[off + 1U] = 22U;
+      synth_disc_bg[off + 2U] = 44U;
+      synth_disc_bg[off + 3U] = 255U;
+    }
+  }
+  std::vector<std::uint8_t> synth_disc_frame(kBytes, 0U);
+  for (std::size_t off = 0U; off < kBytes; off += 4U) {
+    synth_disc_frame[off + 0U] = 8U;
+    synth_disc_frame[off + 1U] = 18U;
+    synth_disc_frame[off + 2U] = 34U;
+    synth_disc_frame[off + 3U] = 232U;
+  }
+
+  const auto bytes_to_u8 = [](const std::vector<std::byte> &src) {
+    std::vector<std::uint8_t> out(src.size(), 0U);
+    for (std::size_t i = 0U; i < src.size(); ++i)
+      out[i] = static_cast<std::uint8_t>(src[i]);
+    return out;
+  };
+
+  // 1. PcControlsView Wave 63 polish:
+  //    (a) CustomIpca/WCAG clean margin between "ACTIONS AND EQUIPMENT" and [PAGE 1/4] (x=504..514).
+  //    (b) VanillaDisc footer lifted clear of y >= 398 PS2 controller glyph band.
+  //    (c) VanillaDisc row and keycap hover highlights distinct from unhovered baseline.
+  {
+    const omega::runtime::InputBindingProfile profile{};
+    const auto render_ctrl = [&](const PcControlHit hover, const bool high_contrast,
+                                 const VanillaDiscPanelStyle &vs, const bool capturing = false) {
+      std::vector<std::byte> raw(kBytes, std::byte{0U});
+      RasterizePcControls(raw, profile, 0U, capturing, false, "PRIMARY CONTROLS / F8 TO SAVE",
+                          TestBitmapGlyph, false, false, hover, false, 0U, high_contrast,
+                          nullptr, nullptr, vs);
+      return bytes_to_u8(raw);
+    };
+
+    const auto ctrl_custom = render_ctrl({}, false, {});
+    const auto ctrl_hc = render_ctrl({}, true, {});
+    const auto custom_bg_ref = PixelAtRgba8(ctrl_custom, kW, 508U, 75U);
+    const auto hc_bg_ref = PixelAtRgba8(ctrl_hc, kW, 508U, 75U);
+    bool custom_margin_clean = true;
+    bool hc_margin_clean = true;
+    for (std::uint32_t y = 80U; y < 95U; ++y) {
+      for (std::uint32_t x = 504U; x < 515U; ++x) {
+        if (PixelAtRgba8(ctrl_custom, kW, x, y) != custom_bg_ref)
+          custom_margin_clean = false;
+        if (PixelAtRgba8(ctrl_hc, kW, x, y) != hc_bg_ref)
+          hc_margin_clean = false;
+      }
+    }
+    Check(custom_margin_clean && hc_margin_clean,
+          "Wave 63 PcControlsView leaves clean margin between ACTIONS AND EQUIPMENT and [PAGE 1/4]");
+
+    const VanillaDiscPanelStyle van_style{
+        .vanilla_disc_style = true,
+        .vanilla_font = font_view,
+        .disc_backdrop_rgba8 = synth_disc_bg.data(),
+        .disc_backdrop_width = 64U,
+        .disc_backdrop_height = 48U,
+    };
+    const auto ctrl_van_base = render_ctrl({}, false, van_style);
+    const auto ctrl_van_cap = render_ctrl({}, false, van_style, true);
+    // Lower band y=400..444 must have 0 footer text differences between browsing and capturing
+    // (all footer text lives strictly above y=396, clear of PS2 controller glyphs).
+    const std::size_t van_lower_diff =
+        RegionDifferenceBytes(ctrl_van_base, ctrl_van_cap, kW, 16U, 400U, 608U, 44U);
+    const std::size_t van_lifted_footer_diff =
+        RegionDifferenceBytes(ctrl_van_base, ctrl_van_cap, kW, 24U, 366U, 412U, 28U);
+    Check(van_lower_diff == 0U && van_lifted_footer_diff > 100U,
+          "Wave 63 PcControlsView VanillaDisc lifts footer cleanly above y>=396 PS2 controller glyphs");
+
+    const auto ctrl_van_row = render_ctrl({PcControlRegion::Row, 2U}, false, van_style);
+    const auto ctrl_van_bind = render_ctrl({PcControlRegion::Binding, 2U}, false, van_style);
+    const auto row2 = pc_controls_detail::ActionRowForPage(0U, 2U);
+    const auto key2 = pc_controls_detail::KeycapForPage(0U, row2);
+    const std::size_t van_row_diff = RegionDifferenceBytes(
+        ctrl_van_base, ctrl_van_row, kW, static_cast<std::uint32_t>(row2.x),
+        static_cast<std::uint32_t>(row2.y), static_cast<std::uint32_t>(row2.width),
+        static_cast<std::uint32_t>(row2.height));
+    const std::size_t van_key_diff = RegionDifferenceBytes(
+        ctrl_van_row, ctrl_van_bind, kW, static_cast<std::uint32_t>(key2.x),
+        static_cast<std::uint32_t>(key2.y), static_cast<std::uint32_t>(key2.width),
+        static_cast<std::uint32_t>(key2.height));
+    Check(van_row_diff > 200U && van_key_diff > 150U,
+          "Wave 63 PcControlsView VanillaDisc renders distinct row and keycap hover highlights");
+  }
+
+  // 2. PcPauseMenuView hover highlights (CustomIpca, WCAG HC, VanillaDisc procedural, disc_composed).
+  {
+    const auto render_pause = [&](const PcPauseMenuViewData &d) {
+      std::vector<std::uint8_t> out(kBytes, 0U);
+      RasterizePcPauseMenuRgba8(out, kW, kH, d, TestBitmapGlyph);
+      return out;
+    };
+    const std::array<PcPauseMissionEntry, 4U> missions{{
+        {.code = "TORONTO1", .completed = true, .best_time_ms = 210'000U},
+        {.code = "TORONTO2", .completed = true, .best_time_ms = 240'000U},
+        {.code = "ITALY", .completed = false, .best_time_ms = 0U},
+        {.code = "MYANMAR", .completed = false, .best_time_ms = 0U},
+    }};
+    PcPauseMenuViewData base{};
+    base.mode = PcPauseMenuMode::Main;
+    base.selected_main_index = 0U;
+    base.active_level_code = "ITALY";
+    base.graphics_preset_label = "ENHANCED PC";
+    base.movies_available = false;
+    base.missions = missions;
+    base.dossier.available = true;
+    base.dossier.dossier_tab = 0U;
+    base.dossier.objectives_completed = 1U;
+    base.dossier.objectives_total = 3U;
+
+    const auto check_pause_mode = [&](PcPauseMenuViewData tmpl, const std::string_view label) {
+      PcPauseMenuViewData explicit_none = tmpl;
+      explicit_none.hover = {PcPauseMenuHitKind::None, 0U};
+      const auto f_base = render_pause(tmpl);
+      Check(f_base == render_pause(explicit_none),
+            std::string("Wave 63 Pause default hover is bit-exact in ") + std::string(label));
+
+      // Disabled Movies hover must stay bit-exact.
+      PcPauseMenuViewData d_dis = tmpl;
+      d_dis.hover = {PcPauseMenuHitKind::MainOption, static_cast<std::size_t>(PcPauseMenuOption::Movies)};
+      Check(render_pause(d_dis) == f_base,
+            std::string("Wave 63 Pause disabled Movies hover stays bit-exact in ") + std::string(label));
+
+      // MainOption row 2, DossierTab 2, ToggleUiStyle each change their target regions.
+      PcPauseMenuViewData d_opt = tmpl;
+      d_opt.hover = {PcPauseMenuHitKind::MainOption, 2U};
+      PcPauseMenuViewData d_tab = tmpl;
+      d_tab.hover = {PcPauseMenuHitKind::DossierTab, 2U};
+      PcPauseMenuViewData d_ui = tmpl;
+      d_ui.hover = {PcPauseMenuHitKind::ToggleUiStyle, 0U};
+      Check(RegionDifferenceBytes(f_base, render_pause(d_opt), kW, 16U, 110U, 270U, 80U) > 200U &&
+                RegionDifferenceBytes(f_base, render_pause(d_tab), kW, 200U, 44U, 420U, 58U) > 100U &&
+                RegionDifferenceBytes(f_base, render_pause(d_ui), kW, 24U, 396U, 592U, 34U) > 80U,
+            std::string("Wave 63 Pause renders MainOption, DossierTab, and ToggleUiStyle hovers in ") +
+                std::string(label));
+
+      // Tab 2 Loadout footer Q/E/R hover highlights.
+      PcPauseMenuViewData t2 = tmpl;
+      t2.dossier.dossier_tab = 2U;
+      const auto f_t2 = render_pause(t2);
+      PcPauseMenuViewData t2_prev = t2;
+      t2_prev.hover = {PcPauseMenuHitKind::LoadoutSlotPrev, 0U};
+      PcPauseMenuViewData t2_next = t2;
+      t2_next.hover = {PcPauseMenuHitKind::LoadoutSlotNext, 0U};
+      PcPauseMenuViewData t2_mod = t2;
+      t2_mod.hover = {PcPauseMenuHitKind::LoadoutToggleModify, 0U};
+      const auto f_t2_prev = render_pause(t2_prev);
+      const auto f_t2_next = render_pause(t2_next);
+      const auto f_t2_mod = render_pause(t2_mod);
+      Check(f_t2_prev != f_t2 && f_t2_next != f_t2 && f_t2_mod != f_t2 &&
+                f_t2_prev != f_t2_next && f_t2_next != f_t2_mod,
+            std::string("Wave 63 Pause Tab 2 renders distinct Q/E/R hover highlights in ") +
+                std::string(label));
+
+      // MissionSelect row hover.
+      PcPauseMenuViewData ms = tmpl;
+      ms.mode = PcPauseMenuMode::MissionSelect;
+      ms.selected_mission_index = 0U;
+      const auto f_ms = render_pause(ms);
+      PcPauseMenuViewData ms_hov = ms;
+      ms_hov.hover = {PcPauseMenuHitKind::MissionRow, 2U};
+      Check(RegionDifferenceBytes(f_ms, render_pause(ms_hov), kW, 20U, 108U, 600U, 64U) > 200U,
+            std::string("Wave 63 Pause MissionSelect renders MissionRow hover in ") +
+                std::string(label));
+    };
+
+    check_pause_mode(base, "CustomIpca");
+    PcPauseMenuViewData hc = base;
+    hc.high_contrast = true;
+    check_pause_mode(hc, "WCAG high_contrast");
+    PcPauseMenuViewData van = base;
+    van.vanilla_style = true;
+    van.vanilla_font = font_view;
+    check_pause_mode(van, "VanillaDisc procedural");
+
+    // VanillaDisc disc_composed_rgba8: None stays bit-exact; hover overlays cleanly.
+    PcPauseMenuViewData disc = van;
+    disc.disc_composed_rgba8 = synth_disc_frame;
+    Check(render_pause(disc) == synth_disc_frame,
+          "Wave 63 Pause disc_composed_rgba8 stays bit-exact when hover is None");
+    PcPauseMenuViewData disc_opt = disc;
+    disc_opt.hover = {PcPauseMenuHitKind::MainOption, 2U};
+    PcPauseMenuViewData disc_t2 = disc;
+    disc_t2.dossier.dossier_tab = 2U;
+    disc_t2.hover = {PcPauseMenuHitKind::LoadoutToggleModify, 0U};
+    Check(RegionDifferenceBytes(synth_disc_frame, render_pause(disc_opt), kW, 18U, 115U, 168U, 34U) > 200U &&
+              RegionDifferenceBytes(synth_disc_frame, render_pause(disc_t2), kW, 354U, 372U, 116U, 52U) > 200U,
+          "Wave 63 Pause disc_composed_rgba8 renders subtle hover overlays on MainOption and Tab 2 footer");
+  }
+
+  // 3. PcSaveSlotsView hover highlights (CustomIpca, WCAG HC, VanillaDisc).
+  {
+    const auto render_saves = [&](const PcSaveSlotsRenderData &d) {
+      std::vector<std::byte> raw(kBytes, std::byte{0U});
+      RasterizePcSaveSlotsPanelRgba8(d, raw, TestBitmapGlyph);
+      return bytes_to_u8(raw);
+    };
+    PcSaveSlotsRenderData sv_base{};
+    sv_base.selected_slot = 0U;
+    sv_base.status_line = "SELECT SLOT";
+
+    const auto check_saves_mode = [&](PcSaveSlotsRenderData tmpl, const std::string_view label) {
+      PcSaveSlotsRenderData explicit_none = tmpl;
+      explicit_none.hover = {PcSaveSlotsHitKind::None, 0U};
+      const auto f_base = render_saves(tmpl);
+      Check(f_base == render_saves(explicit_none),
+            std::string("Wave 63 SaveSlots default hover is bit-exact in ") + std::string(label));
+
+      PcSaveSlotsRenderData d_row = tmpl;
+      d_row.hover = {PcSaveSlotsHitKind::SlotRow, 3U};
+      PcSaveSlotsRenderData d_badge = tmpl;
+      d_badge.hover = {PcSaveSlotsHitKind::AgentBadge, 0U};
+      Check(RegionDifferenceBytes(f_base, render_saves(d_row), kW, 24U, 170U, 592U, 66U) > 200U &&
+                RegionDifferenceBytes(f_base, render_saves(d_badge), kW, 430U, 16U, 190U, 34U) > 80U,
+            std::string("Wave 63 SaveSlots renders SlotRow and AgentBadge hovers in ") +
+                std::string(label));
+    };
+    check_saves_mode(sv_base, "CustomIpca");
+    PcSaveSlotsRenderData sv_hc = sv_base;
+    sv_hc.high_contrast = true;
+    check_saves_mode(sv_hc, "WCAG high_contrast");
+    PcSaveSlotsRenderData sv_van = sv_base;
+    sv_van.vanilla_disc_style = true;
+    sv_van.vanilla_font = font_view;
+    check_saves_mode(sv_van, "VanillaDisc");
+  }
+
+  // 4. PcDebriefView hover highlights (CustomIpca, WCAG HC, VanillaDisc procedural, disc_composed).
+  {
+    const auto render_deb = [&](const PcDebriefSummary &d) {
+      std::vector<std::uint8_t> out(kBytes, 0U);
+      RasterizePcDebriefRgba8(out, kW, kH, d, TestBitmapGlyph);
+      return out;
+    };
+    PcDebriefSummary deb_base{};
+    deb_base.level_code = "ITALY";
+    deb_base.location_label = "ITALIAN COMPOUND";
+    deb_base.elapsed_ms = 185'000U;
+    deb_base.objectives_completed = 3U;
+    deb_base.objectives_total = 3U;
+    deb_base.has_next_mission = true;
+
+    const auto check_deb_mode = [&](PcDebriefSummary tmpl, const std::string_view label) {
+      PcDebriefSummary explicit_none = tmpl;
+      explicit_none.hover = {PcDebriefHitKind::None};
+      const auto f_base = render_deb(tmpl);
+      Check(f_base == render_deb(explicit_none),
+            std::string("Wave 63 Debrief default hover is bit-exact in ") + std::string(label));
+
+      PcDebriefSummary d_tab2 = tmpl;
+      d_tab2.hover = {PcDebriefHitKind::TabObjectives};
+      PcDebriefSummary d_next = tmpl;
+      d_next.hover = {PcDebriefHitKind::NextMission};
+      PcDebriefSummary d_rep = tmpl;
+      d_rep.hover = {PcDebriefHitKind::ReplayMission};
+      PcDebriefSummary d_ret = tmpl;
+      d_ret.hover = {PcDebriefHitKind::ReturnBriefing};
+      const auto f_tab2 = render_deb(d_tab2);
+      const auto f_next = render_deb(d_next);
+      const auto f_rep = render_deb(d_rep);
+      const auto f_ret = render_deb(d_ret);
+      Check(RegionDifferenceBytes(f_base, f_tab2, kW, 480U, 46U, 130U, 44U) > 60U &&
+                RegionDifferenceBytes(f_base, f_next, kW, 36U, 372U, 568U, 42U) > 80U &&
+                RegionDifferenceBytes(f_base, f_rep, kW, 36U, 372U, 568U, 42U) > 80U &&
+                RegionDifferenceBytes(f_base, f_ret, kW, 36U, 372U, 568U, 42U) > 80U &&
+                f_next != f_rep && f_rep != f_ret && f_next != f_ret,
+            std::string("Wave 63 Debrief renders tab and distinct Next/Replay/ReturnBriefing footer hovers in ") +
+                std::string(label));
+    };
+    check_deb_mode(deb_base, "CustomIpca");
+    PcDebriefSummary deb_hc = deb_base;
+    deb_hc.high_contrast = true;
+    check_deb_mode(deb_hc, "WCAG high_contrast");
+    PcDebriefSummary deb_van = deb_base;
+    deb_van.vanilla_style = true;
+    deb_van.vanilla_font = font_view;
+    check_deb_mode(deb_van, "VanillaDisc procedural");
+
+    PcDebriefSummary deb_disc = deb_van;
+    deb_disc.disc_composed_rgba8 = synth_disc_frame;
+    Check(render_deb(deb_disc) == synth_disc_frame,
+          "Wave 63 Debrief disc_composed_rgba8 stays bit-exact when hover is None");
+    PcDebriefSummary deb_disc_tab = deb_disc;
+    deb_disc_tab.hover = {PcDebriefHitKind::TabObjectives};
+    PcDebriefSummary deb_disc_rep = deb_disc;
+    deb_disc_rep.hover = {PcDebriefHitKind::ReplayMission};
+    Check(RegionDifferenceBytes(synth_disc_frame, render_deb(deb_disc_tab), kW, 498U, 66U, 106U, 23U) > 100U &&
+              RegionDifferenceBytes(synth_disc_frame, render_deb(deb_disc_rep), kW, 36U, 382U, 568U, 28U) > 100U,
+          "Wave 63 Debrief disc_composed_rgba8 renders subtle hover overlays on tab and footer");
+  }
+
+  // 5. LevelDetailsView audio button hover highlights (CustomIpca, WCAG HC, VanillaDisc).
+  {
+    const auto render_ld = [&](const LevelDetailsData &d) {
+      std::vector<std::byte> raw(kBytes, std::byte{0U});
+      RasterizeLevelDetails(raw, d, TestBitmapGlyph);
+      return bytes_to_u8(raw);
+    };
+    LevelDetailsData ld_base{};
+    ld_base.level = "ITALY";
+    ld_base.visual = true;
+    ld_base.preview_count = 3U;
+    ld_base.preview_selected = 1U;
+    ld_base.preview_status = LevelAudioStatus::Ready;
+    ld_base.models_available = true;
+
+    const auto check_ld_mode = [&](LevelDetailsData tmpl, const std::string_view label) {
+      LevelDetailsData explicit_none = tmpl;
+      explicit_none.hover_audio_action = LevelAudioAction::None;
+      const auto f_base = render_ld(tmpl);
+      Check(f_base == render_ld(explicit_none),
+            std::string("Wave 63 LevelDetails default hover is bit-exact in ") + std::string(label));
+
+      for (const auto &btn : kLevelAudioButtons) {
+        LevelDetailsData d_hov = tmpl;
+        d_hov.hover_audio_action = btn.action;
+        const auto f_hov = render_ld(d_hov);
+        const std::size_t btn_diff = RegionDifferenceBytes(
+            f_base, f_hov, kW, static_cast<std::uint32_t>(btn.x),
+            static_cast<std::uint32_t>(kAudioButtonTop),
+            static_cast<std::uint32_t>(btn.width),
+            static_cast<std::uint32_t>(kAudioButtonHeight));
+        Check(btn_diff > 100U,
+              std::string("Wave 63 LevelDetails renders audio button hover in ") + std::string(label));
+      }
+
+      // Disabled audio button hover stays bit-exact.
+      LevelDetailsData single = tmpl;
+      single.preview_count = 1U;
+      single.preview_selected = 0U;
+      single.preview_status = LevelAudioStatus::Unavailable;
+      const auto f_single = render_ld(single);
+      LevelDetailsData single_hov = single;
+      single_hov.hover_audio_action = LevelAudioAction::Play;
+      LevelDetailsData single_prev = single;
+      single_prev.hover_audio_action = LevelAudioAction::Previous;
+      Check(render_ld(single_hov) == f_single && render_ld(single_prev) == f_single,
+            std::string("Wave 63 LevelDetails disabled audio button hover stays bit-exact in ") +
+                std::string(label));
+    };
+    check_ld_mode(ld_base, "CustomIpca");
+    LevelDetailsData ld_hc = ld_base;
+    ld_hc.high_contrast = true;
+    check_ld_mode(ld_hc, "WCAG high_contrast");
+    // Verify clean separation gap between "SHORT AUDIO" and "CLIP X/Y" in CustomIpca and WCAG.
+    {
+      const auto f_ld_c = render_ld(ld_base);
+      const auto f_ld_h = render_ld(ld_hc);
+      bool c_gap_ok = true;
+      bool h_gap_ok = true;
+      for (std::uint32_t y = 254U; y < 263U; ++y) {
+        const auto c_row_bg = PixelAtRgba8(f_ld_c, kW, 215U, y);
+        const auto h_row_bg = PixelAtRgba8(f_ld_h, kW, 215U, y);
+        for (std::uint32_t x = 128U; x < 138U; ++x) {
+          if (PixelAtRgba8(f_ld_c, kW, x, y) != c_row_bg)
+            c_gap_ok = false;
+          if (PixelAtRgba8(f_ld_h, kW, x, y) != h_row_bg)
+            h_gap_ok = false;
+        }
+      }
+      Check(c_gap_ok && h_gap_ok,
+            "Wave 63 LevelDetails leaves clean margin between SHORT AUDIO and CLIP X/Y");
+    }
+    LevelDetailsData ld_van = ld_base;
+    ld_van.vanilla_style = true;
+    ld_van.vanilla_font = font_view;
+    check_ld_mode(ld_van, "VanillaDisc");
+  }
+}
 } // namespace
 
 int main() {
@@ -2660,6 +3079,7 @@ int main() {
   TestWave60MouseHitAtParity();
   TestWave61PauseTab0HeaderBar();
   TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity();
+  TestWave63ControlsPolishAndHoverHighlights();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";

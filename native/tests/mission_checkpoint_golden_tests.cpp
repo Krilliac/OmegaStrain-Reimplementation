@@ -3519,6 +3519,156 @@ void TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity()
               std::fabs(y_up_world.npcs()[0U].patrol_b[2] - 14.75F) <= 1.0e-5F,
         "Wave 62 Y-up synthetic fixture (normal.z == 0) leaves NPC spawn and patrol Z untouched");
 }
+
+void TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance()
+{
+    // Large flat Z-up floor [-80, 80] x [-80, 80] at z = 0, plus a 4-walled
+    // open-topped rock/foliage clutter cage around (0, 0) at +-1.2m (height 0..3.5m)
+    // so +Z headroom and 8-point floor continuity look clean while radial waist/chest
+    // rays are blocked on all 8 directions.
+    SpatialMeshIR mesh{};
+    AppendQuadToSpatialMesh(
+        mesh,
+        {.x = -80.0F, .y = -80.0F, .z = 0.0F},
+        {.x = 80.0F, .y = -80.0F, .z = 0.0F},
+        {.x = 80.0F, .y = 80.0F, .z = 0.0F},
+        {.x = -80.0F, .y = 80.0F, .z = 0.0F});
+    // +X wall (x = 1.2)
+    AppendQuadToSpatialMesh(
+        mesh,
+        {.x = 1.2F, .y = -1.2F, .z = 0.0F},
+        {.x = 1.2F, .y = 1.2F, .z = 0.0F},
+        {.x = 1.2F, .y = 1.2F, .z = 3.5F},
+        {.x = 1.2F, .y = -1.2F, .z = 3.5F});
+    // -X wall (x = -1.2)
+    AppendQuadToSpatialMesh(
+        mesh,
+        {.x = -1.2F, .y = 1.2F, .z = 0.0F},
+        {.x = -1.2F, .y = -1.2F, .z = 0.0F},
+        {.x = -1.2F, .y = -1.2F, .z = 3.5F},
+        {.x = -1.2F, .y = 1.2F, .z = 3.5F});
+    // +Y wall (y = 1.2)
+    AppendQuadToSpatialMesh(
+        mesh,
+        {.x = 1.2F, .y = 1.2F, .z = 0.0F},
+        {.x = -1.2F, .y = 1.2F, .z = 0.0F},
+        {.x = -1.2F, .y = 1.2F, .z = 3.5F},
+        {.x = 1.2F, .y = 1.2F, .z = 3.5F});
+    // -Y wall (y = -1.2)
+    AppendQuadToSpatialMesh(
+        mesh,
+        {.x = -1.2F, .y = -1.2F, .z = 0.0F},
+        {.x = 1.2F, .y = -1.2F, .z = 0.0F},
+        {.x = 1.2F, .y = -1.2F, .z = 3.5F},
+        {.x = -1.2F, .y = -1.2F, .z = 3.5F});
+    const std::array<SpatialMeshIR, 1U> meshes{mesh};
+
+    // 1. Enclosed PLR:[0] must NOT prematurely win; open-air PLR:[1] at (30, 0) wins.
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn enclosed_plr{};
+    enclosed_plr.id = 1U;
+    enclosed_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.2F};
+    enclosed_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.player_spawns.push_back(enclosed_plr);
+
+    omega::retail::PopPlayerSpawn open_plr{};
+    open_plr.id = 2U;
+    open_plr.position = Float3IR{.x = 30.0F, .y = 0.0F, .z = 0.2F};
+    open_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.player_spawns.push_back(open_plr);
+    pop.plr_section_count = 2U;
+
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(pop, meshes, Float3IR{}, session);
+
+    Check(std::fabs(session.character.position.x - 30.0F) <= 1.0e-3F &&
+              std::fabs(session.character.position.y) <= 1.0e-3F &&
+              std::fabs(session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
+        "Wave 63 skips enclosed clutter PLR:[0] and selects open-air PLR:[1]");
+
+    // Verify checkpoint capture/restore + 10-step replay remains bit-exact.
+    const TacticalWorldSnapshot chk = world.CaptureCheckpoint(session);
+    auto run_10 = [&](std::vector<TacticalWorldStepResult>& out) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        for (int i = 0; i < 10; ++i)
+        {
+            out.push_back(world.StepWorld(
+                session,
+                TacticalStepInput{.move_forward = 1.0F, .step_ms = 32U},
+                {0.0F, 1.0F, 0.0F},
+                false));
+        }
+        return world.CaptureCheckpoint(session);
+    };
+    std::vector<TacticalWorldStepResult> run_a;
+    const TacticalWorldSnapshot snap_a = run_10(run_a);
+    Check(world.RestoreCheckpoint(session, chk),
+        "Wave 63 RestoreCheckpoint succeeds after clutter-avoiding spawn");
+    std::vector<TacticalWorldStepResult> run_b;
+    const TacticalWorldSnapshot snap_b = run_10(run_b);
+    Check(run_a == run_b && snap_a == snap_b,
+        "Wave 63 clutter-avoiding spawn preserves bit-exact checkpoint replay");
+
+    // 2. When ALL PLR: candidates are enclosed, fall back to clean open-air NOD: anchor.
+    omega::retail::PopGameObjectsIR nod_pop{};
+    nod_pop.player_spawns.push_back(enclosed_plr);
+    nod_pop.plr_section_count = 1U;
+    nod_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+        .id = 10U,
+        .position = Float3IR{.x = -30.0F, .y = 0.0F, .z = 0.2F},
+    });
+    nod_pop.nav_node_count = 1U;
+
+    TacticalMissionWorld nod_world;
+    TacticalGameplaySession nod_session;
+    nod_world.InitializeFromPop(nod_pop, meshes, Float3IR{}, nod_session);
+    Check(std::fabs(nod_session.character.position.x - (-30.0F)) <= 1.0e-3F &&
+              std::fabs(nod_session.character.position.y) <= 1.0e-3F &&
+              std::fabs(nod_session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
+        "Wave 63 falls back from enclosed single PLR: to open-air NOD: anchor");
+
+    // 3. INL: cover-box overlap penalizes PLR:[0] embedded in prop box in favor of open PLR:[1].
+    SpatialMeshIR open_floor_mesh{};
+    AppendQuadToSpatialMesh(
+        open_floor_mesh,
+        {.x = -80.0F, .y = -80.0F, .z = 0.0F},
+        {.x = 80.0F, .y = -80.0F, .z = 0.0F},
+        {.x = 80.0F, .y = 80.0F, .z = 0.0F},
+        {.x = -80.0F, .y = 80.0F, .z = 0.0F});
+    const std::array<SpatialMeshIR, 1U> open_meshes{open_floor_mesh};
+
+    omega::retail::PopGameObjectsIR box_pop{};
+    omega::retail::PopPlayerSpawn box_plr{};
+    box_plr.id = 3U;
+    box_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.2F};
+    box_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    box_pop.player_spawns.push_back(box_plr);
+
+    omega::retail::PopPlayerSpawn clear_plr{};
+    clear_plr.id = 4U;
+    clear_plr.position = Float3IR{.x = 0.0F, .y = 30.0F, .z = 0.2F};
+    clear_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    box_pop.player_spawns.push_back(clear_plr);
+    box_pop.plr_section_count = 2U;
+
+    omega::retail::PopInstanceLink cover_inl{};
+    cover_inl.id = 50U;
+    cover_inl.aabb_min = Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.0F};
+    cover_inl.aabb_max = Float3IR{.x = 1.0F, .y = 1.0F, .z = 2.0F};
+    cover_inl.position = cover_inl.aabb_max;
+    box_pop.instance_links.push_back(cover_inl);
+
+    TacticalMissionWorld box_world;
+    TacticalGameplaySession box_session;
+    box_world.InitializeFromPop(box_pop, open_meshes, Float3IR{}, box_session);
+    Check(box_world.pop_cover_box_count() == 1U &&
+              std::fabs(box_session.character.position.x) <= 1.0e-3F &&
+              std::fabs(box_session.character.position.y - 30.0F) <= 1.0e-3F &&
+              std::fabs(box_session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
+        "Wave 63 penalizes PLR: overlapping INL: cover box and picks open-air PLR:[1]");
+}
 } // namespace
 
 int main()
@@ -3544,6 +3694,7 @@ int main()
     TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint();
     TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay();
     TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity();
+    TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance();
 
     if (g_failures != 0)
     {

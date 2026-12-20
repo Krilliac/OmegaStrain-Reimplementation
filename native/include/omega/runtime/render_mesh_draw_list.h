@@ -82,6 +82,7 @@ struct RenderMeshDrawCommand
     asset::Float3IR world_origin{};
     float normal_yaw_radians = 0.0F;
     bool spherical_reflection_uv = false;
+    bool unlit_sky = false;
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;

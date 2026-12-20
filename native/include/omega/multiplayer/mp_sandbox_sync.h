@@ -52,7 +52,9 @@ inline constexpr std::uint8_t kSandboxPoseWeaponSlotShift = 4U;
 inline constexpr std::uint8_t kSandboxPoseWeaponSlotPrimary = 0U;
 inline constexpr std::uint8_t kSandboxPoseWeaponSlotSidearm = 1U;
 inline constexpr std::uint8_t kSandboxPoseWeaponSlotGadget = 2U;
-inline constexpr std::uint8_t kSandboxPoseFlagValidMask = 0x3FU;
+inline constexpr std::uint8_t kSandboxPoseFlagAiming = 0x40U;
+inline constexpr std::uint8_t kSandboxPoseFlagReloading = 0x80U;
+inline constexpr std::uint8_t kSandboxPoseFlagValidMask = 0xFFU;
 
 [[nodiscard]] constexpr std::uint8_t PackSandboxPoseWeaponSlotFlag(
     const std::uint8_t weapon_slot) noexcept

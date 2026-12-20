@@ -23,7 +23,7 @@ cbuffer FragUBO : register(b0, space3)
     float4 PointLightMeta;         // x = point_light_count [0..4], y = enhanced_lighting_strength [0..1], z = filmic_tonemap_strength [0..1], w = draw_opacity_scale [0..1]
     float4 PointLightPosInner[4];  // xyz = object/world position, w = inner_radius
     float4 PointLightColorOuter[4]; // xyz = rgb, w = outer_radius
-    float4 CameraWorldPosAndRim;   // xyz = camera world position, w = reserved
+    float4 CameraWorldPosAndRim;   // xyz = camera world position, w = unlit_sky_flag (>0.5 skips point lights, EnhancedLighting, and Reinhard tonemap)
 };
 
 struct VSOutput
@@ -116,10 +116,17 @@ float4 main(VSOutput input) : SV_Target0
     float filmic_str = saturate(PointLightMeta.z);
     float3 lit_rgb;
 
+    // Unlit sky dome path (CameraWorldPosAndRim.w > 0.5): preserve exact
+    // vertex-gradient sky color without lambert, point lights, EnhancedLighting
+    // hemi/spec/rim, or Reinhard tonemap lift. When <= 0.5, behavior is bit-exact.
+    if (CameraWorldPosAndRim.w > 0.5f)
+    {
+        lit_rgb = saturate(albedo.rgb * input.VertexColor);
+    }
     // Keep Additive (2.0) and Subtractive (3.0) effects on the clean linear PS2 GS branch
     // so hemi bounce / specular / filmic lift never inflate REVERSE_SUBTRACT road decals
     // or additive reflection overlays.
-    if (KeyLightAndFlags.w > 1.5f || (enhanced_str <= 0.001f && filmic_str <= 0.001f))
+    else if (KeyLightAndFlags.w > 1.5f || (enhanced_str <= 0.001f && filmic_str <= 0.001f))
     {
         // PS2 Classic exact path: GS MODULATE (TEX0.TFX=0) + COLCLAMP=1 saturation.
         lit_rgb = saturate(albedo.rgb * input.VertexColor);

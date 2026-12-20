@@ -69,6 +69,10 @@ inline constexpr float kMissionSpawnContinuityRingRadius = 2.2F;
 inline constexpr float kMissionSpawnOuterContinuityRingRadius = 3.4F;
 inline constexpr float kMissionSpawnEyeHeightAboveFeet = 2.2F;
 inline constexpr float kMissionSpawnWaistProbeHeightAboveFeet = 1.2F;
+inline constexpr float kMissionSpawnChestProbeHeightAboveFeet = 2.5F;
+inline constexpr float kMissionSpawnRadialClearanceDist = 2.0F;
+inline constexpr std::uint32_t kMissionSpawnMinOpenRadialDirections = 5U;
+inline constexpr float kMissionSpawnCoverBoxOverlapMargin = 0.6F;
 inline constexpr float kMissionSpawnSightlineShoulderOffset = 0.55F;
 inline constexpr float kMissionSpawnMinWallClearance = 10.0F;
 inline constexpr float kMissionSpawnMinSafeYawClearance = 4.5F;
@@ -621,6 +625,21 @@ public:
 
         BuildCollisionFromSpatialMeshes(spatial_meshes);
 
+        // 0b. INL: chest-high / prop-sized cover AABBs (bounded to kMaxPopCoverBoxes),
+        // populated before PLR: spawn evaluation so spawns embedded in props are penalized.
+        for (const auto& inl : pop.instance_links)
+        {
+            if (pop_cover_boxes_.size() >= kMaxPopCoverBoxes)
+                break;
+            if constexpr (requires {
+                              inl.aabb_min;
+                              inl.aabb_max;
+                          })
+            {
+                TryAppendPopCoverBox(inl.aabb_min, inl.aabb_max);
+            }
+        }
+
         // 1. PLR: player spawn + floor-validated snap + initial yaw from basis_3x3.
         asset::Float3IR spawn =
             IsFiniteFloat3(fallback_spawn) ? fallback_spawn : asset::Float3IR{};
@@ -656,7 +675,7 @@ public:
                     if (!ev.hit_walkable_z_floor)
                         continue;
 
-                    if (ev.quality_tier == 0U)
+                    if (ev.quality_tier == 0U && !ev.is_enclosed_clutter)
                     {
                         best_plr_idx = i;
                         best_plr_ev = ev;
@@ -672,10 +691,30 @@ public:
 
                 if (best_plr_idx.has_value())
                 {
-                    spawn = best_plr_ev.resolved_spawn;
-                    spawn_has_z_up_floor = true;
-                    resolved_initial_yaw_radians_ =
-                        ExtractSpawnYawFromBasis3x3(pop.player_spawns[*best_plr_idx].basis_3x3);
+                    if (best_plr_ev.is_enclosed_clutter)
+                    {
+                        if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop);
+                            anchor_ev.has_value() && anchor_ev->quality_tier <= 1U &&
+                            !anchor_ev->is_enclosed_clutter)
+                        {
+                            spawn = anchor_ev->resolved_spawn;
+                            spawn_has_z_up_floor = true;
+                        }
+                        else
+                        {
+                            spawn = best_plr_ev.resolved_spawn;
+                            spawn_has_z_up_floor = true;
+                            resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(
+                                pop.player_spawns[*best_plr_idx].basis_3x3);
+                        }
+                    }
+                    else
+                    {
+                        spawn = best_plr_ev.resolved_spawn;
+                        spawn_has_z_up_floor = true;
+                        resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(
+                            pop.player_spawns[*best_plr_idx].basis_3x3);
+                    }
                 }
                 else if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop);
                          anchor_ev.has_value())
@@ -865,19 +904,7 @@ public:
             });
         }
 
-        // 4b. INL: chest-high / prop-sized cover AABBs (bounded to kMaxPopCoverBoxes).
-        for (const auto& inl : pop.instance_links)
-        {
-            if (pop_cover_boxes_.size() >= kMaxPopCoverBoxes)
-                break;
-            if constexpr (requires {
-                              inl.aabb_min;
-                              inl.aabb_max;
-                          })
-            {
-                TryAppendPopCoverBox(inl.aabb_min, inl.aabb_max);
-            }
-        }
+        // 4b. Stagger NPC cover phase offsets across the INL: cover boxes populated in step 0b.
         if (!pop_cover_boxes_.empty())
         {
             for (std::size_t npc_idx = 0U; npc_idx < npcs_.size(); ++npc_idx)
@@ -2092,9 +2119,12 @@ private:
         float floor_z = 0.0F;
         float abs_dz = std::numeric_limits<float>::infinity();
         std::uint32_t same_level_support = 0U;
+        std::uint32_t open_radial_dirs = 8U;
         bool hit_walkable_z_floor = false;
         bool clear_headroom = false;
         bool is_isolated_prop_top = false;
+        bool overlaps_cover_box = false;
+        bool is_enclosed_clutter = false;
         std::uint8_t quality_tier = 255U;
     };
 
@@ -2196,6 +2226,67 @@ private:
             }
         }
         return same_level;
+    }
+
+    // [simulation thread; reentrant; zero-alloc] Counts how many of the 8 horizontal
+    // cardinal/diagonal directions are clear of .COL geometry at waist (floor_z + 1.2)
+    // and chest (floor_z + 2.5) height out to kMissionSpawnRadialClearanceDist.
+    [[nodiscard]] std::uint32_t CountOpenRadialDirections(
+        const float cx,
+        const float cy,
+        const float floor_z) const noexcept
+    {
+        if (bvh_.empty())
+            return 8U;
+        static constexpr std::array<std::pair<float, float>, 8U> kRadialDirs{{
+            {1.0F, 0.0F},
+            {0.70710678F, 0.70710678F},
+            {0.0F, 1.0F},
+            {-0.70710678F, 0.70710678F},
+            {-1.0F, 0.0F},
+            {-0.70710678F, -0.70710678F},
+            {0.0F, -1.0F},
+            {0.70710678F, -0.70710678F},
+        }};
+        const asset::Float3IR waist_origin{
+            .x = cx, .y = cy, .z = floor_z + kMissionSpawnWaistProbeHeightAboveFeet};
+        const asset::Float3IR chest_origin{
+            .x = cx, .y = cy, .z = floor_z + kMissionSpawnChestProbeHeightAboveFeet};
+        std::uint32_t open_dirs = 0U;
+        for (const auto& [dx, dy] : kRadialDirs)
+        {
+            const asset::Float3IR dir{.x = dx, .y = dy, .z = 0.0F};
+            const bool waist_blocked =
+                bvh_.Raycast(waist_origin, dir, kMissionSpawnRadialClearanceDist).has_value();
+            if (waist_blocked)
+                continue;
+            const bool chest_blocked =
+                bvh_.Raycast(chest_origin, dir, kMissionSpawnRadialClearanceDist).has_value();
+            if (!chest_blocked)
+                ++open_dirs;
+        }
+        return open_dirs;
+    }
+
+    // [simulation thread; reentrant; zero-alloc] Returns true if a candidate spawn
+    // footprint overlaps any mounted INL: cover/prop AABB horizontally and vertically.
+    [[nodiscard]] bool OverlapsPopCoverBox(
+        const float cx,
+        const float cy,
+        const float floor_z) const noexcept
+    {
+        const float margin = kMissionSpawnCoverBoxOverlapMargin;
+        const float actor_top_z = floor_z + 3.2F;
+        for (const PopCoverBox& box : pop_cover_boxes_)
+        {
+            if (cx >= (box.min.x - margin) && cx <= (box.max.x + margin) &&
+                cy >= (box.min.y - margin) && cy <= (box.max.y + margin) &&
+                actor_top_z > box.min.z && floor_z < box.max.z)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] SpawnFloorEvaluation EvaluateSpawnFloorCandidate(
@@ -2370,20 +2461,25 @@ private:
         out.is_isolated_prop_top =
             (same_level < 3U && lower_floor_hits >= 3U) ||
             (outer_same_level <= 2U && outer_lower_hits >= 5U);
+        out.open_radial_dirs = CountOpenRadialDirections(raw_pos.x, raw_pos.y, floor_z);
+        out.overlaps_cover_box = OverlapsPopCoverBox(raw_pos.x, raw_pos.y, floor_z);
+        out.is_enclosed_clutter =
+            (out.open_radial_dirs < kMissionSpawnMinOpenRadialDirections) ||
+            out.overlaps_cover_box;
         out.resolved_spawn = asset::Float3IR{
             .x = raw_pos.x,
             .y = raw_pos.y,
             .z = floor_z + kMissionPlayerColliderRadius,
         };
 
-        if (out.clear_headroom && !out.is_isolated_prop_top && same_level >= 4U &&
-            out.abs_dz <= kMissionSpawnFloorIdealMaxDeltaZ)
+        if (out.clear_headroom && !out.is_isolated_prop_top && !out.is_enclosed_clutter &&
+            same_level >= 4U && out.abs_dz <= kMissionSpawnFloorIdealMaxDeltaZ)
         {
             out.quality_tier = 0U;
             return out;
         }
-        if (out.clear_headroom && !out.is_isolated_prop_top && same_level >= 2U &&
-            out.abs_dz <= kMissionSpawnFloorPreferredMaxDeltaZ)
+        if (out.clear_headroom && !out.is_isolated_prop_top && !out.is_enclosed_clutter &&
+            same_level >= 2U && out.abs_dz <= kMissionSpawnFloorPreferredMaxDeltaZ)
         {
             out.quality_tier = 1U;
             return out;
@@ -2419,6 +2515,11 @@ private:
                     out.abs_dz = std::fabs(cand.z - raw_pos.z);
                     out.same_level_support = sup;
                     out.clear_headroom = true;
+                    out.open_radial_dirs = CountOpenRadialDirections(cand.x, cand.y, cand.z);
+                    out.overlaps_cover_box = OverlapsPopCoverBox(cand.x, cand.y, cand.z);
+                    out.is_enclosed_clutter =
+                        (out.open_radial_dirs < kMissionSpawnMinOpenRadialDirections) ||
+                        out.overlaps_cover_box;
                     out.resolved_spawn = asset::Float3IR{
                         .x = cand.x,
                         .y = cand.y,
@@ -2442,13 +2543,24 @@ private:
             return a.quality_tier < b.quality_tier;
         if (a.clear_headroom != b.clear_headroom)
             return a.clear_headroom;
+        if (a.is_enclosed_clutter != b.is_enclosed_clutter)
+            return !a.is_enclosed_clutter;
+        if (a.is_enclosed_clutter && b.is_enclosed_clutter)
+        {
+            if (a.overlaps_cover_box != b.overlaps_cover_box)
+                return !a.overlaps_cover_box;
+            if (a.open_radial_dirs != b.open_radial_dirs)
+                return a.open_radial_dirs > b.open_radial_dirs;
+        }
         const bool a_pref = (a.abs_dz <= kMissionSpawnFloorPreferredMaxDeltaZ);
         const bool b_pref = (b.abs_dz <= kMissionSpawnFloorPreferredMaxDeltaZ);
         if (a_pref != b_pref)
             return a_pref;
         if (std::fabs(a.abs_dz - b.abs_dz) > 1.0e-3F)
             return a.abs_dz < b.abs_dz;
-        return a.same_level_support > b.same_level_support;
+        if (a.same_level_support != b.same_level_support)
+            return a.same_level_support > b.same_level_support;
+        return a.open_radial_dirs > b.open_radial_dirs;
     }
 
     template <typename PopObjectsT>

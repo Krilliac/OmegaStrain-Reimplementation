@@ -503,7 +503,7 @@ void RasterizePcControls(const std::span<std::byte> pixels,
             vanilla_style.disc_backdrop_width, vanilla_style.disc_backdrop_height, 255U, false);
         vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, 626.0F, 5.0F);
         vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 69.5F);
-        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 369.5F);
+        vanilla_fnt_detail::DrawPs2MetallicRule(s, 22.0F, 618.0F, 363.5F);
 
         const Rgba8 ps2_white{238U, 246U, 255U, 255U};
         const Rgba8 ps2_ice{148U, 214U, 252U, 255U};
@@ -614,6 +614,12 @@ void RasterizePcControls(const std::span<std::byte> pixels,
                     static_cast<float>(row.width) - 16.0F,
                     static_cast<float>(row.height) - 12.0F);
             }
+            else if (hovered)
+            {
+                FillRoundedRectAa(s, static_cast<float>(row.x), static_cast<float>(row.y),
+                    static_cast<float>(row.width), static_cast<float>(row.height), 2.0F,
+                    Rgba8{14U, 40U, 68U, 150U}, Rgba8{108U, 178U, 232U, 165U}, 0.9F);
+            }
             else
             {
                 DrawLineAa(s, static_cast<float>(row.x),
@@ -629,10 +635,15 @@ void RasterizePcControls(const std::span<std::byte> pixels,
                 focused ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, page4 ? 336.0F : 152.0F);
 
             const Rect keycap = KeycapForPage(page, row);
+            const bool keycap_hovered = hovered && hover.region == PcControlRegion::Binding;
             FillRoundedRectAa(s, static_cast<float>(keycap.x), static_cast<float>(keycap.y),
                 static_cast<float>(keycap.width), static_cast<float>(keycap.height), 1.5F,
-                focused && capturing ? Rgba8{66U, 46U, 18U, 235U} : Rgba8{6U, 18U, 32U, 224U},
-                focused ? (capturing ? ps2_amber : ps2_ice) : Rgba8{108U, 146U, 180U, 185U}, 1.0F);
+                focused && capturing
+                    ? Rgba8{66U, 46U, 18U, 235U}
+                    : (keycap_hovered ? Rgba8{22U, 62U, 102U, 240U} : Rgba8{6U, 18U, 32U, 224U}),
+                focused ? (capturing ? ps2_amber : ps2_ice)
+                        : (keycap_hovered ? ps2_ice : Rgba8{108U, 146U, 180U, 185U}),
+                keycap_hovered ? 1.3F : 1.0F);
 
             std::array<char, 8U> value_buf{};
             std::string_view token{};
@@ -660,37 +671,39 @@ void RasterizePcControls(const std::span<std::byte> pixels,
             DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, token,
                 static_cast<float>(keycap.x) + (static_cast<float>(keycap.width) - tok_w) * 0.5F,
                 static_cast<float>(keycap.y) + (static_cast<float>(keycap.height) - tok_h) * 0.5F,
-                tok_h, focused ? (capturing ? ps2_amber : ps2_gold) : ps2_white, true,
-                {0U, 0U, 0U, 0U}, max_tw);
+                tok_h, focused ? (capturing ? ps2_amber : ps2_gold) : (keycap_hovered ? ps2_gold : ps2_white),
+                true, {0U, 0U, 0U, 0U}, max_tw);
         }
 
         const bool warning = capturing || status.starts_with("IN USE") ||
             status.starts_with("SAVE FAILED") || status.starts_with("UNSUPPORTED");
         const std::string_view message = capturing ? "PRESS INPUT TO BIND" : status;
         DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, message,
-            28.0F, 381.0F, 9.2F, warning ? ps2_gold : ps2_ice, true, {0U, 0U, 0U, 0U}, 404.0F);
+            28.0F, 366.5F, 7.6F, warning ? ps2_gold : ps2_ice, true, {0U, 0U, 0U, 0U}, 404.0F);
         if (!capturing)
         {
             draw_vbtn(kClear, PcControlRegion::Clear, "CLEAR", ps2_white);
             draw_vbtn(kSave, PcControlRegion::Save, "SAVE", dirty ? ps2_gold : ps2_ice);
         }
 
-        // Footer band strictly at y >= 402
+        // Lift VanillaDisc footer strictly clear of y >= 396 retail PS2 controller glyphs
+        // (matching Wave 59 SaveSlots / MovieBrowser / MpLobby clearance).
+        const float footer_max_w = capturing ? 584.0F : 408.0F;
         const std::string_view footer_line1 = pad_enabled
             ? (capturing ? "PAD BUTTONS BIND IN CAPTURE   [ESC/F2] CANCEL"
                          : "[D-PAD] SELECT  [NORTH] SLOT  [SOUTH] REBIND  [START] SAVE")
             : (capturing ? "[ESC/F2] CANCEL INPUT"
-                         : (page4 ? "[INS] QUICK TOGGLE  [ENTER] ADJUST  [F8] SAVE  [ESC] DISCARD"
+                         : (page4 ? "[INS] QUICK TOGGLE  [ENTER] ADJUST  [F8] SAVE"
                                   : "[ARROWS] SELECT  [TAB] SLOT  [ENTER] ADJUST  [F8] SAVE"));
         DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, footer_line1,
-            28.0F, 408.0F, 8.6F, ps2_silver, true, {0U, 0U, 0U, 0U}, 584.0F);
+            28.0F, 376.5F, 6.8F, ps2_silver, true, {0U, 0U, 0U, 0U}, footer_max_w);
         if (!capturing)
         {
             const std::string_view footer_line2 = pad_enabled
                 ? "[WEST] CLEAR    [EAST] CLOSE/DISCARD    [F9] RESET"
                 : "[DEL] CLEAR/RESET    [F9] RESET DRAFT    [ESC] DISCARD";
             DrawVanillaBitmapTextRgba8(s, vanilla_style.vanilla_font, footer_line2,
-                28.0F, 425.0F, 8.4F, ps2_muted, true, {0U, 0U, 0U, 0U}, 584.0F);
+                28.0F, 385.5F, 6.4F, ps2_muted, false, {0U, 0U, 0U, 0U}, footer_max_w);
         }
         return;
     }
@@ -784,7 +797,15 @@ void RasterizePcControls(const std::span<std::byte> pixels,
     else
     {
         DrawIpcaTextRgba8(s, "MOVEMENT AND AIM", 30.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
-        DrawIpcaTextRgba8(s, "ACTIONS AND EQUIPMENT", 338.0F, 83.0F, 9.5F, p.cyan_bright, 0.15F, false);
+        const std::string_view right_hdr = "ACTIONS AND EQUIPMENT";
+        constexpr float kRightHdrMaxW = 164.0F;
+        const float right_hdr_w = MeasureIpcaTextWidth(right_hdr, 9.5F, 0.12F);
+        const float right_hdr_h = (right_hdr_w > kRightHdrMaxW && right_hdr_w > 1.0e-3F)
+            ? std::max(7.2F, 9.5F * (kRightHdrMaxW / right_hdr_w))
+            : 9.5F;
+        const float right_hdr_y = 83.0F + (9.5F - right_hdr_h) * 0.5F;
+        DrawIpcaTextRgba8(s, right_hdr, 338.0F, right_hdr_y, right_hdr_h, p.cyan_bright, 0.12F,
+            false, {0U, 0U, 0U, 0U}, kRightHdrMaxW);
     }
     if (!capturing)
         button(kPage, PcControlRegion::Page, btn_secondary);

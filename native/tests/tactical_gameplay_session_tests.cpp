@@ -1547,6 +1547,115 @@ void TestWave59PoseSelectionOverheadPanAndGunTelemetryHelpers()
             "ComputeGunSpreadDegrees converts radians to clamped degrees and fails safe on zero/negative/NaN/Inf");
     }
 }
+
+void TestWave63WeaponSwitchFootstepCadenceAndRecoilRecoveryHelpers()
+{
+    using omega::gameplay::CombatAudioCooldownGate;
+    using omega::gameplay::CombatAudioCueKind;
+    using omega::gameplay::CombatAudioSlotSpec;
+    using omega::gameplay::ComputeFootstepCadence;
+    using omega::gameplay::ComputeRecoilRecoveryRate;
+    using omega::gameplay::DefaultCombatAudioCueCooldownSeconds;
+    using omega::gameplay::FootstepCadenceSpec;
+    using omega::gameplay::GetCombatAudioSlotSpec;
+    using omega::gameplay::kCombatAudioClipSlotCount;
+    using omega::gameplay::kCombatAudioCueCount;
+    using omega::gameplay::RecoilKickParams;
+    using omega::gameplay::RecoilKickState;
+    using omega::gameplay::SelectCombatAudioSlot;
+    using omega::gameplay::StepRecoilRecovery;
+
+    // 1. CombatAudioCueKind::WeaponSwitch spec, slot fallback, and independent cooldown gate.
+    static_assert(static_cast<std::uint8_t>(CombatAudioCueKind::WeaponSwitch) == 11U);
+    static_assert(kCombatAudioCueCount == 12U);
+    constexpr CombatAudioSlotSpec ws_spec = GetCombatAudioSlotSpec(CombatAudioCueKind::WeaponSwitch);
+    static_assert(ws_spec.primary_slot == 6U && ws_spec.fallback_slot == 3U &&
+                  ws_spec.default_gain == 0.42F);
+    static_assert(DefaultCombatAudioCueCooldownSeconds(CombatAudioCueKind::WeaponSwitch) == 0.10F);
+
+    const std::array<bool, kCombatAudioClipSlotCount> primary_avail{
+        false, false, false, true, false, false, true};
+    const std::array<bool, kCombatAudioClipSlotCount> fallback_only{
+        false, false, false, true, false, false, false};
+    const std::array<bool, kCombatAudioClipSlotCount> none_avail{
+        true, true, true, false, true, true, false};
+    const auto ws_primary = SelectCombatAudioSlot(CombatAudioCueKind::WeaponSwitch, primary_avail);
+    const auto ws_fallback = SelectCombatAudioSlot(CombatAudioCueKind::WeaponSwitch, fallback_only);
+    const auto ws_missing = SelectCombatAudioSlot(CombatAudioCueKind::WeaponSwitch, none_avail);
+    Check(ws_primary.has_value() && *ws_primary == 6U &&
+              ws_fallback.has_value() && *ws_fallback == 3U &&
+              !ws_missing.has_value(),
+        "SelectCombatAudioSlot resolves WeaponSwitch primary slot 6, fallback slot 3, or nullopt");
+
+    CombatAudioCooldownGate gate{};
+    Check(gate.TryTrigger(CombatAudioCueKind::WeaponSwitch) &&
+              !gate.TryTrigger(CombatAudioCueKind::WeaponSwitch) &&
+              gate.TryTrigger(CombatAudioCueKind::UiSwitch),
+        "WeaponSwitch cooldown gates rapid repeat switches independently from UiSwitch");
+    gate.Step(0.05F);
+    Check(!gate.TryTrigger(CombatAudioCueKind::WeaponSwitch),
+        "WeaponSwitch remains gated midway through 0.10s cooldown");
+    gate.Step(0.06F);
+    Check(gate.TryTrigger(CombatAudioCueKind::WeaponSwitch),
+        "WeaponSwitch re-arms after 0.10s cooldown elapses");
+
+    // 2. FootstepCadenceSpec defaults and ComputeFootstepCadence for walk/sprint/crouch/both.
+    constexpr FootstepCadenceSpec default_cadence{};
+    constexpr FootstepCadenceSpec walk_cadence = ComputeFootstepCadence(false, false);
+    constexpr FootstepCadenceSpec sprint_cadence = ComputeFootstepCadence(true, false);
+    constexpr FootstepCadenceSpec crouch_cadence = ComputeFootstepCadence(false, true);
+    constexpr FootstepCadenceSpec both_cadence = ComputeFootstepCadence(true, true);
+    static_assert(walk_cadence == default_cadence);
+    static_assert(walk_cadence ==
+                  FootstepCadenceSpec{.cooldown_seconds = 0.36F, .stride_distance = 4.0F, .gain = 0.28F});
+    static_assert(sprint_cadence ==
+                  FootstepCadenceSpec{.cooldown_seconds = 0.25F, .stride_distance = 3.2F, .gain = 0.40F});
+    static_assert(crouch_cadence ==
+                  FootstepCadenceSpec{.cooldown_seconds = 0.50F, .stride_distance = 5.0F, .gain = 0.18F});
+    static_assert(both_cadence == crouch_cadence);
+
+    Check(sprint_cadence.cooldown_seconds < walk_cadence.cooldown_seconds &&
+              walk_cadence.cooldown_seconds < crouch_cadence.cooldown_seconds &&
+              sprint_cadence.stride_distance < walk_cadence.stride_distance &&
+              walk_cadence.stride_distance < crouch_cadence.stride_distance &&
+              crouch_cadence.gain < walk_cadence.gain &&
+              walk_cadence.gain < sprint_cadence.gain &&
+              both_cadence == crouch_cadence,
+        "ComputeFootstepCadence orders sprint/walk/crouch cadence, stride, and gain with crouch precedence");
+
+    CombatAudioCooldownGate step_gate{};
+    Check(step_gate.TryTrigger(CombatAudioCueKind::Footstep, crouch_cadence.cooldown_seconds),
+        "Footstep gate arms crouch cadence override");
+    step_gate.Step(0.40F);
+    Check(!step_gate.TryTrigger(CombatAudioCueKind::Footstep, crouch_cadence.cooldown_seconds),
+        "Crouch footstep cadence remains gated at 0.40s (< 0.50s)");
+    step_gate.Step(0.11F);
+    Check(step_gate.TryTrigger(CombatAudioCueKind::Footstep, sprint_cadence.cooldown_seconds),
+        "Crouch footstep cadence clears past 0.50s and accepts sprint override");
+
+    // 3. ComputeRecoilRecoveryRate for all 4 stance/aim combinations and StepRecoilRecovery effect.
+    static_assert(ComputeRecoilRecoveryRate(false, false) == 10.0F);
+    static_assert(ComputeRecoilRecoveryRate(false, true) == 11.5F);
+    static_assert(ComputeRecoilRecoveryRate(true, false) == 12.5F);
+    static_assert(ComputeRecoilRecoveryRate(true, true) == 14.0F);
+
+    const float stand_hip = ComputeRecoilRecoveryRate(false, false);
+    const float stand_aim = ComputeRecoilRecoveryRate(false, true);
+    const float crouch_hip = ComputeRecoilRecoveryRate(true, false);
+    const float crouch_aim = ComputeRecoilRecoveryRate(true, true);
+    Check(stand_hip == 10.0F && stand_aim == 11.5F &&
+              crouch_hip == 12.5F && crouch_aim == 14.0F,
+        "ComputeRecoilRecoveryRate computes exact additive crouch (+2.5) and aim (+1.5) recovery bonuses");
+
+    const RecoilKickState kicked{.pitch_radians = 0.08F, .yaw_jitter_radians = 0.01F};
+    const RecoilKickState stand_recovered = StepRecoilRecovery(
+        kicked, 0.10F, RecoilKickParams{.recovery_rate_per_second = stand_hip});
+    const RecoilKickState crouch_aim_recovered = StepRecoilRecovery(
+        kicked, 0.10F, RecoilKickParams{.recovery_rate_per_second = crouch_aim});
+    Check(crouch_aim_recovered.pitch_radians < stand_recovered.pitch_radians &&
+              crouch_aim_recovered.pitch_radians > 0.0F,
+        "Higher ComputeRecoilRecoveryRate decays recoil pitch faster in StepRecoilRecovery");
+}
 } // namespace
 
 int main()
@@ -1567,6 +1676,7 @@ int main()
     TestThrowableBounceCuePredicateAndGain();
     TestLoadoutPreviewSlotSteppingAndLabels();
     TestWave59PoseSelectionOverheadPanAndGunTelemetryHelpers();
+    TestWave63WeaponSwitchFootstepCadenceAndRecoilRecoveryHelpers();
 
     if (g_failures != 0)
     {
