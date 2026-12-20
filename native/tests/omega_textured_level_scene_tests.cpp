@@ -12473,6 +12473,7 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
         omega::persistence::SaveDatabaseLimits wide_limits{};
         wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
 
+        std::uint32_t saved_triangles = 0U;
         // Lifetime 1: apply packed (1, 3), persist to Slot 2 ("W41_CROSS"), tear down cleanly.
         {
             auto db1 = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
@@ -12500,6 +12501,8 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                     Check(app1.ApplyPlayerAgentVariantLive(packed_1_3) &&
                               app1.active_agent_variant_index() == packed_1_3,
                         "Wave 41 Part A lifetime 1 applies packed modular (body=1, head=3) variant");
+                    saved_triangles = app1.NonSandboxIsoActorTriangles();
+                    Check(saved_triangles > 0U, "the saved modular actor has live triangles");
                     Check(app1.SaveToPcSlot(2U, "W41_CROSS").has_value(),
                         "Wave 41 Part A lifetime 1 persists OOSLOT02 slot 2 cleanly");
                     Access::ReleaseDiagnosticScene(app1);
@@ -12542,8 +12545,9 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                                   app2.active_agent_variant_index()) == 1U &&
                               omega::content::UnpackAgentHeadVariant(
                                   app2.active_agent_variant_index()) == 3U &&
-                              app2.NonSandboxIsoActorTriangles() != default_tris,
-                        "Wave 41 Part A cross-lifetime OOSLOT02 reload restores exact (body=1, head=3) and live GPU actor geometry");
+                              app2.NonSandboxIsoActorTriangles() != default_tris &&
+                              app2.NonSandboxIsoActorTriangles() == saved_triangles,
+                        "Wave 41 Part A OOSLOT02 reload restores (body=1, head=3) and the saved triangle count");
                     Check(Access::CheckVariantDiagnostics(app2),
                         "diagnostics distinguish selected, loaded and unavailable variant metadata");
                     Access::ReleaseDiagnosticScene(app2);

@@ -99,9 +99,28 @@ had 40. Scaling can still vary with the assembled head. Rear views alone
 cannot establish identical faces. A temporary 180-degree model rotation
 showed the `1:0` to `1:1` and `1:1` to `1:2` differences confined to
 the face. The temporary rotation is absent from normal builds. Repeated
-head bindings no longer occupy separate entries solely because of retained
-seams. Distinct material bindings on one mesh can occupy separate entries.
-No save migration was applied. Numeric choices can resolve differently.
+head bindings caused by retained seams were removed in `12ccb3e`. The front
+diagnostic and the pixel counts above describe that build.
+
+**Numeric head compatibility.** The original selector used mesh names,
+including blended seams, to order saved choices. The current selector uses
+that order relative to each body's original head and keeps the first
+occurrence of each distinct binding. Additional materials use repeat
+positions first and then extend the list. Positions that repeated a choice
+or wrapped around the list can change. A candidate that fails assembly can
+still fall back to another head. No save file conversion is needed.
+
+The synthetic catalog places two new materials before a distinct face and
+checks both a body whose rotation crosses the end of the list and a body
+without its own head. The separate app restart test compares the saved
+selection and live triangle count. That count alone cannot identify a face.
+Both Debug tests passed. Nine Release fixed-step MINSK captures matched
+their requested and loaded selections. Seven matched the previous frames
+pixel for pixel, including all three head-zero samples. Only `0:2` and
+`0:3` changed relative to `12ccb3e`. In the current pair, 627 pixels met
+the same row and channel thresholds. The coat and sleeves remained visually
+consistent with a slight shift in silhouette. The different pair of heads
+limits comparison with the intermediate measurement.
 
 Twelve fixed-step MINSK captures at head zero produced 12 different frames.
 Selection `11:0` had a visible gap from boots to torso with approximately 48%
@@ -122,6 +141,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Numeric head order | Inserting a material before a distinct face broke five checks on `12ccb3e`. An additional wraparound test initially compared texture indices local to two different actors. | Preserved the first occurrence of each original choice. The wraparound check now compares the resolved synthetic texture. Debug core passed and the mounted actor check loaded 18 of 18 levels. |
 | 2026-12-20 | Neck seam | Three synthetic checks failed when one shoulder vertex followed the head. The first weighting experiment removed a doubled sleeve but collapsed the observed 1:0, 1:1 and 1:2 images. Review also found a risk of reclassifying one-piece models as headless. | The revised rule preserves catalog signatures and keeps the original grouping unless a separate head meets the height gate. Reviewed, Debug core and ISO bundle checks passed after memory recovered from a preflight stop. A rear-only comparison was inconclusive under the hood. With the revised binding key and a temporary front view, 1:0, 1:1 and 1:2 differ within the face only. The diagnostic rotation was removed. |
 | 2026-12-20 | Original-disc verification | Short button presses did not reliably advance the missing-card screen. A stale window binding failed after restarting the emulator. | Rebound to the live window, used temporary controller toggles, chose offline play, verified both previews and exited without a save. |
 | 2026-12-20 | Selection diagnostics | Two new assertions failed before the diagnostic fields were added. A disconnected automatic choice also passed the old full-body checks. | Debug scene and ISO tests passed. Both Release capture modes confirmed selection `11:0` and visual review showed a complete fallback. All 635 Python tests passed. |

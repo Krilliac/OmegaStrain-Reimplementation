@@ -6318,18 +6318,29 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             // Identify only the bindings actually swapped. A retained collar
             // cannot make an otherwise identical head into another choice.
             using HeadKey = std::vector<std::pair<std::string, std::string>>;
+            // Numeric saves used sorted mesh stems, including blended seams.
+            // Keep that identity for slot ordering only, never for assembly.
+            using LegacyHeadKey = std::set<std::string>;
             struct ModularBodyEntry
             {
                 std::string skel_key;
                 std::string skel_filename;
                 std::string bon_stem;
                 std::vector<retail::SklPartBinding> parts;
-                HeadKey origin_head_sig;
+                LegacyHeadKey origin_head_sig;
             };
             struct ModularHeadCluster
             {
                 HeadKey head_sig;
                 std::vector<retail::SklPartBinding> parts;
+            };
+
+            struct HeadCatalog
+            {
+                std::map<LegacyHeadKey, std::size_t> positions;
+                std::vector<ModularHeadCluster> slots;
+                std::vector<ModularHeadCluster> additional;
+                std::set<HeadKey> seen;
             };
 
             auto try_compose_modular = [&](const bool require_full_multipart,
@@ -6344,9 +6355,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 std::vector<ModularBodyEntry> headed_derived_bodies;
                 std::vector<ModularBodyEntry> headless_bodies;
                 std::set<std::string> seen_body_sigs;
-                std::unordered_map<std::string, std::vector<ModularHeadCluster>>
-                    head_pools_by_skel;
-                std::unordered_map<std::string, std::set<HeadKey>> seen_head_sigs_by_skel;
+                std::unordered_map<std::string, HeadCatalog> head_pools_by_skel;
 
                 std::size_t inspected_manifests = 0U;
                 for (const std::size_t idx : skl_order)
@@ -6378,6 +6387,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     std::vector<retail::SklPartBinding> head_parts;
                     std::vector<std::string> body_sig_tokens;
                     HeadKey head_sig;
+                    LegacyHeadKey legacy_head_sig;
                     std::set<std::string> unique_tdx;
                     bool body_has_torso = false;
                     bool body_has_arms = false;
@@ -6422,6 +6432,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
                         if (sum.head_weight > 0.0)
                         {
+                            legacy_head_sig.insert(mstem);
                             if (!has_separate_head || !sum.retain_on_body())
                             {
                                 head_sig.emplace_back(std::move(mstem), std::move(tstem));
@@ -6483,14 +6494,16 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     }
                     else if (head_max_z >= 1.75F)
                     {
-                        auto& skel_heads = head_pools_by_skel[skel_key];
-                        if (skel_heads.size() < kMaxHeadPoolCapPerSkel &&
-                            seen_head_sigs_by_skel[skel_key].insert(head_sig).second)
+                        auto& catalog = head_pools_by_skel[skel_key];
+                        const bool first_binding = catalog.seen.insert(head_sig).second;
+                        if (catalog.slots.size() < kMaxHeadPoolCapPerSkel &&
+                            catalog.positions.emplace(legacy_head_sig, catalog.slots.size()).second)
                         {
-                            skel_heads.push_back(ModularHeadCluster{
-                                .head_sig = head_sig,
-                                .parts = std::move(head_parts),
-                            });
+                            catalog.slots.push_back({std::move(head_sig), std::move(head_parts)});
+                        }
+                        else if (first_binding && catalog.additional.size() < kMaxHeadPoolCapPerSkel)
+                        {
+                            catalog.additional.push_back({std::move(head_sig), std::move(head_parts)});
                         }
 
                         if (headed_derived_bodies.size() < kMaxBodyPoolCap &&
@@ -6501,7 +6514,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                 .skel_filename = manifest->skel_filename,
                                 .bon_stem = manifest->bon_stem,
                                 .parts = std::move(body_parts),
-                                .origin_head_sig = std::move(head_sig),
+                                .origin_head_sig = std::move(legacy_head_sig),
                             });
                         }
                     }
@@ -6515,7 +6528,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 body_pool.reserve(kMaxBodyPoolCap);
                 auto has_compatible_heads = [&](const ModularBodyEntry& entry) -> bool {
                     const auto it = head_pools_by_skel.find(entry.skel_key);
-                    return it != head_pools_by_skel.end() && !it->second.empty();
+                    return it != head_pools_by_skel.end() && !it->second.slots.empty();
                 };
 
                 constexpr std::size_t kPrimaryHeadedBodySlice = 8U;
@@ -6554,41 +6567,46 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 const ModularBodyEntry& chosen_body =
                     body_pool[static_cast<std::size_t>(body_idx) % body_pool.size()];
                 const auto head_it = head_pools_by_skel.find(chosen_body.skel_key);
-                if (head_it == head_pools_by_skel.end() || head_it->second.empty())
+                if (head_it == head_pools_by_skel.end() || head_it->second.slots.empty())
                     return std::nullopt;
-                const std::vector<ModularHeadCluster>& head_pool = head_it->second;
+                auto& catalog = head_it->second;
+                auto& head_pool = catalog.slots;
 
-                std::optional<std::size_t> orig_head_pos;
-                if (!chosen_body.origin_head_sig.empty())
+                // Saved head numbers are relative to this body's own head.
+                // Rotate before appending choices so the original wrap across
+                // the end of the catalog still precedes any new materials.
+                const auto origin = catalog.positions.find(chosen_body.origin_head_sig);
+                const bool relative = head_idx > 0U && origin != catalog.positions.end();
+                if (relative)
                 {
-                    for (std::size_t hi = 0U; hi < head_pool.size(); ++hi)
-                    {
-                        if (head_pool[hi].head_sig == chosen_body.origin_head_sig)
-                        {
-                            orig_head_pos = hi;
-                            break;
-                        }
-                    }
+                    std::rotate(head_pool.begin(),
+                        head_pool.begin() + static_cast<std::ptrdiff_t>(origin->second),
+                        head_pool.end());
                 }
 
-                const std::uint32_t effective_head_idx = head_idx > 0U ? head_idx : 1U;
-                std::size_t base_head_slot = 0U;
-                if (head_pool.size() > 1U)
+                // Preserve the first slot of each distinct face. Only redundant
+                // seam aliases can be reused for additional material bindings.
+                std::set<HeadKey> reserved;
+                std::vector<std::size_t> aliases;
+                for (std::size_t hi = 0U; hi < head_pool.size(); ++hi)
                 {
-                    if (orig_head_pos.has_value() && head_idx > 0U)
-                    {
-                        const std::size_t alt_count = head_pool.size() - 1U;
-                        base_head_slot =
-                            (*orig_head_pos + 1U +
-                                (static_cast<std::size_t>(effective_head_idx - 1U) % alt_count)) %
-                            head_pool.size();
-                    }
-                    else
-                    {
-                        base_head_slot =
-                            static_cast<std::size_t>(effective_head_idx - 1U) % head_pool.size();
-                    }
+                    if (!reserved.insert(head_pool[hi].head_sig).second)
+                        aliases.push_back(hi);
                 }
+                auto alias = aliases.begin();
+                for (auto& extra : catalog.additional)
+                {
+                    if (!reserved.insert(extra.head_sig).second)
+                        continue;
+                    if (alias != aliases.end())
+                        head_pool[*alias++] = std::move(extra);
+                    else if (head_pool.size() < kMaxHeadPoolCapPerSkel)
+                        head_pool.push_back(std::move(extra));
+                }
+
+                const std::size_t first = relative && head_pool.size() > 1U ? 1U : 0U;
+                const std::size_t offset = head_idx > 0U ? head_idx - 1U : 0U;
+                const std::size_t base_head_slot = first + offset % (head_pool.size() - first);
 
                 const auto skeleton = load_skeleton_by_name(chosen_body.skel_filename);
                 for (std::size_t attempt = 0U; attempt < head_pool.size(); ++attempt)

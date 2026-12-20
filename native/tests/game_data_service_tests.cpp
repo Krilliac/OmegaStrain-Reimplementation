@@ -3819,6 +3819,30 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                     {"HEAD_A", "TEX0"},
                 }),
         },
+        // A material option preceding B must not displace its saved selection.
+        HogMember{
+            .name = "A_AGENT2.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX1"},
+                }),
+        },
+        // A second material needs a new slot after the existing choices.
+        HogMember{
+            .name = "A_AGENT3.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX2"},
+                }),
+        },
         // 2. AGENT_B.SKL (headed on HERO_0.SKEL: 8 Suit A + 2 HEAD_B* = 10 parts)
         HogMember{
             .name = "B_AGENT2.SKL",
@@ -3831,28 +3855,16 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                     {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
                 }),
         },
-        // Another B with a different retained shoulder is still the same head.
+        // A distinct body with a different retained shoulder still wears head B.
         HogMember{
             .name = "B_AGENT3.SKL",
             .payload = build_skl_manifest("HERO_0.SKEL",
                 {
-                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_TORSO1", "TEX3"}, {"SA_TORSO2", "TEX0"},
                     {"SA_ALT", "TEX1"},    {"SA_SHR", "TEX1"},
                     {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
                     {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
                     {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
-                }),
-        },
-        // Head A with a different material is a distinct visible option.
-        HogMember{
-            .name = "B_AGENT4.SKL",
-            .payload = build_skl_manifest("HERO_0.SKEL",
-                {
-                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
-                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
-                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
-                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
-                    {"HEAD_A", "TEX1"},
                 }),
         },
         // 3. C_OTHER_SKEL.SKL (headed on OTHER_1.SKEL: 8 Suit A + HEAD_OTHER = 9 parts)
@@ -3991,18 +4003,18 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             "MINSK", {}, omega::content::PackAgentVariant(0U, 0U));
         const auto v_0_1 = svc->LoadSkinnedActorBundle(
             "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
-        const auto v_1_1 = svc->LoadSkinnedActorBundle(
-            "MINSK", {}, omega::content::PackAgentVariant(1U, 1U));
         const auto v_2_1 = svc->LoadSkinnedActorBundle(
             "MINSK", {}, omega::content::PackAgentVariant(2U, 1U));
-        const auto v_2_2 = svc->LoadSkinnedActorBundle(
-            "MINSK", {}, omega::content::PackAgentVariant(2U, 2U));
+        const auto v_3_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(3U, 1U));
+        const auto v_3_2 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(3U, 2U));
 
-        Check(v_0_0.has_value() && v_0_1.has_value() && v_1_1.has_value() &&
-                  v_2_1.has_value() && v_2_2.has_value(),
+        Check(v_0_0.has_value() && v_0_1.has_value() && v_2_1.has_value() &&
+                  v_3_1.has_value() && v_3_2.has_value(),
             "modular PackAgentVariant(body, head) bundles all decode cleanly");
 
-        if (v_0_0 && v_0_1 && v_1_1 && v_2_1 && v_2_2)
+        if (v_0_0 && v_0_1 && v_2_1 && v_3_1 && v_3_2)
         {
             auto max_z_of = [](const omega::content::LoadedSkinnedActorBundle& b) {
                 float mz = -100.0F;
@@ -4035,6 +4047,20 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       v_0_2->part_ranges.back().texture_index == 1U &&
                       v_0_0->part_ranges.back().texture_index == 0U,
                 "a retained shoulder does not duplicate head B or hide the alternate material on A");
+            const auto v_0_3 = svc->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(0U, 3U));
+            Check(v_0_3 && v_0_3->model.mesh.positions == v_0_0->model.mesh.positions &&
+                      !v_0_3->part_ranges.empty() && v_0_3->part_ranges.back().texture_index == 2U,
+                "a second additional material follows the original choices");
+            const auto v_1_1 = svc->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(1U, 1U));
+            Check(v_1_1 && !v_1_1->part_ranges.empty() &&
+                      v_1_1->model.mesh.positions.size() == 36U &&
+                      v_1_1->part_ranges.back().texture_index < v_1_1->part_textures.size() &&
+                      !v_0_0->part_textures.empty() &&
+                      v_1_1->part_textures[v_1_1->part_ranges.back().texture_index] ==
+                          v_0_0->part_textures.front(),
+                "a body starting at the last legacy head still wraps to the first face");
             const auto& influences = v_0_1->model.skin_influences;
             Check(influences && influences->size() >= 12U &&
                       (*influences)[8U].joint_indices[0] == 8U &&
@@ -4049,25 +4075,26 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       max_z_of(*v_0_0) < 2.20F &&
                       max_z_of(*v_0_1) > 2.30F && max_z_of(*v_0_1) < 2.60F,
                 "head swap preserves Suit A body vertices, keeps joint 14, and excludes mismatched SKEL head");
-            Check(max_z_of(*v_1_1) > 2.80F && has_joint_14(*v_1_1),
+            Check(max_z_of(*v_2_1) > 2.80F && has_joint_14(*v_2_1),
                 "body on OTHER_1.SKEL matches only its own OTHER_1.SKEL head cluster");
-            Check(v_2_1->decoded_part_count == 10U && v_2_2->decoded_part_count == 11U &&
-                      v_2_1->model.mesh.positions.front().x >= 1.9F &&
-                      has_joint_14(*v_2_1) && has_joint_14(*v_2_2) &&
-                      v_2_1->model.mesh.positions != v_2_2->model.mesh.positions,
+            Check(v_3_1->decoded_part_count == 10U && v_3_2->decoded_part_count == 11U &&
+                      v_3_1->model.mesh.positions.front().x >= 1.9F &&
+                      has_joint_14(*v_3_1) && has_joint_14(*v_3_2) &&
+                      v_3_1->model.mesh.positions != v_3_2->model.mesh.positions,
                 "headless full-body base suit D_BASESUIT.SKL composes distinct HERO_0 head clusters cleanly");
 
             Check(v_0_0->part_normals.size() == v_0_0->model.mesh.positions.size() &&
                       v_0_1->part_normals.size() == v_0_1->model.mesh.positions.size() &&
-                      v_1_1->part_normals.size() == v_1_1->model.mesh.positions.size() &&
                       v_2_1->part_normals.size() == v_2_1->model.mesh.positions.size() &&
-                      v_2_2->part_normals.size() == v_2_2->model.mesh.positions.size(),
+                      v_3_1->part_normals.size() == v_3_1->model.mesh.positions.size() &&
+                      v_3_2->part_normals.size() == v_3_2->model.mesh.positions.size(),
                 "LoadSkinnedActorBundle populates part_normals index-parallel with positions across all modular variants");
-            Check(std::fabs(v_0_1->part_normals[0].y - 1.0F) < 1.0e-4F &&
+            Check(v_0_1->part_normals.size() >= 40U && v_2_1->part_normals.size() >= 33U &&
+                      std::fabs(v_0_1->part_normals[0].y - 1.0F) < 1.0e-4F &&
                       std::fabs(v_0_1->part_normals[31].y - 1.0F) < 1.0e-4F &&
                       std::fabs(v_0_1->part_normals[32].z - 1.0F) < 1.0e-4F &&
                       std::fabs(v_0_1->part_normals[39].z - 1.0F) < 1.0e-4F &&
-                      std::fabs(v_1_1->part_normals[32].x - 1.0F) < 1.0e-4F,
+                      std::fabs(v_2_1->part_normals[32].x - 1.0F) < 1.0e-4F,
                 "modular head swap preserves Suit A (+Y) body normals and merges swapped head (+Z/+X) normals");
         }
 
