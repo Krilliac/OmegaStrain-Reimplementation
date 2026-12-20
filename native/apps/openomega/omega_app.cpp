@@ -14978,9 +14978,24 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 HandlePcAgentInput(command, menu_pointer);
             if (load_agent_page_changed)
                 retail_composed_nav_.reset();
+            // Use remapped press edges, not raw buttons. Navigation, activation,
+            // pointer clicks and direct shortcuts take precedence in this pump.
+            int creation_step = 0;
+            if (creating && !controls_modal && !events.window_focus_lost &&
+                command == frontend::presentation::RetailFrontEndNavInput{} &&
+                !mouse_press && !fire_pressed &&
+                !input_snapshot.WasPressed(kSandboxCameraDownAction) &&
+                !input_snapshot.WasPressed(kSandboxCameraUpAction) &&
+                !input_snapshot.WasPressed(kSandboxReloadAction) &&
+                !input_snapshot.WasPressed(kToggleFlashlightAction) &&
+                !input_snapshot.WasPressed(kSandboxBriefingDeployAction))
+            {
+                creation_step = static_cast<int>(input_snapshot.WasPressed(kSandboxPadNextLevelAction)) -
+                    static_cast<int>(input_snapshot.WasPressed(kSandboxPadPreviousLevelAction));
+            }
             const bool options = !handled && UpdateRetailFrontEndPresentation(
-                command, menu_pointer,
-                frame_indexed ? std::nullopt : std::optional{elapsed});
+                command, creation_step != 0 ? nullptr : menu_pointer,
+                frame_indexed ? std::nullopt : std::optional{elapsed}, creation_step);
             if (options && title_controls && !events.window_focus_lost)
             {
                 InputPumpResult open_panel{};
@@ -14993,15 +15008,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     !controls_modal && !events.window_focus_lost)
                 {
                     bool create_key_nav = command.previous || command.next ||
-                        command.accept || command.back;
+                        command.accept || command.back || creation_step != 0;
                     if (input_snapshot.WasPressed(kSandboxCameraDownAction))
                     {
                         active_agent_variant_index_ =
                             StepPackedAgentBodyVariant(active_agent_variant_index_, -1);
                         create_key_nav = true;
                     }
-                    else if (input_snapshot.WasPressed(kSandboxCameraUpAction) ||
-                             input_snapshot.WasPressed(kSandboxPadPreviousLevelAction))
+                    else if (input_snapshot.WasPressed(kSandboxCameraUpAction))
                     {
                         active_agent_variant_index_ =
                             StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
@@ -15009,7 +15023,6 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     }
                     if (input_snapshot.WasPressed(kSandboxReloadAction) ||
                         input_snapshot.WasPressed(kToggleFlashlightAction) ||
-                        input_snapshot.WasPressed(kSandboxPadNextLevelAction) ||
                         (on_create_agent_with_shortcuts && fire_pressed && !mouse_press))
                     {
                         active_agent_variant_index_ =
@@ -18974,7 +18987,7 @@ bool OmegaApp::StartPcAgent(const PcAgentMenu& confirmed, const bool resume)
 bool OmegaApp::UpdateRetailFrontEndPresentation(
     const frontend::presentation::RetailFrontEndNavInput& input,
     const PreviewPointerSample* const pointer,
-    const std::optional<std::chrono::nanoseconds> elapsed) noexcept
+    const std::optional<std::chrono::nanoseconds> elapsed, const int creation_step) noexcept
 {
     if (!RetailPreviewActive() || !host_)
         return false;
@@ -18988,6 +19001,7 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
         bool options = false;
         std::uint32_t button_count = 0U;
         std::optional<content::FrontEndScreenKey> button_target;
+        std::optional<std::uint32_t> pending_appearance;
         if (const auto* const current =
                 CachedRetailBundleForScreen(retail_nav_.screen))
         {
@@ -19014,6 +19028,12 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 options = proposed.screen == content::FrontEndScreenKey::Title &&
                     command.accept && !command.back &&
                     button.identifier == content::kKnownFrontEndOptionsIdentifier;
+                if (proposed.screen == content::FrontEndScreenKey::CreateAgent &&
+                    creation_step != 0 && !button.target)
+                {
+                    pending_appearance = CycleCreateAgentControlIdentifier(
+                        active_agent_variant_index_, button.identifier, creation_step);
+                }
                 if (proposed.screen == content::FrontEndScreenKey::CreateAgent &&
                     command.accept && !command.back && !button.target.has_value())
                 {
@@ -19099,6 +19119,9 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
         {
             if (retail_screen_has_animation_)
                 retail_animation_remainder_ = remainder;
+            // The requested row is already published for this static frame.
+            if (pending_appearance)
+                active_agent_variant_index_ = *pending_appearance;
             explicit_attempt = false;
             if (load_attempt_failed)
                 log_->Warning(
@@ -19134,6 +19157,8 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 ? remainder : std::chrono::nanoseconds{};
             retail_screen_has_animation_ = candidate_has_animation;
             CommitPublishedRetailNavigation(commit.nav);
+            if (pending_appearance)
+                active_agent_variant_index_ = *pending_appearance;
             if (commit.nav.screen != content::FrontEndScreenKey::LoadAgent)
             {
                 pc_agent_menu_ = {};

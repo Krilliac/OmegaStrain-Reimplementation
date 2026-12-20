@@ -789,10 +789,17 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   top-right BODY / HEAD control to advance its value, or drag the character
   with the left mouse button to rotate. The drag area includes the boots
   and ends above the footer. The preview keeps the same zoom through
-  each turn. With tactical bindings installed,
-  **R** and **F** also advance the head, and gamepad **LB/RB** advance the
-  body and head respectively. On
-  non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
+  each turn. With tactical bindings installed, **R** and **F** also
+  advance the head.
+  The default gamepad controls follow the highlighted row in both
+  display modes. D-pad Up/Down selects a row. D-pad Left/Right rotates
+  the preview. **LB** steps backward and **RB** steps forward on Body
+  or Head, keeping the other selection. On Gender either button switches
+  presets. On Randomize, RB takes the next pair in the native sequence
+  and LB reverses that step. Name ignores both shoulders. Simultaneous
+  shoulder presses cancel. Navigation, activation and direct appearance
+  shortcuts take priority. Remapped buttons follow the active profile.
+  On non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
   across all 8 PC save slots (`1–3`, `4–6`, `7–8`).
   Entering New Agent from the title screen starts with the same body and
   head selection as a fresh launch. Back discards the edits and restores

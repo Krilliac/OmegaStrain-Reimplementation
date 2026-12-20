@@ -167,6 +167,23 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Create Agent shoulder actions
+
+Default LB and RB previously advanced body and head globally even when
+the active row was Gender or Name. Use the remapped press edges for the
+published selection. Apply an edit when the current row remains published
+or after an animated frame is accepted. A rejected update retains the
+previous choice. LB reverses the native Randomize sequence. That is an
+OpenOmega convention. The original sequence has not been established.
+
+A virtual controller exercised five synthetic rows, held and simultaneous
+inputs, navigation, activation, a remapped shoulder, refused publication,
+recovery and Back. The checks ran with both legend settings. A separate
+mounted walkthrough used seven captures in each mode and checked that
+the selected pair matched the loaded turntable model after each action.
+No save was made. This does not add the original detailed submenus or a
+name editor.
+
 ### Controller focus in Create Agent
 
 The unadapted preview highlighted a label but submitted several unbound
@@ -411,6 +428,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Create Agent shoulder actions | The old mapping failed 14 checks in a stateful virtual-pad sequence starting with RB on Gender. Subsequent assertions inherited the wrong selection. | Route remapped edges through the focused control. Six Release checks passed, including both gameplay suites. Expanded controller and menu smoke checks passed again. |
 | 2026-12-20 | Creation controller focus | Unbound markers overlapped Randomize and active markers fell off-screen. | Use the selected button center and skip unused templates. Six Release checks passed, with the three compositor checks repeated after adding invalid-coordinate and hidden-child coverage. |
 | 2026-12-20 | Create Agent framing | Fixed framing undersized the actor. Comparing different animation frames initially included changes across the backdrop. | Fit the rotated pose and compare matching frame numbers from the earlier install. All 20 pairs stayed inside the drag region. |
 | 2026-12-20 | Hair transparency | Hard cutout exposed scalp. Review caught that a later opaque actor could overwrite blended hair even after reordering the model's own groups. | Defer hair across the live actor and prop interval. The ordering helper matched stable reference order on 87,381 synthetic sequences. Targeted recheck passed. |

@@ -546,20 +546,18 @@ public:
         return content::PackAgentVariant(body, static_cast<std::uint32_t>(stepped));
     }
     [[nodiscard]] static constexpr std::uint32_t StepPackedAgentRandomVariant(
-        const std::uint32_t packed) noexcept
+        const std::uint32_t packed, const bool reverse = false) noexcept
     {
-        const std::uint32_t cur_body =
-            content::UnpackAgentBodyVariant(packed) % content::kMaxAgentBodyVariants;
-        const std::uint32_t cur_head =
-            content::UnpackAgentHeadVariant(packed) % content::kMaxAgentHeadVariants;
-        const std::uint32_t next_body = (cur_body + 5U) % content::kMaxAgentBodyVariants;
-        const std::uint32_t next_head = (cur_head + 7U) % content::kMaxAgentHeadVariants;
-        return content::PackAgentVariant(next_body, next_head);
+        const auto body = StepPackedAgentBodyVariant(packed, reverse ? -5 : 5);
+        return StepPackedAgentHeadVariant(body, reverse ? -7 : 7);
     }
     [[nodiscard]] static constexpr std::optional<std::uint32_t>
     CycleCreateAgentControlIdentifier(
-        const std::uint32_t packed, const std::string_view identifier) noexcept
+        const std::uint32_t packed, const std::string_view identifier,
+        const int direction = 1) noexcept
     {
+        if (direction != -1 && direction != 1)
+            return std::nullopt;
         const auto contains_ci = [](const std::string_view hay,
                                     const std::string_view needle) constexpr noexcept -> bool {
             if (needle.empty() || hay.size() < needle.size())
@@ -596,17 +594,17 @@ public:
         if (contains_ci(identifier, "head") || contains_ci(identifier, "hair") ||
             contains_ci(identifier, "face") || contains_ci(identifier, "goggles"))
         {
-            return StepPackedAgentHeadVariant(packed, 1);
+            return StepPackedAgentHeadVariant(packed, direction);
         }
         if (contains_ci(identifier, "body") || contains_ci(identifier, "suit") ||
             contains_ci(identifier, "armor") || contains_ci(identifier, "gear") ||
             contains_ci(identifier, "style") || contains_ci(identifier, "model"))
         {
-            return StepPackedAgentBodyVariant(packed, 1);
+            return StepPackedAgentBodyVariant(packed, direction);
         }
         if (contains_ci(identifier, "random"))
         {
-            return StepPackedAgentRandomVariant(packed);
+            return StepPackedAgentRandomVariant(packed, direction < 0);
         }
         return std::nullopt;
     }
@@ -1242,7 +1240,8 @@ private:
     bool UpdateRetailFrontEndPresentation(
         const frontend::presentation::RetailFrontEndNavInput& input,
         const PreviewPointerSample* pointer = nullptr,
-        std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept;
+        std::optional<std::chrono::nanoseconds> elapsed = std::nullopt,
+        int creation_step = 0) noexcept;
     // [game/main/render thread; no concurrent use] Atomically rebuilds fixed CPU
     // texture fallback/overlay commands and, when a scene is resident, the
     // environment-plus-actor mesh commands for the final post-step position.

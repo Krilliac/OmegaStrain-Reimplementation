@@ -1,6 +1,7 @@
 #include "opening_movie_player.h"
 #include "omega_app.h"
 #include "sdl_input_service.h"
+#include "virtual_pad_fixture.h"
 
 #include "omega/asset/frontend_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
@@ -116,6 +117,16 @@ struct OmegaAppTestAccess final
         const std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept
     {
         app.UpdateRetailFrontEndPresentation(input, pointer, elapsed);
+    }
+
+    static void ForceNextMenuComposition(OmegaApp& app) noexcept
+    {
+        app.retail_screen_has_animation_ = true;
+    }
+
+    static bool SetTestProfile(OmegaApp& app, const runtime::InputBindingProfile& profile)
+    {
+        return app.sdl_input_ && app.sdl_input_->SetBindingProfile(profile);
     }
 
     static bool HasCreationDeployKey(const OmegaApp& app) noexcept
@@ -642,7 +653,16 @@ private:
     {
         root_widget.children.push_back(std::move(button));
     }
-    if (pointer_routes)
+    if (creation_rows)
+    {
+        for (const auto* id : {"randomize", "body", "head", "name"})
+        {
+            auto row = MakeWidget(id);
+            row.kind = FrontendWidgetKind::Button;
+            root_widget.children.push_back(std::move(row));
+        }
+    }
+    else if (pointer_routes)
     {
         FrontendWidgetIR load = MakeWidget("loadagent");
         load.kind = FrontendWidgetKind::Button;
@@ -1389,6 +1409,128 @@ void CheckPreviewOptionsRoutingBoundary()
     }
 }
 
+void CheckCreationGamepad(const bool keyboard_legend)
+{
+    using omega::content::FrontEndScreenKey;
+    using omega::content::PackAgentVariant;
+    namespace rt = omega::runtime;
+    omega::test::VirtualPadFixture pad;
+    auto config = rt::ParseConfigText("input.gamepad_enabled=true\n");
+    Check(pad.initialized && pad.id != 0U && config, "creation virtual pad initializes");
+    if (!pad.id || !config)
+        return;
+    auto settings = TestSettings();
+    settings.gamepad_enabled = true;
+    settings.graphics.pc_adapted_text = keyboard_legend;
+    auto app = OmegaAppTestAccess::Create(std::move(*config), settings, nullptr,
+        rt::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(app && SDL_GetGamepadFromID(pad.id) != nullptr, "creation app owns the virtual pad");
+    if (!app || !SDL_GetGamepadFromID(pad.id))
+        return;
+    const ScopedOsPointerAndFocusEventsDisabled no_os_input;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    Check(OmegaAppTestAccess::SetTestProfile(*app, rt::DefaultInputBindingProfile()),
+        "creation uses the default in-memory input profile");
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true, false, true, false, true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, FrontEndScreenKey::CreateAgent, true);
+    const auto button = [&](SDL_GamepadButton code, bool down) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+        e.gbutton.which = pad.id;
+        e.gbutton.button = static_cast<Uint8>(code);
+        e.gbutton.down = down;
+        Check(SDL_PushEvent(&e), "virtual gamepad event enqueues");
+    };
+    const auto step = [&]() {
+        OmegaAppTestAccess::OverrideNextRunElapsed(
+            *app, OmegaAppTestAccess::FrameConfig(*app).simulation_step);
+        const auto run = app->Run(1);
+        Check(run && run->rendered_frames == 1 && !run->quit_requested,
+            "controller frame renders without quitting");
+    };
+    const auto tap = [&](SDL_GamepadButton a, SDL_GamepadButton b = SDL_GAMEPAD_BUTTON_INVALID) {
+        button(a, true);
+        if (b != SDL_GAMEPAD_BUTTON_INVALID)
+            button(b, true);
+        step();
+        button(a, false);
+        if (b != SDL_GAMEPAD_BUTTON_INVALID)
+            button(b, false);
+        step();
+    };
+    const auto at = [&](std::uint32_t row, std::uint32_t body, std::uint32_t head) {
+        const auto nav = OmegaAppTestAccess::RetailNav(*app);
+        return nav.screen == FrontEndScreenKey::CreateAgent && nav.selected == row &&
+            app->active_agent_variant_index() == PackAgentVariant(body, head);
+    };
+    constexpr auto lb = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
+    constexpr auto rb = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+    constexpr auto down = SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+    constexpr auto up = SDL_GAMEPAD_BUTTON_DPAD_UP;
+    tap(rb);
+    Check(at(0, 1, 0), "RB on Gender changes only the starting preset");
+    tap(lb);
+    Check(at(0, 0, 0), "LB on Gender toggles back");
+    tap(lb, rb);
+    Check(at(0, 0, 0), "opposing shoulder presses cancel");
+    tap(down, rb);
+    Check(at(1, 0, 0), "navigation wins over a simultaneous shoulder press");
+    tap(rb);
+    Check(at(1, 5, 7), "RB on Randomize steps both native selections");
+    tap(lb);
+    Check(at(1, 0, 0), "LB on Randomize reverses the native step");
+    tap(down);
+    tap(lb);
+    Check(at(2, 11, 0), "LB on Body wraps backward and preserves the head");
+    tap(rb, SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(at(2, 0, 0), "accept and a shoulder together apply the row once");
+    tap(down);
+    tap(lb);
+    Check(at(3, 0, 11), "LB on Head wraps backward and preserves the body");
+    button(rb, true);
+    step();
+    step();
+    button(rb, false);
+    step();
+    Check(at(3, 0, 0), "holding RB steps the head once");
+    tap(down);
+    tap(lb);
+    tap(rb);
+    Check(at(4, 0, 0), "shoulders on Name leave appearance unchanged");
+    tap(up);
+    tap(up);
+    Check(at(2, 0, 0), "D-pad navigation returns to Body");
+    auto profile = rt::DefaultInputBindingProfile();
+    const auto bound = rt::RebindAction(profile, rt::LogicalInputAction::MoveBack,
+        rt::BindingSlot::Secondary,
+        rt::NeutralControlBinding::Gamepad(rt::NeutralGamepadButton::LeftShoulder));
+    Check(bound && OmegaAppTestAccess::SetTestProfile(*app, profile),
+        "remap LB to navigation in memory");
+    tap(lb);
+    Check(at(3, 0, 0), "remapped LB navigates without a second appearance action");
+    tap(rb);
+    Check(at(3, 0, 1), "unassigned RB still adjusts the selected head");
+    // Keep the live menu but substitute an unpublishable candidate. The
+    // shoulder step must not advance the model under the previous frame.
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(false, false, true, false, true));
+    OmegaAppTestAccess::ForceNextMenuComposition(*app);
+    tap(rb);
+    Check(at(3, 0, 1) && OmegaAppTestAccess::RetailPreviewActive(*app),
+        "a refused menu upload leaves the head and focus unchanged");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(true, false, true, false, true));
+    tap(rb);
+    Check(at(3, 0, 2), "a new edge after recovery commits exactly once");
+    tap(rb, SDL_GAMEPAD_BUTTON_EAST);
+    Check(OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::Title &&
+              app->active_agent_variant_index() == PackAgentVariant(0U, 2U),
+        "Back and a shoulder together leave the directly opened editor without another edit");
+}
+
 void CheckCreationKeysBeforeDeployment()
 {
     using omega::content::FrontEndScreenKey;
@@ -2073,6 +2215,8 @@ int main(int argc, char** argv)
         CheckRunPropagatesRetailAnimationElapsed();
         CheckRetailNavigationCommitsOnlyAfterPublication();
         CheckCreationKeysBeforeDeployment();
+        CheckCreationGamepad(false);
+        CheckCreationGamepad(true);
         CheckRetailPointerNavigation();
         CheckDisabledRetailButtons();
         CheckStartScreenOverrideIsTransactional();

@@ -3,6 +3,7 @@
 #include "level_details_view.h"
 #include "level_scene_framing.h"
 #include "omega_app.h"
+#include "virtual_pad_fixture.h"
 #include "pc_controls_view.h"
 #include "pc_debrief_view.h"
 #include "pc_pause_menu_view.h"
@@ -17129,68 +17130,7 @@ void TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(
 
     // 2. Track C: Non-sandbox unbound R3 controller checkpoint prompt (pause, Save, Load, Cancel, Focus-Loss).
     {
-        struct Wave60VirtualPadFixture final
-        {
-            std::optional<std::string> previous_filter{};
-            std::optional<std::string> previous_background{};
-            SDL_JoystickID id = 0U;
-            bool initialized = false;
-
-            Wave60VirtualPadFixture()
-            {
-                if (const char* value = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT))
-                    previous_filter = value;
-                if (const char* value = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS))
-                    previous_background = value;
-                SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
-                    "0xF00D/0x0001", SDL_HINT_OVERRIDE);
-                SDL_SetHintWithPriority(
-                    SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
-                initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-                if (!initialized)
-                    return;
-                SDL_VirtualJoystickDesc desc{};
-                SDL_INIT_INTERFACE(&desc);
-                desc.type = static_cast<Uint16>(SDL_JOYSTICK_TYPE_GAMEPAD);
-                desc.vendor_id = static_cast<Uint16>(0xF00DU);
-                desc.product_id = static_cast<Uint16>(0x0001U);
-                desc.naxes = static_cast<Uint16>(SDL_GAMEPAD_AXIS_COUNT);
-                desc.nbuttons = static_cast<Uint16>(SDL_GAMEPAD_BUTTON_COUNT);
-                desc.name = "OpenOmega Wave 60 virtual gamepad";
-                id = SDL_AttachVirtualJoystick(&desc);
-            }
-
-            ~Wave60VirtualPadFixture()
-            {
-                if (SDL_WasInit(SDL_INIT_GAMEPAD) != 0U)
-                {
-                    if (id != 0U && SDL_IsJoystickVirtual(id))
-                        SDL_DetachVirtualJoystick(id);
-                    if (initialized)
-                        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-                }
-                if (previous_filter)
-                {
-                    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
-                        previous_filter->c_str(), SDL_HINT_OVERRIDE);
-                }
-                else
-                {
-                    SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
-                }
-                if (previous_background)
-                {
-                    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
-                        previous_background->c_str(), SDL_HINT_OVERRIDE);
-                }
-                else
-                {
-                    SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
-                }
-            }
-        };
-
-        Wave60VirtualPadFixture pad;
+        omega::test::VirtualPadFixture pad;
         Check(pad.initialized && pad.id != 0U,
             "Wave 60 Track C isolated virtual gamepad initializes cleanly");
         if (pad.initialized && pad.id != 0U)
