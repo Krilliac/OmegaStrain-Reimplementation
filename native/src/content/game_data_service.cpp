@@ -159,6 +159,62 @@ struct FrontEndRoute final
             .gui_member = "JOINMIS.GUI",
             .visual_member = "JOINMIS.IE",
         };
+    case RetailUiScreenKey::Briefing:
+        return FrontEndRoute{
+            .scope = "BRIEFING",
+            .archive_member = "BRIEFING.HOG",
+            .gui_member = "BRIEFING.GUI",
+            .visual_member = "BRIEFING.IE",
+        };
+    case RetailUiScreenKey::Dossiers:
+        return FrontEndRoute{
+            .scope = "DOSSIERS",
+            .archive_member = "DOSSIERS.HOG",
+            .gui_member = "DOSSIERS.GUI",
+            .visual_member = "DOSSIERS.IE",
+        };
+    case RetailUiScreenKey::EquipSetup:
+        return FrontEndRoute{
+            .scope = "EQSETUP",
+            .archive_member = "EQSETUP.HOG",
+            .gui_member = "EQSETUP.GUI",
+            .visual_member = "EQSETUP.IE",
+        };
+    case RetailUiScreenKey::EquipModify:
+        return FrontEndRoute{
+            .scope = "EQMODIFY",
+            .archive_member = "EQMODIFY.HOG",
+            .gui_member = "EQMODIFY.GUI",
+            .visual_member = "EQMODIFY.IE",
+        };
+    case RetailUiScreenKey::OptionsAdvanced:
+        return FrontEndRoute{
+            .scope = "GAMEOPT2",
+            .archive_member = "GAMEOPT2.HOG",
+            .gui_member = "GAMEOPT2.GUI",
+            .visual_member = "GAMEOPT2.IE",
+        };
+    case RetailUiScreenKey::Medals:
+        return FrontEndRoute{
+            .scope = "MEDALS",
+            .archive_member = "MEDALS.HOG",
+            .gui_member = "MEDALS.GUI",
+            .visual_member = "MEDALS.IE",
+        };
+    case RetailUiScreenKey::Ranks:
+        return FrontEndRoute{
+            .scope = "RANKS",
+            .archive_member = "RANKS.HOG",
+            .gui_member = "RANKS.GUI",
+            .visual_member = "RANKS.IE",
+        };
+    case RetailUiScreenKey::Stats:
+        return FrontEndRoute{
+            .scope = "STATS",
+            .archive_member = "STATS.HOG",
+            .gui_member = "STATS.GUI",
+            .visual_member = "STATS.IE",
+        };
     }
     return std::nullopt;
 }

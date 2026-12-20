@@ -270,4 +270,25 @@ struct RetailArcadeHudFrameParams final
     const content::RetailArcadeHudBundle& hud_bundle,
     const RetailArcadeHudFrameParams& params = {},
     RetailFrontEndRasterLimits limits = {}) noexcept;
+
+struct RetailSubViewFrameParams final
+{
+    std::string_view heading{};
+    std::string_view subheading{};
+    std::span<const std::string_view> body_lines{};
+    std::string_view footer_prompt{};
+    std::uint32_t animation_tick = 0U;
+    bool adapt_ps2_text_for_pc = false;
+    bool suppress_static_gui_text = false;
+};
+
+// [any thread; stateless/reentrant] Composes a retail disc sub-view screen
+// (e.g. BRIEFING, DOSSIERS, EQSETUP, EQMODIFY, GAMEOPT2, MEDALS, RANKS, STATS)
+// optionally layered over the GAME shell backdrop, with optional static GUI
+// text suppression and title-safe dynamic DEFAULT.FNT text overlay.
+[[nodiscard]] RetailFrontEndFrameResult ComposeRetailSubViewFrame(
+    const content::FrontEndScreenBundle& sub_view_bundle,
+    const content::FrontEndScreenBundle* base_shell_bundle = nullptr,
+    const RetailSubViewFrameParams& params = {},
+    RetailFrontEndRasterLimits limits = {}) noexcept;
 } // namespace omega::frontend::presentation

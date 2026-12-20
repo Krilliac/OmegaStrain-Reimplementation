@@ -3337,4 +3337,247 @@ RetailFrontEndFrameResult ComposeRetailArcadeHudFrame(
 
     return frame;
 }
+
+RetailFrontEndFrameResult ComposeRetailSubViewFrame(
+    const content::FrontEndScreenBundle& sub_view_bundle,
+    const content::FrontEndScreenBundle* const base_shell_bundle,
+    const RetailSubViewFrameParams& params,
+    const RetailFrontEndRasterLimits limits) noexcept
+{
+    if (!sub_view_bundle.presentation_capability().valid() ||
+        (base_shell_bundle != nullptr &&
+         !base_shell_bundle->presentation_capability().valid()))
+    {
+        return std::unexpected(RetailFrontEndFrameError::InvalidRetailCapability);
+    }
+    if (limits.maximum_triangles == 0U ||
+        limits.maximum_triangles > kRetailFrontEndRasterMaximumTriangles)
+    {
+        return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+    }
+
+    for (const auto& [unused_scope_name, visual_scope] : sub_view_bundle.visual_scopes())
+    {
+        (void)unused_scope_name;
+        if (!VisualTreeDepthIsBounded(visual_scope.document().root, 0U))
+            return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+    }
+    if (base_shell_bundle != nullptr)
+    {
+        for (const auto& [unused_scope_name, visual_scope] : base_shell_bundle->visual_scopes())
+        {
+            (void)unused_scope_name;
+            if (!VisualTreeDepthIsBounded(visual_scope.document().root, 0U))
+                return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+        }
+    }
+
+    std::vector<RetailFrontEndRasterTriangle> triangles;
+    TriangleAppendBudget budget{.remaining = limits.maximum_triangles, .exceeded = false};
+    try
+    {
+        asset::FrontendWidgetIR root_widget = sub_view_bundle.widget_document().root;
+
+        if (base_shell_bundle != nullptr)
+        {
+            if (const auto* game_scope = base_shell_bundle->FindVisualScope("GAME");
+                game_scope != nullptr)
+            {
+                if (const auto* bg_node =
+                        FindVisualNodeByExactId(game_scope->document().root, "background1");
+                    bg_node != nullptr)
+                {
+                    if (const auto* bg_left =
+                            FindVisualNodeByExactId(*bg_node, "backgroundleft");
+                        bg_left != nullptr)
+                    {
+                        EmitUnclaimedSubtreeTriangles(*game_scope, *bg_left,
+                            kInterfaceElementAxisBridge, 0U, 0U, false, false, budget, triangles);
+                        EmitUnclaimedSubtreeTriangles(*game_scope, *bg_left,
+                            kInterfaceElementAxisBridge, 0U, 0U, true, false, budget, triangles);
+                    }
+                    if (const auto* topbar = FindVisualNodeByExactId(*bg_node, "topbar");
+                        topbar != nullptr)
+                    {
+                        EmitUnclaimedSubtreeTriangles(*game_scope, *topbar,
+                            kInterfaceElementAxisBridge, 0U, 0U, false, false, budget, triangles);
+                    }
+                }
+            }
+            if (budget.exceeded)
+                return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+        }
+
+        const std::size_t base_shell_triangle_count = triangles.size();
+        if (base_shell_triangle_count > 0U)
+        {
+            if (auto* dup_bg = FindWidgetMutable(root_widget, "background1");
+                dup_bg != nullptr && dup_bg != &root_widget)
+            {
+                dup_bg->visible = false;
+            }
+        }
+
+        std::vector<RetailFrontEndRasterTriangle> sub_triangles;
+        const auto* const root_scope = root_widget.binding
+            ? sub_view_bundle.FindVisualScope(root_widget.binding->scope_reference)
+            : nullptr;
+        const auto* const root_visual = root_widget.binding
+            ? sub_view_bundle.ResolveVisualBinding(root_widget, true)
+            : nullptr;
+
+        if (root_scope != nullptr && root_visual != nullptr && root_widget.visible)
+        {
+            const AffineTransform12 binding_transform{
+                .column_vectors = root_widget.binding->transform_values,
+            };
+            const auto bridged_world =
+                ComposeAffineTransforms(kInterfaceElementAxisBridge, binding_transform);
+            if (!bridged_world)
+                return std::unexpected(RetailFrontEndFrameError::TransformFailure);
+            VisualNodeClaimMap claims;
+            if (!CollectVisualNodeClaims(sub_view_bundle, root_widget, 0U, true,
+                    *bridged_world, true, true, nullptr, claims))
+            {
+                return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+            }
+            PrimaryVisualGroup primary{*root_scope};
+            AppendWidgetVisualTriangles(sub_view_bundle, root_widget, 0U, true, claims,
+                primary, params.animation_tick, budget, nullptr, sub_triangles);
+        }
+        else
+        {
+            VisualNodeClaimMap claims;
+            if (!CollectVisualNodeClaims(sub_view_bundle, root_widget, 0U, true,
+                    kInterfaceElementAxisBridge, true, true, nullptr, claims))
+            {
+                return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+            }
+            EmitWidgetSubtreeBoundVisuals(sub_view_bundle, root_widget,
+                kInterfaceElementAxisBridge, params.animation_tick, claims, budget, sub_triangles);
+            if (sub_triangles.empty() && !budget.exceeded)
+            {
+                if (const auto* primary_scope =
+                        sub_view_bundle.FindVisualScope(sub_view_bundle.primary_scope());
+                    primary_scope != nullptr)
+                {
+                    EmitUnclaimedSubtreeTriangles(*primary_scope, primary_scope->document().root,
+                        kInterfaceElementAxisBridge, 0U, params.animation_tick,
+                        false, false, budget, sub_triangles);
+                }
+            }
+        }
+        if (budget.exceeded)
+            return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+
+        triangles.reserve(triangles.size() + sub_triangles.size());
+        for (auto& tri : sub_triangles)
+            triangles.push_back(std::move(tri));
+
+        if (!params.suppress_static_gui_text)
+        {
+            const std::map<std::string_view, std::string_view> empty_overrides{};
+            EmitWidgetSubtreeText(sub_view_bundle, root_widget, {}, empty_overrides,
+                params.adapt_ps2_text_for_pc, budget, triangles);
+            if (budget.exceeded)
+                return std::unexpected(RetailFrontEndFrameError::LimitExceeded);
+        }
+
+        const bool has_dynamic_text = !params.heading.empty() || !params.subheading.empty() ||
+            !params.body_lines.empty() || !params.footer_prompt.empty();
+        if (has_dynamic_text)
+        {
+            const retail::FntV3IR* font = sub_view_bundle.ResolveFont("");
+            const content::FrontEndTextureBinding* atlas =
+                font != nullptr ? sub_view_bundle.ResolveFontAtlas(*font) : nullptr;
+            if ((font == nullptr || atlas == nullptr) && base_shell_bundle != nullptr)
+            {
+                font = base_shell_bundle->ResolveFont("");
+                atlas = font != nullptr ? base_shell_bundle->ResolveFontAtlas(*font) : nullptr;
+            }
+
+            if (font != nullptr && atlas != nullptr)
+            {
+                // Title-safe bounds: screen x = 40..600 -> gui left = -280, width = 560;
+                // screen y = 32..416 -> gui top = +192 down to bottom = -192.
+                constexpr float kSafeLeft = -280.0F;
+                constexpr float kSafeWidth = 560.0F;
+                constexpr std::size_t kMaxBodyLines = 12U;
+
+                if (!params.heading.empty())
+                {
+                    if (!AppendFontTextInRect(font, atlas, params.heading,
+                            {.left = kSafeLeft, .top = 192.0F, .width = kSafeWidth, .height = 24.0F},
+                            frontend::HorizontalTextAlignment::Left,
+                            frontend::VerticalTextAlignment::Center,
+                            frontend::TextWrapMode::ExplicitNewlinesOnly,
+                            RgbaF{1.0F, 0.90F, 0.44F, 1.0F}, budget, triangles))
+                    {
+                        return std::unexpected(budget.exceeded
+                            ? RetailFrontEndFrameError::LimitExceeded
+                            : RetailFrontEndFrameError::AllocationFailure);
+                    }
+                }
+                if (!params.subheading.empty())
+                {
+                    if (!AppendFontTextInRect(font, atlas, params.subheading,
+                            {.left = kSafeLeft, .top = 164.0F, .width = kSafeWidth, .height = 20.0F},
+                            frontend::HorizontalTextAlignment::Left,
+                            frontend::VerticalTextAlignment::Center,
+                            frontend::TextWrapMode::ExplicitNewlinesOnly,
+                            RgbaF{0.72F, 0.92F, 1.0F, 1.0F}, budget, triangles))
+                    {
+                        return std::unexpected(budget.exceeded
+                            ? RetailFrontEndFrameError::LimitExceeded
+                            : RetailFrontEndFrameError::AllocationFailure);
+                    }
+                }
+                const std::size_t row_count =
+                    std::min<std::size_t>(params.body_lines.size(), kMaxBodyLines);
+                for (std::size_t row = 0U; row < row_count; ++row)
+                {
+                    const std::string_view line = params.body_lines[row];
+                    if (line.empty())
+                        continue;
+                    const float row_top = 136.0F - static_cast<float>(row) * 24.0F;
+                    const bool highlighted = line.starts_with("> ");
+                    const RgbaF row_color = highlighted
+                        ? kRetailSelectionHighlightColor
+                        : RgbaF{0.86F, 0.94F, 1.0F, 1.0F};
+                    if (!AppendFontTextInRect(font, atlas, line,
+                            {.left = kSafeLeft, .top = row_top, .width = kSafeWidth, .height = 22.0F},
+                            frontend::HorizontalTextAlignment::Left,
+                            frontend::VerticalTextAlignment::Top,
+                            frontend::TextWrapMode::ExplicitNewlinesOnly,
+                            row_color, budget, triangles))
+                    {
+                        return std::unexpected(budget.exceeded
+                            ? RetailFrontEndFrameError::LimitExceeded
+                            : RetailFrontEndFrameError::AllocationFailure);
+                    }
+                }
+                if (!params.footer_prompt.empty())
+                {
+                    if (!AppendFontTextInRect(font, atlas, params.footer_prompt,
+                            {.left = kSafeLeft, .top = -168.0F, .width = kSafeWidth, .height = 24.0F},
+                            frontend::HorizontalTextAlignment::Left,
+                            frontend::VerticalTextAlignment::Center,
+                            frontend::TextWrapMode::ExplicitNewlinesOnly,
+                            RgbaF{0.78F, 0.94F, 1.0F, 1.0F}, budget, triangles))
+                    {
+                        return std::unexpected(budget.exceeded
+                            ? RetailFrontEndFrameError::LimitExceeded
+                            : RetailFrontEndFrameError::AllocationFailure);
+                    }
+                }
+            }
+        }
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(RetailFrontEndFrameError::AllocationFailure);
+    }
+
+    return RasterizeOrderedTrianglesPorterDuff(triangles, RgbaF{0.02F, 0.05F, 0.11F, 1.0F});
+}
 } // namespace omega::frontend::presentation

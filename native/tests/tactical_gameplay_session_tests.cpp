@@ -885,6 +885,81 @@ void TestGunRecoilKickAudioCooldownAndDebriefPartition()
               tracked.VisibleIdsForTab(DebriefTab::Failed)[0U] == 2U,
         "PartitionObjectiveTracker accurately splits Complete vs Failed primary/bonus objectives");
 }
+
+void TestSpatialAudioMixAndEmitterSelection()
+{
+    using omega::gameplay::ComputeSpatialAudioMix;
+    using omega::gameplay::kDefaultSpatialMinAttenuation;
+    using omega::gameplay::kDefaultSpatialOcclusionGainScale;
+    using omega::gameplay::SelectSpatialEmitterClipIndex;
+    using omega::gameplay::SpatialAudioMixParams;
+
+    // 1. Distance rolloff + min attenuation clamp + out-of-range inaudibility.
+    const std::array<float, 3U> origin{0.0F, 0.0F, 0.0F};
+    const std::array<float, 2U> fwd_north{0.0F, 1.0F};
+    const SpatialAudioMixParams center_mix =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 0.0F, 0.0F}, 28.0F, false, 0.50F);
+    const SpatialAudioMixParams mid_mix =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 14.0F, 0.0F}, 28.0F, false, 0.50F);
+    const SpatialAudioMixParams edge_mix =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 28.0F, 0.0F}, 28.0F, false, 0.50F);
+    const SpatialAudioMixParams far_mix =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 28.5F, 0.0F}, 28.0F, false, 0.50F);
+    Check(center_mix.audible && std::fabs(center_mix.gain - 0.50F) <= 1.0e-5F &&
+              center_mix.pan == 0.0F &&
+              mid_mix.audible && std::fabs(mid_mix.gain - 0.25F) <= 1.0e-5F &&
+              edge_mix.audible &&
+              std::fabs(edge_mix.gain - 0.50F * kDefaultSpatialMinAttenuation) <= 1.0e-5F &&
+              !far_mix.audible && far_mix.gain == 0.0F,
+        "ComputeSpatialAudioMix computes distance rolloff, min attenuation, and out-of-range cutoff");
+
+    // 2. Occlusion 0.38F scaling.
+    const SpatialAudioMixParams occ_mix =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 14.0F, 0.0F}, 28.0F, true, 0.50F);
+    Check(occ_mix.audible &&
+              std::fabs(occ_mix.gain - (mid_mix.gain * kDefaultSpatialOcclusionGainScale)) <= 1.0e-5F,
+        "ComputeSpatialAudioMix scales occluded emitter gain by 0.38F");
+
+    // 3. Stereo pan polarity (+X -> +1, -X -> -1, ahead/vertical -> 0, rotated +X facing with -Y -> +1).
+    const SpatialAudioMixParams pan_right =
+        ComputeSpatialAudioMix(origin, fwd_north, {10.0F, 0.0F, 0.0F}, 28.0F, false);
+    const SpatialAudioMixParams pan_left =
+        ComputeSpatialAudioMix(origin, fwd_north, {-10.0F, 0.0F, 0.0F}, 28.0F, false);
+    const SpatialAudioMixParams pan_ahead =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 10.0F, 0.0F}, 28.0F, false);
+    const SpatialAudioMixParams pan_above =
+        ComputeSpatialAudioMix(origin, fwd_north, {0.0F, 0.0F, 10.0F}, 28.0F, false);
+    const SpatialAudioMixParams pan_rot =
+        ComputeSpatialAudioMix(origin, {1.0F, 0.0F}, {0.0F, -10.0F, 0.0F}, 28.0F, false);
+    Check(pan_right.audible && std::fabs(pan_right.pan - 1.0F) <= 1.0e-5F &&
+              pan_left.audible && std::fabs(pan_left.pan - (-1.0F)) <= 1.0e-5F &&
+              pan_ahead.audible && std::fabs(pan_ahead.pan) <= 1.0e-5F &&
+              pan_above.audible && std::fabs(pan_above.pan) <= 1.0e-5F &&
+              pan_rot.audible && std::fabs(pan_rot.pan - 1.0F) <= 1.0e-5F,
+        "ComputeSpatialAudioMix produces exact Z-up stereo pan polarity");
+
+    // 4. NaN / Inf / zero-radius / non-positive base_gain fail closed; invalid forward falls back to +Y.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    Check(!ComputeSpatialAudioMix({nan, 0.0F, 0.0F}, fwd_north, origin, 28.0F, false).audible &&
+              !ComputeSpatialAudioMix(origin, fwd_north, {0.0F, inf, 0.0F}, 28.0F, false).audible &&
+              !ComputeSpatialAudioMix(origin, fwd_north, origin, 0.0F, false).audible &&
+              !ComputeSpatialAudioMix(origin, fwd_north, origin, -5.0F, false).audible &&
+              !ComputeSpatialAudioMix(origin, fwd_north, origin, 28.0F, false, 0.0F).audible,
+        "ComputeSpatialAudioMix fails closed on NaN, Inf, and non-positive radius/gain");
+    const SpatialAudioMixParams fallback_fwd =
+        ComputeSpatialAudioMix(origin, {nan, 0.0F}, {10.0F, 0.0F, 0.0F}, 28.0F, false);
+    Check(fallback_fwd.audible && std::fabs(fallback_fwd.pan - 1.0F) <= 1.0e-5F,
+        "ComputeSpatialAudioMix falls back to +Y forward on non-finite listener_forward_xy");
+
+    // 5. SelectSpatialEmitterClipIndex stability, ASCII case-insensitivity, fallbacks, pool_size == 0.
+    Check(SelectSpatialEmitterClipIndex("alarm_klaxon", 7U, 3U, 0U) == 0U &&
+              SelectSpatialEmitterClipIndex("Alarm_Klaxon", 7U, 0U, 8U) ==
+                  SelectSpatialEmitterClipIndex("ALARM_KLAXON", 7U, 5U, 8U) &&
+              SelectSpatialEmitterClipIndex("", 13U, 2U, 8U) == (13U % 8U) &&
+              SelectSpatialEmitterClipIndex("", 0U, 11U, 8U) == (11U % 8U),
+        "SelectSpatialEmitterClipIndex is deterministic, case-insensitive, and bounds-safe");
+}
 } // namespace
 
 int main()
@@ -898,6 +973,7 @@ int main()
     TestConfigureWeaponSpecsAndCadenceCooldown();
     TestActorPoseClipSelectionAndCrossfadeBlend();
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
+    TestSpatialAudioMixAndEmitterSelection();
 
     if (g_failures != 0)
     {

@@ -214,6 +214,14 @@ enum class RetailUiScreenKey : std::uint8_t
     AgentMenu,
     ShellModal,
     MpJoinLobby,
+    Briefing,
+    Dossiers,
+    EquipSetup,
+    EquipModify,
+    OptionsAdvanced,
+    Medals,
+    Ranks,
+    Stats,
 };
 
 struct RetailArcadeHudBundle
@@ -424,8 +432,9 @@ public:
 
     // [any worker thread after Open(); thread-safe] Resolves extended UI
     // screen bundles from GAMEDATA/FRONTEND/NTSC.HOG (CMDCENTR, GAME, INGAMENU,
-    // SUMMARY, GAMEOPT, AGENTOPN, SHELL, JOINMIS), retaining all decodable
-    // primary .TDX assets plus bound scopes.
+    // SUMMARY, GAMEOPT, AGENTOPN, SHELL, JOINMIS, BRIEFING, DOSSIERS, EQSETUP,
+    // EQMODIFY, GAMEOPT2, MEDALS, RANKS, STATS), retaining all decodable primary
+    // .TDX assets plus bound scopes.
     [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
     LoadRetailUiScreen(RetailUiScreenKey key) const;
 

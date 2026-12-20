@@ -4765,6 +4765,299 @@ void RunWave52MovieSubtitleTests(const std::uint64_t nonce)
     std::filesystem::remove_all(root, dir_error);
     Check(!dir_error, "Wave 52 movie subtitle synthetic test tree is removed");
 }
+
+void RunWave53ExtendedRetailUiScreenTests(const std::uint64_t nonce)
+{
+    const auto root =
+        std::filesystem::temp_directory_path() / ("openomega-wave53-ui-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
+    Check(!dir_error, "Wave 53 extended retail UI test directories are created");
+    if (dir_error)
+        return;
+
+    auto append_u16 = [](std::vector<std::byte>& b, const std::uint16_t v) {
+        b.push_back(static_cast<std::byte>(v & 0xFFU));
+        b.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    };
+    auto append_u32 = [](std::vector<std::byte>& b, const std::uint32_t v) {
+        for (unsigned s = 0U; s < 32U; s += 8U)
+            b.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+    };
+    auto append_f32 = [&](std::vector<std::byte>& b, const float v) {
+        append_u32(b, std::bit_cast<std::uint32_t>(v));
+    };
+    auto append_cstr = [](std::vector<std::byte>& b, const std::string_view s) {
+        for (const char ch : s)
+            b.push_back(static_cast<std::byte>(ch));
+        b.push_back(std::byte{0});
+    };
+    auto align4 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 3U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto align16 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 15U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto write_u64 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint64_t v) {
+        for (unsigned s = 0U; s < 64U; s += 8U)
+            b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+    };
+
+    const auto make_indexed_tdx = [&](const std::uint8_t seed) {
+        constexpr std::size_t kHdr = 64U;
+        constexpr std::size_t kPalObj = kHdr + 0x40U;
+        constexpr std::size_t kPriObj = kHdr + 0xC0U;
+        constexpr std::size_t kPalData = kHdr + 0x120U;
+        constexpr std::size_t kPriData = kHdr + 0x520U;
+        constexpr std::uint16_t width = 32U;
+        constexpr std::uint16_t height = 32U;
+        constexpr std::uint16_t up_w = 16U;
+        constexpr std::uint16_t up_h = 16U;
+        constexpr std::uint32_t pri_bytes = up_w * up_h * 4U;
+        constexpr std::uint32_t pal_bytes = 16U * 16U * 4U;
+        constexpr std::uint32_t stride = 0x520U + pri_bytes;
+        std::vector<std::byte> b(kHdr + stride, std::byte{0});
+        WriteU16(b, 0x00U, 5U);
+        WriteU16(b, 0x02U, 5U);
+        WriteU16(b, 0x04U, width);
+        WriteU16(b, 0x06U, height);
+        WriteU16(b, 0x08U, 8U);
+        WriteU16(b, 0x0AU, 0x13U);
+        WriteU16(b, 0x0CU, 2U);
+        WriteU16(b, 0x0EU, 4U);
+        WriteU16(b, 0x10U, 16U);
+        WriteU16(b, 0x12U, 16U);
+        WriteU16(b, 0x14U, 32U);
+        WriteU16(b, 0x18U, 1U);
+        WriteU16(b, 0x1AU, 4U);
+        WriteU16(b, 0x22U, 1U);
+        WriteU16(b, 0x24U, 1U);
+        WriteU16(b, 0x26U, 1U);
+        WriteU16(b, 0x34U, 128U);
+        WriteU16(b, 0x36U, 128U);
+        WriteU32(b, 0x38U, stride);
+        WriteU32(b, kHdr + 0x00U, 0x20U);
+        WriteU32(b, kHdr + 0x14U, 0x20U);
+        WriteU32(b, kHdr + 0x18U, 0xA0U);
+        WriteU32(b, kHdr + 0x1CU, 0x20U);
+        for (const std::size_t p : {kHdr + 0x20U, kHdr + 0xA0U})
+        {
+            WriteU32(b, p + 0x00U, (1U << 28U) | 6U);
+            write_u64(b, p + 0x10U, (1ULL << 60U) | 4U);
+            write_u64(b, p + 0x18U, 0x0EULL);
+        }
+        auto write_pkt = [&](const std::size_t obj, const std::uint16_t w, const std::uint16_t h,
+                             const std::uint32_t payload) {
+            const std::uint32_t qw = payload / 16U;
+            WriteU32(b, obj + 0x04U, 1U << 16U);
+            write_u64(b, obj + 0x08U, 0x50U);
+            write_u64(b, obj + 0x18U, 0x51U);
+            WriteU32(b, obj + 0x20U, w);
+            WriteU32(b, obj + 0x24U, h);
+            write_u64(b, obj + 0x28U, 0x52U);
+            write_u64(b, obj + 0x38U, 0x53U);
+            WriteU32(b, obj + 0x40U, qw);
+            WriteU32(b, obj + 0x44U, 0x08000000U);
+            WriteU32(b, obj + 0x50U, 0x30000000U | qw);
+        };
+        write_pkt(kPriObj, up_w, up_h, pri_bytes);
+        write_pkt(kPalObj, 16U, 16U, pal_bytes);
+        for (std::uint32_t i = 0U; i < 256U; ++i)
+        {
+            b[kPalData + i * 4U] = static_cast<std::byte>(i & 0xFFU);
+            b[kPalData + i * 4U + 1U] = static_cast<std::byte>(seed);
+            b[kPalData + i * 4U + 2U] = std::byte{0x44};
+            b[kPalData + i * 4U + 3U] = std::byte{0x80};
+        }
+        for (std::uint32_t i = 0U; i < pri_bytes; ++i)
+            b[kPriData + i] = static_cast<std::byte>((i + seed) & 0xFFU);
+        return b;
+    };
+
+    const auto make_fnt = [&]() {
+        constexpr std::string_view kAtlas = "SYNTH001.TDX";
+        constexpr std::size_t kGlyphOff = 19U;
+        std::vector<std::byte> b(kGlyphOff + 18U + 11U, std::byte{0});
+        WriteU16(b, 0U, 3U);
+        b[2U] = std::byte{13};
+        for (std::size_t i = 0U; i < kAtlas.size(); ++i)
+            b[3U + i] = static_cast<std::byte>(kAtlas[i]);
+        b[16U] = std::byte{4};
+        b[17U] = std::byte{9};
+        b[18U] = std::byte{1};
+        WriteF32(b, kGlyphOff + 0U, 0.0F);
+        WriteF32(b, kGlyphOff + 4U, 0.25F);
+        WriteF32(b, kGlyphOff + 8U, 0.0F);
+        WriteF32(b, kGlyphOff + 12U, 0.5F);
+        b[kGlyphOff + 16U] = std::byte{5};
+        return b;
+    };
+
+    const auto make_strings = [&]() {
+        std::vector<std::byte> b;
+        append_u32(b, 1U);
+        align4(b);
+        const std::size_t k_off = b.size();
+        b.resize(k_off + 16U, std::byte{0});
+        const std::string_view key = "SubViewOk";
+        for (std::size_t i = 0U; i < key.size(); ++i)
+            b[k_off + i] = static_cast<std::byte>(key[i]);
+        const std::string_view val = "Synthetic SubView Label";
+        append_u32(b, static_cast<std::uint32_t>(val.size() + 1U));
+        append_cstr(b, val);
+        align4(b);
+        return b;
+    };
+
+    const auto make_gui = [&](const std::string_view id) {
+        std::vector<std::byte> b{
+            std::byte{'G'}, std::byte{'U'}, std::byte{'I'},
+            std::byte{0x7E}, std::byte{0x34}, std::byte{0x12}};
+        auto append_node = [&](const std::string_view factory, const std::string_view node_id,
+                               const bool is_text, const std::uint16_t children) {
+            append_cstr(b, factory);
+            append_cstr(b, "");
+            append_cstr(b, node_id);
+            align4(b);
+            append_f32(b, 0.0F);
+            append_f32(b, 0.0F);
+            append_f32(b, 640.0F);
+            append_f32(b, 448.0F);
+            append_u16(b, 1U);
+            append_u16(b, 0U);
+            if (is_text)
+            {
+                append_cstr(b, "$SubViewOk");
+                append_cstr(b, "default");
+                align4(b);
+                append_f32(b, 0.8F);
+                append_f32(b, 0.9F);
+                append_f32(b, 1.0F);
+                append_u32(b, 0U);
+            }
+            append_u16(b, children);
+        };
+        append_node("GuiWidget", id, false, 2U);
+        append_node("GuiTextWidget", "title_text", true, 0U);
+        append_node("GuiSliderWidget", "ext_ctrl", false, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_ie = [&](const std::string_view id, const std::string_view tex_stem) {
+        std::vector<std::byte> b{
+            std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+        auto append_ie = [&](const std::string_view node_id, const std::string_view tex,
+                             const std::uint32_t children) {
+            append_cstr(b, node_id);
+            append_cstr(b, tex);
+            align4(b);
+            for (unsigned i = 0U; i < 12U; ++i)
+                append_f32(b, static_cast<float>(i));
+            for (unsigned i = 0U; i < 6U; ++i)
+                append_u32(b, 0U);
+            append_u32(b, children);
+        };
+        append_ie(std::string(id) + "_root", "", 1U);
+        append_ie("panel_bg", tex_stem, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_screen_hog = [&](const std::string_view stem, const std::string_view tex_stem,
+                                     const std::uint8_t seed) {
+        return MakeHog({
+            HogMember{.name = std::string(stem) + ".GUI", .payload = make_gui(stem)},
+            HogMember{.name = std::string(stem) + ".IE", .payload = make_ie(stem, tex_stem)},
+            HogMember{.name = std::string(tex_stem) + ".TDX", .payload = make_indexed_tdx(seed)},
+            HogMember{.name = "EXTRA_CHROME.TDX",
+                .payload = make_indexed_tdx(static_cast<std::uint8_t>(seed + 1U))},
+        });
+    };
+
+    struct ExtendedRouteCase
+    {
+        omega::content::RetailUiScreenKey key;
+        std::string_view stem;
+        std::string_view tex_stem;
+        std::uint8_t seed;
+    };
+    constexpr std::array<ExtendedRouteCase, 8U> cases{{
+        {omega::content::RetailUiScreenKey::Briefing, "BRIEFING", "BRFTEX", 0x10U},
+        {omega::content::RetailUiScreenKey::Dossiers, "DOSSIERS", "DOSTEX", 0x20U},
+        {omega::content::RetailUiScreenKey::EquipSetup, "EQSETUP", "EQSTEX", 0x30U},
+        {omega::content::RetailUiScreenKey::EquipModify, "EQMODIFY", "EQMTEX", 0x40U},
+        {omega::content::RetailUiScreenKey::OptionsAdvanced, "GAMEOPT2", "OP2TEX", 0x50U},
+        {omega::content::RetailUiScreenKey::Medals, "MEDALS", "MEDTEX", 0x60U},
+        {omega::content::RetailUiScreenKey::Ranks, "RANKS", "RNKTEX", 0x70U},
+        {omega::content::RetailUiScreenKey::Stats, "STATS", "STATEX", 0x80U},
+    }};
+
+    std::vector<HogMember> ntsc_members;
+    std::vector<std::vector<std::byte>> ntsc_payloads;
+    ntsc_payloads.reserve(cases.size() + 1U);
+    ntsc_payloads.push_back(make_screen_hog("AGENTNEW", "CRTTEX", 0x05U));
+    ntsc_members.push_back(HogMember{.name = "AGENTNEW.HOG", .payload = ntsc_payloads.back()});
+    std::vector<std::string> archive_names;
+    archive_names.reserve(cases.size());
+    for (const auto& c : cases)
+    {
+        archive_names.push_back(std::string(c.stem) + ".HOG");
+        ntsc_payloads.push_back(make_screen_hog(c.stem, c.tex_stem, c.seed));
+        ntsc_members.push_back(
+            HogMember{.name = archive_names.back(), .payload = ntsc_payloads.back()});
+    }
+
+    const auto fonts_hog = MakeHog({
+        HogMember{.name = "DEFAULT.FNT", .payload = make_fnt()},
+        HogMember{.name = "SYNTH001.TDX", .payload = make_indexed_tdx(0x99U)},
+    });
+
+    const bool wrote =
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "NTSC.HOG", MakeHog(ntsc_members)) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "FONTS.HOG", fonts_hog) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "STRINGS.DAT", make_strings());
+    Check(wrote, "Wave 53 extended retail UI test fixture is written");
+    if (wrote)
+    {
+        auto svc = omega::content::GameDataService::Open({.root = root});
+        Check(svc.has_value(), "Wave 53 extended retail UI service opens");
+        if (svc)
+        {
+            CheckDecodeError(svc->LoadFrontEndScreen(omega::content::FrontEndScreenKey::CreateAgent),
+                omega::asset::DecodeErrorCode::UnsupportedVariant,
+                "Wave 53 LoadFrontEndScreen preserves allow_extended_ui_records=false strictness");
+
+            for (const auto& c : cases)
+            {
+                const auto bundle = svc->LoadRetailUiScreen(c.key);
+                Check(bundle.has_value() && bundle->primary_scope() == c.stem &&
+                          bundle->screen_textures().contains("EXTRA_CHROME.TDX"),
+                    "LoadRetailUiScreen loads Wave 53 extended sub-view bundle with retained .TDX");
+            }
+
+            CheckError(
+                svc->LoadRetailUiScreen(static_cast<omega::content::RetailUiScreenKey>(255U)),
+                omega::content::GameDataErrorCode::InvalidConfiguration,
+                "LoadRetailUiScreen rejects unknown key 255 with InvalidConfiguration");
+
+            omega::content::GameDataService moved_svc = std::move(*svc);
+            (void)moved_svc;
+            CheckError(svc->LoadRetailUiScreen(omega::content::RetailUiScreenKey::Briefing),
+                omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadRetailUiScreen(Briefing) fails with ForeignService");
+        }
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 53 extended retail UI synthetic test tree is removed");
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -5993,6 +6286,7 @@ int GameDataServiceFailureCount()
     RunWave30ModularActorWeaponAndBnkTests(nonce);
     RunWave36ModalUiScreenTests(nonce);
     RunWave52MovieSubtitleTests(nonce);
+    RunWave53ExtendedRetailUiScreenTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

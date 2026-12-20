@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 
 namespace omega::gameplay
 {
@@ -166,4 +167,127 @@ struct CombatAudioCooldownGate final
     [[nodiscard]] friend constexpr bool operator==(
         const CombatAudioCooldownGate&, const CombatAudioCooldownGate&) noexcept = default;
 };
+
+inline constexpr float kDefaultSpatialOcclusionGainScale = 0.38F;
+inline constexpr float kDefaultSpatialMinAttenuation = 0.10F;
+
+struct SpatialAudioMixParams final
+{
+    float gain = 0.0F;
+    float pan = 0.0F;
+    bool audible = false;
+
+    [[nodiscard]] friend constexpr bool operator==(
+        const SpatialAudioMixParams&, const SpatialAudioMixParams&) noexcept = default;
+};
+
+// [any thread; reentrant; zero-alloc] Computes Z-up stereo pan and distance +
+// occlusion gain attenuation for a spatial ambient emitter. Fails soft
+// (audible == false) on non-finite coordinates/bounds, non-positive radius or
+// base gain, or distances beyond `max_hearing_radius`.
+[[nodiscard]] inline SpatialAudioMixParams ComputeSpatialAudioMix(
+    const std::array<float, 3U>& listener_pos,
+    const std::array<float, 2U>& listener_forward_xy,
+    const std::array<float, 3U>& emitter_pos,
+    const float max_hearing_radius,
+    const bool occluded,
+    const float base_gain = 0.45F,
+    const float occlusion_gain_scale = kDefaultSpatialOcclusionGainScale) noexcept
+{
+    for (const float c : listener_pos)
+    {
+        if (!std::isfinite(c))
+            return {};
+    }
+    for (const float c : emitter_pos)
+    {
+        if (!std::isfinite(c))
+            return {};
+    }
+    if (!std::isfinite(max_hearing_radius) || !(max_hearing_radius > 0.0F) ||
+        !std::isfinite(base_gain) || !(base_gain > 0.0F))
+    {
+        return {};
+    }
+
+    const float dx = emitter_pos[0U] - listener_pos[0U];
+    const float dy = emitter_pos[1U] - listener_pos[1U];
+    const float dz = emitter_pos[2U] - listener_pos[2U];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(dist) || dist > max_hearing_radius)
+        return {};
+
+    float ax = 0.0F;
+    float ay = 1.0F;
+    if (std::isfinite(listener_forward_xy[0U]) && std::isfinite(listener_forward_xy[1U]))
+    {
+        const float flen = std::hypot(listener_forward_xy[0U], listener_forward_xy[1U]);
+        if (std::isfinite(flen) && flen > 1.0e-4F)
+        {
+            ax = listener_forward_xy[0U] / flen;
+            ay = listener_forward_xy[1U] / flen;
+        }
+    }
+    const float right_x = ay;
+    const float right_y = -ax;
+
+    const float atten =
+        std::clamp(1.0F - (dist / max_hearing_radius), kDefaultSpatialMinAttenuation, 1.0F);
+    const float occ = occluded
+        ? std::clamp(
+              std::isfinite(occlusion_gain_scale) ? occlusion_gain_scale
+                                                  : kDefaultSpatialOcclusionGainScale,
+              0.0F, 1.0F)
+        : 1.0F;
+    const float gain = std::clamp(base_gain * atten * occ, 0.0F, 1.0F);
+    if (!std::isfinite(gain) || !(gain > 0.0F))
+        return {};
+
+    const float horiz = std::hypot(dx, dy);
+    const float pan = (std::isfinite(horiz) && horiz > 1.0e-4F)
+        ? std::clamp((dx * right_x + dy * right_y) / horiz, -1.0F, 1.0F)
+        : 0.0F;
+
+    return SpatialAudioMixParams{
+        .gain = gain,
+        .pan = pan,
+        .audible = true,
+    };
+}
+
+// [any thread; reentrant; zero-alloc] Deterministically selects a clip index
+// in `[0, pool_size)` from `emitter_name` (ASCII case-folded 64-bit FNV-1a,
+// mixing non-zero `emitter_id`), falling back to `emitter_id` or `fallback_ordinal`.
+[[nodiscard]] constexpr std::size_t SelectSpatialEmitterClipIndex(
+    const std::string_view emitter_name,
+    const std::uint32_t emitter_id,
+    const std::size_t fallback_ordinal,
+    const std::size_t pool_size) noexcept
+{
+    if (pool_size == 0U)
+        return 0U;
+    if (!emitter_name.empty())
+    {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const char ch : emitter_name)
+        {
+            const char lower =
+                (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+            hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(lower));
+            hash *= 1099511628211ULL;
+        }
+        if (emitter_id != 0U)
+        {
+            for (unsigned shift = 0U; shift < 32U; shift += 8U)
+            {
+                hash ^= static_cast<std::uint64_t>((emitter_id >> shift) & 0xFFU);
+                hash *= 1099511628211ULL;
+            }
+        }
+        return static_cast<std::size_t>(hash % static_cast<std::uint64_t>(pool_size));
+    }
+    if (emitter_id != 0U)
+        return static_cast<std::size_t>(emitter_id) % pool_size;
+    return fallback_ordinal % pool_size;
+}
 } // namespace omega::gameplay

@@ -1162,6 +1162,14 @@ private:
 
     using Sandbox3DNpcRuntime = SandboxCheckpointNpc;
 
+    struct RemotePeerPoseSlot final
+    {
+        UploadedIsoActorGpu actor_gpu{};
+        std::size_t active_clip_index = 0U;
+        float last_eval_time = -1.0F;
+        gameplay::ActorPoseBlendState pose_blend{};
+    };
+
     struct Sandbox3DState
     {
         static constexpr std::size_t kMaximumSandboxNpcs = SandboxCheckpoint::kMaximumSandboxNpcs;
@@ -1452,6 +1460,8 @@ private:
             mp_remote_peer_mesh_handles{};
         std::array<RemotePeerSkinCache, kMaximumSandboxRemotePeers>
             mp_remote_peer_skin_cache{};
+        std::array<RemotePeerPoseSlot, kMaximumSandboxRemotePeers>
+            mp_remote_peer_pose_slots{};
 
         // Live UDP co-op session runner (M7, strictly clean-room OOPOSE01/OOMP0001).
         std::unique_ptr<multiplayer_net::MpSessionRunner> mp_session{};
@@ -1665,13 +1675,6 @@ private:
             std::uint32_t mp_last_published_objective_mask = 0U;
             std::uint64_t mp_remote_npc_hits_applied = 0ULL;
             std::uint64_t mp_coop_objective_syncs = 0ULL;
-            struct RemotePeerPoseSlot final
-            {
-                UploadedIsoActorGpu actor_gpu{};
-                std::size_t active_clip_index = 0U;
-                float last_eval_time = -1.0F;
-                gameplay::ActorPoseBlendState pose_blend{};
-            };
             std::array<RemotePeerPoseSlot, Sandbox3DState::kMaximumSandboxRemotePeers>
                 mp_remote_peer_pose_slots{};
             bool uses_cooked_package = false;
@@ -1716,9 +1719,13 @@ private:
                 asset::Float3IR position{};
                 runtime::AudioClipHandle clip{};
                 float cooldown_remaining_seconds = 0.0F;
+                float last_gain = 0.0F;
+                float last_pan = 0.0F;
+                bool last_occluded = false;
             };
             std::vector<SpatialAmbientEmitter> ambient_emitters{};
             std::uint32_t spatial_emitter_triggers = 0U;
+            std::uint32_t spatial_emitter_occluded_triggers = 0U;
             // Lazy 3D world pickup mesh (uploaded only when mission_world has INV: pickups).
             runtime::RenderMeshHandle pickup_mesh_handle{};
             // Lazy 8-slot tracer beam ring buffer + mesh (uploaded only on first shot).
@@ -2028,12 +2035,16 @@ private:
             std::optional<content::FrontEndScreenBundle> mission_summary{};
             std::optional<content::RetailArcadeHudBundle> arcade_hud{};
             std::optional<content::FrontEndScreenBundle> options_menu{};
+            std::optional<content::FrontEndScreenBundle> options_advanced{};
             std::optional<content::FrontEndScreenBundle> agent_menu{};
             std::optional<content::FrontEndScreenBundle> shell_modal{};
             std::optional<content::FrontEndScreenBundle> mp_join_lobby{};
             std::vector<std::uint8_t> options_backdrop_rgba8{};
             std::uint32_t options_backdrop_w = 0U;
             std::uint32_t options_backdrop_h = 0U;
+            std::vector<std::uint8_t> options_advanced_backdrop_rgba8{};
+            std::uint32_t options_advanced_backdrop_w = 0U;
+            std::uint32_t options_advanced_backdrop_h = 0U;
             std::vector<std::uint8_t> agent_backdrop_rgba8{};
             std::uint32_t agent_backdrop_w = 0U;
             std::uint32_t agent_backdrop_h = 0U;
@@ -2045,6 +2056,7 @@ private:
             std::uint32_t mp_lobby_backdrop_h = 0U;
             bool disk_load_attempted = false;
             bool options_load_attempted = false;
+            bool options_advanced_load_attempted = false;
             bool agent_load_attempted = false;
             bool shell_load_attempted = false;
             bool mp_lobby_load_attempted = false;

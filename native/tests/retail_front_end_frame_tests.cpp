@@ -2497,6 +2497,194 @@ void CheckExtendedDiscUiCompositors()
                   f_fail_empty->pixels != f_comp->pixels,
               "ComposeRetailMissionSummaryFrame toggles 01 COMPLETED vs 02 FAILED and renders empty-failed notice without falling back to summary_lines");
     }
+
+    // Wave 53: ComposeRetailSubViewFrame (capabilities, limits, 640x448 compose,
+    // static GUI text suppression, dynamic heading/subheading/body_lines/footer
+    // with >12-line clamping, font fallback, and optional GAME base_shell_bundle layering).
+    {
+        using omega::frontend::presentation::ComposeRetailSubViewFrame;
+        using omega::frontend::presentation::RetailSubViewFrameParams;
+
+        auto make_sub_view_bundle = [](const bool valid_capability,
+                                       const bool include_font,
+                                       const bool include_static_text) {
+            FrontendVisualNodeIR root_v = MakeQuad("ROOT_root", 180.0F, 120.0F,
+                FrontendColorRgba8IR{18U, 30U, 54U, 255U});
+            FrontEndScreenBundle::VisualScopeMap scopes;
+            scopes.emplace("BRIEFING", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(root_v)},
+                FrontEndVisualScope::ResourceSet{"ROOT_root"}, {}));
+
+            FrontendWidgetIR w_root = MakeWidget("ROOT");
+            RetailStringTableIR strings;
+            if (include_static_text)
+            {
+                FrontendWidgetIR lbl = MakeWidget("static_lbl");
+                lbl.kind = FrontendWidgetKind::Text;
+                lbl.binding.reset();
+                lbl.rectangle = {.left = -120.0F, .top = 20.0F, .width = 240.0F, .height = 40.0F};
+                lbl.text_reference = "$STATIC_NOTE";
+                w_root.children.push_back(std::move(lbl));
+                strings.entries.push_back(RetailStringEntryIR{
+                    .key = "static_note", .value = "STATIC BRIEFING"});
+            }
+
+            FrontEndScreenBundle::FontMap fonts;
+            FrontEndScreenBundle::TextureMap atlases;
+            if (include_font)
+            {
+                fonts.emplace("DEFAULT.FNT", MakeFont());
+                atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+            }
+
+            return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = std::move(w_root)},
+                "BRIEFING", std::move(scopes), std::move(fonts), std::move(atlases),
+                std::move(strings),
+                RetailFrontEndPresentationCapabilityTestAccess::Make(valid_capability));
+        };
+
+        auto make_base_shell_bundle = [](const bool valid_capability) {
+            FrontendVisualNodeIR game_root{
+                .identifier = "GAME_root",
+                .transform_values = kIdentityAffineTransform12.column_vectors,
+            };
+            FrontendVisualNodeIR bg1{
+                .identifier = "background1",
+                .transform_values = kIdentityAffineTransform12.column_vectors,
+            };
+            FrontendVisualNodeIR bg_left = MakeQuad("backgroundleft", 160.0F, 224.0F,
+                FrontendColorRgba8IR{16U, 96U, 132U, 255U});
+            bg_left.transform_values = TranslationTransform(-160.0F, 0.0F, 0.0F);
+            FrontendVisualNodeIR topbar = MakeQuad("topbar", 320.0F, 14.0F,
+                FrontendColorRgba8IR{42U, 152U, 198U, 255U});
+            topbar.transform_values = TranslationTransform(0.0F, 210.0F, 0.0F);
+            bg1.children.push_back(std::move(bg_left));
+            bg1.children.push_back(std::move(topbar));
+            game_root.children.push_back(std::move(bg1));
+
+            FrontEndScreenBundle::VisualScopeMap scopes;
+            scopes.emplace("GAME", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(game_root)},
+                FrontEndVisualScope::ResourceSet{"GAME_root", "background1", "backgroundleft", "topbar"},
+                {}));
+
+            FrontEndScreenBundle::FontMap fonts;
+            fonts.emplace("DEFAULT.FNT", MakeFont());
+            FrontEndScreenBundle::TextureMap atlases;
+            atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+
+            return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("GAME")},
+                "GAME", std::move(scopes), std::move(fonts), std::move(atlases),
+                RetailStringTableIR{},
+                RetailFrontEndPresentationCapabilityTestAccess::Make(valid_capability));
+        };
+
+        const auto valid_sub = make_sub_view_bundle(true, true, true);
+        const auto invalid_sub = make_sub_view_bundle(false, true, true);
+        const auto no_font_sub = make_sub_view_bundle(true, false, false);
+        const auto valid_shell = make_base_shell_bundle(true);
+        const auto invalid_shell = make_base_shell_bundle(false);
+
+        const auto bad_sub_cap = ComposeRetailSubViewFrame(invalid_sub);
+        const auto bad_shell_cap = ComposeRetailSubViewFrame(valid_sub, &invalid_shell);
+        Check(!bad_sub_cap.has_value() &&
+                  bad_sub_cap.error() == RetailFrontEndFrameError::InvalidRetailCapability &&
+                  !bad_shell_cap.has_value() &&
+                  bad_shell_cap.error() == RetailFrontEndFrameError::InvalidRetailCapability,
+              "ComposeRetailSubViewFrame rejects invalid sub_view_bundle and base_shell_bundle capabilities");
+
+        const auto zero_limit = ComposeRetailSubViewFrame(valid_sub, nullptr, {},
+            RetailFrontEndRasterLimits{.maximum_triangles = 0U});
+        const auto huge_limit = ComposeRetailSubViewFrame(valid_sub, nullptr, {},
+            RetailFrontEndRasterLimits{
+                .maximum_triangles =
+                    omega::frontend::presentation::kRetailFrontEndRasterMaximumTriangles + 1U});
+        const auto tight_limit = ComposeRetailSubViewFrame(valid_sub, nullptr, {},
+            RetailFrontEndRasterLimits{.maximum_triangles = 1U});
+        Check(!zero_limit.has_value() &&
+                  zero_limit.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  !huge_limit.has_value() &&
+                  huge_limit.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  !tight_limit.has_value() &&
+                  tight_limit.error() == RetailFrontEndFrameError::LimitExceeded,
+              "ComposeRetailSubViewFrame enforces triangle limits fail-closed");
+
+        const auto f_with_static = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{.suppress_static_gui_text = false});
+        const auto f_suppressed = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{.suppress_static_gui_text = true});
+        Check(f_with_static.has_value() && f_suppressed.has_value() &&
+                  f_with_static->width == 640U && f_with_static->height == 448U &&
+                  f_with_static->pixels.size() == 640U * 448U * 4U &&
+                  f_suppressed->width == 640U && f_suppressed->height == 448U &&
+                  f_with_static->pixels != f_suppressed->pixels,
+              "ComposeRetailSubViewFrame renders 640x448 and suppresses static GUI text when requested");
+
+        const std::array<std::string_view, 14U> body_14{{
+            "> LINE 01", "LINE 02", "LINE 03", "LINE 04",
+            "LINE 05", "LINE 06", "LINE 07", "LINE 08",
+            "LINE 09", "LINE 10", "LINE 11", "LINE 12 TWELFTH!",
+            "LINE 13 CLAMPED!", "LINE 14 CLAMPED!",
+        }};
+        const auto f_dyn_11 = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{
+                .heading = "BRIEFING HEADER",
+                .subheading = "SECTOR ALPHA",
+                .body_lines = std::span<const std::string_view>(body_14.data(), 11U),
+                .footer_prompt = "ESC RETURN",
+                .suppress_static_gui_text = true,
+            });
+        const auto f_dyn_12 = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{
+                .heading = "BRIEFING HEADER",
+                .subheading = "SECTOR ALPHA",
+                .body_lines = std::span<const std::string_view>(body_14.data(), 12U),
+                .footer_prompt = "ESC RETURN",
+                .suppress_static_gui_text = true,
+            });
+        const auto f_dyn_14 = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{
+                .heading = "BRIEFING HEADER",
+                .subheading = "SECTOR ALPHA",
+                .body_lines = body_14,
+                .footer_prompt = "ESC RETURN",
+                .suppress_static_gui_text = true,
+            });
+        Check(f_dyn_11.has_value() && f_dyn_12.has_value() && f_dyn_14.has_value() &&
+                  f_dyn_12->pixels != f_suppressed->pixels &&
+                  f_dyn_12->pixels != f_dyn_11->pixels &&
+                  f_dyn_14->pixels == f_dyn_12->pixels,
+              "ComposeRetailSubViewFrame renders dynamic heading/body/footer and clamps body_lines at 12 rows");
+
+        const auto f_layered = ComposeRetailSubViewFrame(no_font_sub, &valid_shell,
+            RetailSubViewFrameParams{
+                .heading = "FALLBACK FONT HEADING",
+                .suppress_static_gui_text = true,
+            });
+        const auto f_layered_bare = ComposeRetailSubViewFrame(no_font_sub, &valid_shell,
+            RetailSubViewFrameParams{.suppress_static_gui_text = true});
+        const auto f_standalone_bare = ComposeRetailSubViewFrame(no_font_sub, nullptr,
+            RetailSubViewFrameParams{.suppress_static_gui_text = true});
+        Check(f_layered.has_value() && f_layered_bare.has_value() &&
+                  f_standalone_bare.has_value() &&
+                  f_layered_bare->pixels != f_standalone_bare->pixels &&
+                  f_layered->pixels != f_layered_bare->pixels,
+              "ComposeRetailSubViewFrame layers optional GAME base_shell_bundle behind sub-view and falls back to shell font");
+        if (f_layered_bare && f_standalone_bare)
+        {
+            const auto outer_layered = Pixel(*f_layered_bare, 20U, 200U);
+            const auto outer_standalone = Pixel(*f_standalone_bare, 20U, 200U);
+            const auto center_layered = Pixel(*f_layered_bare, 320U, 224U);
+            Check(outer_layered[1U] > outer_standalone[1U] + 50U &&
+                      center_layered[0U] == 18U && center_layered[1U] == 30U &&
+                      center_layered[2U] == 54U && center_layered[3U] == 255U,
+                  "ComposeRetailSubViewFrame keeps GAME backdrop visible at margins behind sub-view center chrome");
+        }
+    }
 }
 } // namespace
 

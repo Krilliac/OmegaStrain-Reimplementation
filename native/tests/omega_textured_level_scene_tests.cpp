@@ -1390,6 +1390,89 @@ struct OmegaAppTestAccess final
             : 0U;
     }
 
+    static void OpenPcControlsPageForTest(OmegaApp& app, const std::uint8_t page) noexcept
+    {
+        app.OpenPcControlsDirect(page, false);
+    }
+
+    struct SpatialEmitterTelemetry final
+    {
+        float gain = 0.0F;
+        float pan = 0.0F;
+        bool occluded = false;
+    };
+
+    [[nodiscard]] static bool SeedNonSandboxAmbientEmittersForTest(
+        OmegaApp& app, const std::span<const asset::Float3IR> positions)
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.fire_clip.IsNull())
+            return false;
+        rt.ambient_emitters.clear();
+        rt.ambient_emitters.reserve(positions.size());
+        for (const asset::Float3IR& pos : positions)
+        {
+            rt.ambient_emitters.push_back(
+                OmegaApp::DiagnosticScenePresentation::NonSandboxTacticalRuntime::
+                    SpatialAmbientEmitter{
+                        .position = pos,
+                        .clip = rt.fire_clip,
+                        .cooldown_remaining_seconds = 0.0F,
+                    });
+        }
+        rt.spatial_emitter_triggers = 0U;
+        rt.spatial_emitter_occluded_triggers = 0U;
+        return true;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxSpatialEmitterTriggers(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->spatial_emitter_triggers
+            : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxSpatialEmitterOccludedTriggers(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime
+                  ->spatial_emitter_occluded_triggers
+            : 0U;
+    }
+
+    [[nodiscard]] static std::optional<SpatialEmitterTelemetry>
+    NonSandboxAmbientEmitterTelemetry(const OmegaApp& app, const std::size_t idx) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return std::nullopt;
+        const auto& emitters =
+            app.diagnostic_scene_presentation_->tactical_runtime->ambient_emitters;
+        if (idx >= emitters.size())
+            return std::nullopt;
+        return SpatialEmitterTelemetry{
+            .gain = emitters[idx].last_gain,
+            .pan = emitters[idx].last_pan,
+            .occluded = emitters[idx].last_occluded,
+        };
+    }
+
+    [[nodiscard]] static std::size_t NonSandboxCollisionBvhTriangleCount(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->tactical_runtime->mission_world
+            ->collision_bvh()
+            .triangle_count();
+    }
+
     static void SeedNonSandboxLevelSubtitlesForTest(
         OmegaApp& app, std::vector<retail::SubCueIR> cues)
     {
@@ -13678,6 +13761,241 @@ void TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 52 tears down with 0 caption or GPU mesh leaks");
 }
+
+void TestWave53SpatialSndOcclusionSubBracketsAndDiscUiParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave53_parity_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 53 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    // 1. Real BVH-wall-occluded & stereo-panned .SND emitters + live .SUB bracket trimming +
+    //    PcControlsPanel VanillaDisc Pages 0/1/2/3 (OptionsMenu + OptionsAdvanced fallback) + 0 leaks.
+    {
+        omega::runtime::RuntimeSettings w53_settings = settings;
+        w53_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        w53_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        w53_settings.accessibility.audio_cue_captions = true;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 53 MINSK content + config start cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), w53_settings, std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt);
+            Check(created.has_value(), "Wave 53 non-sandbox app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay)
+                          .has_value(),
+                    "Wave 53 enters DiagnosticPlay cleanly");
+
+                const ScopedWindowFocusLossDisabled focus_guard;
+                SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+                const auto step_one = [&]() {
+                    Access::SetNextRunElapsedOverride(app, w53_settings.frame.simulation_step);
+                    return app.Run(1).has_value();
+                };
+
+                // Verify real collision BVH triangles (F000.COL walkable floor at z = 0) are mounted.
+                Check(Access::NonSandboxCollisionBvhTriangleCount(app) > 0U,
+                    "Wave 53 MINSK collision BVH has real floor geometry for occlusion raycasts");
+
+                // Listener standing cleanly on z=0 floor (center z = kMissionPlayerColliderRadius = 1.6m -> ear z = 2.5m), facing +Y.
+                // All 3 emitters sit at ~8.0m from ear:
+                //   [0] Right unoccluded (+8, -9, +2.5): pan = +1.0, occluded = false
+                //   [1] Left unoccluded  (-8, -9, +2.5): pan = -1.0, occluded = false
+                //   [2] Below z=0 floor  (0, -2.0, -1.5): dist = hypot(7.0, 4.0) = 8.06m,
+                //       ray crosses F000.COL z=0 triangle -> occluded = true, gain = 0.38x open!
+                Access::SetNonSandboxPlayerPosition(
+                    app, omega::asset::Float3IR{
+                             .x = 0.0F,
+                             .y = -9.0F,
+                             .z = omega::app::kMissionPlayerColliderRadius,
+                         });
+                Check(Access::SetNonSandboxAimForward(app, {0.0F, 1.0F, 0.0F}),
+                    "Wave 53 aligns listener aim along +Y cleanly");
+                const std::array<omega::asset::Float3IR, 3U> emitters{{
+                    {.x = 8.0F, .y = -9.0F, .z = 2.5F},
+                    {.x = -8.0F, .y = -9.0F, .z = 2.5F},
+                    {.x = 0.0F, .y = -2.0F, .z = -1.5F},
+                }};
+                Check(Access::SeedNonSandboxAmbientEmittersForTest(app, emitters) && step_one(),
+                    "Wave 53 seeds 3 spatial .SND emitters and steps cleanly");
+
+                const auto right_tel = Access::NonSandboxAmbientEmitterTelemetry(app, 0U);
+                const auto left_tel = Access::NonSandboxAmbientEmitterTelemetry(app, 1U);
+                const auto occ_tel = Access::NonSandboxAmbientEmitterTelemetry(app, 2U);
+                Check(Access::NonSandboxSpatialEmitterTriggers(app) == 3U &&
+                          Access::NonSandboxSpatialEmitterOccludedTriggers(app) >= 1U &&
+                          right_tel.has_value() && left_tel.has_value() && occ_tel.has_value() &&
+                          !right_tel->occluded && right_tel->pan > 0.8F && right_tel->gain > 0.0F &&
+                          !left_tel->occluded && left_tel->pan < -0.8F && left_tel->gain > 0.0F &&
+                          occ_tel->occluded && occ_tel->gain > 0.0F &&
+                          occ_tel->gain < right_tel->gain * 0.6F,
+                    "Wave 53 spatial .SND emitters pan right/left cleanly and attenuate via real BVH occlusion");
+
+                // 2a. Live level .SUB caption with bracketed "[OP_CTRL]" trims outer brackets cleanly.
+                Access::AdvanceSubtitlesAndRefresh(app, 4000U);
+                Access::SeedNonSandboxLevelSubtitlesForTest(app, {
+                    omega::retail::SubCueIR{
+                        .start_ms = 0U,
+                        .end_ms = 4000U,
+                        .speaker_tag = "[OP_CTRL]",
+                        .text = "Perimeter sweep active.",
+                    },
+                });
+                Check(step_one() &&
+                          Access::HasCaptionStripTexture(app) &&
+                          Access::CaptionStripLastLine(app).find("[OP_CTRL] ") !=
+                              std::string_view::npos &&
+                          Access::CaptionStripLastLine(app).find("[[") == std::string_view::npos,
+                    "Wave 53 live level .SUB trims outer brackets on [OP_CTRL] without double brackets");
+
+                // 3. PcControlsPanel in VanillaDisc cycles Pages 0/1/2/3 cleanly (OptionsMenu + OptionsAdvanced fallback).
+                std::vector<std::uint8_t> page0_rgba;
+                std::vector<std::uint8_t> page3_rgba;
+                for (std::uint8_t page = 0U; page < 4U; ++page)
+                {
+                    Access::OpenPcControlsPageForTest(app, page);
+                    const auto px_bytes = Access::PcControlsPixels(app);
+                    bool any_nonzero = false;
+                    for (const std::byte b : px_bytes)
+                    {
+                        if (b != std::byte{0U})
+                        {
+                            any_nonzero = true;
+                            break;
+                        }
+                    }
+                    Check(Access::PcControlsOpen(app) &&
+                              Access::PcControlsPage(app) == page &&
+                              px_bytes.size() == 640U * 448U * 4U && any_nonzero,
+                        "Wave 53 VanillaDisc PcControlsPanel renders non-empty 640x448 frame on page");
+                    if (page == 0U || page == 3U)
+                    {
+                        auto& dst = (page == 0U) ? page0_rgba : page3_rgba;
+                        dst.resize(px_bytes.size());
+                        for (std::size_t bi = 0U; bi < px_bytes.size(); ++bi)
+                            dst[bi] = static_cast<std::uint8_t>(px_bytes[bi]);
+                    }
+                }
+                Check(page0_rgba.size() == page3_rgba.size() && page0_rgba != page3_rgba,
+                    "Wave 53 VanillaDisc PcControlsPanel Page 3 (Graphics/OptionsAdvanced) renders distinct frame from Page 0");
+
+                const auto ctrl_png = omega::asset::ExportRgba8ToPng(
+                    640U, 448U, std::span<const std::uint8_t>{page3_rgba});
+                Check(ctrl_png.has_value() &&
+                          omega::asset::ValidatePngContainer(*ctrl_png).has_value(),
+                    "Wave 53 VanillaDisc PcControlsPanel Page 3 exports and validates cleanly as PNG");
+                if (ctrl_png.has_value())
+                {
+                    std::string out_env_val;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+                    if (const char* const out_env =
+                            std::getenv("OPENOMEGA_TEST_W53_CONTROLS_PNG");
+                        out_env != nullptr && *out_env != '\0')
+                    {
+                        out_env_val = out_env;
+                    }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+                    if (!out_env_val.empty())
+                    {
+                        const std::filesystem::path out_path(out_env_val);
+                        std::error_code dir_ec;
+                        if (out_path.has_parent_path())
+                            std::filesystem::create_directories(out_path.parent_path(), dir_ec);
+                        Check(WriteFileBytes(out_path, *ctrl_png),
+                            "Wave 53 writes optional OPENOMEGA_TEST_W53_CONTROLS_PNG capture cleanly");
+                    }
+                }
+
+                Access::ClosePcControlsForTest(app);
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::PcControlsOpen(app) &&
+                          !Access::HasCaptionStripTexture(app) &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 53 Part 1 closes PcControls and tears down with 0 GPU leaks");
+            }
+        }
+    }
+
+    // 2b. HudCaptions preview .SUB bracket trimming (DeveloperDiagnostics).
+    {
+        const ScopedProcessEnvVar env_guard("OPENOMEGA_PREVIEW_IPCA_VIEW", "hud_captions");
+        omega::runtime::RuntimeSettings prev_settings = settings;
+        prev_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        prev_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        prev_settings.accessibility.audio_cue_captions = true;
+
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "MINSK";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 53 HudCaptions preview content + config start cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(
+                std::move(*cfg), prev_settings, std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+                {}, std::nullopt, std::nullopt);
+            Check(created.has_value(), "Wave 53 HudCaptions preview app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Access::SeedNonSandboxLevelSubtitlesForTest(app, {
+                    omega::retail::SubCueIR{
+                        .start_ms = 0U,
+                        .end_ms = 5000U,
+                        .speaker_tag = "[OP_CTRL]",
+                        .text = "Preview channel clear.",
+                    },
+                });
+                Check(app.Run(2).has_value() && Access::HasCaptionStripTexture(app),
+                    "Wave 53 HudCaptions preview runs cleanly");
+                // Expire the 3200ms Objective cue to reveal the 6500ms first_cue Action caption.
+                Access::AdvanceSubtitlesAndRefresh(app, 3500U);
+                Check(Access::HasCaptionStripTexture(app) &&
+                          Access::CaptionStripLastLine(app).find("[OP_CTRL] Preview channel clear.") !=
+                              std::string_view::npos &&
+                          Access::CaptionStripLastLine(app).find("[[") == std::string_view::npos,
+                    "Wave 53 HudCaptions preview trims outer brackets on [OP_CTRL] without double brackets");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::HasCaptionStripTexture(app) &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 53 Part 2b HudCaptions preview tears down with 0 GPU leaks");
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -13742,6 +14060,7 @@ int main()
         TestWave50DebriefExitAndPauseSubmenuCleanupParity(settings, work_dir);
         TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(settings, work_dir);
         TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(settings, work_dir);
+        TestWave53SpatialSndOcclusionSubBracketsAndDiscUiParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }
