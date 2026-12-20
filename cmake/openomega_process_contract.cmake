@@ -204,12 +204,12 @@ endfunction()
 
 string(CONCAT openomega_usage
     "usage: openomega [-h|--help]\n"
-    "       openomega [--config=PATH] [--set=KEY=VALUE ...] "
+    "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
     "[--frames=N [--capture-run [--replay-capture]]] "
-    "[--screenshot-frame=N] "
+    "[--screenshot-frame=N] [--fixed-capture-step] [--headless] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--diagnostic-summary] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
 )
 # E-0089's empty-profile startup exercises the bounded front-end model without entering the frame
 # loop; stdout remains the established process contract and no profile is implicitly created.
@@ -609,6 +609,253 @@ run_openomega_case(capture_requires_developer_diagnostics FALSE ""
     "--capture-run requires --developer-diagnostics\n${openomega_usage}"
     --frames=1 --capture-run
 )
+run_openomega_case(canonical_level_view_requires_developer_diagnostics FALSE ""
+    "--canonical-level-view requires --developer-diagnostics\n${openomega_usage}"
+    --canonical-level-view
+)
+run_openomega_case(sandbox_3d_requires_developer_diagnostics FALSE ""
+    "--3d-sandbox requires --developer-diagnostics\n${openomega_usage}"
+    --3d-sandbox
+)
+run_openomega_case(sandbox_3d_excludes_canonical_level_view FALSE ""
+    "--3d-sandbox cannot be combined with --canonical-level-view\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --canonical-level-view
+)
+run_openomega_case(sandbox_3d_excludes_probe_only FALSE ""
+    "--probe-only cannot be combined with --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --probe-only
+)
+run_openomega_case(sandbox_3d_excludes_capture_run FALSE ""
+    "--3d-sandbox cannot be combined with --capture-run\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --capture-run --frames=1
+)
+run_openomega_case(cooked_package_requires_developer_diagnostics FALSE ""
+    "--cooked-package requires --developer-diagnostics\n${openomega_usage}"
+    "--cooked-package=${private_missing_data_root}/secret.oocook"
+)
+run_openomega_case(cooked_package_requires_sandbox_3d FALSE ""
+    "--cooked-package requires --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics "--cooked-package=${private_missing_data_root}/secret.oocook"
+)
+run_openomega_case(cooked_package_excludes_data_root FALSE ""
+    "--cooked-package cannot be combined with --data-root\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox "--data-root=${empty_data_root}"
+    "--cooked-package=${private_missing_data_root}/secret.oocook"
+)
+
+string(CONCAT mp_host_default_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=host port=27960\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_host_default_zero_frames TRUE
+    "${mp_host_default_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-host --frames=0
+)
+string(CONCAT mp_host_custom_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=host port=28123\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_host_custom_port_zero_frames TRUE
+    "${mp_host_custom_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-host=28123 --frames=0
+)
+string(CONCAT mp_join_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=join host=127.0.0.1 port=28123\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_join_zero_frames TRUE
+    "${mp_join_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-join=127.0.0.1:28123 --frames=0
+)
+run_openomega_case(mp_host_requires_developer_diagnostics FALSE ""
+    "--mp-host requires --developer-diagnostics\n${openomega_usage}"
+    --mp-host
+)
+run_openomega_case(mp_host_requires_sandbox_3d FALSE ""
+    "--mp-host requires --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics --mp-host
+)
+run_openomega_case(mp_host_rejects_port_zero FALSE ""
+    "--mp-host requires a port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host=0
+)
+run_openomega_case(mp_host_rejects_port_65536 FALSE ""
+    "--mp-host requires a port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host=65536
+)
+run_openomega_case(mp_host_rejects_u32_wrap_4294967297 FALSE ""
+    "--mp-host requires a port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host=4294967297
+)
+run_openomega_case(mp_join_requires_sandbox_3d FALSE ""
+    "--mp-join requires --3d-sandbox\n${openomega_usage}"
+    --developer-diagnostics --mp-join=127.0.0.1:27960
+)
+run_openomega_case(mp_join_rejects_bad_ipv4_without_leak FALSE ""
+    "--mp-join requires a valid IPv4 HOST:PORT with port in the range 1..65535\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox "--mp-join=PrivateUser.SecretVault:27960"
+)
+run_openomega_case(mp_host_and_mp_join_mutually_exclusive FALSE ""
+    "--mp-host and --mp-join are mutually exclusive\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host --mp-join=127.0.0.1:27960
+)
+string(CONCAT mp_host_named_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=host port=28123 name=Agent_01\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_host_with_name_zero_frames TRUE
+    "${mp_host_named_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    "--input-profile=${private_missing_data_root}/bindings.cfg"
+    --developer-diagnostics --3d-sandbox --mp-host=28123 --mp-name=Agent_01 --frames=0
+)
+string(CONCAT mp_join_named_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega multiplayer sandbox: mode=join host=127.0.0.1 port=28123 name=Bravo-02\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(mp_join_with_name_zero_frames TRUE
+    "${mp_join_named_zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    --developer-diagnostics --3d-sandbox --mp-join=127.0.0.1:28123 --mp-name=Bravo-02 --frames=0
+)
+run_openomega_case(input_profile_zero_frames_keeps_non_mp_stdout_unchanged TRUE
+    "${zero_frame_stdout}" ""
+    "--config=${explicit_empty_config}"
+    "--input-profile=${private_missing_data_root}/bindings.cfg"
+    --frames=0
+)
+run_openomega_case(mp_name_requires_mp_host_or_join FALSE ""
+    "--mp-name requires --mp-host or --mp-join\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-name=Agent_01
+)
+run_openomega_case(mp_name_rejects_bad_chars_without_leak FALSE ""
+    "--mp-name requires 1..24 characters from [A-Za-z0-9_-]\n${openomega_usage}"
+    --developer-diagnostics --3d-sandbox --mp-host "--mp-name=PrivateUser.Secret!"
+)
+run_openomega_case(input_profile_rejects_empty FALSE ""
+    "--input-profile requires a valid path\n${openomega_usage}"
+    --input-profile=
+)
+run_openomega_case(input_profile_excludes_probe_only FALSE ""
+    "--probe-only cannot be combined with --input-profile\n${openomega_usage}"
+    --probe-only "--input-profile=${private_missing_data_root}/bindings.cfg"
+)
+
+# Cross-platform headless crash-recovery sentinel contract on --frames=0.
+# Verifies read-only inspection against the platform default runtime config
+# directory (LOCALAPPDATA/OpenOmega on Windows, Application Support/OpenOmega
+# on macOS, XDG_CONFIG_HOME/openomega on Linux) with zero file mutation and
+# zero host-path leakage.
+set(crash_recovery_profile_root
+    "$ENV{OPENOMEGA_TEST_PROFILE_ROOT}/crash-recovery-sentinel")
+file(REMOVE_RECURSE "${crash_recovery_profile_root}")
+file(MAKE_DIRECTORY
+    "${crash_recovery_profile_root}/local-app-data"
+    "${crash_recovery_profile_root}/xdg-config-home"
+    "${crash_recovery_profile_root}/xdg-data-home"
+    "${crash_recovery_profile_root}/synthetic-home"
+)
+if(WIN32)
+    set(crash_recovery_config_directory
+        "${crash_recovery_profile_root}/local-app-data/OpenOmega")
+elseif(APPLE)
+    set(crash_recovery_config_directory
+        "${crash_recovery_profile_root}/synthetic-home/Library/Application Support/OpenOmega")
+else()
+    set(crash_recovery_config_directory
+        "${crash_recovery_profile_root}/xdg-config-home/openomega")
+endif()
+file(MAKE_DIRECTORY "${crash_recovery_config_directory}")
+set(crash_recovery_sentinel_path
+    "${crash_recovery_config_directory}/openomega-session.sentinel")
+list(APPEND openomega_forbidden_diagnostic_fragments
+    "crash-recovery-sentinel"
+    "openomega-session.sentinel"
+    "${crash_recovery_profile_root}"
+    "${crash_recovery_sentinel_path}"
+)
+
+directory_manifest("${process_working_directory}" crash_recovery_working_tree_before)
+directory_manifest("${empty_data_root}" crash_recovery_empty_data_before)
+set(saved_crash_profile_root "$ENV{OPENOMEGA_TEST_PROFILE_ROOT}")
+set(saved_crash_local_app_data "$ENV{LOCALAPPDATA}")
+set(saved_crash_xdg_config_home "$ENV{XDG_CONFIG_HOME}")
+set(saved_crash_xdg_data_home "$ENV{XDG_DATA_HOME}")
+set(saved_crash_home "$ENV{HOME}")
+set(ENV{OPENOMEGA_TEST_PROFILE_ROOT} "${crash_recovery_profile_root}")
+set(ENV{LOCALAPPDATA} "${crash_recovery_profile_root}/local-app-data")
+set(ENV{XDG_CONFIG_HOME} "${crash_recovery_profile_root}/xdg-config-home")
+set(ENV{XDG_DATA_HOME} "${crash_recovery_profile_root}/xdg-data-home")
+set(ENV{HOME} "${crash_recovery_profile_root}/synthetic-home")
+
+file(WRITE "${crash_recovery_sentinel_path}"
+    "schema=OOCRASH1\nstate=active\nconsecutive_unclean=2\n")
+file(SHA256 "${crash_recovery_sentinel_path}" active_sentinel_hash_before)
+string(CONCAT crash_recovery_active_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega crash recovery: prior unclean exit detected; "
+    "safe mode recommended (prior_unclean_starts=2)\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(crash_recovery_active_sentinel_zero_frames TRUE
+    "${crash_recovery_active_zero_frame_stdout}" ""
+    --frames=0
+)
+if(NOT EXISTS "${crash_recovery_sentinel_path}" OR
+   IS_DIRECTORY "${crash_recovery_sentinel_path}" OR
+   IS_SYMLINK "${crash_recovery_sentinel_path}")
+    message(FATAL_ERROR
+        "crash_recovery_active_sentinel_zero_frames: sentinel file was removed or altered")
+endif()
+file(SHA256 "${crash_recovery_sentinel_path}" active_sentinel_hash_after)
+if(NOT active_sentinel_hash_before STREQUAL active_sentinel_hash_after)
+    message(FATAL_ERROR
+        "crash_recovery_active_sentinel_zero_frames: --frames=0 modified active sentinel bytes")
+endif()
+
+file(WRITE "${crash_recovery_sentinel_path}" "CORRUPT_SENTINEL")
+file(SHA256 "${crash_recovery_sentinel_path}" corrupt_sentinel_hash_before)
+string(CONCAT crash_recovery_corrupt_zero_frame_stdout
+    "OpenOmega native persistence: profiles=0\n"
+    "OpenOmega crash recovery: prior unclean exit detected; "
+    "safe mode recommended (prior_unclean_starts=1)\n"
+    "OpenOmega native shell: rendered_frames=0\n"
+)
+run_openomega_case(crash_recovery_corrupt_sentinel_zero_frames TRUE
+    "${crash_recovery_corrupt_zero_frame_stdout}" ""
+    --frames=0
+)
+if(NOT EXISTS "${crash_recovery_sentinel_path}" OR
+   IS_DIRECTORY "${crash_recovery_sentinel_path}" OR
+   IS_SYMLINK "${crash_recovery_sentinel_path}")
+    message(FATAL_ERROR
+        "crash_recovery_corrupt_sentinel_zero_frames: sentinel file was removed or altered")
+endif()
+file(SHA256 "${crash_recovery_sentinel_path}" corrupt_sentinel_hash_after)
+if(NOT corrupt_sentinel_hash_before STREQUAL corrupt_sentinel_hash_after)
+    message(FATAL_ERROR
+        "crash_recovery_corrupt_sentinel_zero_frames: --frames=0 modified corrupt sentinel bytes")
+endif()
+
+set(ENV{OPENOMEGA_TEST_PROFILE_ROOT} "${saved_crash_profile_root}")
+set(ENV{LOCALAPPDATA} "${saved_crash_local_app_data}")
+set(ENV{XDG_CONFIG_HOME} "${saved_crash_xdg_config_home}")
+set(ENV{XDG_DATA_HOME} "${saved_crash_xdg_data_home}")
+set(ENV{HOME} "${saved_crash_home}")
+directory_manifest("${process_working_directory}" crash_recovery_working_tree_after)
+directory_manifest("${empty_data_root}" crash_recovery_empty_data_after)
+require_same_manifest("crash-recovery process working tree"
+    "${crash_recovery_working_tree_before}" "${crash_recovery_working_tree_after}")
+require_same_manifest("crash-recovery unrelated empty data root"
+    "${crash_recovery_empty_data_before}" "${crash_recovery_empty_data_after}")
 
 directory_manifest("${native_save_directory}" native_save_after_contract)
 require_same_manifest("process contract native-save stability"

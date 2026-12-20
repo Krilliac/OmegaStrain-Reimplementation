@@ -1,5 +1,6 @@
 #include "opening_movie_player.h"
 #include "omega_app.h"
+#include "sdl_input_service.h"
 
 #include "omega/asset/frontend_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
@@ -10,6 +11,9 @@
 #include "omega/runtime/input_tracker.h"
 #include "omega/runtime/runtime_settings.h"
 
+#include <SDL3/SDL.h>
+
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -107,9 +111,11 @@ struct OmegaAppTestAccess final
     }
 
     static void UpdateRetailFrontEndPresentation(OmegaApp& app,
-        const frontend::presentation::RetailFrontEndNavInput& input) noexcept
+        const frontend::presentation::RetailFrontEndNavInput& input,
+        const PreviewPointerSample* pointer = nullptr,
+        const std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept
     {
-        app.UpdateRetailFrontEndPresentation(input);
+        app.UpdateRetailFrontEndPresentation(input, pointer, elapsed);
     }
 
     [[nodiscard]] static frontend::presentation::RetailFrontEndNavState RetailNav(
@@ -187,6 +193,14 @@ struct OmegaAppTestAccess final
         app.retail_front_end_texture_ = runtime::RenderTextureHandle{};
     }
 
+    static void ForceStaleRetailTextureGeneration(OmegaApp& app) noexcept
+    {
+        // Keep the preview active, but make the pool reject the actual update.
+        auto& generation = app.retail_front_end_texture_.generation;
+        generation = generation == std::numeric_limits<std::uint64_t>::max()
+            ? generation - 1U : generation + 1U;
+    }
+
     static void RestoreRetailTextureInvariant(
         OmegaApp& app, const runtime::RenderTextureHandle texture) noexcept
     {
@@ -206,7 +220,7 @@ struct OmegaAppTestAccess final
         return app.CurrentFrontEndDrawList().commands();
     }
 
-    [[nodiscard]] static runtime::RenderMeshDrawList
+    [[nodiscard]] static const runtime::RenderMeshDrawList&
     CurrentFrontEndMeshDrawList(const OmegaApp& app) noexcept
     {
         return app.CurrentFrontEndMeshDrawList();
@@ -247,6 +261,44 @@ struct OmegaAppTestAccess final
         return app.retail_screen_has_animation_;
     }
 
+    [[nodiscard]] static bool PcControlsOpen(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ &&
+               app.telemetry_and_panel_state_->pc_controls != nullptr;
+    }
+
+    [[nodiscard]] static const auto* Controls(const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_->pc_controls.get();
+    }
+
+    static bool InstallMoviePage(OmegaApp& app)
+    {
+        auto& browser = app.telemetry_and_panel_state_->pc_controls->movies.emplace();
+        for (unsigned i = 0U; i < 9U; ++i)
+            if (!browser.Append("generated" + std::to_string(i) + ".pss", 128U))
+                return false;
+        browser.Step(true, true);
+        return app.RefreshPcControls();
+    }
+
+    // Exercise the actual panel reducer without access to a writable profile.
+    static void EditControls(OmegaApp& app, const InputPumpResult& input)
+    {
+        app.telemetry_and_panel_state_->resolved_input_profile_path.reset();
+        app.HandlePcControls(input);
+    }
+
+    [[nodiscard]] static bool PcControlsOwnPresentation(const OmegaApp& app) noexcept
+    {
+        if (!PcControlsOpen(app))
+            return false;
+        const auto& panel = *app.telemetry_and_panel_state_->pc_controls;
+        return panel.texture.valid() && !panel.draw_list.empty() &&
+               app.CurrentFrontEndDrawList().commands().data() ==
+                   panel.draw_list.commands().data();
+    }
+
     static void SetRetailAnimationTick(
         OmegaApp& app, const std::uint32_t tick) noexcept
     {
@@ -257,6 +309,24 @@ struct OmegaAppTestAccess final
         const OmegaApp& app) noexcept
     {
         return app.retail_animation_tick_;
+    }
+
+    [[nodiscard]] static runtime::FrameSchedulerConfig FrameConfig(
+        const OmegaApp& app) noexcept
+    {
+        return app.frame_scheduler_->Snapshot().config;
+    }
+
+    [[nodiscard]] static std::chrono::nanoseconds RetailAnimationRemainder(
+        const OmegaApp& app) noexcept
+    {
+        return app.retail_animation_remainder_;
+    }
+
+    static void OverrideNextRunElapsed(
+        OmegaApp& app, const std::chrono::nanoseconds elapsed) noexcept
+    {
+        app.next_run_elapsed_override_for_testing_ = elapsed;
     }
 
     [[nodiscard]] static simulation::SimulationState Simulation(
@@ -508,7 +578,8 @@ private:
 // One composable screen with a visible button routing to CreateAgent. Moving
 // only the capability creates an otherwise identical uncomposable candidate.
 [[nodiscard]] FrontEndScreenBundle MakeRoutingBundle(
-    const bool valid_capability, const bool hidden_button_ancestor = false)
+    const bool valid_capability, const bool hidden_button_ancestor = false,
+    const bool pointer_routes = false, const bool disable_first_button = false)
 {
     FrontendVisualNodeIR root = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{
@@ -524,8 +595,22 @@ private:
     scopes.emplace("TITLE", std::move(scope));
 
     FrontendWidgetIR root_widget = MakeWidget("ROOT");
+    if (pointer_routes)
+    {
+        // This full-screen button must acquire neither an ordinal nor a hit.
+        FrontendWidgetIR hidden = MakeWidget("hidden-pointer-parent");
+        hidden.visible = false;
+        FrontendWidgetIR hidden_button = MakeWidget("hidden-pointer-button");
+        hidden_button.kind = FrontendWidgetKind::Button;
+        hidden.children.push_back(std::move(hidden_button));
+        root_widget.children.push_back(std::move(hidden));
+    }
     FrontendWidgetIR button = MakeWidget("newagent");
     button.kind = FrontendWidgetKind::Button;
+    button.enabled = !disable_first_button;
+    if (pointer_routes)
+        button.rectangle = {.left = -220.0F, .top = 100.0F,
+            .width = 160.0F, .height = 80.0F};
     if (hidden_button_ancestor)
     {
         FrontendWidgetIR hidden = MakeWidget("hidden");
@@ -537,10 +622,50 @@ private:
     {
         root_widget.children.push_back(std::move(button));
     }
+    if (pointer_routes)
+    {
+        FrontendWidgetIR load = MakeWidget("loadagent");
+        load.kind = FrontendWidgetKind::Button;
+        load.rectangle = {.left = 60.0F, .top = 100.0F,
+            .width = 160.0F, .height = 80.0F};
+        root_widget.children.push_back(std::move(load));
+    }
     return FrontEndScreenBundleTestAccess::MakeBundle(
         omega::asset::FrontendWidgetDocumentIR{.root = std::move(root_widget)},
         "TITLE", std::move(scopes),
         RetailFrontEndPresentationCapabilityTestAccess::Make(valid_capability));
+}
+
+// Synthetic widget identifiers exercise local preview routing, not owner data.
+[[nodiscard]] FrontEndScreenBundle MakeOptionsBundle(
+    std::string identifier = "options", const bool enabled = true,
+    const bool visible = true)
+{
+    auto visual = MakeQuad("ROOT_root", 320.0F, 224.0F,
+        FrontendColorRgba8IR{.red = 24U, .green = 24U, .blue = 24U, .alpha = 255U});
+    visual.animation_tracks.push_back(omega::asset::FrontendScalarAnimationTrackIR{
+        .target = omega::asset::FrontendScalarAnimationTarget::Opacity,
+        .keys = {{.timeline_tick = 0.0F, .value = 1.0F},
+                 {.timeline_tick = 200.0F, .value = 0.5F}},
+    });
+    auto scope = FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(visual)},
+        FrontEndVisualScope::ResourceSet{"ROOT_root"}, {});
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", std::move(scope));
+    auto root = MakeWidget("ROOT");
+    auto unrelated = MakeWidget("unrelated");
+    unrelated.kind = FrontendWidgetKind::Button;
+    root.children.push_back(std::move(unrelated));
+    auto options = MakeWidget(std::move(identifier));
+    options.kind = FrontendWidgetKind::Button;
+    options.enabled = enabled;
+    options.visible = visible;
+    root.children.push_back(std::move(options));
+    return FrontEndScreenBundleTestAccess::MakeBundle(
+        omega::asset::FrontendWidgetDocumentIR{.root = std::move(root)},
+        "TITLE", std::move(scopes),
+        RetailFrontEndPresentationCapabilityTestAccess::Make());
 }
 
 [[nodiscard]] std::expected<OmegaApp, std::string> CreateRetailApp(
@@ -580,11 +705,12 @@ void CheckAnimatedRetailFrameTextureReuse()
         static_cast<std::uint64_t>(omega::frontend::kCanonicalRasterWidth) *
         omega::frontend::kCanonicalRasterHeight * 4U;
 
-    auto app = CreateDiagnosticApp(nullptr);
-    Check(app.has_value(),
-        "retail-required host starts for animated texture-reuse coverage");
-    if (!app)
-        return;
+    {
+        auto app = CreateDiagnosticApp(nullptr);
+        Check(app.has_value(),
+            "retail-required host starts for animated texture-reuse coverage");
+        if (!app)
+            return;
 
     const FrontEndScreenBundle bundle = MakeAnimatedOpacityBundle();
     const GpuHostSnapshot before = OmegaAppTestAccess::Gpu(*app);
@@ -658,15 +784,589 @@ void CheckAnimatedRetailFrameTextureReuse()
               second_commands.size() == 1U &&
               second_commands.front() == sentinel_command,
         "the second animated compose preserves the handle and sentinel draw list");
-    Check(second.successful_uploads == first.successful_uploads &&
-              second.successful_upload_logical_bytes ==
-                  first.successful_upload_logical_bytes &&
-              second.successful_updates == first.successful_updates + 1U &&
-              second.successful_update_logical_bytes ==
-                  first.successful_update_logical_bytes + logical_bytes &&
-              second.successful_releases == first.successful_releases &&
-              second.textures == first.textures,
-        "the second animated compose updates in place without upload, release, or residency churn");
+        Check(second.successful_uploads == first.successful_uploads &&
+                  second.successful_upload_logical_bytes ==
+                      first.successful_upload_logical_bytes &&
+                  second.successful_updates == first.successful_updates + 1U &&
+                  second.successful_update_logical_bytes ==
+                      first.successful_update_logical_bytes + logical_bytes &&
+                  second.successful_releases == first.successful_releases &&
+                  second.textures == first.textures,
+            "the second animated compose updates in place without upload, release, or residency churn");
+    }
+
+    // Verify end-to-end UpdateRetailFrontEndPresentation advances animated ticks
+    // in place without uploading or releasing textures.
+    {
+        auto live = CreateDiagnosticApp(nullptr);
+        Check(live.has_value(),
+            "diagnostic host starts for live animated UpdateRetailFrontEndPresentation coverage");
+        if (live)
+        {
+            OmegaAppTestAccess::InstallRetailBundle(
+                *live, omega::content::FrontEndScreenKey::Title,
+                MakeAnimatedOpacityBundle());
+            OmegaAppTestAccess::BeginRetailFrontEndPresentation(
+                *live, std::nullopt, false);
+            const auto initial_handle =
+                OmegaAppTestAccess::RetailFrontEndTexture(*live);
+            const GpuHostSnapshot after_begin = OmegaAppTestAccess::Gpu(*live);
+            const std::uint32_t tick_before =
+                OmegaAppTestAccess::RetailAnimationTick(*live);
+            Check(OmegaAppTestAccess::RetailPreviewActive(*live) &&
+                      OmegaAppTestAccess::RetailScreenHasAnimation(*live) &&
+                      initial_handle.valid(),
+                "animated Title preview publishes cleanly via BeginRetailFrontEndPresentation");
+
+            OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+                *live, omega::frontend::presentation::RetailFrontEndNavInput{});
+            OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+                *live, omega::frontend::presentation::RetailFrontEndNavInput{});
+            const GpuHostSnapshot after_ticks = OmegaAppTestAccess::Gpu(*live);
+            Check(OmegaAppTestAccess::RetailFrontEndTexture(*live) == initial_handle &&
+                      OmegaAppTestAccess::RetailAnimationTick(*live) == tick_before + 2U &&
+                      after_ticks.successful_uploads == after_begin.successful_uploads &&
+                      after_ticks.successful_releases == after_begin.successful_releases &&
+                      after_ticks.successful_updates == after_begin.successful_updates + 2U &&
+                      after_ticks.textures == after_begin.textures,
+                "repeated UpdateRetailFrontEndPresentation ticks update the resident texture in place");
+        }
+    }
+}
+
+void CheckElapsedRetailAnimation()
+{
+    using namespace std::chrono;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for elapsed menu animation coverage");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, omega::content::FrontEndScreenKey::Title, MakeAnimatedOpacityBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    Check(OmegaAppTestAccess::RetailPreviewActive(*app) &&
+              OmegaAppTestAccess::RetailScreenHasAnimation(*app),
+        "elapsed animation fixture publishes an animated menu");
+    if (!OmegaAppTestAccess::RetailPreviewActive(*app))
+        return;
+
+    const auto config = OmegaAppTestAccess::FrameConfig(*app);
+    const auto step = config.simulation_step;
+    // Subtract the first half instead of assuming an even nanosecond step.
+    const auto first_half = step / 2;
+    const auto second_half = step - first_half;
+    const auto initial_tick = OmegaAppTestAccess::RetailAnimationTick(*app);
+    const auto initial_gpu = OmegaAppTestAccess::Gpu(*app);
+    const auto texture = OmegaAppTestAccess::RetailFrontEndTexture(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, first_half);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == first_half &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == initial_gpu.successful_updates,
+        "the first split half retains elapsed time without advancing or updating the GPU");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, second_half);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 1U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == nanoseconds::zero() &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == initial_gpu.successful_updates + 1U,
+        "two precisely split halves advance one animation tick and publish once");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, step * 3);
+    const auto after_three = OmegaAppTestAccess::Gpu(*app);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 4U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == nanoseconds::zero() &&
+              after_three.successful_updates == initial_gpu.successful_updates + 2U,
+        "a three-step elapsed interval advances three animation ticks with one publication");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, first_half);
+    const auto before_nonpositive = OmegaAppTestAccess::Gpu(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds::zero());
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds{-1});
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds::min());
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 4U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == first_half &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_nonpositive.successful_updates,
+        "zero and negative elapsed preserve a pending half-step without publication");
+
+    OmegaAppTestAccess::ForceStaleRetailTextureGeneration(*app);
+    Check(OmegaAppTestAccess::RetailPreviewActive(*app),
+        "a stale nonzero texture generation reaches the GPU publication path");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, nullptr, step + second_half);
+    OmegaAppTestAccess::RestoreRetailTextureInvariant(*app, texture);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 4U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == first_half &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_nonpositive.successful_updates,
+        "failed GPU publication preserves the tick and the preexisting elapsed remainder");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, second_half);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 5U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == nanoseconds::zero() &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_nonpositive.successful_updates + 1U,
+        "recovery completes the preserved half-step without retaining rejected elapsed time");
+
+    const auto before_clamp = OmegaAppTestAccess::Gpu(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, nanoseconds::max());
+    const auto clamped_ticks = static_cast<std::uint32_t>(config.max_frame_delta / step);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 5U + clamped_ticks &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == config.max_frame_delta % step &&
+              OmegaAppTestAccess::Gpu(*app).successful_updates == before_clamp.successful_updates + 1U,
+        "maximum elapsed clamps to the scheduler frame limit and publishes once");
+
+    OmegaAppTestAccess::SetRetailAnimationTick(*app, std::numeric_limits<std::uint32_t>::max() - 1U);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, step * 3);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == std::numeric_limits<std::uint32_t>::max(),
+        "a multi-step animation interval saturates at UINT32_MAX without wrapping");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, nullptr, step);
+    Check(OmegaAppTestAccess::RetailAnimationTick(*app) == std::numeric_limits<std::uint32_t>::max(),
+        "further elapsed time keeps the saturated animation tick");
+    const auto final_gpu = OmegaAppTestAccess::Gpu(*app);
+    Check(OmegaAppTestAccess::RetailFrontEndTexture(*app) == texture &&
+              final_gpu.successful_uploads == initial_gpu.successful_uploads &&
+              final_gpu.successful_releases == initial_gpu.successful_releases &&
+              final_gpu.textures == initial_gpu.textures,
+        "elapsed animation retains the resident texture without uploads or releases");
+}
+
+void CheckRunPropagatesRetailAnimationElapsed()
+{
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for Run menu elapsed propagation");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, omega::content::FrontEndScreenKey::Title, MakeAnimatedOpacityBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    const auto initial_tick = OmegaAppTestAccess::RetailAnimationTick(*app);
+    const auto step = OmegaAppTestAccess::FrameConfig(*app).simulation_step;
+    OmegaAppTestAccess::OverrideNextRunElapsed(*app, step * 3);
+    const auto run = app->Run(1);
+    Check(run && run->rendered_frames == 1 &&
+              OmegaAppTestAccess::RetailAnimationTick(*app) == initial_tick + 3U &&
+              OmegaAppTestAccess::RetailAnimationRemainder(*app) == std::chrono::nanoseconds::zero(),
+        "Run propagates its measured elapsed override to the animated menu");
+}
+
+// Every edge goes through SDL and Run; a fixed elapsed override makes modal
+// animation assertions independent of GPU timing. No save command is injected.
+void PumpOptionsKey(OmegaApp& app, const SDL_Scancode key, const bool pressed)
+{
+    SDL_Event event{};
+    event.type = pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.scancode = key;
+    event.key.down = pressed;
+    Check(SDL_PushEvent(&event), "Options keyboard event enqueues");
+    OmegaAppTestAccess::OverrideNextRunElapsed(
+        app, OmegaAppTestAccess::FrameConfig(app).simulation_step);
+    const auto run = app.Run(1);
+    Check(run && run->rendered_frames == 1U && !run->quit_requested,
+        "Options keyboard frame renders without quitting");
+}
+
+// The Options fixtures own a real, visible window, and Run drains the whole SDL
+// queue. Real cursor motion over that window would hover-select on an idle
+// frame, and a real focus loss would clear the pending command, so
+// keyboard-only scenarios disable those OS event types for their duration.
+// SDL_SetEventEnabled(type, false) also discards already-queued events of that
+// type. Construct after the app (SDL_Quit resets the enabled set) so the prior
+// state is restored before the app shuts SDL down.
+// Ownership: none; holds only the prior enabled flags. Not copyable or movable.
+// Thread affinity: the SDL event thread (the test's main thread).
+class ScopedOsPointerAndFocusEventsDisabled final
+{
+public:
+    enum class Motion : bool
+    {
+        Disabled,
+        Enabled,
+    };
+
+    explicit ScopedOsPointerAndFocusEventsDisabled(
+        const Motion motion = Motion::Disabled) noexcept
+    {
+        for (std::size_t index = 0U; index < kTypes.size(); ++index)
+        {
+            was_enabled_[index] = SDL_EventEnabled(kTypes[index]);
+            if (kTypes[index] != static_cast<Uint32>(SDL_EVENT_MOUSE_MOTION) ||
+                motion == Motion::Disabled)
+                SDL_SetEventEnabled(kTypes[index], false);
+        }
+    }
+
+    ~ScopedOsPointerAndFocusEventsDisabled() noexcept
+    {
+        for (std::size_t index = 0U; index < kTypes.size(); ++index)
+            SDL_SetEventEnabled(kTypes[index], was_enabled_[index]);
+    }
+
+    ScopedOsPointerAndFocusEventsDisabled(
+        const ScopedOsPointerAndFocusEventsDisabled&) = delete;
+    ScopedOsPointerAndFocusEventsDisabled& operator=(
+        const ScopedOsPointerAndFocusEventsDisabled&) = delete;
+
+private:
+    static constexpr std::array<Uint32, 5U> kTypes{
+        SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_BUTTON_DOWN,
+        SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_WHEEL,
+        SDL_EVENT_WINDOW_FOCUS_LOST};
+    std::array<bool, 5U> was_enabled_{};
+};
+
+enum class OsMotionDelivery
+{
+    NoWindow,
+    Dropped,
+    Queued,
+};
+
+// Delivers pointer motion over the center of the app window the way SDL's own
+// mouse sender does: it consults SDL_EventEnabled and only then queues.
+// SDL_PushEvent itself does not apply that gate, so pushing unconditionally
+// would bypass the guard above and prove nothing about real OS motion. The
+// real cursor is never moved.
+[[nodiscard]] OsMotionDelivery DeliverOsStyleMotionOverWindowCenter() noexcept
+{
+    int window_count = 0;
+    SDL_Window** const windows = SDL_GetWindows(&window_count);
+    if (windows == nullptr)
+        return OsMotionDelivery::NoWindow;
+    SDL_WindowID target = 0U;
+    int width = 0;
+    int height = 0;
+    for (int index = 0; index < window_count && target == 0U; ++index)
+    {
+        const SDL_WindowID id =
+            windows[index] != nullptr ? SDL_GetWindowID(windows[index]) : 0U;
+        if (id != 0U && SDL_GetWindowSize(windows[index], &width, &height) &&
+            width > 0 && height > 0)
+        {
+            target = id;
+        }
+    }
+    SDL_free(windows);
+    if (target == 0U)
+        return OsMotionDelivery::NoWindow;
+    if (!SDL_EventEnabled(SDL_EVENT_MOUSE_MOTION))
+        return OsMotionDelivery::Dropped;
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_MOTION;
+    event.motion.windowID = target;
+    event.motion.x = static_cast<float>(width) * 0.5F;
+    event.motion.y = static_cast<float>(height) * 0.5F;
+    return SDL_PushEvent(&event) ? OsMotionDelivery::Queued
+                                 : OsMotionDelivery::NoWindow;
+}
+
+void RunOptionsIdleFrame(OmegaApp& app)
+{
+    OmegaAppTestAccess::OverrideNextRunElapsed(
+        app, OmegaAppTestAccess::FrameConfig(app).simulation_step);
+    const auto run = app.Run(1);
+    Check(run && run->rendered_frames == 1U && !run->quit_requested,
+        "Options idle frame renders without quitting");
+}
+
+void CheckPreviewOptionsModal()
+{
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+    for (const auto close_key : {SDL_SCANCODE_ESCAPE, SDL_SCANCODE_F2})
+    {
+        auto app = CreateDiagnosticApp(nullptr);
+        Check(app.has_value(), "diagnostic host starts for Options modal coverage");
+        if (!app)
+            return;
+        const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
+        OmegaAppTestAccess::InstallRetailBundle(
+            *app, FrontEndScreenKey::Title, MakeOptionsBundle());
+        OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+        Check(OmegaAppTestAccess::RetailPreviewActive(*app) &&
+                  OmegaAppTestAccess::RetailScreenHasAnimation(*app) &&
+                  !app->sandbox_3d_active(),
+            "animated synthetic Title publishes without a sandbox");
+        PumpOptionsKey(*app, SDL_SCANCODE_F2, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_F2, false);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app),
+            "F2 alone does not open Options from the preview menu");
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, false);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app),
+            "Enter on an unrelated Title button does not open Options");
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        const RetailFrontEndNavState selected{.screen = FrontEndScreenKey::Title,
+            .selected = 1U};
+        Check(OmegaAppTestAccess::RetailNav(*app) == selected,
+            "SDL navigation selects the explicit options widget");
+        Check(DeliverOsStyleMotionOverWindowCenter() == OsMotionDelivery::Dropped,
+            "pointer motion over the window is dropped while keyboard-only coverage runs");
+        RunOptionsIdleFrame(*app);
+        Check(OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == selected,
+            "an idle frame after dropped pointer motion keeps the keyboard-selected options widget");
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
+        Check(OmegaAppTestAccess::PcControlsOwnPresentation(*app) &&
+                  !app->sandbox_3d_active(),
+            "Enter on enabled Title options opens the existing PC panel without a sandbox");
+        const auto modal_tick = OmegaAppTestAccess::RetailAnimationTick(*app);
+        const auto modal_remainder = OmegaAppTestAccess::RetailAnimationRemainder(*app);
+        const auto simulation = OmegaAppTestAccess::Simulation(*app);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, false);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        Check(OmegaAppTestAccess::PcControlsOwnPresentation(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailAnimationTick(*app) == modal_tick &&
+                  OmegaAppTestAccess::RetailAnimationRemainder(*app) == modal_remainder &&
+                  SameSimulationState(OmegaAppTestAccess::Simulation(*app), simulation),
+            "modal keys leave published Title navigation, animation and simulation frozen");
+        PumpOptionsKey(*app, close_key, true);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app) &&
+                  OmegaAppTestAccess::RetailPreviewActive(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == selected,
+            "Escape or F2 closes Options to the same published Title selection");
+        PumpOptionsKey(*app, close_key, false);
+        OmegaAppTestAccess::OverrideNextRunElapsed(
+            *app, OmegaAppTestAccess::FrameConfig(*app).simulation_step);
+        const auto idle = app->Run(1);
+        Check(idle && !idle->quit_requested &&
+                  !OmegaAppTestAccess::PcControlsOpen(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == selected &&
+                  OmegaAppTestAccess::RetailAnimationTick(*app) > modal_tick,
+            "close and release edges do not leak or reopen; Title animation resumes");
+    }
+}
+
+// Control for the guard above: with pointer motion left enabled, the same
+// delivery reaches the app and the idle frame hover-selects, so the keyboard
+// scenarios are not passing because the pointer feature is off everywhere.
+void CheckPreviewPointerMotionStillHoverSelects()
+{
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for the pointer motion control");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeOptionsBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    {
+        const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        const RetailFrontEndNavState keyboard{.screen = FrontEndScreenKey::Title,
+            .selected = 1U};
+        Check(OmegaAppTestAccess::RetailNav(*app) == keyboard,
+            "pointer motion control starts on the keyboard-selected options widget");
+    }
+    // Buttons, wheel and focus loss stay disabled; only motion is live. Both
+    // synthetic Title buttons cover the frame, so any in-window motion hits 0.
+    const ScopedOsPointerAndFocusEventsDisabled motion_only(
+        ScopedOsPointerAndFocusEventsDisabled::Motion::Enabled);
+    Check(DeliverOsStyleMotionOverWindowCenter() == OsMotionDelivery::Queued,
+        "pointer motion over the window enqueues while pointer events are enabled");
+    RunOptionsIdleFrame(*app);
+    const RetailFrontEndNavState hovered{.screen = FrontEndScreenKey::Title,
+        .selected = 0U};
+    Check(OmegaAppTestAccess::RetailNav(*app) == hovered &&
+              OmegaAppTestAccess::RetailComposedNav(*app) == hovered,
+        "enabled pointer motion still hover-selects the button under it on an idle frame");
+}
+
+void CheckPreviewOptionsPointer()
+{
+    using omega::app::ControlsCommand;
+    using omega::app::InputPumpResult;
+    using omega::app::PcControlRegion;
+    using omega::app::PreviewPointerSample;
+    using omega::content::FrontEndScreenKey;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "host for the PC editor pointer fixture starts");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeOptionsBundle());
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    InputPumpResult command{};
+    command.controls_command = ControlsCommand::Open;
+    OmegaAppTestAccess::EditControls(*app, command);
+    const auto before = app->active_input_binding_profile();
+    const auto panel = [&] { return OmegaAppTestAccess::Controls(*app); };
+    // The 640x448 editor occupies x=[0,1280), y=[64,960) in this window.
+    const auto point = [&](std::uint32_t x, std::uint32_t y, bool press = true) {
+        constexpr auto edge = omega::runtime::kNormalizedInputExtent;
+        InputPumpResult event{};
+        event.controls_pointer = PreviewPointerSample{
+            .position = {.x = x * edge / 1280U, .y = y * edge / 1024U},
+            .width_pixels = 1280U, .height_pixels = 1024U, .pressed = press};
+        OmegaAppTestAccess::EditControls(*app, event);
+    };
+    point(740U, 300U);
+    Check(panel() && panel()->selected == 8U && !panel()->capturing,
+        "clicking a right-column action selects it without starting capture");
+    point(80U, 300U, false);
+    Check(panel() && panel()->selected == 8U && panel()->hover.region == PcControlRegion::Row &&
+              panel()->hover.action == 0U, "hover does not retarget Clear");
+    const auto updates = OmegaAppTestAccess::Gpu(*app).successful_updates;
+    point(81U, 300U, false);
+    Check(OmegaAppTestAccess::Gpu(*app).successful_updates == updates,
+        "motion within the same region does not upload another texture");
+    point(500U, 30U);
+    Check(panel() && panel()->selected == 8U && !panel()->secondary &&
+              panel()->hover.region == PcControlRegion::None,
+        "pressing the letterbox leaves the selected action and slot unchanged");
+    point(540U, 155U);
+    point(440U, 750U);
+    Check(panel() && panel()->selected == 7U && panel()->secondary && panel()->capturing,
+        "slot and keycap clicks arm the requested secondary");
+    command.controls_command = ControlsCommand::Bind;
+    command.captured_binding = omega::runtime::NeutralControlBinding::Mouse(
+        omega::runtime::NeutralMouseButton::Middle);
+    OmegaAppTestAccess::EditControls(*app, command);
+    auto draft = before;
+    draft.actions[static_cast<std::size_t>(omega::runtime::LogicalInputAction::Jump)].secondary =
+        command.captured_binding;
+    point(1140U, 830U);
+    Check(panel() && panel()->draft == draft && panel()->status.starts_with("SAVE FAILED") &&
+              app->active_input_binding_profile() == before,
+        "a failed mouse save leaves the draft intact and the active profile unchanged");
+    point(80U, 300U, false);
+    point(940U, 830U);
+    Check(panel() && panel()->selected == 7U && panel()->draft == before,
+        "Clear removes the chosen secondary after moving across another action");
+    point(1000U, 155U);
+    Check(!panel() && OmegaAppTestAccess::RetailPreviewActive(*app),
+        "Close releases the editor and keeps the live preview");
+}
+
+void CheckMovieBrowserReturn(const bool timeout)
+{
+    using omega::app::ControlsCommand;
+    using omega::content::FrontEndScreenKey;
+    using Access = OmegaAppTestAccess;
+    auto observation = std::make_shared<GeneratedMovieObservation>();
+    auto app = CreateDiagnosticApp(std::make_unique<GeneratedOpeningMovie>(observation));
+    Check(app.has_value(), "test host starts with a generated movie");
+    if (!app)
+        return;
+    const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
+    Access::InstallRetailBundle(*app, FrontEndScreenKey::Title, MakeOptionsBundle());
+    Access::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+
+    // Inject only the suspended page and two-frame generated player. The
+    // normal run loop must keep the page alive and release just the movie.
+    const auto edit = [&](const ControlsCommand command) {
+        omega::app::InputPumpResult event{};
+        event.controls_command = command;
+        Access::EditControls(*app, event);
+    };
+    edit(ControlsCommand::Open);
+    edit(ControlsCommand::Clear);
+    const auto panel = [&] { return Access::Controls(*app); };
+    Check(panel() && !panel()->movies_available, "no mount keeps movie selection unavailable");
+    if (!panel())
+        return;
+    const auto draft = panel()->draft;
+    const auto active = app->active_input_binding_profile();
+    Check(draft != active, "a binding edit remains pending");
+    edit(ControlsCommand::Movies);
+    Check(!panel()->movies, "unavailable movie command cannot replace the editor");
+    if (!Access::InstallMoviePage(*app))
+    {
+        Check(false, "synthetic movie page must publish");
+        return;
+    }
+    const auto before = Access::Gpu(*app);
+    const auto navigation = Access::RetailNav(*app);
+    const auto simulation = Access::Simulation(*app);
+    if (timeout)
+    {
+        Access::OverrideNextRunElapsed(*app, std::chrono::microseconds{kMovieSafetyTicks});
+        const auto result = app->Run(1);
+        Check(result && observation->advance_calls == 1U &&
+                  !Access::HasOpeningMovieTexture(*app) &&
+                  Access::PcControlsOwnPresentation(*app) && panel() && panel()->movies &&
+                  panel()->movies->status == "PLAYBACK INTERRUPTED" && panel()->draft == draft,
+            "a movie safety timeout returns to the draft without claiming playback completed");
+        return;
+    }
+    const auto movie = app->Run(1);
+    Check(movie && Access::HasOpeningMoviePlayback(*app) && panel() && panel()->movies &&
+              panel()->movies->selected == 8U && panel()->draft == draft,
+        "a playing movie suspends the selected page and pending controls");
+    const auto finished = app->Run(1);
+    const auto returned = Access::Gpu(*app);
+    Check(finished && !Access::HasOpeningMoviePlayback(*app) &&
+              !Access::HasOpeningMovieTexture(*app) && observation->destruction_count == 1U &&
+              returned.successful_releases == before.successful_releases + 1U &&
+              returned.successful_uploads == before.successful_uploads &&
+              Access::PcControlsOwnPresentation(*app) && panel() && panel()->movies &&
+              panel()->movies->status == "PLAYBACK FINISHED" && panel()->movies->selected == 8U,
+        "natural completion releases the movie and returns to the same selected row");
+    if (!panel() || !panel()->movies)
+        return;
+
+    const auto press = [&](const SDL_Scancode key) {
+        PumpOptionsKey(*app, key, true);
+        PumpOptionsKey(*app, key, false);
+    };
+    press(SDL_SCANCODE_RETURN);
+    Check(panel() && panel()->movies && panel()->movies->status == "CANNOT PLAY SELECTED MOVIE" &&
+              !Access::HasOpeningMovieTexture(*app) && !Access::HasOpeningMoviePlayback(*app),
+        "a missing mount leaves the browser available for recovery");
+    press(SDL_SCANCODE_LEFT);
+    Check(panel() && panel()->movies && panel()->movies->selected == 0U &&
+              panel()->movies->status.empty(), "navigation clears playback errors");
+    press(SDL_SCANCODE_ESCAPE);
+    Check(panel() && !panel()->movies && panel()->draft == draft &&
+              app->active_input_binding_profile() == active &&
+              Access::RetailNav(*app) == navigation &&
+              SameSimulationState(Access::Simulation(*app), simulation),
+        "leaving the browser keeps edits and does not advance simulation or select a title action");
+    press(SDL_SCANCODE_ESCAPE);
+    Check(!panel() && Access::RetailPreviewActive(*app) && Access::RetailNav(*app) == navigation,
+        "a separate close edge is needed to return to the title");
+}
+
+void CheckPreviewOptionsRoutingBoundary()
+{
+    using omega::content::FrontEndScreenKey;
+    struct Scenario
+    {
+        std::string_view identifier;
+        bool enabled;
+        bool visible;
+        FrontEndScreenKey screen;
+    };
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for Options routing boundary");
+    if (!app)
+        return;
+    const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
+    for (const auto& scenario : {
+             Scenario{"unrelated-options", true, true, FrontEndScreenKey::Title},
+             Scenario{"", true, true, FrontEndScreenKey::Title},
+             Scenario{"options", false, true, FrontEndScreenKey::Title},
+             Scenario{"options", true, false, FrontEndScreenKey::Title},
+             Scenario{"options", true, true, FrontEndScreenKey::CreateAgent}})
+    {
+        OmegaAppTestAccess::InstallRetailBundle(*app, scenario.screen,
+            MakeOptionsBundle(std::string(scenario.identifier), scenario.enabled,
+                scenario.visible));
+        OmegaAppTestAccess::BeginRetailFrontEndPresentation(
+            *app, scenario.screen, true);
+        Check(OmegaAppTestAccess::RetailPreviewActive(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app).screen == scenario.screen,
+            "negative Options fixture publishes the requested screen");
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_DOWN, false);
+        const auto before = OmegaAppTestAccess::RetailNav(*app);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, true);
+        PumpOptionsKey(*app, SDL_SCANCODE_RETURN, false);
+        Check(!OmegaAppTestAccess::PcControlsOpen(*app) &&
+                  OmegaAppTestAccess::RetailNav(*app) == before,
+            "unrelated, empty, disabled, hidden and subpage widgets cannot open Options");
+    }
 }
 
 void CheckRetailNavigationCommitsOnlyAfterPublication()
@@ -753,6 +1453,251 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
     Check(OmegaAppTestAccess::RetailNav(*app).screen ==
               FrontEndScreenKey::Title,
         "Back priority prevents an Accept bundle probe");
+}
+
+void CheckRetailPointerNavigation()
+{
+    using omega::app::PreviewPointerSample;
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavInput;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(),
+        "diagnostic host starts for native preview pointer coverage");
+    if (!app)
+        return;
+
+    auto title = MakeRoutingBundle(true, false, true);
+    Check(OmegaAppTestAccess::SelectableButtonCount(title) == 2U,
+        "pointer fixture excludes the hidden ancestor's full-screen button");
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, std::move(title));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::LoadAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(
+        *app, std::nullopt, false);
+
+    const auto check_nav = [&](const FrontEndScreenKey screen,
+                               const std::uint32_t selected,
+                               const std::string_view message) {
+        const RetailFrontEndNavState expected{.screen = screen,
+            .selected = selected};
+        Check(OmegaAppTestAccess::RetailNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailPreviewActive(*app),
+            message);
+    };
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "pointer fixture starts with the first Title route published");
+    if (!OmegaAppTestAccess::RetailPreviewActive(*app))
+        return;
+
+    // Synthetic geometry: 640x448 Contain in 1280x1024 gives a 1280x896
+    // image at (0,64). Button centers are (360,392) and (920,392).
+    // All samples below are exact fractions of the normalized input extent.
+    constexpr auto extent = omega::runtime::kNormalizedInputExtent;
+    const PreviewPointerSample first{
+        .position = {.x = extent * 9U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    const PreviewPointerSample second{
+        .position = {.x = extent * 23U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    auto click_first = first;
+    click_first.pressed = true;
+    auto click_second = second;
+    click_second.pressed = true;
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &second);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "native hover inverse-maps the fitted image and publishes the second selection");
+
+    for (const auto y : {extent / 32U, extent * 31U / 32U,
+             extent * 3U / 4U})
+    {
+        const PreviewPointerSample miss{
+            .position = {.x = extent / 2U, .y = y},
+            .width_pixels = 1280U, .height_pixels = 1024U, .pressed = true};
+        OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &miss);
+        check_nav(FrontEndScreenKey::Title, 1U,
+            "top/bottom gutter and empty-image clicks never accept the highlighted route");
+    }
+    auto boundary_miss = click_second;
+    boundary_miss.position.x = extent * 27U / 32U; // x=1080: right edge.
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &boundary_miss);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "the second button's exclusive right edge is an inert click");
+    boundary_miss = click_second;
+    boundary_miss.position.y = extent * 59U / 128U; // y=472: bottom edge.
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &boundary_miss);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "the second button's exclusive bottom edge is an inert click");
+    auto invalid_extent = click_first;
+    invalid_extent.width_pixels = 0U;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &invalid_extent);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "a zero-width pointer sample leaves selection and screen unchanged");
+    invalid_extent = click_first;
+    invalid_extent.height_pixels = 0U;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, {}, &invalid_extent);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "a zero-height pointer sample leaves selection and screen unchanged");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.previous = true}, &second);
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "keyboard previous takes priority over a conflicting second-button hover");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.next = true}, &click_first);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "keyboard next takes priority over a conflicting first-button click");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &click_first);
+    check_nav(FrontEndScreenKey::CreateAgent, 0U,
+        "clicking the first button follows its route rather than the hovered second route");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "Back republishes Title before the next pointer route");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &click_second);
+    check_nav(FrontEndScreenKey::LoadAgent, 0U,
+        "a direct second-button click selects and routes in the same frame");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::LoadAgent, MakeRoutingBundle(false));
+    const auto texture = OmegaAppTestAccess::RetailFrontEndTexture(*app);
+    const auto commands = OmegaAppTestAccess::RetailFrontEndDrawCommands(*app);
+    if (commands.size() != 1U)
+    {
+        Check(false, "pointer failure fixture has one published draw command");
+        return;
+    }
+    const auto command = commands.front();
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &click_second);
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "a refused pointer destination preserves the entire prior navigation state");
+    const auto refused_commands =
+        OmegaAppTestAccess::RetailFrontEndDrawCommands(*app);
+    Check(OmegaAppTestAccess::RetailFrontEndTexture(*app) == texture &&
+              refused_commands.size() == 1U && refused_commands.front() == command,
+        "a refused pointer destination preserves the published texture and draw command");
+
+    OmegaAppTestAccess::ForceRetailTextureUpdateFailure(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &second);
+    // Restore the owned resident handle before observing/tearing down the app.
+    OmegaAppTestAccess::RestoreRetailTextureInvariant(*app, texture);
+    check_nav(FrontEndScreenKey::Title, 0U,
+        "a rejected hover publication preserves selection and composed navigation");
+    const auto failed_commands =
+        OmegaAppTestAccess::RetailFrontEndDrawCommands(*app);
+    Check(failed_commands.size() == 1U && failed_commands.front() == command,
+        "a rejected hover publication preserves the prior draw command");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &second);
+    check_nav(FrontEndScreenKey::Title, 1U,
+        "the same hover commits once texture publication succeeds");
+}
+
+void CheckDisabledRetailButtons()
+{
+    using omega::app::PreviewPointerSample;
+    using omega::content::FrontEndScreenKey;
+    using omega::frontend::presentation::RetailFrontEndNavInput;
+    using omega::frontend::presentation::RetailFrontEndNavState;
+
+    auto title = MakeRoutingBundle(true, false, true, true);
+    Check(OmegaAppTestAccess::SelectableButtonCount(title) == 1U,
+        "a visible disabled first button consumes no selection ordinal");
+    auto disabled_only = MakeRoutingBundle(true, false, false, true);
+    Check(OmegaAppTestAccess::SelectableButtonCount(disabled_only) == 0U,
+        "a screen containing only a disabled button has no keyboard targets");
+
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "diagnostic host starts for disabled-button coverage");
+    if (!app)
+        return;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, std::move(title));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::LoadAgent, MakeRoutingBundle(true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    const auto check_nav = [&](const FrontEndScreenKey screen,
+                               const std::string_view message) {
+        const RetailFrontEndNavState expected{.screen = screen, .selected = 0U};
+        Check(OmegaAppTestAccess::RetailNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailComposedNav(*app) == expected &&
+                  OmegaAppTestAccess::RetailPreviewActive(*app),
+            message);
+    };
+    check_nav(FrontEndScreenKey::Title,
+        "the enabled route after a disabled button starts at ordinal zero");
+
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.next = true});
+    check_nav(FrontEndScreenKey::Title,
+        "keyboard next cannot select an additional disabled-button ordinal");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.previous = true});
+    check_nav(FrontEndScreenKey::Title,
+        "keyboard previous keeps the sole enabled route at ordinal zero");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.accept = true});
+    check_nav(FrontEndScreenKey::LoadAgent,
+        "keyboard accept at ordinal zero skips the disabled CreateAgent route");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+
+    // Same synthetic geometry as CheckRetailPointerNavigation: the first
+    // button is disabled, and the second button remains enabled.
+    constexpr auto extent = omega::runtime::kNormalizedInputExtent;
+    PreviewPointerSample disabled{
+        .position = {.x = extent * 9U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    PreviewPointerSample enabled{
+        .position = {.x = extent * 23U / 32U, .y = extent * 49U / 128U},
+        .width_pixels = 1280U, .height_pixels = 1024U};
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &enabled);
+    check_nav(FrontEndScreenKey::Title,
+        "hovering the enabled second button uses the compacted ordinal zero");
+    const auto before_disabled_hover = OmegaAppTestAccess::Gpu(*app);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &disabled);
+    check_nav(FrontEndScreenKey::Title,
+        "hovering a disabled button preserves the enabled selection");
+    Check(OmegaAppTestAccess::Gpu(*app).successful_updates ==
+              before_disabled_hover.successful_updates,
+        "a disabled-button hover publishes no focus change");
+    disabled.pressed = true;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &disabled);
+    check_nav(FrontEndScreenKey::Title,
+        "clicking the disabled button cannot activate its CreateAgent route");
+    enabled.pressed = true;
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &enabled);
+    check_nav(FrontEndScreenKey::LoadAgent,
+        "the enabled neighbor still accepts a direct pointer click");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.back = true});
+
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, std::move(disabled_only));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, std::nullopt, false);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.next = true});
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
+        *app, RetailFrontEndNavInput{.accept = true});
+    check_nav(FrontEndScreenKey::Title,
+        "keyboard accept remains inert when every button is disabled");
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, {}, &disabled);
+    check_nav(FrontEndScreenKey::Title,
+        "pointer accept remains inert when every button is disabled");
 }
 
 void CheckStartScreenOverrideIsTransactional()
@@ -995,6 +1940,7 @@ void CheckBoundaryAfterMovie()
         "retail-required host retains generated opening playback");
     if (!app)
         return;
+    const ScopedOsPointerAndFocusEventsDisabled os_events_disabled;
 
     const GpuHostSnapshot before_gpu = OmegaAppTestAccess::Gpu(*app);
     const auto before_simulation = OmegaAppTestAccess::Simulation(*app);
@@ -1032,14 +1978,33 @@ void CheckBoundaryAfterMovie()
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    CheckAnimatedRetailFrameTextureReuse();
-    CheckRetailNavigationCommitsOnlyAfterPublication();
-    CheckStartScreenOverrideIsTransactional();
-    CheckPreviewProvenanceAndActivationBoundary();
-    CheckBoundaryWithoutMovie();
-    CheckBoundaryAfterMovie();
+    const std::string_view group = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && group != "--preview" && group != "--options"))
+        return EXIT_FAILURE;
+    if (group.empty() || group == "--preview")
+    {
+        CheckAnimatedRetailFrameTextureReuse();
+        CheckElapsedRetailAnimation();
+        CheckRunPropagatesRetailAnimationElapsed();
+        CheckRetailNavigationCommitsOnlyAfterPublication();
+        CheckRetailPointerNavigation();
+        CheckDisabledRetailButtons();
+        CheckStartScreenOverrideIsTransactional();
+        CheckPreviewProvenanceAndActivationBoundary();
+        CheckBoundaryWithoutMovie();
+        CheckBoundaryAfterMovie();
+    }
+    if (group.empty() || group == "--options")
+    {
+        CheckPreviewOptionsModal();
+        CheckPreviewPointerMotionStillHoverSelects();
+        CheckPreviewOptionsPointer();
+        CheckMovieBrowserReturn(false);
+        CheckMovieBrowserReturn(true);
+        CheckPreviewOptionsRoutingBoundary();
+    }
 
     if (failures != 0)
     {

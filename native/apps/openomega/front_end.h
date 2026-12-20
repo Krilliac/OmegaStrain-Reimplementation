@@ -1,8 +1,10 @@
 #pragma once
 
+#include "omega/profiles/campaign_progress.h"
 #include "omega/profiles/character_catalog.h"
 #include "omega/profiles/profile_catalog.h"
 #include "omega/runtime/content_startup.h"
+#include "omega/runtime/input_bindings.h"
 #include "omega/runtime/texture_storage_topology_debug_image.h"
 
 #include <array>
@@ -509,11 +511,10 @@ struct FrontEndView
 }
 
 // [any thread; reentrant] Pure player-flow reducer. Title exposes exactly
-// Create Agent, Load Agent, and Quit. Profile identities remain an internal
-// owner boundary: an explicit title confirmation may publish CreateProfileOwner
-// or ConfirmProfileOwner, but ProfileOwnerStaging is never reached by a normal
-// title route. Agent creation and selection are distinct modes. Every projected
-// state that assumes a durable side effect carries the corresponding command;
+// Create Agent, Load Agent, and Quit. With one available owner, a title
+// confirmation can confirm it directly. Multiple PC owners require a separate
+// choice before any persistence command. Creation and selection are distinct.
+// Each state that assumes a durable side effect carries the corresponding command.
 // OmegaApp applies that command before publishing the state.
 //
 // Cancel has priority over primary, primary over navigation. Navigation clamps
@@ -611,6 +612,15 @@ struct FrontEndView
             }
             if (!capabilities.supports_character_selection)
                 return FrontEndReduction{.state = state};
+
+            if (selectable_profiles > 1U)
+            {
+                // Opening the list cannot confirm the first owner or reuse
+                // another owner's character. A separate press chooses a row.
+                state.mode = FrontEndMode::ProfileOwnerStaging;
+                state.selected_character_slot = FrontEndCharacterSlot::First;
+                return FrontEndReduction{.state = state};
+            }
 
             if (state.selected_main_row == FrontEndMainRow::LoadAgent)
             {
@@ -868,6 +878,10 @@ struct FrontEndView
                                                                       FrontEndCapabilities capabilities = {});
 [[nodiscard]] runtime::DebugImage BuildProjectFrontEndDiagnosticPlayImage();
 [[nodiscard]] runtime::DebugImage BuildProjectFrontEndControlsImage();
+[[nodiscard]] runtime::DebugImage BuildProjectFrontEndBriefingSummaryImage(
+    const profiles::CampaignSummary &summary, std::string_view selected_scene_label, bool scene_unlocked);
+[[nodiscard]] runtime::DebugImage BuildProjectFrontEndInteractiveControlsImage(
+    const runtime::InputBindingProfile &profile, std::size_t selected_action_index, bool dirty_unsaved);
 
 // Builds the exact project-owned E-0066 three-block topology fixture and
 // returns its fully owned metadata-only diagnostic image.

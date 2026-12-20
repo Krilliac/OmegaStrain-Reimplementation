@@ -13,6 +13,27 @@
 namespace omega::vfs
 {
 inline constexpr std::uint64_t kDefaultMaximumReadBytes = 512ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kDefaultMaximumListEntries = 65'536U;
+
+struct VfsFileEntry
+{
+    std::string game_path;
+    std::uint64_t byte_size = 0U;
+};
+
+enum class VfsListingFailure : std::uint8_t
+{
+    InvalidPrefix,
+    Source,
+    EntryLimit,
+    Unavailable,
+};
+
+struct VfsListingError
+{
+    VfsListingFailure code;
+    std::string message;
+};
 
 // Game paths are ASCII, slash-separated, relative, and case-insensitive.
 [[nodiscard]] std::expected<std::string, std::string> NormalizeGamePath(std::string_view path);
@@ -60,10 +81,34 @@ public:
         std::string_view game_path,
         std::uint64_t maximum_bytes = kDefaultMaximumReadBytes) const;
 
+    // [any thread after Freeze(); thread-safe] Streams a bounded byte slice directly from the
+    // winning mount (e.g. an ISO9660 file or ISO-backed HOG member) without materializing the full
+    // payload in memory.
+    [[nodiscard]] std::expected<void, std::string> ReadRange(
+        std::string_view game_path, std::uint64_t offset, std::span<std::byte> output) const;
+
     // [any thread after Freeze(); thread-safe] Returns immutable indexed size metadata while
     // revalidating the backing source identity where the mount supports it.
     [[nodiscard]] std::expected<std::uint64_t, std::string> FileSize(
         std::string_view game_path) const;
+
+    // [any thread after Freeze(); thread-safe] Returns lexicographically sorted, top-mount-
+    // deduplicated file entries matching an empty prefix (all files) or a normalized directory/file
+    // path prefix on segment boundaries.
+    [[nodiscard]] std::expected<std::vector<VfsFileEntry>, std::string> ListFileEntries(
+        std::string_view prefix = {},
+        std::size_t maximum_entries = kDefaultMaximumListEntries) const;
+
+    // Same frozen listing, with a typed cause for callers that must distinguish
+    // an entry cap from a changed backing file without parsing diagnostic text.
+    [[nodiscard]] std::expected<std::vector<VfsFileEntry>, VfsListingError> ListFileEntriesChecked(
+        std::string_view prefix, std::size_t maximum_entries) const;
+
+    // [any thread after Freeze(); thread-safe] Convenience wrapper returning sorted normalized game
+    // paths matching prefix.
+    [[nodiscard]] std::expected<std::vector<std::string>, std::string> ListFiles(
+        std::string_view prefix = {},
+        std::size_t maximum_entries = kDefaultMaximumListEntries) const;
 
     // [any thread after Freeze(); thread-safe]
     [[nodiscard]] bool Contains(std::string_view game_path) const;

@@ -2200,3 +2200,1260 @@ camera/placement/visibility, or PCSX2 equivalence. The strongest remaining block
 loaded canonical geometry into a rendered frame is not this camera — it is the missing project-owned
 page-selection policy over `CanonicalLevelRenderPages` that ADR 0007 already names as future work, and
 which needs no additional owner-side observation to design.
+
+## Developer canonical level viewer, asset-recon vertical slice, provisional decoders, and bounded gameplay core (E-0131, E-0132, 2026-12-16)
+
+- **Canonical level viewer (`E-0131`):** Closes the ADR 0007 / E-0130 page-selection and app-wiring gap
+  behind the explicit developer-only CLI flag `--canonical-level-view` (requiring
+  `--developer-diagnostics`, failing closed under `RetailRequired`, `--probe-only`, `--capture-run`, or
+  missing loaded level content). `omega::runtime::CanonicalLevelViewerModel` composes
+  `BuildCanonicalLevelScene`, `BuildCanonicalLevelDiagnosticViewCamera`, and
+  `BuildCanonicalLevelRenderPages` across every source-order page of at most 63 meshes without silent
+  truncation, carries path-free accounting (`total_source_cells == renderable_cells + non_renderable_cells`),
+  and provides bounded diagnostic orbit/pan/zoom/wireframe camera control whose clip depth stays within
+  `[0.1, 0.9]`. `OmegaApp` uses transactional page switching (128-slot mesh pool capacity so a target
+  page uploads completely before releasing the prior page, rolling back with zero leaks on failure) and
+  non-colliding `DiagnosticPlay`-only hotkeys. Verified with synthetic 67-cell (65 renderable + 2 empty
+  -> 2 pages: 63 + 2) GPU tests, transactional tight-pool rollback, offscreen `CaptureFrameRgba8`
+  readback, `RetailRequired`/menu isolation, and zero-resident teardown.
+- **Asset-reconnaissance vertical slice & front-end artifact-set preflight (`E-0131`):** Adds
+  `omega::content::RunAssetReconnaissance` / `RunAssetReconnaissanceOnDirectory` registering all 18
+  tracked format families (excluding `.pss`/`.pf`/`.tm2` from suffix-wide canonical decoding), all 12
+  terminal outcomes, nested HOG traversal, directory cycle detection, post-loop iterator error checks,
+  independent `enumerated_nodes == SumOutcomeCounts() + directories_traversed + skipped_by_limit`
+  reconciliation, identity-free public JSON reports, opt-in private record sinks, and bounded observer
+  drop accounting. Adds `tools/validate_frontend_artifact_set.py` (with 71 tests) for independent
+  phase-v2/scene-v1/frontend-trace-v1 preflight validation without inventing an unsupported join.
+- **Bounded texture name lookup, provisional retail decoders, free-fly camera, and native simulation
+  core (`E-0132`):** Adds caller-policy-explicit lexical texture name lookup to `LevelTextureStore`,
+  provisional `omega::retail` `DecodeVumVisualGeometry` and `DecodePopGameObjects` adapters (synced into
+  `analysis/formats/DECODER-COVERAGE.md`), pure retail navigation reducer tests, bounded project
+  `FreeFlyCamera`, and the project-owned `omega_gameplay` simulation core (`character_controller`,
+  `objective_tracker`, `mission_data`, `mission_trigger`, `npc_ai`, `combat`), with `_GAMEPLAY_EDGES`
+  extended strictly to `omega_assets` while still rejecting `omega_retail_formats`, `omega_content`, and
+  `omega_archive`.
+- **Still unclaimed:** Retail camera, placement, visibility, lighting, material/texture binding, retail
+  gameplay/AI/combat/objective parity, live production app wiring of `FreeFlyCamera` or the new
+  `omega_gameplay` modules, and PCSX2 equivalence remain unclaimed and pending future integration.
+
+## Wave 3 Full-Port Vertical Slices: Depth/Textured 3D GPU, `--3d-sandbox`, Mission Ring, AudioMixer, SDK-1/2/3/7, M6/M7/M8/M10, and Tooling (E-0133, E-0134, E-0135, 2026-12-16)
+
+- **3D GPU Depth Buffer, Textured UV Pipeline & `--3d-sandbox` (`E-0133`):**
+  - `SdlGpuHost` now creates a fail-soft 3D depth-stencil target (`D32_FLOAT` -> `D24_UNORM_S8_UINT` ->
+    `D16_UNORM`, resize-before-release, stencil load/store ops restricted to stencil formats, `cull_mode = NONE`
+    preserved pending winding evidence) and an in-house HLSL/DXIL textured mesh pipeline (`shaders/openomega/`,
+    `native/apps/openomega/sdl_shaders/`, portable `tools/compile_shaders.ps1`) with optional per-vertex UVs and
+    `RenderMeshDrawCommand::texture`. Verified on live Direct3D12 hardware with near-first/far-second depth
+    occlusion and 4-quadrant UV checker readback (`omega_sdl_gpu_mesh_smoke`).
+  - `OmegaApp` extracts transactional `AdoptLevelContent(...)`, adds `LogService::WouldWrite`, and wires the
+    developer-only `--3d-sandbox` mode (requiring `--developer-diagnostics`, mutually exclusive with
+    `RetailRequired`, `--probe-only`, `--capture-run`, and `--canonical-level-view`) composing Z-up
+    `ThirdPersonFollow`/`FreeFly` cameras with `CharacterController`, `MissionTrigger`, `ObjectiveTracker`,
+    `NpcAi`, and `Combat`, verified live in `omega_3d_sandbox_app_tests` and `openomega.exe`.
+  - Adds constrained observed-form `retail_mission_ring` + `analysis/formats/MISSION-RING.md` +
+    `tools/measure_mission_ring_state.py`, zero-allocation-on-mix bounded `omega::runtime::AudioMixer` / VAG
+    clip bank, and policy-explicit provisional `omega::content::LevelRenderBridge`.
+- **SDK-1/2/3/7 Asset Pipeline, `omega_tool` CLIs & RE/Bridge Tooling (`E-0134`):**
+  - Adds SDK-1 `AssetImporter` (`ImportAssetBytes` across all 8 canonical semantic decoders while classifying
+    envelope/passive families as `InspectionOnlyNotCookable`), SDK-2/3 deterministic `OOCOOK01`
+    `CookedAssetContainer` (FIPS 180-4 SHA-256, `ValidateModelIR` parity, pre-validation reserve bounds,
+    sibling-temp atomic writes across `SpatialMeshIR`, `MaterialCatalogIR`, `TextureStorageIR`, `MonoPcm16IR`,
+    and `ModelIR`), and SDK-7 self-contained GLB/WAV/PNG interchange exporters and validators.
+  - Adds verified native/launcher defect fixes, `omega_tool` `asset-recon-tree` / `vum-visual-inspect-file` /
+    `pop-objects-inspect-file` CLIs + process contract, clean-room hardened `tools/gs_dump_inspect.py`,
+    `tools/analyze_vum_strip_topology.py`, `tools/analyze_vum_batch_pair_alignment.py`, and turnkey
+    `tools/pcsx2_resymbol_bridge.py` (`preflight`, `probe-rsp`, `print-launch-plan`).
+- **M5/M6/M7/M8/M10 Engine Capabilities & Proof (`E-0135`):**
+  - Adds zero-heap fixed-capacity `omega::gameplay::InventoryLoadout`, durable versioned `OOCAMP01`
+    `omega::profiles::CampaignProgressStore` over `SaveDatabase`, clean-room M7 `OOMP0001` multiplayer binary
+    codec (IEEE 802.3 CRC-32) + transactional `MpLobbySession` (`native/src/multiplayer/` gated in
+    `tools/check_native_dependencies.py`), M8 `InputBindingProfile` remapper, and the **M10 retail-independent
+    engine proof** (`omega_engine_proof_sample` + `omega_engine_proof_link_contract` verifying link graph
+    `{omega_assets, omega_simulation, omega_gameplay, omega_persistence, omega_profiles}` with zero retail,
+    content, archive, frontend, SDL, or app-host edges).
+- **Independent adversarial review & verification:** All 5 blocking and 6 important findings from the Wave 3
+  adversarial review were resolved and re-verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX`
+  (569 objects, 0 errors/warnings), 141/141 CTests, 6/6 native GPU smokes, 566/566 Python tests, and all 6
+  repository gates pass. Retail visual/audio/gameplay/save/multiplayer/PCSX2 parity remains unclaimed.
+
+## Wave 4 End-to-End Integration: `omega_assetc`, Textured/Cooked `--3d-sandbox`, `CookedAssetCache`, `MpLobbyController`, `AnimationClip`/`SpatialBvh`, ADR 0013 & Release Package Proof (E-0136, E-0137, 2026-12-16)
+
+- **SDK-3/SDK-6/M9 End-to-End Cooked Asset & Sandbox Wiring (`E-0136`):**
+  - Adds standalone platform-neutral `omega_assetc` (`cook-tree`, single-read TOCTOU-free `verify-package`,
+    staged `export-package` to `.glb`/`.wav`, ancestor-chain symlink/junction checks, `check_native_dependencies.py`
+    rule blocking SDL/`openomega`/`omega_retail_formats`, and `omega_assetc_process_contract` CTest).
+  - Adds `omega::runtime::CookedAssetCache` (immutable generation snapshots, atomic frame-boundary hot-reload
+    with fail-closed rollback, `RetireOldGenerations()`) and `CookedDependencyGraph` (iterative Kahn's algorithm
+    with cycle/missing-dep detection).
+  - Wires textured UV 3D GPU rendering, `InventoryLoadout` ammo/reload/slot-swap, `DefaultInputBindingProfile`
+    action mapping, zero-allocation `AudioMixer` cues (with oversized cooked-clip procedural fallback), and
+    retail-free `--cooked-package=PATH` (`OOCOOK01`) boot directly into `OmegaApp --3d-sandbox` via
+    `omega_runtime::cooked_sandbox_loader`, syncing `LaunchUsage()` across all process and Windows portable
+    package contracts.
+- **M4 Animation/BVH, M7 Lobby Controller, PNG Hardening & SDK-0 Docs (`E-0137`):**
+  - Adds deterministic `AnimationClip` SLERP/pose-blend evaluation (verified end-to-end through `EvaluatePose`,
+    `ComposeSkinningMatrices`, and `SkinVertexPosition`), iterative `SpatialBvh` AABB/raycast broadphase
+    (100% agreement vs brute-force over a 1,152-triangle terrain mesh + double-precision wide-triangle math),
+    strict PNG validation (consecutive `IDAT`, `CINFO <= 7`, scanline filter bytes `0..4`), transport-agnostic
+    `MpLobbyController` bridging `MpMenu` to `MpLobbySession` over a fault-injecting 4-player `SimulatedPacketBus`,
+    unmocked binary GS-dump ↔ `measure_mission_ring_state` integration tests, and **ADR 0013** plus synced
+    `02-Runtime-Architecture.md`, `03-Milestones.md`, and `07-Engine-and-SDK-Roadmap.md`.
+- **Wave 4 review & full Debug + Release verification:** All 3 blocking, 6 important, and 9 nit findings from
+  the Wave 4 independent adversarial review were fixed and re-verified on `ag/omega-integration-20261216`:
+  MSVC Debug `/W4 /WX` (580 objects, 0 errors/warnings), 146/146 Debug CTests, 6/6 Direct3D12 native GPU
+  smokes, MSVC Release x64 shipping+SDK build (0 errors/warnings) + 4/4 Release process/portable-package
+  contracts (`openomega_windows_portable_package_contract`, `openomega_process_contract`,
+  `omega_assetc_process_contract`, `omega_tool_asset_recon_process_contract`), 569/569 Python tests, and all
+  6 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 5 Live Visual Fixes, BVH, Skinned Humanoid, Real UDP Transport, Lock-Free Audio & SDK-6 `OOSCENE1` Authoring (E-0138, E-0139, 2026-12-16)
+
+- **3D Visual Polish, `SpatialBvh`, HUD, Transactional `F5` Hot-Reload & Skinned Actors (`E-0138`):**
+  - Suppresses the legacy 2D magenta actor overlay in `--canonical-level-view` and `--3d-sandbox` (preserving
+    legacy 2D `DiagnosticPlay`), replaces planar UVs with face-normal box-projected UVs across vertical walls,
+    wires `SpatialBvh` collision broadphase + raycast floor spawn + close-wall-safe follow camera pullback,
+    renders an in-place updated project-authored 2D HUD strip (`AMMO`, `SLOT`, `CAM`, `OBJ`, `HP`, `NPC`),
+    adds single-read transactional `F5` `CookedAssetCache` hot-reload with GPU rollback, and adds fail-soft
+    `CampaignProgressStore` objective persistence.
+  - Adds reusable `BuildBoxProjectedMeshGeometry`, frustum-cull visibility accounting, and pure RGBA8 HUD
+    rendering to `CanonicalLevelViewer`; adds the rigged 11-joint project-authored `AnimatedActorMesh`
+    (`Idle`/`Walk` SLERP skinning + pose blending); and adds multi-cell `BuildLevelVisualPreviewBatch` to
+    `LevelRenderBridge`.
+- **M7 Real UDP Transport, Stealth/Cover/Ballistics, Lock-Free SPSC Audio & SDK-6 Authoring (`E-0139`):**
+  - Adds `omega_multiplayer_net` (`MpUdpTransport`, platform-neutral public header enforced in
+    `tools/check_native_dependencies.py`, 1,200-byte ceiling, peer-slot reclamation on rejected `Hello`s, live
+    `127.0.0.1` loopback tests driving `MpLobbyController`), `omega::gameplay::stealth_cover` (auditory
+    detection, directional cover snapping/occlusion, zero-heap 64-slot `BallisticProjectilePool` with swept
+    `SpatialBvh` bounces & LOS-occluded splash), lock-free SPSC `AudioMixStream` (20,000-command concurrent
+    stress + zero-allocation proof), SDK-6 `OOSCENE1` `ProjectSceneSource` + `omega_assetc cook-scene` +
+    original `samples/sdk6/training_courtyard.ooscene` sample, and `tools/launch_openomega_smoke.py`.
+- **Wave 5 verification:** All 2 blocking and 5 important review findings fixed and re-verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (0 errors/warnings), 151/151 Debug CTests, 6/6
+  Direct3D12 native GPU smokes, MSVC Release x64 build (0 errors/warnings) + 4/4 Release process/portable
+  package contracts, live Release `openomega.exe` visual smoke (`menu`, `sandbox`, `cooked-sandbox` booting
+  cooked `training_courtyard.ooscene` 3/3 OK), 575/575 Python tests, and all 6 repo gates pass. Retail parity
+  remains unclaimed.
+
+## Wave 6 Skinned Humanoids, Stealth/Ballistics, Real-Time SDL Audio Mix, `MissionGraph`, `omega_mp_node` & Textured GLB (E-0140, E-0141, 2026-12-16)
+
+- **Skinned Humanoids, Stealth Noise/Ballistics, Shaded Viewer HUD, Real-Time Audio Mix & `MissionGraph` (`E-0140`):**
+  - Replaces static actor boxes in `OmegaApp --3d-sandbox` with rigged 11-joint `AnimatedActorMesh` player
+    and NPC humanoids animated with `Idle`/`Walk` SLERP blending and directional Lambertian 3D shading via
+    a 448x32 combined HUD/palette atlas (zero extra GPU texture slots; selects first living NPC so
+    neutralizing NPC 0 never freezes living NPC 1), wires `stealth_cover` auditory detection (`SpatialBvh`
+    acoustic occlusion) and `'G'`-key arcing throwables in zero-heap `BallisticProjectilePool` (live flight,
+    surface bounce, LOS-occluded splash), and upgrades `--canonical-level-view` to Lambertian-shaded
+    box-projected UV meshes with an in-place 448x16 HUD banner and `EvaluatePageFrustumVisibility` logging.
+  - Wires lock-free SPSC `AudioMixStream` real-time pull playback into `SdlAudioService`
+    (`AttachRealtimeMixStream` / `DetachRealtimeMixStream`, resume-before-publish rollback safety,
+    pause-before-clear detach, and opening-movie coexistence), adds zero-heap M5/SDK-6
+    `MissionGraphRuntime` objective DAG and validated checkpoint capture/restore (rejecting cycles,
+    `!required -> required` soft-lock dependencies, and tampered snapshots), and binds expected action
+    vectors as locals in `frontend_document_decoder_tests.cpp` to clear GCC `-Wdangling-pointer`.
+- **Standalone M7 `omega_mp_node` CLI, SDK-7 Textured GLB Export & Second SDK-6 Sample (`E-0141`):**
+  - Adds standalone platform-neutral `omega_mp_node` CLI (`host` / `join` over real OS `127.0.0.1` UDP via
+    `MpUdpTransport` + `MpLobbyController`, dedicated `tools/check_native_dependencies.py` rule, hardened
+    `ParseStrictU32` and top-level `catch (...)`, and 5-contract multi-process live loopback CTest), adds
+    SDK-7 textured UV + embedded PNG glTF 2.0 `.glb` export and bounded validator (`interchange_exporters`,
+    rejecting `byteStride` on `INDICES`, non-array resource fields, and out-of-range samplers) plus
+    `omega_tool export-ooscene-glb` and `vum-visual-export-glb` CLIs (with `..` rejection and pre-rename
+    path verification), adds a second original multi-level SDK-6 scene
+    `samples/sdk6/dockyard_infiltration.ooscene` + `omega_sdk6_cook_and_boot_contract`, and synchronizes
+    `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 6 verification:** Independent adversarial review closed all 3 blocking, 5 important, and 5 nit
+  findings with final `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (0
+  errors/warnings), 155/155 Debug CTests, 7/7 Direct3D12 native GPU smoke executables, MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable package contracts
+  (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,369,451 bytes), live Release `openomega.exe` visual smoke
+  (`menu`, `sandbox`, `training_courtyard.ooscene`, and `dockyard_infiltration.ooscene`, 4/4 OK), 577/577
+  Python tests, and all 6 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 7 Live AudioMixStream, MissionGraph Checkpoints, `OOPOSE01` UDP Replication, `OOSCENE1` v2, Cooked Animation & `omega_assetc` Inspect (E-0142, E-0143, 2026-12-16)
+
+- **Live Hardware Audio, `MissionGraph` `F6`/`F7` Checkpoints, `OOPOSE01` UDP Replication & `--mp-host`/`--mp-join` (`E-0142`):**
+  - Wires lock-free SPSC `AudioMixStream` live into `OmegaApp --3d-sandbox` via
+    `SdlAudioService::AttachRealtimeMixStream` (pushing real-time gunfire, reload, throwable toss/detonation,
+    and objective PCM cues with UAF-safe detach on teardown/re-adoption/reload/rollback), replaces the flat
+    sandbox objective tracker with multi-phase `MissionGraphRuntime` + transactional `F6`/`F7` checkpoints
+    (stopping active voices and restoring player/NPC animation state cleanly), adds a subtle dark-navy 3D
+    atmospheric clear color, and deduplicates `MissionOutcome` / `kMaxMissionObjectives` in `mission_graph.h`.
+  - Adds the platform-neutral `OOPOSE01` binary actor-pose codec (`omega_multiplayer`, CRC-32, shortest-arc
+    `±pi` yaw interpolation, zero-heap `SandboxPeerPoseHistory`) and live OS `127.0.0.1` UDP `MpSessionRunner`
+    (`omega_multiplayer_net`, verified with 1 host + 2 clients plus authenticated cross-slot anti-spoof proofs),
+    adds strict `--mp-host[=PORT]` and `--mp-join=HOST:PORT` launch options and contracts, and removes the
+    unused `Near()` helper in `animated_actor_mesh_tests.cpp` to clear Linux GCC `-Werror=unused-function`.
+- **Cooked Animation Chunks, `OOSCENE1` `cover`/`objective`/`patrol`, `research_facility.ooscene`, `omega_assetc inspect-package` & M10 Expansion (`E-0143`):**
+  - Adds `CookedAnimationClipIR` (`CookedChunkKind::AnimationClip = 6`) to `OOCOOK01` `CookedAssetContainer`
+    and `CookedAssetCache` (with pre-reserve DoS guards, double-precision unit-quaternion and monotonic
+    keyframe checks, and transactional hot-reload rollback), extends `OOSCENE1` `ProjectSceneSource`
+    backward-compatibly with `cover`, `objective`, and `patrol` directives plus a third original multi-wing
+    scene `samples/sdk6/research_facility.ooscene` (3 scenes verified in `omega_sdk6_cook_and_boot_contract`,
+    floor/wall seams verified flush in live D3D12 renders), adds `omega_assetc inspect-package` (explicit
+    `AnimationClip` accounting) and `cook-scene --export-glb` (validated textured GLB export + Windows
+    case-folded collision guard), expands M10 `omega_engine_proof_sample` across `SpatialBvh`,
+    `ModelIR`/`SkeletonIR`/`PoseIR`/`ClipIR`, `MissionGraphRuntime`, and `stealth_cover` (zero retail/SDL
+    links), and syncs `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and
+    `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 7 verification:** Independent adversarial review returned `PASS` (0 blocking; 1 important and all 5
+  nits resolved cleanly). Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,024 objects,
+  0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU smoke executables, MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable package contracts
+  (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,386,080 bytes), live Release `openomega.exe` visual smoke across
+  all 5 modes/scenes (`menu`, `sandbox`, `training_courtyard.ooscene`, `dockyard_infiltration.ooscene`, and
+  `research_facility.ooscene`, 5/5 OK), 577/577 Python tests, and all 6 repository gates pass. Retail parity
+  remains unclaimed.
+
+## Wave 8 Live Co-op UDP Multiplayer in `openomega.exe`, Live `InputBindingProfile`, Round-Trip GLB Import & `CookedSceneManifestIR` (E-0144, E-0145, 2026-12-16)
+
+- **Live Co-op UDP Multiplayer in `openomega.exe` & Live Remappable Input (`E-0144`):**
+  - Links `omega_multiplayer_net` into `omega_app_core` (`_APP_CORE_EDGES` updated in
+    `tools/check_native_dependencies.py`; inbox `WS2_32.dll` allowlisted in
+    `cmake/openomega_windows_package_contract.cmake`), forwards `--mp-host` / `--mp-join` from `main.cpp`
+    into `OmegaApp::Create`, owns `MpSessionRunner` inside `Sandbox3DState` (clean `Stop()` on teardown,
+    re-adoption, reload), publishes local `SandboxActorPoseFrame` on each tick, and renders up to 3
+    connected remote co-op peers live in Direct3D 12 as Band-4 Emerald-Green Lambertian-shaded 11-joint
+    rigged humanoids via a `448x64` combined HUD/actor atlas (caching unchanged remote peer skin uploads,
+    separating Band-3 slate neutralized NPCs from living amber/crimson NPCs, and displaying `MP H:<n>` /
+    `MP C:<n>` in the HUD).
+  - Adds `--sync-ticks` live multi-process `OOPOSE01` pose replication to `omega_mp_node` (6/6 contracts
+    including live 3-process 1 Host + 2 Clients UDP pose sync, rejecting `--ticks` + `--sync-ticks`
+    conflict, and aligning standing Z height to `0.9m`), clears the final Linux GCC `-Werror=narrowing`
+    `std::byte` ternaries in `omega_app.cpp`, wires `InputBindingProfile` live into `SdlInputService`
+    (zero-allocation remapped keyboard/mouse/gamepad routing, `F12` reservation, and `pending_control_reset`
+    on mid-session rebind), and adds bounded `<= 8 KiB` single-read/atomic-write `InputBindingProfile` file
+    persistence.
+- **Round-Trip GLB Importer, `CookedSceneManifestIR` & `omega_tool inspect-ooscene` (`E-0145`):**
+  - Adds bounded `ImportSpatialMeshFromGlb` (pre-reserve DoS guards, pretty-printed whitespace-tolerant
+    `"version": "2.0"` support, bit-exact flat and textured GLB round-trip parity) in `interchange_exporters`,
+    adds `CookedChunkKind::SceneManifest = 7` (`CookedSceneManifestIR` carrying spawn, triggers, covers,
+    Kahn-validated objective DAGs, patrols, and waypoints) across `OOCOOK01`, `OOSCENE1`, `CookedAssetCache`,
+    `CookedSandboxScene`, and `omega_assetc` (explicit `scene_manifest` counts & wire-byte accounting),
+    adds `omega_tool inspect-ooscene`, and syncs `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`,
+    and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 8 verification:** Independent adversarial review returned `PASS` (0 blocking; 2 important and all 4
+  nits resolved cleanly). Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,026 objects,
+  0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU smoke executables (including live
+  loopback UDP co-op host+client), MSVC Release x64 shipping+SDK build (0 errors/warnings) + 6/6 Release
+  process/portable package contracts (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,439,939 bytes), live Release
+  2-process `openomega.exe --mp-host` + `omega_mp_node.exe join` D3D12 capture visually confirming `MP H:1`
+  and mid-stride emerald co-op partner standing flush on the floor, 577/577 Python tests, and all 6
+  repository gates pass. Retail parity remains unclaimed.
+
+## Wave 9 Data-Driven Manifest Boot, Tactical Cover, Closed-Loop `.glb` Cooking, Cooked-Animation Bridge & Resilient Co-op Retry (E-0146, E-0147, 2026-12-16)
+
+- **Live `CookedSceneManifestIR` Sandbox Boot, Tactical Cover, Input Auto-Load & Resilient Co-op (`E-0146`):**
+  - Wires `CookedSceneManifestIR` directly into `OmegaApp --3d-sandbox`: boots authored BVH floor-snapped
+    spawns, multi-phase `MissionGraphRuntime` DAGs (with deferred trigger latching so early entry never
+    soft-locks downstream phases, plus `Survive -> Neutralize` and optional-`Neutralize` handling), up to 4
+    floor-snapped multi-waypoint patrolling 11-joint rigged NPCs, 8 triggers, and authored low/high
+    `CoverSegment`s with floor-isolated `'C'`-key `EvaluateCoverSnap()`, realistic eye/crouch
+    `IsFireBlockedByCover()` occlusion, `CVR` HUD badge, and `F6`/`F7` checkpoint persistence.
+  - Hardens `ComputeClippedSandboxFollowEye` with a dual torso+target BVH ray probe so spawns near perimeter
+    walls (e.g. `research_facility.ooscene`) pull cleanly inside the room without wall clipping.
+  - Adds `--input-profile=PATH` and `--mp-name=NAME` CLI options forwarded through `main.cpp` into
+    `OmegaApp::Create*` (auto-loading platform-local/explicit `input_bindings.cfg` fail-soft into
+    `SdlInputService`, applying custom host/client multiplayer names with deterministic FNV-1a nonces), and
+    adds bounded client `Hello` retry/backoff to `MpSessionRunner` so host and client processes connect
+    reliably in any startup order.
+- **Closed-Loop `.glb` Cooking, Cooked-Animation Runtime Bridge, M6 `CampaignSummary` & Docs Sync (`E-0147`):**
+  - Adds `omega_assetc cook-glb` and `.glb` source discovery in `cook-tree` (completing the closed DCC loop
+    `.ooscene -> .glb -> omega_tool validate-glb -> omega_assetc cook-glb -> OOCOOK01 -> openomega.exe`),
+    adds `omega_tool validate-glb`, adds bidirectional `ConvertCookedAnimationClipToRuntime` /
+    `ConvertRuntimeAnimationClipToCooked` plus `BuildDiagnosticCrouchClip` / `BuildDiagnosticAimClip`
+    (verified with bit-identical `OOCOOK01 -> SkinnedMeshFrame` round-trips), adds data-driven
+    `CampaignSummary` / `IsMissionUnlocked` / `FormatCampaignBriefLine` in `omega_profiles`, and syncs
+    `docs/02-Runtime-Architecture.md`, `docs/03-Milestones.md`, and `docs/07-Engine-and-SDK-Roadmap.md`.
+- **Wave 9 verification:** Independent adversarial review closed all 2 blocking, 3 important, and 4 nit
+  findings with final `PASS (0 blocking, 0 important, 0 nit)`. Verified on `ag/omega-integration-20261216`:
+  MSVC Debug `/W4 /WX` (1,026 objects, 0 errors/warnings), 157/157 Debug CTests, 7/7 Direct3D12 native GPU
+  smoke executables, MSVC Release x64 shipping+SDK build (0 errors/warnings) + 6/6 Release process/portable
+  package contracts (`OpenOmega-0.1.0-windows-x86_64.zip`, 2,459,775 bytes), live Release `openomega.exe`
+  visual smoke across 6 modes/scenes (`menu`, `sandbox`, `training_courtyard`, `dockyard_infiltration`,
+  `research_facility`, and `cook-glb` closed loop, 6/6 OK), 577/577 Python tests, and all 6 repository gates
+  pass (with PR #122 CI confirmed green across Public-tree, Linux x86-64, Windows x86-64, and Windows
+  portable package). Retail parity remains unclaimed.
+
+## Wave 10 Live Tactical Animation Blending, M7 Co-op Event Replication, Briefing/Controls UI, Multi-Primitive Textured GLB Import, M10 External SDK Package & M8 Telemetry/Recovery (E-0148, E-0149, 2026-12-16)
+
+- **Live Tactical Animation Blending, M7 `OOCOOP01` Co-op Event Sync & M6/M8 Briefing/Controls UI (`E-0148`):**
+  - Adds `EvaluateAnimatedActorPose` and multi-layer `EvaluateTacticalActorMesh` (`Idle`/`Walk` -> `Crouch` ->
+    `Aim`) in `animated_actor_mesh`, wired live into `OmegaApp --3d-sandbox` (cover crouch blend, fire aim
+    blend, `F6`/`F7` blend preservation, remote co-op peer stance skinning, and optional `OOCOOK01`
+    `CookedAnimationClipIR` overrides with transactional `F5` hot-reload and skeleton-mismatch fallback).
+  - Adds the clean-room platform-neutral `OOCOOP01` v1 binary event protocol (`WeaponShot`, `ThrowableToss`,
+    `NpcDamaged`, `ObjectiveCompleted`, `CheckpointSynced`, IEEE 802.3 CRC-32, `<= 916` B batches, zero-heap
+    `CoopEventJournal` deduplication) and wires `InMatch`-gated live UDP relay, anti-spoofing/disconnected-slot
+    replay defense, slot-reuse journal reset, per-peer overflow fairness, and shared objective/checkpoint mask
+    convergence into `MpSessionRunner` (`omega_mp_coop_events_tests`, `omega_mp_session_runner_tests`).
+  - Adds `BriefingRoomSession` (`CampaignSummary` + prerequisite-gated clean-room scene selector),
+    `InteractiveControlsEditor` (conflict-free binding cycling + atomic `input_bindings.cfg` persistence), and
+    additive 128x72 Briefing Summary and Interactive Controls cards in `omega_app_core`
+    (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`).
+- **Multi-Primitive Textured GLB Import, M10 `OpenOmegaSDK` CMake Package & M8 Telemetry/Crash Recovery (`E-0149`):**
+  - Extends `interchange_exporters` to merge multi-mesh/multi-primitive `.glb` files, adds pure C++23
+    stored-block RGBA8 PNG decoding with aliased-slice deduplication and `ImportTexturedModelFromGlb`, and
+    wires textured GLB cooking (`SpatialMesh` + `MaterialCatalog` + `TextureStorage` chunks) into
+    `omega_assetc cook-glb` and `cook-tree` (`omega_interchange_exporters_tests`,
+    `omega_assetc_process_contract`).
+  - Adds `OpenOmegaSDK` CMake install/export rules (`COMPONENT OpenOmegaSDK EXCLUDE_FROM_ALL`, exporting only
+    the 5 promoted `OpenOmega::` M10 targets and a verified self-contained header-only allowlist excluding
+    `omega_core`-backed and retail headers while keeping the Windows portable package untouched) plus
+    out-of-tree `samples/sdk8_external_consumer/` and `omega_sdk_external_consumer_contract` verified in both
+    Debug and Release.
+  - Adds zero-heap rolling `FrameTimeTracker`, C++23 `noreplace` atomic `CrashRecoverySentinel` (zero-residual
+    clean shutdown + `ApplySafeModeDefaults`), and path-sanitized launcher recovery helpers
+    (`omega_frame_time_tracker_tests`, `omega_crash_recovery_sentinel_tests`, `omega_launcher_config_tests`).
+- **Wave 10 verification:** Two independent read-only adversarial reviews caught and closed all 4 blocking,
+  4 important, and 6 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,034
+  objects, 0 errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0
+  `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror` syntax check (**18/18 files pass**), MSVC Release x64
+  shipping+SDK build (1,038 objects, 0 errors/warnings) + **7/7 Release contracts** (including both
+  `openomega_windows_portable_package_contract` and Release `omega_sdk_external_consumer_contract`), live
+  Release `openomega.exe` D3D12 visual smokes across 5 modes/scenes (`menu`, `sandbox`, `training_courtyard`,
+  textured `cook-glb` closed loop, and `research_facility`, **5/5 OK**), **577/577 Python tests**, and all 6
+  repository gates pass (with PR #122 CI confirmed **4/4 GREEN** across Public-tree, Linux x86-64, Windows
+  x86-64, and Windows portable package). Retail parity remains unclaimed.
+
+## Wave 11 Live Co-op Event Replication, `F3` Telemetry HUD, Live Briefing/Controls & Crash-Recovery Wiring (E-0150, 2026-12-16)
+
+- **Live `OOCOOP01` Co-op Combat/Throwable/Objective Sync, `F3` Telemetry HUD & Live Controls/Briefing (`E-0150`):**
+  - Wires live `OOCOOP01` co-op event emission (`WeaponShot`, `ThrowableToss`, `NpcDamaged`,
+    `ObjectiveCompleted`, `CheckpointSynced`) and draining/application + fixed-point shared
+    `MissionGraphRuntime` objective convergence into `OmegaApp --3d-sandbox`, with strict `owner_id == 1U`
+    gating so remote throwable visual proxies never mutate local gameplay stats, trigger stealth noise, or
+    echo `ObjectiveCompleted` back over UDP.
+  - Wires `FrameTimeTracker` live into `OmegaApp::RunLoop` with `F3` HUD telemetry toggles in both
+    `--3d-sandbox` and `--canonical-level-view` formatted strictly within the 448-pixel HUD banner width (with
+    cached zero-allocation canonical-viewer rasterization), and wires live `BriefingRoomSession` +
+    transactional `InteractiveControlsEditor` (live `SdlInputService` rebind + host-path-free atomic
+    `input_bindings.cfg` save) while heap-boxing `AppTelemetryAndPanelState` and `OpeningMovieAudioScratchBuffer`
+    to preserve Debug stack headroom across `omega_app_capture_smoke` and `omega_app_opening_movie_smoke`.
+  - Adds `--coop-events` fail-closed 3-process `OOCOOP01` replication to `omega_mp_node` (`9/9` contracts
+    including host fail-closed verification when a peer omits `--coop-events`).
+  - Wires `CrashRecoverySentinel` live into `openomega/main.cpp` (strictly read-only `--frames=0` inspection
+    preserving zero-residual portable-package genesis; live `BeginCrashRecoverySession` safe-mode activation +
+    RAII `MarkCleanShutdown` cleanup on exit) and `openomega_launcher/launcher_window.cpp` via typed
+    `LauncherCrashRecoveryStatus` (zero prose parsing).
+- **Wave 11 verification:** Independent adversarial review caught and closed all 3 blocking, 3 important,
+  and 3 nit findings plus the Debug stack-overflow regression caught by `omega_app_capture_smoke`. Verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` (1,038 objects, 0 errors/warnings), **162/162 Debug
+  CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror`
+  syntax check (3/3 pass), MSVC Release x64 shipping+SDK build (1,038 objects, 0 errors/warnings) + **7/7
+  Release contracts** (`openomega_windows_portable_package_contract`, Release
+  `omega_sdk_external_consumer_contract`, `omega_mp_node_process_contract` 9/9, `openomega_process_contract`
+  with headless cross-platform crash-recovery checks), live 2-process Release `openomega.exe --mp-host` +
+  `omega_mp_node.exe join --coop-events` D3D12 visual capture visually confirming `MP H:1`, emerald co-op ally,
+  and live mid-air remotely tossed orange projectile, live Release crash-recovery safe-mode activation +
+  zero-residual sentinel deletion verified, **577/577 Python tests**, and all 6 repository gates pass. Retail
+  parity remains unclaimed.
+
+## Wave 12 End-to-End ISO9660 Game Asset Loading, Inspection, Cooking & Live Runtime Streaming (E-0151, 2026-12-16)
+
+- **VFS ISO/HOG Enumeration & Streaming, `GameDataService` ISO Loaders, ISO Recon/CLI & Live `OmegaApp` ISO Asset Loading (`E-0151`):**
+  - Adds frozen `VirtualFileSystem::ListFileEntries`, `ListFiles`, and `ReadRange` uniformly across directory,
+    ISO9660, HOG, and ISO-backed `MountedHogMount` layers with segment-boundary prefix matching, top-mount
+    override deduplication, ISO/HOG identity revalidation, post-read mutation buffer zeroing, and OOM containment.
+  - Adds five thread-safe `GameDataService` ISO/directory loaders: `ListAvailableLevels`,
+    `ListOpeningMovieMembers` (non-materializing over ISO-backed `ZMEDIA/ZMOVIES.HOG`), provisional
+    `LoadLevelGameObjects` (gated by `PopTerrainIndex::Parse`), provisional `LoadLevelVisualGeometry` (under
+    shared `LevelDecodeBudget`), and canonical `LoadLevelAudioClips` (direct-`.VAG` preflight ceiling,
+    `maximum_nesting_depth` + HOG-directory `maximum_items` accounting, `TEX`/`MAPTEX`/`NPCTEX.HOG` skip, and
+    `ReadRange`-backed `HogIndex` truncation probing past `max_clips`).
+  - Adds `RunAssetReconnaissanceOnVfs` and `RunAssetReconnaissanceOnIso` with depth/node-bounded
+    `VfsTreeSource`, integrity-failure classification, and reconciled node-limit truncation; adds
+    `omega_tool asset-recon-iso <iso> [--private-jsonl <path>]` (same-file collision guard + atomic JSONL commit)
+    and identity-free `omega_tool iso-list-levels <iso>` (allowlist-filtered strictly to tracked public
+    `RetailLevelCodes()`).
+  - Adds `omega_assetc cook-level <data-root-or-iso> --level <CODE> --output <pkg.oocook> [--max-textures N] [--max-audio N]`
+    producing deterministic, synthetic-key `OOCOOK01` packages (`SpatialMesh`, `MaterialCatalog`,
+    `TextureStorage`, `MonoPcm16`) with fail-closed `.TDX` validation and directory-descendant overwrite
+    protection.
+  - Wires fail-soft live ISO/cooked `.TDX` texture expansion (`ExpandTextureStorageToRgba8` under explicit
+    caller-named `DiagnosticProjectionPolicy` for `Packed24`/`Indexed8`/`Indexed4` with tight-pool checker
+    fallback), shared-budget zero-leak `AudioMixer` + `AudioMixStream` `.VAG` loading, and provisional VUM/POP
+    diagnostics into `OmegaApp --3d-sandbox` (including `F5` live reload).
+- **Wave 12 verification:** Two independent adversarial reviews caught and closed all 6 blocking, 8 important,
+  and 7 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0
+  errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes** (including synthetic ISO9660
+  `Packed24` + `Indexed8` `.TDX`, `.VAG` audio, VUM/POP diagnostics, tight-pool fallback, and cooked `F5` reload
+  in `omega_3d_sandbox_app_tests`), GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers`
+  syntax checks (11/11 modified C++ units pass), MSVC Release x64 build (0 errors/warnings) + **9/9 Release
+  shipping/integration/package contracts**, live Release CLI (`iso-list-levels`, `asset-recon-iso`, `cook-level`)
+  + live Release `openomega.exe` Direct3D12 visual capture confirming identical 32x32 teal/gold synthetic ISO
+  `.TDX` rendering via both direct `--data-root=<iso> --level=MINSK` and `--cooked-package=<oocook>`, **577/577
+  Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 13 PS2 GS `PSMCT32` TDX Unswizzling, All-Cell Batching, Multi-Texture ISO Streaming & VUM Diagnostics (E-0152, 2026-12-16)
+
+- **PS2 GS `PSMCT32` TDX Unswizzling, Reconciled Diagnostic VUM Loader & Full-Level Multi-Texture Streaming (`E-0152`):**
+  - Extends `DiagnosticProjectionPolicy` and `LevelRenderBridge::ExpandTextureStorageToRgba8` to support
+    `Packed32+Packed32`, `Indexed8+Packed32` (`PSMT8` via `PSMCT32`), and `Indexed4+Packed32` (`PSMT4` via
+    `PSMCT32`) using bounded GS page scratch (`<= min(4 MiB, max_output_bytes)`), strict half-zero header
+    checks, and explicit caller-named swizzle/channel/alpha policies (`omega_level_render_bridge_tests`).
+  - Adds provisional `GameDataService::LoadLevelVisualGeometryDiagnostic` returning exact cell accounting
+    (`decoded + unsupported_variant + malformed + limit_skipped == total_manifest_cells`, classifying corrupt
+    `Overflow` under `malformed_cells` while failing closed on container corruption; `omega_core_tests`).
+  - Wires up to 8 real ISO/cooked `.TDX` textures per level into `OmegaApp --3d-sandbox` (pre-uploading the
+    mandatory `448x64` HUD texture before optional level textures so tight GPU byte budgets fail soft cleanly
+    and `F5` multi-texture reloads leak zero slots), batches static terrain cells in world space when
+    non-empty cell count exceeds 40 (preserving 1:1 uploads for `<= 40` cells while rendering all non-empty
+    cells of large multi-cell levels with zero dropped geometry), and performs linear `O(1-cell)` per-cell
+    VUM bridge validation (`omega_3d_sandbox_app_tests`).
+- **Wave 13 verification:** Independent adversarial review caught and closed all 3 blocking, 2 important,
+  and 5 nit findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0
+  errors/warnings), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2
+  -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (6/6 modified C++ units
+  pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **9/9 Release shipping/integration/package
+  contracts**, **577/577 Python tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 14 Provisional VUM Visual Geometry, Material-Matched 36-Texture Rendering & Raw-ISO Audio Cue Gating (E-0153, 2026-12-16)
+
+- **Provisional VUM Visual Decoder, Material-to-Texture Bridge, Dialogue Audio Gate & Material-Batched World Rendering (`E-0153`):**
+  - Extends `DecodeVumVisualGeometryBatches` and `DecodeVumVisualGeometry` (provisional/experimental) with
+    leading 16-byte DMA-END sentinel skipping (`{0x70000000, 0, 0, 0}`), deferred `MSCL` (`0x4C43534D`) batch
+    flushes, exact empty-AABB sentinel skipping (`+FLT_MAX`/`-FLT_MAX` while still failing closed on NaN/Inf or
+    non-sentinel out-of-range anchors), `STMOD`/`STROW`/`USN` tracking for unsigned `V3-16` fixed-point
+    positions (header origin + `STROW 0x47000000` or AABB-min fallback with degenerate strip-stitch filtering),
+    unsigned `V2-16` UVs, PS2 GS `V3-8` color blocks, orphan pre-anchor attribute clearing, peak scratch
+    accounting for resident `T`-span tables, and provisional `T`-record `Q/P` span `material_index` recovery
+    (preserving span boundaries with `std::nullopt` on out-of-range indices; `omega_vum_visual_geometry_decoder_tests`).
+  - Updates `LevelRenderBridge::BuildLevelRenderMeshes` and `BuildLevelVisualPreviewBatch` to resolve
+    provisional `VumVisualMeshIR::material_index` -> `MaterialCatalogIR::materials[idx].name_indices[0]` ->
+    `LevelTextureStore` with `O(M+T)` per-call lookup caching while keeping `FindHandleByNameCandidate`
+    authoritative (`omega_level_render_bridge_tests`), and widens `GameDataService::LoadLevelVisualGeometryDiagnostic`
+    whole-level cumulative item budget to 8M only when caller leaves `decode_limits.maximum_items` at default
+    (`omega_core_tests`).
+  - Updates `OmegaApp --3d-sandbox` to gate raw-ISO `.VAG` trigger cues at `<= 0.45s` (blocking multi-second
+    dialogue lines from weapon/objective triggers), replace plain sine fallbacks with crisp synthesized gunshot,
+    chime, and detonation SFX, raise live ISO texture residency to 36 textures (capping cooked-package hot-reload
+    residency at 28 for double-buffered `F5` headroom within the 64-slot pool), prefer `>= 32x32` non-flat
+    fallback textures, and render frequency-ranked material-matched `VUM` visual batches with real per-vertex UVs
+    alongside canonical `.COL` `SpatialBvh` collision (`omega_3d_sandbox_app_tests`).
+- **Wave 14 verification:** Independent adversarial review caught and closed 1 blocking, 4 important, and 5 nit
+  findings. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings),
+  **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra
+  -Wpedantic -Werror` syntax checks clean on modified decoder, bridge, and `GameDataService` units, MSVC Release
+  x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
+  tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 15 512-Draw / 480-Texture 1:1 VUM Residency, Slot-3 Per-Vertex Lighting & Grounded Jump (E-0154, 2026-12-17)
+
+- **512-Draw Render Capacity, Slot-3 Vertex-Color Pipeline, 480-Texture 1:1 VUM Lighting & Grounded Jump (`E-0154`):**
+  - Raises `kMaximumRenderMeshDrawsPerFrame` from `64` to `512` (keeping `RenderMeshDrawList` trivially
+    copyable and standard layout while pinning `kMaximumCanonicalLevelMeshesPerPage` at `63`;
+    `omega_render_mesh_draw_list_tests`, `omega_canonical_level_render_pages_tests`).
+  - Adds optional `std::span<const asset::Float3IR> vertex_colors{}` to `RenderMeshUploadView` with finite
+    and length validation plus overflow-safe logical-byte accounting (`0` extra bytes when empty;
+    `omega_render_mesh_pool_tests`), propagates `VumVisualMeshIR::colors` through `LevelRenderBridge`
+    (`BuildLevelRenderMeshes` and `BuildLevelVisualPreviewBatch`; `omega_level_render_bridge_tests`), adds a
+    slot-3 `float3 VertexColor : TEXCOORD3` vertex buffer and recompiled DXIL `mesh_textured.{vert,frag}`
+    shaders (`albedo.rgb * input.VertexColor * lambert`, default `{1,1,1}` when omitted) to `SdlGpuHost` with
+    pre-reserved `Impl` scratch buffers (`omega_sdl_gpu_mesh_smoke`, `omega_sdl_gpu_texture_smoke`).
+  - Adds opt-in grounded jump physics (`CharacterInput::jump_requested`, `CharacterControllerParams::jump_speed`
+    default `0.0F` with finite/non-negative validation, `dt > 0` launch guard, and mid-air double-jump
+    rejection) to `CharacterController` (`omega_character_controller_tests`).
+  - Updates `OmegaApp --3d-sandbox` to widen live ISO texture residency to `480` textures (default sandbox
+    pools `1024` meshes and `576` textures / `128 MiB`, preserving caller-tightened configs and keeping `.COL`
+    direct upload threshold at `40`), pipe provisional PS2 GS `VUM` per-vertex lighting colors through a
+    CRT-gamma ambient lift (`clamp(sqrt(c)*0.92 + 0.14, 0, 1.25)`) into slot-3 `vertex_colors` only for batches
+    that actually carry vertex colors, bind Spacebar -> Jump (`kSandboxJumpAction = 36`) and `F` / Left Click
+    -> Fire strictly inside `--3d-sandbox` (preserving non-sandbox 26-binding / 9-action Spacebar-fire contracts
+    and gating cover snap-in on `grounded`), and heap-box large `RenderMeshDrawList` / `RenderFramePacket`
+    scratch in `OmegaApp` and GPU smoke harnesses to keep MSVC Debug stack frames well within Windows thread
+    limits (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`, `omega_canonical_level_viewer_app_tests`,
+    `omega_app_retail_presentation_smoke`).
+- **Wave 15 verification:** Independent adversarial review caught and closed 2 blocking, 3 important, and 4 nit
+  findings (including Debug stack-frame reduction verified via `dumpbin /UNWINDINFO`). Verified on
+  `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings), **162/162 Debug
+  CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror
+  -Wno-missing-field-initializers` syntax checks (7/7 modified portable C++ units pass), MSVC Release x64
+  shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python
+  tests**, and all 7 repository gates pass. Retail parity remains unclaimed.
+
+## Wave 16 VUM Sub-Strip Splits, PS2 GS Alpha Cutout, Smooth Mouse-Look & POP Multi-NPC Patrols (E-0155, 2026-12-17)
+
+- **VUM Strip-Break Sub-Strip Decoding, PS2 GS Alpha-Cutout Shader, Smooth Mouse-Look & POP Multi-NPC Patrols (`E-0155`):**
+  - Extends provisional `DecodeVumVisualGeometryBatches` / `DecodeVumVisualGeometry` (`vum_visual_geometry_decoder.{h,cpp}`) to decode self-consistent 6-quadword `V4-32` header strip-break topology slots (12 `uint32_t` slot words at bytes `32..79` congruent to `2 mod 3` with terminal sentinel `2`, contiguous strictly monotonic active prefix mapped to vertex start `(slot - 2) / 3` with every sub-strip having `>= 3` vertices, matching `0x8000 | vertex_count` marker at byte `80`, and anchor scanning capped to quadwords `0..1`), emitting detached sub-strips independently with local strip-parity winding and exact `DescribeBatch`/`FlushBatch` retained-budget accounting while failing closed to single-strip on any malformed header (`omega_vum_visual_geometry_decoder_tests`).
+  - Adds alpha-cutout discard (`clip(albedo.a - 0.25f)`) to `shaders/openomega/mesh_textured.frag.hlsl` (regenerating `native/apps/openomega/sdl_shaders/mesh_textured.frag.dxil.h` byte-identically via `tools/compile_shaders.ps1`) with near-first color and depth discard D3D12 pixel-readback proofs (`omega_sdl_gpu_mesh_smoke`), and switches `TryExpandTextureForSandbox` in `OmegaApp` to `DiagnosticAlphaScale::Ps2GsDoubleClamped` with a defensive all-zero-alpha safety net (lifting alpha to `255` only when no texel has `alpha >= 64`).
+  - Adds fail-soft `SetRelativeMouseMode` / `RelativeMouseMode` to `SdlGpuHost` (auto-released on shutdown) and finite clamped `xrel`/`yrel`, physical `right_mouse_held`, and `window_focus_lost` tracking to `SdlInputService` without triggering `keyboard_or_mouse_pressed` on mouse motion (`omega_sdl_input_tests`, `omega_app_opening_movie_smoke`).
+  - Wires smooth third-person/FreeFly mouse-look (RMB drag or sandbox-only `M`-key `kSandboxMouseLookToggleAction = 37`, preserving the 26-binding / 9-action non-sandbox contract, zero-deadzone elevation-matched `follow_pitch_offset` bounds `[atan2(h,d) - 1.25, atan2(h,d) - 0.08]`, same-frame delta suppression on focus-loss/Escape/`M`-toggle-on, `Tab` Follow->FreeFly `world_to_view` continuity, pitched BVH wall-clipping, and `F6`/`F7` checkpoint round-trip) and widens `Sandbox3DState` to up to `24` NPCs (`464` 1:1 live ISO textures within the `512`-draw cap) populated from bounded provisional `.POP` NPC spawns and `.POP` nav-node patrol routes (priority `manifest > POP > 1 synthetic fallback`, two-stage `.COL` `SpatialBvh` walkable-floor snapping, fail-closed finite chest-height BVH LOS checks, explicit nav-link chains plus greedy unlinked corridor fallback; `omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`).
+- **Wave 16 verification:** Independent adversarial review caught and closed 1 blocking (upward pitch deadzone mismatch), 2 important (same-frame focus-loss/cancel/`M`-toggle delta leaks and fail-open non-finite LOS), and 5 nit findings, then issued `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame check, **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**8/8** modified C++ units pass), byte-identical DXIL regeneration, MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python tests**, and all **7/7** repository gates pass. Retail parity remains unclaimed.
+
+## Wave 17 Multi-Level POP Tag Generalization, Live F8/F9 Level Switcher, Locomotion Audio & Stance Polish (E-0156, 2026-12-17)
+
+- **Multi-Level POP Record Tag Generalization, Live Transactional Level Switcher, Procedural Locomotion Audio & Stance/HUD Polish (`E-0156`):**
+  - Generalizes provisional `DecodePopGameObjects` (`pop_game_objects_decoder.{h,cpp}`) from hardcoded class `12` to fail-closed per-section leading-word record tag resolution (`ResolveNpcSectionRecordTag` / `ResolveNavSectionRecordTag` validating offset-0 record headers for tags in `1..64` and falling back to `12` on invalid or out-of-range offset-0 bytes; `omega_pop_game_objects_decoder_tests`).
+  - Adds transactional zero-leak live multi-level switching to `OmegaApp --3d-sandbox` (`SwitchSandbox3DLevel` and overflow-safe `CycleSandbox3DLevel` wired to sandbox-only `F8`/`F9` hotkeys `kSandboxNextLevelAction = 38` / `kSandboxPrevLevelAction = 39`, raising default sandbox `RenderTexturePoolConfig` to `1024` slots / `256 MiB` without overriding caller-tightened configs, pre-staging CPU level content, return code, and fallback debug image before double-buffered GPU upload and allocation-free Stage 4 commit, and preserving the 26-binding / 9-action non-sandbox contract).
+  - Adds deterministic 48 kHz procedural Jump (`4320` samples), Land (`5280` samples), and Footstep (`2880` samples) audio cues loaded into both `AudioMixer` (`5/16` clips) and `AudioMixStream` (`8/16` clips), gated strictly on `ThirdPersonFollow && player_health.alive` with stride-accumulated alternating L/R footsteps (`footstep_distance_accum` clamped to `<= stride * 0.5F` on overshoot).
+  - Adds sandbox-only `LShift` Sprint (`1.35x`) and `LCtrl` Crouch (`0.55x`) scaling via local `CharacterControllerParams` + matching BVH cull radius, smooth stance/sprint/airborne follow-camera offsets consistent across all follow-camera call sites with zero-deadzone crouched pitch clamping, `Tab` Follow->FreeFly continuity (`<= 1e-4F`), `F6`/`F7` checkpoint round-trip, and uppercase `<= 73`-char `LVL <CODE>` / `CRH` / `RUN` / `AIR` / `MLK` HUD badges inside the single-blit overlay (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`), plus raises `omega_3d_sandbox_app_tests` CTest `TIMEOUT` from `20` to `60` (`CMakeLists.txt`).
+- **Wave 17 verification:** Independent adversarial review caught and closed 2 blocking (FreeFly/dead locomotion audio/jump leakage and Stage 4 pre-transfer heap allocations in `SwitchSandbox3DLevel`), 2 important (`TIMEOUT 20` vs 28.6 s Debug runtime and boundary test coverage), and 4 nit findings, then issued `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame audit, **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**4/4** modified C++ units pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package contracts**, **577/577 Python tests** (including `test_ci_timeout_contract`), and all **7/7** repository gates pass. Retail parity remains unclaimed.
+
+## Wave 18 Atmospheric Depth Fog, 32-Slot Briefing Level Picker & Tactical Combat Feel (E-0157, 2026-12-17)
+
+- **Atmospheric Depth Fog, 32-Slot Mounted-Level Briefing Picker & Combat Feel (`E-0157`):**
+  - Adds deterministic project-authored night-sky depth-readability fog to `shaders/openomega/mesh_textured.frag.hlsl` after `clip(albedo.a - 0.25f)` using Direct3D 12 `SV_Position.w` (`clip_w` directly, `fog_start = 95.0`, `fog_end = 360.0`, `max_fog = 0.65`, dark-navy `(0.047, 0.063, 0.094)` matching clear color `(12, 16, 24)`), preserving exact `fog_factor == 0.0` for ortho/near draws (`clip_w < 95`), regenerates `native/apps/openomega/sdl_shaders/mesh_textured.frag.dxil.h` (`5,104` bytes via DXC `ps_6_0`), and adds a 3-pass live Direct3D 12 analytical pixel-readback proof (`near_rgb=(153,153,153)`, `far_rgb=(75,77,82)`) in `omega_sdl_gpu_mesh_smoke`.
+  - Raises `kMaxBriefingScenes` from `16` to `32` (within `kCampaignProgressMaxMissions = 64`) and adds `BuildMountedLevelBriefingScenes(std::span<const std::string>)` in `briefing_controls_panel.{h,cpp}` enforcing every `SetScenes` invariant (ASCII alphanumeric/`_`/`-`, Windows reserved device-stem rejection, case-insensitive deduplication, contiguous `mission_slot` `0..N-1`, unlocked `prereq_count = 0`, deterministic 32-entry cap; `omega_briefing_controls_panel_tests`).
+  - Updates `OmegaApp --3d-sandbox` with: (1) a sleek low-profile objective floor-pad beacon placed flush on the walkable floor via downward `SpatialBvh` raycast (`ZoneTrigger::visual_floor_z`, leaving trigger proximity physics unchanged); (2) tactical over-the-shoulder aim (`V` key `kSandboxAimAction = 42` plus `kDebugTargetAction`, trailing `Sandbox3DInput::aim_held`, overriding sprint, unified `ComputeClippedSandboxFollowRig` with BVH right-shoulder lateral probe + shifted-target backward wall-clip pull across all 4 camera call sites keeping `<= 2` deg yaw alignment and `<= 1e-4F` `Tab` FreeFly continuity even when wall-clipped, `F6`/`F7` checkpoint persistence, and `AIM` HUD badge `<= 73` chars); (3) 4-slot decaying hitscan weapon tracers (reusing `projectile_mesh_handle` within the 8-slot dynamic budget with hitscan-aligned origin and point-blank forward guard) plus a 48 kHz procedural hit-confirm audio cue loaded into `AudioMixer` (`6/16`) and `AudioMixStream` (`9/16`) with guarded counters; (4) a distinct Band-2 crimson raised-weapon alert/chasing NPC mesh (`npc_alert_mesh_handle`) lazily uploaded with ~15 Hz throttled chasing leg cycles (static when standing still) and zero-leak cleanup on un-alert/neutralize/restore/switch/teardown; and (5) automatic mounted-level `BriefingRoomSession` population, `DeploySelectedBriefingLevel()` (zero-reload no-op when already active, fail-closed on inactive/cooked/locked/unmatched), and sandbox-only `[`/`]`/`F4` live briefing navigation/deploy hotkeys (logging `FormatSelectedSceneHudLine()`) while preserving the exact 26-binding / 9-action non-sandbox contract (`omega_3d_sandbox_app_tests`, `omega_app_capture_smoke`).
+- **Wave 18 verification:** Cross-model independent adversarial review caught and closed 1 blocking (lateral-aim BVH wall-clip yaw whip fixed via unified `ComputeClippedSandboxFollowRig` shoulder-probe + shifted-target back-clip rig), 2 important (live `[`/`]`/`F4` briefing hotkeys in `RunLoop` and downward-BVH floor-pad height), and 4 nit findings plus follow-up throttled 15 Hz alert-NPC leg-cycle animation and briefing-selection log output, issuing `PASS`. Verified on `ag/omega-integration-20261216`: MSVC Debug `/W4 /WX` full build (0 errors/warnings) + `dumpbin /UNWINDINFO` Debug stack-frame audit (`openomega.exe` `272.1 KB` max), **162/162 Debug CTests**, **7/7 Direct3D12 native GPU smokes**, GCC 16.1.0 `-std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers` syntax checks (**5/5** modified C++ units pass), MSVC Release x64 shipping+SDK build (0 errors/warnings) + **10/10 Release integration/package/windows contracts**, **577/577 Python tests**, and all **7/7** repository gates pass. Retail parity remains unclaimed.
+
+## Wave 19 mounted-level diagnostics (E-0158, 2026-12-17)
+
+The native viewer could start with its camera pressed against the player despite
+a successful level load. The automatic diagnostic start now checks whether the
+vertical field at the target fits a player diameter. When it cannot, the viewer
+checks up to 64 positions at two heights. It considers floor support, headroom,
+camera clearance and forward visibility. If every alternative fails, the original
+settled position and normal camera clipping remain in effect. Cooked scene starts
+and the live camera clipper are unchanged.
+
+The [native capture procedure](DEBUGGING.md#capture-mounted-native-levels) checks
+the requested mounted level and rejects a fallback arena or a uniform scene
+beneath a nonblank HUD. Local Release checks covered all 18 disc levels. At
+frame 40 of 48 only the TORONTO1 view changed below the HUD in this comparison.
+The same TORONTO1 and MINSK captures matched between ISO and extracted-directory
+runs. Keep all images outside the repository. Automatic diagnostic starts, the
+proxy character and the diagnostic HUD are separate from original mission fidelity.
+
+## Wave 20 native PC input (E-0159, 2026-12-17)
+
+Open [PC controls](PC-Controls.md) for the default keys and profile example.
+During offline 3D diagnostic play, press F2, select an action using the arrow
+keys and press Enter to bind a key or mouse button. F8 saves and applies the
+draft. Binding conflicts and failed saves leave the active controls intact.
+Secondary bindings remain available through the profile file.
+
+MSVC Debug and Release builds passed 171 and 172 CTests respectively. Local
+Direct3D 12 launches on the owner's disc still passed all 18 level checks.
+An isolated SDL event run on the native app exercised conflict feedback,
+saving a new Jump key and returning to the mounted view. User settings and
+captures remain outside version control.
+
+The viewer still uses diagnostic actor proxies and a project-authored HUD.
+The level checks do not prove mission placement, full visual coverage or
+controller-axis support. Those require separate runtime evidence.
+
+## Wave 21 mounted inspection and PC controls (E-0160 through E-0162, 2026-12-17)
+
+Use the [PC controls guide](PC-Controls.md) and
+[mounted capture procedure](DEBUGGING.md#capture-mounted-native-levels) to
+reproduce this pass. Source images, saves, controller profiles and screenshots
+stay on the owner's machine. The normal launch boundary is unchanged.
+
+| Area | Verified in the native viewer | Remaining work |
+| --- | --- | --- |
+| Input | F2 edits both slots of 16 actions. SDL virtual devices exercised both sticks, triggers and a saved secondary Jump binding. | Check real devices, hot-plug behavior and feel. Analog input remains outside multiplayer and capture/replay. |
+| Character | The diagnostic skeleton aims along its actual local forward axis. Body regions use existing skin weights and the same atlas allocation. | Mounted character mesh, skin and animation playback remain unverified. The visible proxy is project-authored. |
+| Camera and HUD | F11 shows source counts, then clean scenery, then resumes the previous camera. Inspection freezes the diagnostic scene. The mounted start check also tests visual triangles. | Some foliage still obscures the player. Automatic starts and the diagnostic HUD are independent of mission placement and original UI behavior. |
+| Progress | Known mounted level codes use stable slots 32–49, separate from standalone slot 0. Synthetic tests verified the active level wins over a briefing preview. | Mission scripts, objective placement, AI, progression and save compatibility with the original game remain open. |
+| Loading | The viewer distinguishes published and spatial cells from their source-order intersection. The capture harness distinguishes current and legacy logs. | Check texture assignments, lighting and placement against the supplied material. A successful load alone cannot establish visual coverage. |
+
+The owner's 18 ISO launches and 18 extracted-directory launches all loaded
+visual geometry. Each pair agreed on scene counters. The 48-frame runs sampled
+frame 40. In the final comparison, 17 image pairs were byte-identical. One
+pair differed in a small animated proxy region. Two additional runs per source
+for that level matched. A second comparison used F11 and F8 to cycle all 18
+levels in one session per source. All 18 scenery-only pairs were byte-identical.
+Both sessions wrapped back to the starting level and returned to diagnostics.
+
+The captures also exposed an obstructed camera that
+passed the color threshold. Inspect the actual frames alongside the counters.
+
+The synthetic coverage regression uses equal-sized visual and collision sets
+with different members. The old clamp would report full coverage. The new
+check correctly finds one shared position out of two. Legacy logs expose
+only their capped numerator.
+
+## Wave 22 mounted compatibility (E-0163 through E-0165, 2026-12-17)
+
+Open [level details](PC-Controls.md#read-level-details) with F11 then F1.
+F3 changes the model scope inside the panel. The [inventory commands](DEBUGGING.md#count-model-containers-without-exporting-data)
+provide the same structural counts without opening a window.
+
+The visual renderer keeps the world-space asset coordinates and UVs intact.
+The camera's right vector now matches the orientation seen on multiple
+storefronts in the mounted data. Synthetic, cooked and canonical views retain
+their previous convention. The inline mesh list accepts 768 commands, leaving
+room for the visual batches and diagnostic entities. The 720-material case
+and a scene swap with one extra material run under their own serial GPU test.
+Run both tests with `ctest --test-dir build/msvc -C Release -R omega_3d_sandbox_app_tests`.
+Running the binary directly without arguments exercises both groups.
+
+| Owner-local check | Result | Remaining boundary |
+| --- | --- | --- |
+| Texture residency | 5,584 level-local slots requested and loaded over 18 levels. No mesh required fallback in these runs. | Matching a material index cannot establish exact lighting or filtering. |
+| Source agreement | All 18 scene summaries and clean F11 images matched. Four animated frame pairs differed. | Fixed rendered-frame numbers do not synchronize simulation clocks. |
+| Model containers | Both sources yielded 2,363 level-local and 2,759 shared candidates. No archive was skipped in these reports. | Descriptor recognition does not verify skeletal playback. The proxy remains visible in diagnostics. |
+| Short cues | Eight levels supplied 13 eligible bound cues. | Duration alone cannot establish a cue's intended event. |
+| Input | Mounted follow and free cameras, mouse look, shoulder aim, inspection movement and panel switching exercised. | A physical controller remains unverified. |
+
+The normal presentation gate is unchanged. Gameplay progression, sourced
+character animation, authored mission starts and complete front-end rendering
+remain open. All captures and model reports remain outside the repository.
+
+## Wave 23 repeatable mounted captures (E-0166, 2026-12-17)
+
+The previous comparison found four different animated pairs at the same render
+index. The [native screenshot harness](DEBUGGING.md#capture-mounted-native-levels)
+now accepts `--fixed-capture-step` for offline mounted captures. Both sources
+ran for 48 steps per level, with screenshots at frame 40. The 18 matched pairs
+produced identical PNGs. Ordinary interactive timing is unchanged. The
+comparison covers the sampled input-free views only. It does not synchronize
+live input, device callbacks, movies or network activity.
+
+## Wave 24 native pointer navigation (E-0167, 2026-12-17)
+
+[Mouse and keyboard controls](PC-Controls.md#navigate-the-decoded-menu-preview)
+now use the visible button list from the current screen. A direct click can
+switch rows and open a destination in one frame. Selection changes only
+after the corresponding image publishes. Empty space, letterboxing and
+invalid press coordinates leave the existing screen and selection alone.
+
+The owner-local sequence covered hover, margin click, both title routes,
+subpage selection, two returns and a row with no destination. The ISO and
+directory produced identical images for the initial frame and all eight
+actions. The developer opt-in is unchanged. Partially rendered backgrounds,
+the missing character view and profile persistence remain separate work.
+
+## Wave 25 mounted audio coverage (E-0168, 2026-12-17)
+
+The [level details panel](PC-Controls.md#read-level-details) counts the last
+successful search. The two earlier search sizes remain the first choices.
+An extra search through 128 entries covers short sounds appearing later in
+directory order. A later error preserves the earlier usable clips and counts.
+
+Across all 18 owner-local level pairs, coverage increased from 13 bound clips
+in eight levels to 32 in sixteen levels. LORELEI and YEMEN2 supplied no clips
+within the duration limit. Reads succeeded on both sources. The fixed-time
+images still match those from Wave 23. These results demonstrate local data
+handling and mixer bindings. The intended sound for each action and audible
+output through a physical device are unverified.
+
+## Wave 26 decoded menu planes (E-0169, 2026-12-17)
+
+The previous title preview submitted 12 of 270 visual triangles. The other
+258 collapsed to zero area. The [projection check](DEBUGGING.md#inspect-decoded-menu-geometry)
+restored those triangles without changing the default plane for unrelated
+geometry. All three screens now show disc-backed scenery, panels and button
+icons. Source comparisons matched at frame 12 and across the eight input
+actions. Layer ordering, missing dynamic text, the character display and
+subpage actions remain open.
+
+A virtual SDL gamepad on a mounted level exercised the free camera toggle,
+movement and yaw. Detaching it while moving produced no further drift in
+the following 60-frame interval. Physical controller testing remains open.
+
+## Wave 27 parallel menu drawing (E-0170, 2026-12-17)
+
+[Compare serial and parallel rendering](DEBUGGING.md#compare-serial-and-parallel-menu-rendering)
+using the same screen and input sequence. The reference run used 40 rendered
+frames per launch, sampled at frame 35. All four images for each screen
+matched exactly. Local loop throughput changed as follows.
+
+| Screen | One worker | Default pool, two runs |
+| --- | ---: | ---: |
+| Title | 4.8 FPS | 41.8 and 37.8 FPS |
+| Create Agent | 13.6 FPS | 76.2 and 69.5 FPS |
+| Load Agent | 10.4 FPS | 77.4 and 73.2 FPS |
+
+These Windows observations include native drawing and presentation on one
+machine with 24 logical processors. They do not measure gameplay or input
+latency. The preview animation still advances once per rendered frame.
+
+## Wave 28 inspection camera bookmarks (E-0171, 2026-12-17)
+
+Use [F6 and F7 in the level information strip](PC-Controls.md#save-an-inspection-view)
+to save and recall a mounted-level view. The private viewer record contains
+the level code, position, yaw, pitch and format checks. It is independent of
+a selected profile. It never restores a gameplay session or writes to the
+mounted game data.
+
+The local check saved a moved camera, moved again, restored the view, and
+tried a different level without a saved view. After reopening the viewer,
+the same level restored the same pixels. A new process mounting the directory
+also read the ISO-created bookmark and produced an identical frame without
+changing any of the local database files.
+
+## Wave 29 mounted level selection (E-0172, 2026-12-17)
+
+Use [the bracket keys and F4](PC-Controls.md#choose-a-mounted-level)
+to choose a destination. The information strip and details panel share a
+single opaque browser with separate current and selected entries. The first
+page accommodates all 18 owner-local levels. The viewer reuses the panel
+texture when selection changes and releases it on cancellation or deployment.
+
+An eleven-frame interaction sequence matched across both source types.
+TORONTO2 started on a narrow elevated surface after F4 and on a direct
+launch. The initial placement came from the same automatic floor search.
+This is an inspection and diagnostic path, with authored mission starts
+still unverified.
+
+## Wave 30 supported starts in mounted scenes (E-0173, 2026-12-17)
+
+The [automatic start check](PC-Controls.md#inspect-a-mounted-level-with-f11)
+uses loaded provisional navigation points as candidates for a diagnostic
+viewer start. It rejects unsuitable surfaces and takes a short trial walk
+on copied controller state before evaluating camera sightlines. This does
+not establish any mission's intended starting point.
+
+The owner-local checks compared the previous viewer with the new one on
+18 levels. Each trial walked straight forward for 15 steps at 60 Hz. The
+minimum planar displacement increased from 2.031 to 5.987 units out of six.
+The number reporting ground contact on the last step increased from 13 to
+16. ITALY and MYANMAR still ended the short test off the floor. All 18
+source pairs matched on movement, scene counters and the sampled image.
+Five changed positions and three changed headings affected seven images.
+
+## Wave 31 shallow downhill movement (E-0174, 2026-12-17)
+
+The [mounted walk](PC-Controls.md#default-controls) checks for a shallow floor
+directly under the player when a normal movement step would lose contact.
+The correction is capped at the smaller of 7.5 percent of the radius and
+30 percent of the horizontal distance travelled. It does not change the
+general character controller or arm jumping during an actual fall.
+
+On both mounted sources the 18-level, 90-tick movement test produced the same
+sampled states. Four levels had previously lost contact on 23 walking or
+stopping ticks in total. The new pass lost none before the jump. A separate
+check requested a jump on the very next tick after the 15-step walk. All
+18 mounted starts launched and landed. These results cover the sampled
+paths only.
+
+## Wave 32 PC input in the level browser (E-0175, 2026-12-17)
+
+Use [mouse, keys or controller](PC-Controls.md#choose-a-mounted-level)
+to select and load a destination. The mouse uses the same display rectangle
+as the rendered panel. A click in the gap between columns is inert. A
+successful click clears pending controls so it cannot also fire a weapon.
+
+The owner-local SDL event run exercised hover, gap click, cancellation,
+a direct click on a different row and Enter to return. The virtual pad
+test entered inspection, moved the selection, cancelled, loaded a level,
+returned to clean scenery and resumed simulation. Both sequences matched
+across ISO and directory mounts. Physical gamepad testing remains open.
+
+## Wave 33 mounted mixer verification (2026-12-17)
+
+A private input check fired once per level, then sampled 29 more idle steps.
+Both sources mixed 432,000 stereo frames over the 18 trials, with nonzero
+output on each level and matching deterministic counters. Sixteen levels had
+bound short clips. LORELEI and YEMEN2 used project fallback cues. The real-time
+stream processed commands in all trials with a dummy device. These counters
+do not establish physical audibility or identify an intended game event.
+
+## Wave 34 interactive menu timing (E-0176, 2026-12-17)
+
+The old preview tied animation progress to the number of rendered frames.
+The [interactive clock](DEBUGGING.md#compare-serial-and-parallel-menu-rendering)
+now uses elapsed time. This is a project setting and does not assert a
+recovered source rate. Explicit screenshot runs keep their earlier sampling
+behavior. The nine images from the mounted navigation sequence remained
+identical after the change. F12 captures taken between animation ticks
+also matched across both sources and worker counts.
+
+## W35 · Shared menu background and title visibility
+
+The shared background previously covered the primary artwork on all three
+decoded screens. The preview now moves a leading childless container from
+a separate scope behind the primary group when strongly modulated triangles
+cover the centers of all 25 grid cells. The compositor counts the moved
+triangles once and resets its per-frame diagnostics even on a failed frame.
+The default presentation gate, projection, ordinal depth assignment and
+control and text ordering remain intact.
+
+The ISO and directory each produced 191 compositions on each screen with a
+consistent 108-triangle background. All nine pairs from the mouse sequence
+matched, as did frames 12 and 80 on all three screens. The title's upper
+left 380 by 240 region previously had no pixels with any channel above 32.
+It now has 37,142 at frame 12 and 46,312 at frame 80. The split-time test
+still produced four updates in both four and eight renders at equal elapsed
+time. The layer policy is a measured approximation. The character view
+and runtime data fields remain open. See E-0177 and DEBUGGING.md.
+
+## W36 · Native profiles in the Load Agent preview
+
+The opt-in viewer can present up to three projected PC profile names at
+startup. It keeps the display separate from profile confirmation. The
+button order ignores hidden subtrees and disabled buttons. Only a blank
+button caption in Load Agent can receive the corresponding label. Long
+centered names use at most a quarter of the canvas width to clear the
+moving selector. Empty, invalid and missing entries leave their rows blank.
+
+The PC and static label counts are separate. In both mounted trials four
+synthetic profile records produced three tagged labels and five empty rows.
+Hover, keyboard navigation, clicking an occupied row, moving to an empty row
+and returning to the title left both save database files unchanged. The
+nine paired captures matched. The separate no-profile sequence remained
+unchanged across all nine images. See E-0178. This checks a read-only PC
+profile projection. It does not establish PS2 save compatibility.
+
+For the compositor tests, select all three CTest names with
+`-R "^omega_retail_front_end_(frame|backdrop|pc_label)_tests$"`.
+Running the frame executable with no arguments also executes every group.
+The combined Debug test approached its ten-second timeout, so each group
+now gets a separate run with the original timeout.
+
+## W37 · Options and PC input
+
+The enabled Options control in the mounted title now opens the existing
+native key bindings panel. A failed publication cannot open the editor.
+The title stays selected and paused. Escape and F2 close the panel without
+sending the closing input to navigation. The editor saves independently
+of whether an offline sandbox is loaded.
+
+Tests cover disabled and hidden controls, other identifiers, subpages,
+pause and resume. The local owner check opened Options by mouse, replaced
+the secondary Move Forward key in an isolated profile, saved it with F8,
+then relaunched on the opposite mount using the same file. The active
+binding and the file agreed in both directions. A separate virtual gamepad
+trial reached the panel but did not move through it. See E-0179.
+
+## W38 · Controller support in the PC editor
+
+With controller input enabled, the primary device can now browse and close
+the editor, switch slots and save. The first command in a pump wins. A
+physical release rearms a button, and removing a controller clears its held
+buttons. The capture phase still treats these buttons as possible bindings.
+See [PC controls](PC-Controls.md#change-pc-controls) for the layout.
+
+A virtual controller opened the panel from the mounted title, navigated
+between columns, assigned West as secondary Jump and saved. It then cleared
+that slot in the draft and closed without saving again. The active binding
+remained West, and title navigation resumed. Seven image pairs matched
+between data sources. The keyboard-only sequence stayed identical in ten
+comparisons with the previous build. Hardware testing remains open. See
+E-0180.
+
+## W39 · Mouse operation in PC controls
+
+The editor and hit test share the action rectangles and the four controls
+for slot, clear, save and close. Hovering over a different row leaves the
+selection in place. A click on an action name selects it. Clicking its key
+starts listening. Capture still receives raw mouse buttons. The first
+press or keyboard or controller command in a pump wins. Focus loss disarms
+a pending click. A failed save keeps the active bindings and draft.
+
+In a resized window the native click sequence rejected the letterbox and
+column gap, changed the secondary Jump binding, wrote a private test file
+and discarded a subsequent clear. All 19 images agreed between the two
+mounts. See E-0181 and [PC controls](PC-Controls.md#change-pc-controls).
+
+## W40 · Mounted texture detail and rendering coverage
+
+The existing single-image upload left 1,677 smaller images unused on
+750 texture slots across 18 levels. All projected images halved both parent
+dimensions, including 463 transitions where the raw transfer rectangles
+did not halve. Compared with a two-by-two box average of the previous
+level, the mean absolute RGB channel error was 1.21 on a 0–255 scale.
+A horizontally shifted control gave 14.60. This supports the new PC
+interpretation without establishing original hardware sampling rules.
+
+The GPU now receives the validated prefix from the selected block under
+the existing per-texture and global budgets. A partial chain is valid.
+The renderer prioritizes every base image in the load, retries an
+unsuccessful chain upload with just the base and keeps dynamic updates
+single-level. See E-0182, the F1 **MIPS** counter and the optional
+`scene.mips` summary in [DEBUGGING.md](DEBUGGING.md).
+
+In the local owner checks, the 5,351 cells yielded 148,386 visual batches
+and 19,432 empty markers. The 484 cells without visual meshes had no
+geometry headers in their short payloads. Both source types preserved
+5,964,575 positions and UVs and 4,258,221 triangles through 5,585 GPU
+environment draws, using 5,584 base slots. The reported byte total sums
+image sizes across separate runs. Peak GPU memory use was not measured.
+
+At each mounted start, the local comparison held the camera and geometry
+fixed. It compared the center sample for each filter with the average of
+16 subpixel offsets using the base image. Among the 755,943 pixels where
+the tested filters differed, mean absolute RGB channel error fell from
+1.112 for base-only and 1.111 for trilinear to 0.626 for 4× anisotropic
+sampling. All 14 affected views favored the latter. Four were unchanged.
+This measures these camera views against a local reference. No external
+images or owner data are checked in.
+
+## W41 · Local model name candidates
+
+Use `omega_tool model-name-coverage <source>` for the fixed whole-source
+comparison described in [Model-Name-Coverage.md](Model-Name-Coverage.md).
+The command counts occurrences of eligible list records. An exact match
+to one validated model filename is a candidate. It cannot establish a
+character, joint, transform or animation relationship. The viewer still
+uses its diagnostic actor. See E-0183.
+
+Both local mount types produced the same result in Debug and Release.
+The SDK withholds all counts when the sample is too small and never
+reports individual names. Enumeration over the entry limit yields a
+distinct failure even if none of the files are models. The older inventory
+API keeps its existing read error for that case.
+
+## W42 · Open saved inspection views from the browser
+
+Press F11 for level information and F6 to save the camera. Open the
+browser with a bracket or shoulder button. Click **VIEW** on a row or
+select it and use F7 or the controller's west button. The same-level
+path keeps the active scene. A switch to a different level requires
+that level's mounted geometry before the old scene can be released.
+Normal level loading does not apply saved views.
+
+A missing, unreadable or future-version record leaves the browser open
+and the simulation paused. E-0184 covers controller and keyboard routing,
+a changed record while the browser is open and cross-process checks
+using both local source types. The three trials produced 21 captures.
+All seven frames in the two controller trials matched in opposite mount
+directions. No physical gamepad was tested. See [PC controls](PC-Controls.md)
+for the distinction between a persistent view and a session checkpoint.
+
+## W43 · Command lengths inside model chunks
+
+See [the fixed stream checks](Model-Stream-Coverage.md) and E-0185.
+The SDK now checks a complete command sequence from the start of each
+validated model chunk and repeats the check after skipping one word or
+one block. The test requires two complete UNPACKs. It never interprets
+the attributes or executes the commands. A partial read fails that trial.
+
+The first-byte check passed for every chunk observed across the mounted
+scopes. Both later starts passed for fewer chunks. Agreement between the
+secondary count and at least two UNPACK lengths was uncommon. The table
+count is therefore unsuitable as a general shared array length. The
+underlying format descriptor remains passive. Vertex fields, skinning,
+transforms, timing and even the association with particular characters
+remain unverified. The private aggregate results stay outside this tree.
+
+## W44 · Bounded model arrays
+
+The shared model stream reader accepts a complete command walk and
+keeps validated byte ranges for the duration of the check. The new
+`model-array-coverage` diagnostic compares lengths and reads raw rows
+only when the shape pair is unique. It tests a common nonzero area
+using signed 64-bit arithmetic. See E-0186 and
+[the fixed array check](Model-Array-Coverage.md).
+
+Synthetic data verifies the reader. The complete local corpus returned
+the suppression result on both source types in Debug and Release.
+Keep the cohort rule intact. This result supplies no counts or evidence
+for choosing a vertex layout, skeleton, pose or actor. The level renderer
+continues to use its existing geometry path.
+
+## W45 · Fixed capture input isolation
+
+A live menu action could leave diagnostic play during a fixed-step
+comparison. The resulting frames no longer advanced the simulation.
+The fixed screenshot mode now drains the normal event queue while
+feeding neutral controls to the simulation. It still honors Quit and
+window close. Interactive play, recorded input and replay retain their
+previous paths. See E-0187 and [debugging](DEBUGGING.md).
+
+The original intermittent failure did not record the triggering input.
+A separate injected-input test reproduced the same four frames with
+zero steps, then passed with four steps after isolation.
+
+## W46 · Native PC checkpoints during offline play
+
+With the gameplay HUD visible, use F6 to save. After a restart, open the
+same mounted level and use F7. The explicit diagnostic launch has a guest
+slot. A confirmed character uses a different slot. F7 prefers the current
+session copy when one exists. A session-only status means the disk record
+could not be replaced. F11 inspection bookmarks remain independent.
+See [PC controls](PC-Controls.md#resume-offline-play-on-pc) and
+[the record format](04-Native-Persistence.md#mounted-pc-diagnostic-checkpoints).
+
+A four-process check used both mount directions. The player moved and
+fired once before each save. All 36 session restores and 36 cold restores
+matched the dynamic payload and the rendered pixels below the status row
+area. The full frames also matched between the two source directions,
+including the save and load messages. These checks concern native
+diagnostic state. They do not establish PS2 save compatibility, character
+presentation or mission parity. No local records or images are committed.
+
+The new nested application test also exposed excessive Debug stack usage.
+The host now replaces draw commands in place after validation. The scene
+fingerprint uses bounded heap buffers. See E-0188 and E-0189.
+
+## W47 · Avoid repeated audio decodes
+
+The mounted viewer calls `GameDataService::LoadLevelAudioCues`. A
+directory probe must still find another clip before the search widens.
+The next window continues at the same cursor, keeping the prefix charges
+for decoded inputs, output bytes and items. Only lookahead directory
+charges are replaced when the main traversal visits the same entries.
+
+`mounted_audio_decoded` counts successful decoder calls. The existing
+examined and eligible counters track the most recent complete window.
+If a later window fails, the decoded count may be larger. Only eligible
+clips from the earlier successful window remain available for binding.
+The general catalog API still honors the caller's requested cap.
+
+Both mount types retained the same samples and metadata as the prior
+catalog implementation. The measured reduction concerns decoder calls,
+not elapsed loading time. Digital mixing used a dummy output device and
+does not identify the original event associated with a sound. See E-0190.
+
+## W48 · Controller access to PC checkpoints
+
+In offline mounted play, click the right stick to pause and display
+the checkpoint choices. Press the bottom button to save, the left
+button to load or the right button to cancel. The HUD offers this
+shortcut only when a primary controller is available and no binding
+uses its right-stick click. F6 and F7 still work.
+
+The opening press and the choice occupy separate input frames. The
+prompt drains gameplay input until the choice frame finishes. A loss
+of focus, a primary disconnect or conflicting save and load requests
+cancels the operation. A new character cannot inherit an open prompt.
+The mounted checkpoint handler still owns storage, validation and
+session fallback. Inspection and the browser keep their own controls.
+
+The SDL and app tests use virtual controllers. Local trials exercised
+both mount directions with fresh processes and separate PC data
+directories. Physical controller behavior remains unverified. See
+E-0191 and [PC controls](PC-Controls.md#resume-offline-play-on-pc).
+
+## W49 and W50 · Follow camera visibility
+
+The original camera traced against physical collision. A separate
+visual index now considers uploaded world triangles after the starting
+heading has been chosen. A filtered ray uses the hit's barycentric
+weights to sample the base alpha plane with repeat addressing and
+bilinear filtering. A rejected hit leaves the remaining ray intact.
+This is an approximation of the renderer's filtered coverage.
+
+The optional index accepts up to 524,288 faces, 1,024 resident slots
+and 16 MiB of copied alpha. Invalid or over-budget input falls back to
+physical camera clipping. The visual pass never extends a shortened
+camera or moves it inside the four-unit close range.
+
+For close cutouts in offline follow mode, textured draws carry a focus
+and radius. The vertex shader derives signed depth relative to the
+focus. The fragment shader uses ordered coverage on the foreground
+side, leaving surviving color and normal depth tests intact. The
+ordinary draw uses radius zero. See E-0192 and E-0193.
+
+Run `omega_spatial_bvh_tests`, `omega_mounted_camera_tests`,
+`omega_render_mesh_draw_list_tests` and `omega_sdl_gpu_mesh_smoke`.
+The GPU case must report a Direct3D 12 foreground cutout fade pass.
+The local motion checks compared rendered frames with and without the
+diagnostic player. The resulting pixel count measures screen coverage.
+It depends on camera distance and cannot establish retail camera
+behavior or visibility on untested routes.
+
+## W51 · Empty mounted layers
+
+The previous alpha fallback promoted an empty layer to opaque black.
+When all projected RGBA bytes in the mounted base and its lower images
+are zero, the viewer now preserves them. The draw remains present and
+the existing cutout shader discards its fragments. The starting camera
+also skips those batches when testing sight lines. An unbound texture
+slot still uses the opaque fallback.
+
+The generated scene in `omega_3d_sandbox_app_tests` verifies this case
+against an opaque black material, a colored image with zero alpha and a
+mixed cutout. Two source meshes share one uploaded batch. See E-0194.
+
+## W52 · Explicit PC owner selection
+
+The native diagnostic title now identifies its three actions and shows
+the profile list when several owners are available. The selection cursor
+uses a solid part of the header. Both Create Agent and Load Agent wait
+for a fresh confirmation on the profile list before changing owners.
+Single-owner input sequences are unchanged. Older multi-owner input
+traces that confirmed the first owner on entry require an extra press
+and release. The trace format is unchanged. See E-0195.
+
+## W53 · PC agents on the decoded title
+
+For the offline mounted viewer, follow [Play with PC agents](PC-Controls.md#play-with-pc-agents).
+The separate `OPENOMEGA_ENABLE_PC_AGENTS=1` opt-in enables a PC route
+through Load Agent. New Agent remains a preview. Direct diagnostic play
+keeps its guest slot. See E-0196.
+
+The menu holds value snapshots and projects up to three labels into
+empty caption cells. Each label needs a visible glyph. The confirmation
+page opens on Back. Play rechecks the visible catalogs and IDs before
+using the native profile, character and campaign commands. Subsequent
+launches reset the level with the strict mounted switch. Individual
+catalog operations can persist independently of a later failure.
+
+Run `omega_front_end_tests`, `omega_retail_front_end_frame_tests` and
+`omega_3d_sandbox_app_tests`. The private interactive check used
+synthetic PC names and both mounted sources. It compared the world
+below the status strip after fresh-process checkpoint restores and
+verified a different owner started without that checkpoint.
+
+## W54 · Windows movie browser
+
+The mounted offline title now offers [Movies from Options](PC-Controls.md#play-a-movie-from-the-disc).
+This route keeps the PC editor open behind an explicitly chosen movie.
+It uses the existing source resolver, player, texture validation, audio
+clock and modal skip handling. Successful completion, skip and interruption
+return to the same selected row. The command-line opening movie route
+remains independent. No automatic intro, unlock order or scene assignment
+is inferred from the catalog. See E-0197.
+
+Run `omega_front_end_tests`, `omega_sdl_input_tests`,
+`omega_app_opening_movie_smoke`, `omega_app_preview_options_smoke`
+and `omega_app_retail_presentation_smoke`. The generated movie test
+checks resource release, pending edits and timeout reporting. Successful
+in-app selections were exercised separately on the two local sources.
+Generated fixtures alone do not establish media compatibility.
+
+## W55 · Continue a PC checkpoint
+
+In [PC agents](PC-Controls.md#play-with-pc-agents), Continue uses the
+selected character's disk record for the current level. Back stays first,
+and Play keeps its original position. The menu retains a bounded level
+label only. Entering the confirmation page and selecting Continue each
+validate the stored record against the scene. Resetting after another
+player also requires validation against the fresh scene. See E-0198.
+
+`omega_front_end_tests` checks optional row validation.
+`omega_3d_sandbox_app_tests` compares disk and in-memory values and
+checks preview isolation. `omega_retail_front_end_pc_label_tests` checks
+that removing extra letter spacing can preserve a distinguishing digit
+without widening the selected button. An overlong PC label still uses
+the original ellipsis if the full string cannot fit.
+
+## W56 · Walking room at automatic starts
+
+The mounted viewer probes a copy of the settled player for 120 steps
+at 60 Hz. Each step must stay grounded. Every 15 steps, forward travel
+must reach 90 percent of the expected cumulative distance. A replacement
+heading must also meet that threshold over the last 15 steps alone.
+The original search was limited to 24 headings and 1,048,576 candidate
+triangle visits passed to the controller. It leaves the player position,
+triggers and patrols in place. See E-0199.
+
+Run `omega_3d_sandbox_app_tests`. The private walk comparison checks
+ground contact, visibility and position every five steps. MINSK and
+CHECHNYA initially retained their directions and fell short of the full
+distance threshold. These tests do not establish authored starts.
+
+## W57 · Distant scenery and inspection cameras
+
+The fixed 400-unit far plane clipped mounted scenery and could leave an
+elevated view empty. The initial and subsequent camera matrices now use
+the diagonal of the visual BVH bounds expanded to include the eye. The
+range reserves a one-percent margin and steps from 400 to 800, 1,600,
+3,200 or 6,400 units. The original minimum remains for a small scene or
+an unavailable visual index. Movement, collision, the near plane and the
+save fingerprint are unchanged. See E-0200.
+
+Run `omega_spatial_bvh_tests`, `omega_mounted_camera_tests` and
+`omega_3d_sandbox_app_tests`. The local GPU checks compare covered
+pixels at fixed poses by rendering with two clear colors. Matching
+coverage does not imply equal depth precision or identical shading.
+The chosen limits are specific to the PC viewer.
+
+## W58 · Narrow routes between starting directions
+
+The PC viewer now tries the 24 midpoints between the W56 headings if
+none of the original directions works. Both passes share the same
+triangle budget. A usable first-pass view wins even when its camera
+arm is shorter than preferred. See E-0201.
+
+Run `omega_3d_sandbox_app_tests`. For a mounted comparison, hold forward
+for 120 steps at 60 Hz. Only CHECHNYA changed direction. Its travel
+increased from 36.2 to 47.9 units. MINSK still stops early. Neither level
+changed starting coordinates. Check both Continue and F7 with earlier
+PC saves to verify the saved camera overrides the initial direction.
+
+## W59 · A nearby floor for isolated automatic starts
+
+The offline mounted viewer can test a lower floor when all 48 headings
+fail and collision work remains. It considers the nearest eight eligible
+navigation points within 32 player radii, at least four radii below the
+original position. Source order breaks ties. Each trial settles the
+player once, checks camera and actor clearance and tests a full walk
+in the default direction. The trials share the W56 triangle budget.
+Explicit scenes, cooked packages and multiplayer skip this step.
+
+The original and lower starts have separate scene fingerprints. Patrols
+are established before checking lower floors. The default zone moves
+with the new start. Restoring the earlier layout restores its zone and
+uses the matching fingerprint on subsequent saves. See E-0202 and
+[mounted checkpoints](04-Native-Persistence.md#mounted-pc-diagnostic-checkpoints).
+
+Run `omega_mounted_start_tests`, `omega_sandbox_checkpoint_tests` and
+`omega_3d_sandbox_app_tests`. For the mounted test use a temporary PC
+profile. Confirm that Continue and F7 agree across both sources, that a
+second F7 keeps the same layout, and that an earlier build can load a
+rooftop save written again after reaching the zone. The automatic start
+is a PC viewer choice. It does not identify a scripted mission entrance.
+
+## W60 · Vertex lighting on mounted scenery
+
+Mapped visual batches that carry a color stream now use
+`TexturedMeshLighting::VertexOnly`. The host retains this choice with
+the resident mesh and passes it to both frame submission and readback.
+The textured shader skips its directional multiplier for those draws
+only. The viewer retains its existing vertex tint curve. Other draws
+keep the diagnostic light. See E-0203.
+
+After editing either shader run `powershell -NoProfile -File tools/compile_shaders.ps1`.
+Verify both generated headers and run `omega_sdl_gpu_mesh_smoke` on
+Direct3D 12. Its mixed pass checks an exact RGB tint, the neighboring
+directionally lit draw and reuse of a released mesh slot. Check the
+driver output for a skip before claiming GPU coverage.
+
+The local comparison sampled four headings in each of 18 levels. Two
+distinct clear colors identified the covered pixels in each scenery
+pass. A full frame then checked the actor and HUD composite. The disc
+image and directory produced identical results in the 216 captures.
+These checks measure PC shading and coverage. A retail lighting match
+would require independently aligned reference frames.
+
+## W61 · Color at cutout boundaries
+
+Linear sampling can mix an opaque surface with black RGB in fully
+transparent padding. Before upload, the mounted texture path fills a
+single ring of that padding in the base and each retained lower image.
+It averages the distinct neighboring texels with alpha at least 64,
+using their alpha values as weights. Coordinates wrap as they do in
+the GPU sampler. It never changes alpha or an existing nonzero color.
+Empty layers and unusable-alpha recovery keep their earlier behavior.
+See E-0204.
+
+Run `omega_mounted_camera_tests` and `omega_sdl_gpu_mesh_smoke`.
+For the mounted comparison, reproduce the W60 camera poses and check
+that both clear-color passes give identical coverage before and after.
+Compare changed samples to a separate filtered-alpha readback. Only
+partially covered texels should affect the frame. Include close views
+of fine cutouts, since a full-frame average can hide a thin fringe.
+
+## W62 · Preview mounted short audio
+
+Open the offline inspector with F11 and F1. Select with left or right,
+then press F5 or controller West. The three buttons also accept the
+configured Fire pointer. Level changes, leaving the panel and switching
+model scope take precedence over playback. See E-0205.
+
+`LoadLevelAudioPreviews` shares the 8, 32 and 128 candidate windows and
+failure rollback of `LoadLevelAudioCues`. The original method retains
+its eight-clip contract. The preview path keeps up to 32 eligible clips.
+The first two successful gameplay bindings share their real-time handles.
+Additional short clips enter only the real-time bank before attachment.
+Storage for clip handles can grow to 39 slots. The live stream still
+allows 16 simultaneous voices and one million samples.
+
+Run `omega_core_tests` for ordered PCM and rollback checks, and
+`omega_3d_sandbox_app_tests` for selection, busy output, input precedence
+and simulation isolation. For mounted checks, compare the selected PCM
+with a separately loaded catalog in source order. Stop the SDL callback
+before consuming a stream directly. Test actual callback output separately.
+The local checks used SDL's dummy device. They do not establish speaker
+output or the intended role of a sound.
+
+## W63 · Reopening level model inventories
+
+On a successful switch the viewer carries scalar model counts with
+the ordered level list. An entry is reusable only when the active code
+matches that list position. A failed lookup can resolve to index zero,
+so checking the index alone would be insufficient. Truncated scans,
+failed candidates and skipped or failed archives remain local to one
+visit. The shared library has its own existing cache. No paths, model
+payloads or GPU handles are added to the retained inventory. See E-0206.
+
+Run `omega_3d_sandbox_app_tests` for the two-level switch, fallback
+ordinal, retry, empty inventory, capacity and fresh-scene checks.
+For a mounted timing comparison, load a level, open the strip with F11
+and time the frame that opens F1. Visit other levels and repeat.
+Exclude the level switch itself and compare the panel pixels against
+the first visit. The first scan still reads the model containers.

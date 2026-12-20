@@ -1,13 +1,23 @@
 #pragma once
 
+#include "omega/asset/audio_ir.h"
+#include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/decode.h"
 #include "omega/asset/level_content_ir.h"
 #include "omega/asset/level_ir.h"
 #include "omega/asset/level_material_catalogs_ir.h"
 #include "omega/asset/level_spatial_ir.h"
+#include "omega/asset/model_ir.h"
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/level_render_bridge.h"
+#include "omega/content/model_member_source.h"
+#include "omega/retail/pop_game_objects_decoder.h"
+#include "omega/retail/sub_script_decoder.h"
+#include "omega/retail/vum_visual_geometry_decoder.h"
+
+#include <array>
 
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +46,264 @@ struct GameDataIdentity
     RetailBuild build = RetailBuild::NtscUScus97264;
     std::string boot_executable;
 };
+
+struct AvailableLevelInfo
+{
+    std::string level_code;
+    bool is_known_retail_level = false;
+    bool has_pop = false;
+    bool has_data_hog = false;
+    bool has_tex_hog = false;
+    bool has_maptex_hog = false;
+
+    [[nodiscard]] bool is_complete() const noexcept
+    {
+        return has_pop && has_data_hog && has_tex_hog && has_maptex_hog;
+    }
+    [[nodiscard]] bool operator==(const AvailableLevelInfo&) const = default;
+};
+
+struct OpeningMovieMemberInfo
+{
+    std::string member_name;
+    std::uint64_t byte_size = 0U;
+
+    [[nodiscard]] bool operator==(const OpeningMovieMemberInfo&) const = default;
+};
+
+// PROVISIONAL / EXPERIMENTAL: Per-terrain-cell visual geometry decoded from VUM VIF batches.
+// Carries no proven retail rendering parity and remains outside the canonical omega::asset IR.
+struct LevelVisualGeometryIR
+{
+    std::vector<retail::VumVisualGeometryIR> terrain_cells;
+
+    [[nodiscard]] bool operator==(const LevelVisualGeometryIR&) const = default;
+};
+
+// PROVISIONAL / EXPERIMENTAL: Bounded fail-soft diagnostic result from
+// GameDataService::LoadLevelVisualGeometryDiagnostic. Carries zero retail rendering parity
+// claims and remains outside the canonical omega::asset IR.
+struct LevelVisualGeometryDiagnosticReport
+{
+    // Decoded provisional cell geometries in manifest order for cells that
+    // succeeded within budget (one entry per decoded cell, preserving cell index).
+    LevelVisualGeometryIR geometry;
+    std::vector<std::uint32_t> decoded_cell_indices;
+    std::uint32_t total_manifest_cells = 0U;
+    std::uint32_t cells_attempted = 0U;
+    std::uint32_t decoded_cells = 0U;
+    std::uint32_t unsupported_variant_cells = 0U;
+    std::uint32_t malformed_cells = 0U;
+    std::uint32_t limit_skipped_cells = 0U;
+    bool truncated_by_budget = false;
+
+    [[nodiscard]] bool operator==(const LevelVisualGeometryDiagnosticReport&) const = default;
+};
+
+inline constexpr std::size_t kDefaultMaximumLevelAudioClips = 32U;
+inline constexpr std::size_t kHardMaximumLevelAudioClips = 512U;
+
+struct LevelAudioClipEntry
+{
+    std::string normalized_member_name;
+    asset::MonoPcm16IR pcm;
+
+    [[nodiscard]] bool operator==(const LevelAudioClipEntry&) const = default;
+};
+
+struct LevelAudioCatalogIR
+{
+    std::vector<LevelAudioClipEntry> clips;
+    bool truncated_by_max_clips = false;
+
+    [[nodiscard]] bool operator==(const LevelAudioCatalogIR&) const = default;
+};
+
+// Ordered, immutable references to one mounted level. No encoded data,
+// decoder state or PCM is retained. Only the owning service can resolve them.
+class LevelAudioIndex final
+{
+public:
+    [[nodiscard]] std::size_t size() const noexcept { return clips_.size(); }
+    [[nodiscard]] bool truncated() const noexcept { return truncated_; }
+
+private:
+    friend class GameDataService;
+    struct Clip
+    {
+        std::string path;
+        std::uint64_t offset;
+        std::uint64_t bytes;
+        std::uint32_t depth;
+    };
+    std::weak_ptr<const void> source_;
+    std::vector<Clip> clips_;
+    bool truncated_ = false;
+};
+
+// Owned viewer candidates. Examined/eligible/truncated describe only the last
+// successful window. Decoded also includes successful decodes in a later
+// window that failed. The two totals never count a clip twice.
+struct LevelAudioCues
+{
+    std::vector<asset::MonoPcm16IR> clips;
+    std::uint32_t examined = 0;
+    std::uint32_t eligible = 0;
+    std::uint32_t decoded = 0;
+    bool truncated = false;
+    bool read_failed = false;
+};
+
+struct LoadedActorPartRange
+{
+    std::size_t first_index = 0U;
+    std::size_t index_count = 0U;
+    std::size_t texture_index = static_cast<std::size_t>(-1);
+
+    [[nodiscard]] constexpr bool operator==(const LoadedActorPartRange&) const noexcept = default;
+};
+
+// Owned skinned/animated actor bundle decoded dynamically from mounted retail archives
+// (.SKL -> .SKEL/.BON/.SKM/.TDX + bounded .SKA animation clips). Provisional diagnostic
+// reconstruction; makes zero retail gameplay or rendering parity claims.
+struct LoadedSkinnedActorBundle
+{
+    asset::ModelIR model;
+    std::vector<asset::CookedAnimationClipIR> clips;
+    std::optional<OwnedRgba8Texture> texture;
+    std::vector<std::array<float, 2>> part_uvs;
+    std::vector<LoadedActorPartRange> part_ranges;
+    std::vector<OwnedRgba8Texture> part_textures;
+    std::size_t decoded_part_count = 0U;
+    std::size_t total_triangles = 0U;
+    bool has_skeleton = false;
+    std::vector<asset::Float3IR> part_normals;
+};
+
+enum class WeaponMeshArchetype : std::uint8_t
+{
+    Unknown = 0U,
+    Carbine = 1U,
+    Smg = 2U,
+    Marksman = 3U,
+    Sidearm = 4U,
+    Gadget = 5U,
+};
+
+[[nodiscard]] constexpr WeaponMeshArchetype ClassifyWeaponArchetypeFromBarrelSpan(
+    const float barrel_span) noexcept
+{
+    if (!(barrel_span >= 0.0F) || barrel_span > 1.0e6F)
+        return WeaponMeshArchetype::Unknown;
+    if (barrel_span < 1.85F)
+        return WeaponMeshArchetype::Sidearm;
+    if (barrel_span < 2.28F)
+        return WeaponMeshArchetype::Smg;
+    if (barrel_span <= 2.65F)
+        return WeaponMeshArchetype::Carbine;
+    return WeaponMeshArchetype::Marksman;
+}
+
+enum class RetailUiScreenKey : std::uint8_t
+{
+    CommandCenter,
+    InGameBaseShell,
+    InGamePauseMenu,
+    MissionSummary,
+    OptionsMenu,
+    AgentMenu,
+    ShellModal,
+    MpJoinLobby,
+    Briefing,
+    Dossiers,
+    EquipSetup,
+    EquipModify,
+    OptionsAdvanced,
+    Medals,
+    Ranks,
+    Stats,
+};
+
+struct RetailArcadeHudBundle
+{
+    asset::FrontendWidgetDocumentIR widgets;
+    asset::FrontendVisualDocumentIR visuals;
+    FrontEndScreenBundle::TextureMap textures;
+
+    [[nodiscard]] const FrontEndTextureBinding* FindTexture(
+        const std::string_view member) const noexcept
+    {
+        for (const auto& [normalized_member, texture] : textures)
+        {
+            if (detail::FrontEndAsciiCaseEqual(normalized_member, member))
+                return &texture;
+            const std::size_t dot = normalized_member.rfind('.');
+            if (dot != std::string::npos &&
+                detail::FrontEndAsciiCaseEqual(
+                    std::string_view(normalized_member).substr(0U, dot), member))
+            {
+                return &texture;
+            }
+        }
+        return nullptr;
+    }
+};
+
+// Owned compact handheld weapon/equipment visual mesh decoded from a non-humanoid standalone .SKM
+// or .GUN-referenced .SKL (with optional matching .TDX texture) in mounted level or shared
+// archives. Provisional diagnostic reconstruction; makes zero retail gameplay or rendering parity
+// claims.
+struct LoadedWeaponMesh
+{
+    asset::ModelIR model;
+    std::vector<std::array<float, 2>> uvs;
+    std::optional<OwnedRgba8Texture> texture;
+    std::string stem;
+    std::vector<asset::Float3IR> normals;
+    WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+};
+
+inline constexpr std::uint32_t kMaxAgentBodyVariants = 12U;
+inline constexpr std::uint32_t kMaxAgentHeadVariants = 12U;
+
+[[nodiscard]] constexpr std::uint32_t PackAgentVariant(
+    const std::uint32_t body_index, const std::uint32_t head_index) noexcept
+{
+    return ((head_index & 0xFFU) << 8U) | (body_index & 0xFFU);
+}
+
+[[nodiscard]] constexpr std::uint32_t UnpackAgentBodyVariant(
+    const std::uint32_t packed_variant) noexcept
+{
+    return packed_variant & 0xFFU;
+}
+
+[[nodiscard]] constexpr std::uint32_t UnpackAgentHeadVariant(
+    const std::uint32_t packed_variant) noexcept
+{
+    return (packed_variant >> 8U) & 0xFFU;
+}
+
+struct LoadedWeaponCurve
+{
+    std::string stem;
+    float barrel_span = 0.0F;
+    std::uint16_t magazine_capacity = 30U;
+    std::uint16_t max_reserve_ammo = 240U;
+    float base_damage = 22.0F;
+    float fire_interval_seconds = 0.14F;
+    float spread_radians = 0.014F;
+    float effective_range = 360.0F;
+    bool is_sidearm = false;
+    WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+    float recoil_kick_radians = 0.0F;
+    float reload_duration_seconds = 1.60F;
+
+    [[nodiscard]] bool operator==(const LoadedWeaponCurve&) const = default;
+};
+
+// A duration filter for diagnostic playback. It assigns no event identity.
+[[nodiscard]] bool IsShortLevelAudioCue(const asset::MonoPcm16IR& clip) noexcept;
 
 enum class GameDataErrorCode
 {
@@ -109,6 +377,45 @@ public:
     // [any thread after Open(); immutable]
     [[nodiscard]] const GameDataIdentity& identity() const noexcept;
 
+    // [any worker thread after Open(); thread-safe] Enumerates normalized level directories under
+    // GAMEDATA/ that contain at least one canonical level file (DATA.POP, DATA.HOG, TEX.HOG, or
+    // MAPTEX.HOG), sorted ascending by level_code. Works identically on extracted directories and
+    // mounted ISO9660 images.
+    [[nodiscard]] std::expected<std::vector<AvailableLevelInfo>, GameDataError>
+    ListAvailableLevels() const;
+
+    // [any worker thread after Open(); reentrant] Passive model-container
+    // counts for one mounted level. Returns no member names or payloads.
+    // Both inventory methods use format-specific string ceilings at the
+    // generic default, including the 5155-byte SKAS envelope. A non-default
+    // string limit tightens those ceilings. Read and archive caps also apply.
+    [[nodiscard]] std::expected<MountedModelInventory, GameDataError>
+    InspectLevelModels(std::string_view level_code) const;
+
+    // [any worker thread after Open(); reentrant, immutable] Inspects only the fixed
+    // GAMEDATA/COMMON scope. MissingRequiredFile means no indexed files below that
+    // scope; non-model files establish availability even when model counts are zero.
+    // Returns scalar-owned counts by value; no names, payloads or ownership transfers.
+    [[nodiscard]] std::expected<MountedModelInventory, GameDataError>
+    InspectCommonModels() const;
+
+    // [any worker thread after Open; reentrant] Fixed whole-source scope.
+    // Small cohorts return an empty success rather than partial statistics.
+    [[nodiscard]] ModelNameResult InspectModelNameCoverage() const;
+
+    // [any worker thread after Open; reentrant] Fixed model stream check.
+    // No commands are executed and no member details survive in the result.
+    [[nodiscard]] ModelStreamResult InspectModelStreamCoverage() const;
+
+    // [any worker thread after Open; reentrant] Anonymous fixed-scope
+    // counts only. See docs/Model-Array-Coverage.md.
+    [[nodiscard]] ModelArrayResult InspectModelArrayCoverage() const;
+
+    // [any worker thread after Open(); thread-safe] Lists normalized member names and byte sizes
+    // from the mounted opening-movie archive without materializing the archive payload.
+    [[nodiscard]] std::expected<std::vector<OpeningMovieMemberInfo>, GameDataError>
+    ListOpeningMovieMembers() const;
+
     // [game/main thread after Open(); no concurrent mutation] Resolves exactly one explicitly
     // selected member from the fixed opening-movie archive. The returned move-only value owns only
     // bounded bytes; neither it nor any failure diagnostic retains a path or member name.
@@ -122,6 +429,19 @@ public:
     // the entire operation without a fabricated fallback.
     [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
     LoadFrontEndScreen(FrontEndScreenKey key) const;
+
+    // [any worker thread after Open(); thread-safe] Resolves extended UI
+    // screen bundles from GAMEDATA/FRONTEND/NTSC.HOG (CMDCENTR, GAME, INGAMENU,
+    // SUMMARY, GAMEOPT, AGENTOPN, SHELL, JOINMIS, BRIEFING, DOSSIERS, EQSETUP,
+    // EQMODIFY, GAMEOPT2, MEDALS, RANKS, STATS), retaining all decodable primary
+    // .TDX assets plus bound scopes.
+    [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
+    LoadRetailUiScreen(RetailUiScreenKey key) const;
+
+    // [any worker thread after Open(); thread-safe] Decodes the genuine
+    // retail in-game HUD bundle from GAMEDATA/COMMON/IARCADEN.HOG.
+    [[nodiscard]] std::expected<RetailArcadeHudBundle, GameDataError>
+    LoadRetailArcadeHudBundle() const;
 
     // [any worker thread after Open(); thread-safe] Returns canonical owned data only. The caller
     // never receives archive views or retail-format storage.
@@ -147,7 +467,119 @@ public:
     [[nodiscard]] std::expected<asset::LevelContentIR, GameDataError> LoadLevelContent(
         const asset::LevelManifestIR& manifest) const;
 
+    // [any worker thread after Open(); thread-safe]
+    // PROVISIONAL / EXPERIMENTAL: Decodes candidate post-terrain game-object sections from
+    // GAMEDATA/<CODE>/DATA.POP. No retail gameplay parity is claimed.
+    [[nodiscard]] std::expected<retail::PopGameObjectsIR, GameDataError>
+    LoadLevelGameObjects(std::string_view level_code) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // PROVISIONAL / EXPERIMENTAL: Resolves the manifest's common archive and every cell HOG, then
+    // decodes candidate visual geometry meshes from each cell's unique VUM member under one shared
+    // operation budget. Preserves manifest cell order with zero partial publication on failure; no
+    // retail rendering parity is claimed.
+    [[nodiscard]] std::expected<LevelVisualGeometryIR, GameDataError>
+    LoadLevelVisualGeometry(const asset::LevelManifestIR& manifest) const;
+
+    // [any worker thread after Open(); thread-safe] PROVISIONAL / EXPERIMENTAL.
+    // Fail-soft diagnostic variant of LoadLevelVisualGeometry for large multi-cell levels:
+    // still fails closed on missing/unreadable/malformed archive containers, but skips individual
+    // cell VUM payloads that report UnsupportedVariant, Malformed, or per-cell/cumulative budget
+    // limits rather than discarding all decoded cells. `max_cells == 0` inspects all manifest
+    // cells. Always records honest per-category cell counts (never reporting a floor as a total).
+    // Carries zero retail rendering parity claims.
+    [[nodiscard]] std::expected<LevelVisualGeometryDiagnosticReport, GameDataError>
+    LoadLevelVisualGeometryDiagnostic(
+        const asset::LevelManifestIR& manifest, std::size_t max_cells = 0U) const;
+
+    // [any worker thread after Open(); thread-safe] Scans a level directory (direct .VAG files and
+    // non-texture .HOG containers up to one nested .HOG level) in deterministic sorted order and
+    // decodes bounded canonical mono PCM16 clips. Stops early with truncated_by_max_clips = true if
+    // more clips exist than max_clips.
+    [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> LoadLevelAudioClips(
+        std::string_view level_code,
+        std::size_t max_clips = kDefaultMaximumLevelAudioClips) const;
+
+    // [any worker thread after Open; reentrant] Widen from 8 to 32 and 128
+    // only when more clips exist and fewer than two short cues were found.
+    // Retains at most eight clips. A failed expansion preserves the previous
+    // successful window's eligible cues. The initial failure stays an error.
+    [[nodiscard]] std::expected<LevelAudioCues, GameDataError> LoadLevelAudioCues(
+        std::string_view level_code) const;
+
+    // [any worker after Open; reentrant] Same windows, order, rollback and
+    // decode limits as LoadLevelAudioCues. Retain only eligible audio, up
+    // to kDefaultMaximumLevelAudioClips, for offline inspection.
+    [[nodiscard]] std::expected<LevelAudioCues, GameDataError> LoadLevelAudioPreviews(
+        std::string_view level_code) const;
+
+    // [any worker after Open; reentrant] Directory-only discovery. A later
+    // read checks the mount and ordinal and decodes only the chosen range.
+    // Malformed clip payloads fail at selection, not at index creation.
+    [[nodiscard]] std::expected<LevelAudioIndex, GameDataError> IndexLevelAudio(
+        std::string_view level_code, std::size_t max_clips = kHardMaximumLevelAudioClips) const;
+    [[nodiscard]] std::expected<asset::MonoPcm16IR, GameDataError> LoadIndexedLevelAudio(
+        const LevelAudioIndex& index, std::size_t ordinal) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Discovers and decodes a level/shared actor bundle (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8
+    // .SKA clips) dynamically from the mounted ISO/extracted disc. Empty model_stem selects the
+    // shared headed player actor at `agent_variant_index` (0 = default).
+    [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
+    LoadSkinnedActorBundle(std::string_view level_code,
+                           std::string_view model_stem = {},
+                           std::uint32_t agent_variant_index = 0U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Discovers and decodes up to `max_weapons` compact non-humanoid standalone .SKM meshes
+    // (with optional matching .TDX texture) from mounted level or shared archives. Returns an
+    // empty vector cleanly when no matching standalone weapon meshes are present.
+    [[nodiscard]] std::expected<std::vector<LoadedWeaponMesh>, GameDataError>
+    LoadWeaponPreviewMeshes(std::string_view level_code, std::size_t max_weapons = 3U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Discovers and decodes a timed .SUB subtitle script for `level_code` (preferring a stem
+    // matching the normalized level code, falling back to the first valid .SUB in level/shared
+    // scopes), returning up to `max_cues` cues. Returns an empty vector cleanly when no valid
+    // .SUB script is present.
+    [[nodiscard]] std::expected<std::vector<retail::SubCueIR>, GameDataError>
+    LoadLevelSubtitles(std::string_view level_code, std::size_t max_cues = 64U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Normalizes `movie_stem` (rejecting empty or path-traversal inputs cleanly with an empty
+    // vector, stripping optional trailing .PSS/.SUB, ASCII uppercasing) and resolves an exact
+    // case-insensitive `<STEM>.SUB` cue script from ZMEDIA/ZMOVIES.HOG (with direct ZMEDIA/ and
+    // GAMEDATA/FRONTEND/ fallbacks), returning up to `max_cues` decoded cues.
+    [[nodiscard]] std::expected<std::vector<retail::SubCueIR>, GameDataError>
+    LoadMovieSubtitles(std::string_view movie_stem, std::size_t max_cues = 128U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Decodes level + shared .GUN rig tables via DecodeGunRig, computes ComputeGunRigBarrelSpan,
+    // and maps clean-room geometry bands deterministically into up to `max_weapons` weapon curves.
+    // Returns an empty vector cleanly when no decodable .GUN rigs are present.
+    [[nodiscard]] std::expected<std::vector<LoadedWeaponCurve>, GameDataError>
+    LoadLevelWeaponCurves(std::string_view level_code, std::size_t max_weapons = 8U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Bounded on-demand scan of level + shared .BNK sound bank entries returning up to `max_cues`
+    // distinct short non-silent combat/UI PCM16 clips (<= 0.75s, deduplicated by duration/energy
+    // signature). Returns an empty vector cleanly when no .BNK entries are present.
+    [[nodiscard]] std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
+    LoadLevelSoundBankCues(std::string_view level_code, std::size_t max_cues = 8U) const;
+
 private:
+    struct CueSearch;
+    [[nodiscard]] std::expected<FrontEndScreenBundle, GameDataError>
+    LoadFrontEndScreenRoute(FrontEndScreenKey nominal_key, std::string_view scope,
+        std::string_view archive_member, std::string_view gui_member,
+        std::string_view visual_member, bool allow_extended_ui_records,
+        bool retain_all_primary_tdx) const;
+    [[nodiscard]] std::expected<LevelAudioCues, GameDataError> DiscoverLevelAudio(
+        std::string_view level_code, bool previews) const;
+    [[nodiscard]] std::expected<LevelAudioCatalogIR, GameDataError> ScanLevelAudio(
+        std::string_view level_code, std::size_t max_clips, CueSearch* search,
+        LevelAudioIndex* index = nullptr) const;
+
     // Opaque non-owning source identity. It follows the service implementation across moves but
     // cannot keep the service or its VFS alive.
     struct SourceBinding

@@ -39,6 +39,16 @@ using omega::runtime::RenderMeshUploadView;
 
 constexpr std::uint64_t kTriangleLogicalBytes =
     3U * sizeof(Float3IR) + 3U * sizeof(std::uint32_t);
+constexpr std::uint64_t kTriangleUvLogicalBytes =
+    kTriangleLogicalBytes + 3U * sizeof(std::array<float, 2>);
+constexpr std::uint64_t kTriangleVertexColorLogicalBytes =
+    kTriangleLogicalBytes + 3U * sizeof(Float3IR);
+constexpr std::uint64_t kTriangleUvVertexColorLogicalBytes =
+    kTriangleUvLogicalBytes + 3U * sizeof(Float3IR);
+constexpr std::uint64_t kTriangleNormalLogicalBytes =
+    kTriangleLogicalBytes + 3U * sizeof(Float3IR);
+constexpr std::uint64_t kTriangleAllAttributesLogicalBytes =
+    kTriangleUvVertexColorLogicalBytes + 3U * sizeof(Float3IR);
 
 int failures = 0;
 
@@ -87,10 +97,73 @@ struct TriangleFixture
         Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.5F},
     };
     std::array<std::uint32_t, 3> indices{0U, 1U, 2U};
+    std::array<std::array<float, 2>, 3> uvs{
+        std::array<float, 2>{{0.0F, 0.0F}},
+        std::array<float, 2>{{1.0F, 0.0F}},
+        std::array<float, 2>{{0.5F, 1.0F}},
+    };
+    std::array<Float3IR, 3> vertex_colors{
+        Float3IR{.x = 0.25F, .y = 0.5F, .z = 0.75F},
+        Float3IR{.x = 1.0F, .y = 0.5F, .z = 0.25F},
+        Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
+    };
+    std::array<Float3IR, 3> normals{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+        Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+    };
 
     [[nodiscard]] RenderMeshUploadView View() const noexcept
     {
         return RenderMeshUploadView{.positions = positions, .triangle_indices = indices};
+    }
+
+    [[nodiscard]] RenderMeshUploadView UvView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .uvs = uvs,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView VertexColorView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .vertex_colors = vertex_colors,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView UvAndVertexColorView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .uvs = uvs,
+            .vertex_colors = vertex_colors,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView NormalView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .normals = normals,
+        };
+    }
+
+    [[nodiscard]] RenderMeshUploadView AllAttributesView() const noexcept
+    {
+        return RenderMeshUploadView{
+            .positions = positions,
+            .triangle_indices = indices,
+            .uvs = uvs,
+            .vertex_colors = vertex_colors,
+            .normals = normals,
+        };
     }
 };
 
@@ -316,6 +389,309 @@ void CheckBudgetsAndTransactions()
         "one below the exact logical-byte budget is rejected");
 }
 
+void CheckUvAttribute()
+{
+    TriangleFixture fixture;
+    auto created = RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleUvLogicalBytes));
+    Check(created.has_value(), "a uv-sized render mesh pool is created");
+    if (!created)
+        return;
+    RenderMeshPool pool = std::move(*created);
+
+    const std::array<std::array<float, 2>, 2> short_uvs{
+        std::array<float, 2>{{0.0F, 0.0F}},
+        std::array<float, 2>{{1.0F, 0.0F}},
+    };
+    const std::array<std::array<float, 2>, 4> long_uvs{
+        std::array<float, 2>{{0.0F, 0.0F}},
+        std::array<float, 2>{{1.0F, 0.0F}},
+        std::array<float, 2>{{0.0F, 1.0F}},
+        std::array<float, 2>{{1.0F, 1.0F}},
+    };
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .uvs = short_uvs}),
+        RenderMeshErrorCode::InvalidMesh, "fewer uvs than positions is rejected");
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .uvs = long_uvs}),
+        RenderMeshErrorCode::InvalidMesh, "more uvs than positions is rejected");
+
+    auto nonfinite_uvs = fixture.uvs;
+    nonfinite_uvs[1][0] = std::numeric_limits<float>::quiet_NaN();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .uvs = nonfinite_uvs}),
+        RenderMeshErrorCode::InvalidMesh, "a NaN texture coordinate is rejected");
+    nonfinite_uvs = fixture.uvs;
+    nonfinite_uvs[2][1] = -std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .uvs = nonfinite_uvs}),
+        RenderMeshErrorCode::InvalidMesh, "an infinite texture coordinate is rejected");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rejected uv uploads consume no slot or residency budget");
+
+    auto reservation = pool.Reserve(fixture.UvView());
+    Check(reservation && reservation->position_count == 3U &&
+              reservation->triangle_index_count == 3U && reservation->uv_count == 3U &&
+              reservation->logical_bytes == kTriangleUvLogicalBytes,
+        "a uv-bearing upload charges positions*12 + indices*4 + uvs*8 logical bytes");
+    if (!reservation)
+        return;
+    const auto reserved = pool.Snapshot();
+    Check(reserved.reserved_uvs == 3U && reserved.resident_uvs == 0U &&
+              reserved.reserved_logical_bytes == kTriangleUvLogicalBytes && IsConsistent(reserved),
+        "uv counts and uv bytes are charged at reservation time");
+
+    auto handle = pool.Publish(*reservation);
+    Check(handle.has_value(), "a uv-bearing reservation publishes");
+    if (!handle)
+        return;
+    auto metadata = pool.Get(*handle);
+    Check(metadata && metadata->uv_count == 3U &&
+              metadata->logical_bytes == kTriangleUvLogicalBytes,
+        "resident lookup reports the exact uv count and uv-inclusive byte total");
+    const auto resident = pool.Snapshot();
+    Check(resident.reserved_uvs == 0U && resident.resident_uvs == 3U &&
+              resident.resident_logical_bytes == kTriangleUvLogicalBytes && IsConsistent(resident),
+        "publication transfers the uv counters atomically with the rest");
+    Check(pool.Release(*handle).has_value(), "a uv-bearing resident generation releases");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "releasing a uv-bearing mesh restores every counter including the uv counters");
+
+    // The same geometry WITHOUT uvs must charge strictly less: uv bytes are only charged when the
+    // uploader actually supplies texture coordinates.
+    auto untextured = pool.Reserve(fixture.View());
+    Check(untextured && untextured->uv_count == 0U &&
+              untextured->logical_bytes == kTriangleLogicalBytes,
+        "an upload without uvs charges no uv count and no uv bytes");
+    if (untextured)
+        Check(pool.Rollback(*untextured).has_value(), "the untextured reservation rolls back");
+
+    auto tight = RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleUvLogicalBytes - 1U));
+    Check(tight.has_value(), "the one-byte-short uv pool is created");
+    if (!tight)
+        return;
+    CheckError(tight->Reserve(fixture.UvView()),
+        RenderMeshErrorCode::LogicalByteBudgetExceeded,
+        "one below the exact uv-inclusive logical-byte budget is rejected");
+    Check(tight->Reserve(fixture.View()).has_value(),
+        "the same geometry without uvs still fits that budget, so the uv bytes are what "
+        "exceeded it");
+}
+
+void CheckVertexColorAttribute()
+{
+    TriangleFixture fixture;
+    auto created =
+        RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleUvVertexColorLogicalBytes));
+    Check(created.has_value(), "a vertex-color-sized render mesh pool is created");
+    if (!created)
+        return;
+    RenderMeshPool pool = std::move(*created);
+
+    const std::array<Float3IR, 2> short_colors{
+        Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
+    };
+    const std::array<Float3IR, 4> long_colors{
+        Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        Float3IR{.x = 0.5F, .y = 0.5F, .z = 0.5F},
+        Float3IR{.x = 0.25F, .y = 0.25F, .z = 0.25F},
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
+    };
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = short_colors}),
+        RenderMeshErrorCode::InvalidMesh, "fewer vertex colors than positions is rejected");
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = long_colors}),
+        RenderMeshErrorCode::InvalidMesh, "more vertex colors than positions is rejected");
+
+    auto nonfinite_colors = fixture.vertex_colors;
+    nonfinite_colors[0].x = std::numeric_limits<float>::quiet_NaN();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = nonfinite_colors}),
+        RenderMeshErrorCode::InvalidMesh, "a NaN vertex color x component is rejected");
+    nonfinite_colors = fixture.vertex_colors;
+    nonfinite_colors[1].y = std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = nonfinite_colors}),
+        RenderMeshErrorCode::InvalidMesh, "an infinite vertex color y component is rejected");
+    nonfinite_colors = fixture.vertex_colors;
+    nonfinite_colors[2].z = -std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .vertex_colors = nonfinite_colors}),
+        RenderMeshErrorCode::InvalidMesh, "a negative-infinite vertex color z component is rejected");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rejected vertex-color uploads consume no slot or residency budget");
+
+    // Vertex colors without UVs charge positions*12 + indices*4 + vertex_colors*12 logical bytes.
+    auto color_only = pool.Reserve(fixture.VertexColorView());
+    Check(color_only && color_only->position_count == 3U &&
+              color_only->triangle_index_count == 3U && color_only->uv_count == 0U &&
+              color_only->logical_bytes == kTriangleVertexColorLogicalBytes,
+        "a vertex-color upload charges positions*12 + indices*4 + vertex_colors*12 logical bytes");
+    if (!color_only)
+        return;
+    Check(pool.Snapshot().reserved_logical_bytes == kTriangleVertexColorLogicalBytes &&
+              pool.Snapshot().resident_logical_bytes == 0U && IsConsistent(pool.Snapshot()),
+        "vertex-color logical bytes are charged at reservation time");
+    Check(pool.Rollback(*color_only).has_value(),
+        "a vertex-color reservation rolls back cleanly");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rolling back a vertex-color reservation restores zero reserved bytes");
+
+    // Combined UVs and vertex colors charge all four streams and restore cleanly on release.
+    auto combined = pool.Reserve(fixture.UvAndVertexColorView());
+    Check(combined && combined->position_count == 3U &&
+              combined->triangle_index_count == 3U && combined->uv_count == 3U &&
+              combined->logical_bytes == kTriangleUvVertexColorLogicalBytes,
+        "a uv+vertex-color upload charges all streams in logical_bytes");
+    if (!combined)
+        return;
+    auto handle = pool.Publish(*combined);
+    Check(handle.has_value(), "a uv+vertex-color reservation publishes");
+    if (!handle)
+        return;
+    auto metadata = pool.Get(*handle);
+    Check(metadata && metadata->uv_count == 3U &&
+              metadata->logical_bytes == kTriangleUvVertexColorLogicalBytes,
+        "resident lookup reports exact vertex-color-inclusive logical bytes");
+    const auto resident = pool.Snapshot();
+    Check(resident.reserved_logical_bytes == 0U &&
+              resident.resident_logical_bytes == kTriangleUvVertexColorLogicalBytes &&
+              resident.resident_uvs == 3U && IsConsistent(resident),
+        "publication transfers vertex-color-inclusive logical bytes atomically");
+    auto released = pool.Release(*handle);
+    Check(released && released->logical_bytes == kTriangleUvVertexColorLogicalBytes,
+        "releasing a vertex-color mesh returns its exact logical bytes");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "releasing a vertex-color mesh restores zero-residual counters");
+
+    // Tight logical-byte budget proves vertex_colors bytes are enforced while empty vertex_colors
+    // remains unchanged.
+    auto tight =
+        RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleVertexColorLogicalBytes - 1U));
+    Check(tight.has_value(), "the one-byte-short vertex-color pool is created");
+    if (!tight)
+        return;
+    CheckError(tight->Reserve(fixture.VertexColorView()),
+        RenderMeshErrorCode::LogicalByteBudgetExceeded,
+        "one below the exact vertex-color logical-byte budget is rejected");
+    Check(tight->Reserve(fixture.View()).has_value(),
+        "the same geometry without vertex colors still fits that budget");
+}
+
+void CheckNormalAttribute()
+{
+    TriangleFixture fixture;
+    auto created = RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleAllAttributesLogicalBytes));
+    Check(created.has_value(), "normal attribute pool is created");
+    if (!created)
+        return;
+    RenderMeshPool pool = std::move(*created);
+
+    const std::array<Float3IR, 2> short_normals{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+    };
+    const std::array<Float3IR, 4> long_normals{
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.0F},
+        Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+        Float3IR{.x = 0.0F, .y = 0.0F, .z = -1.0F},
+    };
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = short_normals}),
+        RenderMeshErrorCode::InvalidMesh, "fewer normals than positions is rejected");
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = long_normals}),
+        RenderMeshErrorCode::InvalidMesh, "more normals than positions is rejected");
+
+    auto nonfinite_normals = fixture.normals;
+    nonfinite_normals[0].x = std::numeric_limits<float>::quiet_NaN();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = nonfinite_normals}),
+        RenderMeshErrorCode::InvalidMesh, "a NaN normal x component is rejected");
+    nonfinite_normals = fixture.normals;
+    nonfinite_normals[1].y = std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = nonfinite_normals}),
+        RenderMeshErrorCode::InvalidMesh, "an infinite normal y component is rejected");
+    nonfinite_normals = fixture.normals;
+    nonfinite_normals[2].z = -std::numeric_limits<float>::infinity();
+    CheckError(pool.Reserve({.positions = fixture.positions,
+                   .triangle_indices = fixture.indices,
+                   .normals = nonfinite_normals}),
+        RenderMeshErrorCode::InvalidMesh, "a negative-infinite normal z component is rejected");
+    Check(pool.Snapshot() == RenderMeshPoolSnapshot{
+                                 .slot_capacity = 1U,
+                                 .free_slots = 1U,
+                             },
+        "rejected normal uploads consume no slot or residency budget");
+
+    // Normals-only upload charges positions*12 + indices*4 + normals*12 logical bytes.
+    auto normal_only = pool.Reserve(fixture.NormalView());
+    Check(normal_only && normal_only->position_count == 3U &&
+              normal_only->triangle_index_count == 3U && normal_only->uv_count == 0U &&
+              normal_only->logical_bytes == kTriangleNormalLogicalBytes,
+        "a normals-only upload charges positions*12 + indices*4 + normals*12 logical bytes");
+    if (!normal_only)
+        return;
+    Check(pool.Rollback(*normal_only).has_value(), "a normals-only reservation rolls back cleanly");
+
+    // All five streams (positions, indices, uvs, vertex_colors, normals) publish and release cleanly.
+    auto combined = pool.Reserve(fixture.AllAttributesView());
+    Check(combined && combined->logical_bytes == kTriangleAllAttributesLogicalBytes,
+        "a uv+vertex-color+normal upload charges all five streams in logical_bytes");
+    if (!combined)
+        return;
+    auto handle = pool.Publish(*combined);
+    Check(handle.has_value(), "all-attribute reservation publishes");
+    if (!handle)
+        return;
+    auto released = pool.Release(*handle);
+    Check(released && released->logical_bytes == kTriangleAllAttributesLogicalBytes &&
+              pool.Snapshot() == RenderMeshPoolSnapshot{.slot_capacity = 1U, .free_slots = 1U},
+        "releasing an all-attribute mesh returns exact logical bytes and zero-residual counters");
+
+    // Tight logical-byte budget proves empty normals keeps logical_bytes bit-identical.
+    auto tight = RenderMeshPool::Create(Config(1U, 3U, 3U, kTriangleNormalLogicalBytes - 1U));
+    Check(tight.has_value(), "one-byte-short normal pool is created");
+    if (!tight)
+        return;
+    CheckError(tight->Reserve(fixture.NormalView()),
+        RenderMeshErrorCode::LogicalByteBudgetExceeded,
+        "one below the exact normal logical-byte budget is rejected");
+    Check(tight->Reserve(fixture.View()).has_value(),
+        "empty normals keeps logical_bytes bit-identical and fits tight budget");
+}
+
 void CheckForeignMoveAndRetirement()
 {
     TriangleFixture fixture;
@@ -418,6 +794,9 @@ int main()
     CheckContractAndConfiguration();
     CheckUploadValidation();
     CheckBudgetsAndTransactions();
+    CheckUvAttribute();
+    CheckVertexColorAttribute();
+    CheckNormalAttribute();
     CheckForeignMoveAndRetirement();
     if (failures == 0)
         std::cout << "omega_render_mesh_pool_tests: all checks passed\n";

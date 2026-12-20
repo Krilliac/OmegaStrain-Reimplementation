@@ -24,11 +24,14 @@ namespace omega::content
 // their data() pointer identity is not a portable borrowing proof.
 inline constexpr char kKnownFrontEndNewAgentIdentifier[] = "newagent";
 inline constexpr char kKnownFrontEndLoadAgentIdentifier[] = "loadagent";
-inline constexpr std::array<std::string_view, 2U> kKnownFrontEndButtonIdentifiers{
+inline constexpr char kKnownFrontEndOptionsIdentifier[] = "options";
+inline constexpr std::array<std::string_view, 3U> kKnownFrontEndButtonIdentifiers{
     std::string_view{
         kKnownFrontEndNewAgentIdentifier, sizeof(kKnownFrontEndNewAgentIdentifier) - 1U},
     std::string_view{
         kKnownFrontEndLoadAgentIdentifier, sizeof(kKnownFrontEndLoadAgentIdentifier) - 1U},
+    std::string_view{
+        kKnownFrontEndOptionsIdentifier, sizeof(kKnownFrontEndOptionsIdentifier) - 1U},
 };
 
 inline constexpr std::uint32_t kFrontEndSurveyMaximumDepth = 64U;

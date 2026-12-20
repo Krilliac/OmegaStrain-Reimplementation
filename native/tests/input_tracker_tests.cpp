@@ -484,6 +484,56 @@ void PointerPositionChecks()
         "tracker move construction transfers the latest pointer position");
 }
 
+void ResetControlChecks()
+{
+    static_assert(noexcept(std::declval<InputTracker&>().ResetControl(InputDevice::Keyboard, 7U)));
+    InputTracker tracker = MakeTracker(4U);
+    const PointerPositionQ16 pointer{.x = 123U, .y = 456U};
+    Check(tracker.SetPointerPosition(pointer).has_value(), "single-control reset pointer initializes");
+    Check(Push(tracker, InputDevice::Keyboard, 7U, true) &&
+              Push(tracker, InputDevice::GamepadButton, 7U, true) &&
+              Push(tracker, InputDevice::Keyboard, 44U, true) &&
+              Push(tracker, InputDevice::MouseButton, 1U, true),
+        "single-control reset fixture exhausts budget with shared and unrelated actions held");
+    Check(!Push(tracker, InputDevice::Keyboard, 7U, false),
+        "ordinary release is rejected after the budget is exhausted");
+    tracker.ResetControl(InputDevice::Keyboard, 7U);
+    const auto shared = tracker.EndFrame();
+    Check(shared.IsHeld(kFire) && shared.WasPressed(kFire) && !shared.WasReleased(kFire) &&
+              shared.IsHeld(kJump) && shared.IsHeld(kCrouch) &&
+              shared.pointer_position() == pointer && shared.accepted_event_count() == 4U &&
+              shared.rejected_event_count() == 1U && tracker.total_rejected_event_count() == 1U,
+        "reset bypasses an exhausted budget while retaining the other source and all counters");
+
+    // Redundant levels use this new frame's whole budget, without changing Fire.
+    for (int i = 0; i < 4; ++i)
+        Check(Push(tracker, InputDevice::Keyboard, 44U, true), "redundant held event fills budget");
+    tracker.ResetControl(static_cast<InputDevice>(255U), 7U);
+    tracker.ResetControl(InputDevice::Keyboard, 999U);
+    tracker.ResetControl(InputDevice::Keyboard, 7U);
+    tracker.ResetControl(InputDevice::GamepadButton, 7U);
+    tracker.ResetControl(InputDevice::GamepadButton, 7U);
+    const auto released = tracker.EndFrame();
+    Check(!released.IsHeld(kFire) && released.WasReleased(kFire) && !released.WasPressed(kFire) &&
+              released.IsHeld(kJump) && released.IsHeld(kCrouch) &&
+              released.pointer_position() == pointer && released.accepted_event_count() == 4U &&
+              released.rejected_event_count() == 0U && tracker.total_rejected_event_count() == 1U,
+        "final-source reset emits a sticky release and ignores invalid or repeated resets");
+    tracker.ResetControl(InputDevice::GamepadButton, 7U);
+    const auto idle = tracker.EndFrame();
+    Check(!idle.WasReleased(kFire) && !idle.WasPressed(kFire) && idle.IsHeld(kJump) &&
+              idle.IsHeld(kCrouch) && idle.accepted_event_count() == 0U &&
+              idle.rejected_event_count() == 0U && idle.pointer_position() == pointer,
+        "repeated reset in another frame has no edge or accounting effects");
+
+    Check(Push(tracker, InputDevice::Keyboard, 7U, true), "fresh source presses after reset");
+    tracker.ResetControl(InputDevice::Keyboard, 7U);
+    const auto tapped = tracker.EndFrame();
+    Check(!tapped.IsHeld(kFire) && tapped.WasPressed(kFire) && tapped.WasReleased(kFire) &&
+              tapped.accepted_event_count() == 1U && tapped.rejected_event_count() == 0U,
+        "same-frame reset retains the earlier press edge and adds its final release");
+}
+
 void SnapshotValueChecks()
 {
     InputTracker tracker = MakeTracker(16U);
@@ -558,6 +608,7 @@ int InputTrackerFailureCount()
     BudgetAndRejectionChecks();
     ResetAllControlsChecks();
     ResetDeviceChecks();
+    ResetControlChecks();
     PointerPositionChecks();
     SnapshotValueChecks();
     DeterminismChecks();

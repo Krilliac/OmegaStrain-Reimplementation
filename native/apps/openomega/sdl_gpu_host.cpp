@@ -21,8 +21,17 @@
 #include <testgpu/cube.vert.msl.h>
 #include <testgpu/cube.vert.spv.h>
 
+// Project-authored textured mesh shaders (DXIL only for the Windows D3D12 SDL GPU
+// backend). Authored HLSL under shaders/openomega/, compiled to DXIL by
+// tools/compile_shaders.ps1, and committed under sdl_shaders/ so ordinary builds
+// need no shader compiler. On backends without DXIL (MSL/SPIRV), the textured
+// pipeline is not created and textured draws fall back to the flat fill pipeline.
+#include "sdl_shaders/mesh_textured.frag.dxil.h"
+#include "sdl_shaders/mesh_textured.vert.dxil.h"
+
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -67,6 +76,53 @@ constexpr std::size_t kMaximumFrameReadbackPixelCount =
 constexpr std::size_t kMaximumFrameReadbackByteCount =
     kMaximumFrameReadbackPixelCount *
     sizeof(runtime::RenderClearColorRgba8);
+constexpr std::uint32_t kMinimumScaledFrameReadbackWidth = 64U;
+constexpr std::uint32_t kMinimumScaledFrameReadbackHeight = 64U;
+constexpr std::uint32_t kMaximumScaledFrameReadbackWidth = 2560U;
+constexpr std::uint32_t kMaximumScaledFrameReadbackHeight = 1792U;
+constexpr std::size_t kMaximumScaledFrameReadbackPixelCount =
+    static_cast<std::size_t>(kMaximumScaledFrameReadbackWidth) *
+    kMaximumScaledFrameReadbackHeight;
+constexpr std::size_t kMaximumScaledFrameReadbackByteCount =
+    kMaximumScaledFrameReadbackPixelCount * 4U;
+static_assert(kMaximumScaledFrameReadbackByteCount <=
+              std::numeric_limits<std::uint32_t>::max());
+
+struct ScaledRenderExtent
+{
+    std::uint32_t width = 0U;
+    std::uint32_t height = 0U;
+};
+
+// Computes a supersampled internal extent while ensuring neither axis is ever
+// clamped below the destination extent (e.g. ultrawide >2560px with height <1792px).
+[[nodiscard]] constexpr ScaledRenderExtent ComputeSupersampledExtent(
+    const std::uint32_t width, const std::uint32_t height,
+    const std::uint32_t scale_percent) noexcept
+{
+    const std::uint32_t clamped_scale = std::clamp(scale_percent, 100U, 200U);
+    const std::uint64_t raw_w =
+        (static_cast<std::uint64_t>(width) * clamped_scale) / 100U;
+    const std::uint64_t raw_h =
+        (static_cast<std::uint64_t>(height) * clamped_scale) / 100U;
+    const std::uint32_t capped_w = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(raw_w, kMaximumScaledFrameReadbackWidth));
+    const std::uint32_t capped_h = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(raw_h, kMaximumScaledFrameReadbackHeight));
+    return ScaledRenderExtent{
+        .width = width <= kMaximumScaledFrameReadbackWidth ? std::max(width, capped_w) : width,
+        .height = height <= kMaximumScaledFrameReadbackHeight ? std::max(height, capped_h) : height,
+    };
+}
+
+static_assert(ComputeSupersampledExtent(640U, 448U, 200U).width == 1280U &&
+              ComputeSupersampledExtent(640U, 448U, 200U).height == 896U);
+static_assert(ComputeSupersampledExtent(1280U, 896U, 200U).width == 2560U &&
+              ComputeSupersampledExtent(1280U, 896U, 200U).height == 1792U);
+static_assert(ComputeSupersampledExtent(3440U, 1440U, 200U).width == 3440U &&
+              ComputeSupersampledExtent(3440U, 1440U, 200U).height == 1792U);
+static_assert(ComputeSupersampledExtent(3840U, 2160U, 200U).width == 3840U &&
+              ComputeSupersampledExtent(3840U, 2160U, 200U).height == 2160U);
 
 [[nodiscard]] constexpr float RenderColorChannelToFloat(
     const std::uint8_t channel) noexcept
@@ -472,8 +528,28 @@ struct MeshBackendSlot
 {
     SDL_GPUBuffer* positions = nullptr;
     SDL_GPUBuffer* triangle_indices = nullptr;
+    // Per-vertex texture coordinates. Always created (one float2 per position), zero-filled when
+    // the upload carried no UVs.
+    SDL_GPUBuffer* uvs = nullptr;
+    // Per-vertex RGB lighting/tint color (slot 3 on the textured pipeline). Always created (one
+    // Float3IR per position), filled with uniform white {1, 1, 1} when the upload carried no
+    // vertex_colors so textured draws always bind a valid slot-3 buffer safely.
+    SDL_GPUBuffer* vertex_colors = nullptr;
+    // Per-vertex smooth shading normals (slot 4 on the textured pipeline). Always created (one
+    // Float3IR per position), zero-filled {0, 0, 0} when the upload carried no normals so the
+    // textured pixel shader falls back bit-identically to derivative face normals.
+    SDL_GPUBuffer* normals = nullptr;
     std::uint32_t position_count = 0U;
     std::uint32_t triangle_index_count = 0U;
+    // Uploaded UV count: zero when the mesh carried none (backed by the zero-filled buffer above).
+    std::uint32_t uv_count = 0U;
+    TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
+};
+
+struct MeshUvF
+{
+    float u = 0.0F;
+    float v = 0.0F;
 };
 
 struct MeshColorRgbF
@@ -483,15 +559,28 @@ struct MeshColorRgbF
     float blue = 0.0F;
 };
 
+struct ResolvedAlbedo
+{
+    SDL_GPUTexture* texture = nullptr;
+    bool has_mips = false;
+};
+
 struct ResolvedMeshDraw
 {
     SDL_GPUBuffer* positions = nullptr;
     SDL_GPUBuffer* triangle_indices = nullptr;
+    SDL_GPUBuffer* uvs = nullptr;
+    SDL_GPUBuffer* vertex_colors = nullptr;
+    SDL_GPUBuffer* normals = nullptr;
     std::uint32_t triangle_index_count = 0U;
+    ResolvedAlbedo albedo{};
+    TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
 };
 
 static_assert(sizeof(asset::Float3IR) == sizeof(float) * 3U);
 static_assert(sizeof(MeshColorRgbF) == sizeof(float) * 3U);
+static_assert(sizeof(MeshUvF) == sizeof(float) * 2U);
+static_assert(sizeof(MeshUvF) == sizeof(std::array<float, 2U>));
 
 [[nodiscard]] constexpr MeshColorRgbF ToMeshColor(
     const runtime::RenderMeshColorRgba8 color) noexcept
@@ -573,10 +662,70 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
     return shader;
 }
 
+// Loads the project-authored textured mesh shader (DXIL only). Returns nullptr
+// fail-soft on any backend without DXIL or on create failure so callers keep
+// the flat solid-color fill pipeline.
+[[nodiscard]] SDL_GPUShader* CreateTexturedMeshShader(
+    SDL_GPUDevice* device, const bool vertex) noexcept
+{
+    const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(device);
+    if ((supported & SDL_GPU_SHADERFORMAT_DXIL) == 0U)
+        return nullptr;
+    SDL_GPUShaderCreateInfo create_info{};
+    create_info.format = SDL_GPU_SHADERFORMAT_DXIL;
+    create_info.code = vertex ? mesh_textured_vert_dxil : mesh_textured_frag_dxil;
+    create_info.code_size =
+        vertex ? mesh_textured_vert_dxil_len : mesh_textured_frag_dxil_len;
+    create_info.entrypoint = "main";
+    create_info.stage =
+        vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+    create_info.num_uniform_buffers = 1U;
+    create_info.num_samplers = vertex ? 0U : 1U;
+    return SDL_CreateGPUShader(device, &create_info);
+}
+
+// Picks the depth-stencil format for the 3D mesh pass once at device setup so
+// pipeline creation and depth-texture creation never disagree. Returns
+// SDL_GPU_TEXTUREFORMAT_INVALID fail-soft when unsupported so the pass runs
+// depth-less without failing startup.
+[[nodiscard]] SDL_GPUTextureFormat ResolveMeshDepthFormat(SDL_GPUDevice* device) noexcept
+{
+    constexpr std::array candidates{
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT,
+        SDL_GPU_TEXTUREFORMAT_D16_UNORM,
+    };
+    for (const SDL_GPUTextureFormat candidate : candidates)
+    {
+        if (SDL_GPUTextureSupportsFormat(device, candidate, SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
+        {
+            return candidate;
+        }
+    }
+    return SDL_GPU_TEXTUREFORMAT_INVALID;
+}
+
+// Stencil load/store ops must only be populated for stencil-bearing formats:
+// D3D12 translates a CLEAR stencil load op into D3D12_CLEAR_FLAG_STENCIL, which
+// is invalid against a depth-only view.
+[[nodiscard]] constexpr bool MeshDepthFormatHasStencil(
+    const SDL_GPUTextureFormat format) noexcept
+{
+    return format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+}
+
 [[nodiscard]] SDL_GPUGraphicsPipeline* CreateMeshPipeline(SDL_GPUDevice* device,
     SDL_GPUShader* vertex_shader, SDL_GPUShader* fragment_shader,
-    const SDL_GPUTextureFormat target_format, const SDL_GPUFillMode fill_mode) noexcept
+    const SDL_GPUTextureFormat target_format, const SDL_GPUTextureFormat depth_format,
+    const SDL_GPUFillMode fill_mode, const bool include_vertex_color_slot,
+    const runtime::RenderMeshBlendMode blend_mode =
+        runtime::RenderMeshBlendMode::OpaqueCutout) noexcept
 {
+    // Flat fill and wireframe pipelines declare 3 vertex input slots (0 = position, 1 = per-draw
+    // color, 2 = per-vertex UV) matching SDL's pinned testgpu shader. The project-authored textured
+    // pipeline declares slot 3 (per-vertex RGB tint/lighting color) and slot 4 (optional per-vertex
+    // smooth shading normal) as well.
     constexpr std::array vertex_buffers{
         SDL_GPUVertexBufferDescription{
             .slot = 0U,
@@ -588,6 +737,24 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             .slot = 1U,
             .pitch = static_cast<std::uint32_t>(sizeof(MeshColorRgbF)),
             .input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE,
+            .instance_step_rate = 0U,
+        },
+        SDL_GPUVertexBufferDescription{
+            .slot = 2U,
+            .pitch = static_cast<std::uint32_t>(sizeof(MeshUvF)),
+            .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
+            .instance_step_rate = 0U,
+        },
+        SDL_GPUVertexBufferDescription{
+            .slot = 3U,
+            .pitch = static_cast<std::uint32_t>(sizeof(asset::Float3IR)),
+            .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
+            .instance_step_rate = 0U,
+        },
+        SDL_GPUVertexBufferDescription{
+            .slot = 4U,
+            .pitch = static_cast<std::uint32_t>(sizeof(asset::Float3IR)),
+            .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX,
             .instance_step_rate = 0U,
         },
     };
@@ -604,27 +771,82 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
             .offset = 0U,
         },
-    };
-    const SDL_GPUColorTargetDescription color_target{
-        .format = target_format,
-        .blend_state = {
-            .color_write_mask = static_cast<SDL_GPUColorComponentFlags>(
-                SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
-                SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A),
+        SDL_GPUVertexAttribute{
+            .location = 2U,
+            .buffer_slot = 2U,
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            .offset = 0U,
+        },
+        SDL_GPUVertexAttribute{
+            .location = 3U,
+            .buffer_slot = 3U,
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            .offset = 0U,
+        },
+        SDL_GPUVertexAttribute{
+            .location = 4U,
+            .buffer_slot = 4U,
+            .format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            .offset = 0U,
         },
     };
+    const std::uint32_t vertex_slot_count = include_vertex_color_slot ? 5U : 3U;
+    SDL_GPUColorTargetBlendState blend_state{};
+    blend_state.color_write_mask = static_cast<SDL_GPUColorComponentFlags>(
+        SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G |
+        SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A);
+    if (blend_mode == runtime::RenderMeshBlendMode::AlphaBlend)
+    {
+        blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.enable_blend = true;
+    }
+    else if (blend_mode == runtime::RenderMeshBlendMode::Additive)
+    {
+        blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.enable_blend = true;
+    }
+    else if (blend_mode == runtime::RenderMeshBlendMode::Subtractive)
+    {
+        blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.color_blend_op = SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
+        blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+        blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend_state.enable_blend = true;
+    }
+    const SDL_GPUColorTargetDescription color_target{
+        .format = target_format,
+        .blend_state = blend_state,
+    };
+    const bool has_depth_target = depth_format != SDL_GPU_TEXTUREFORMAT_INVALID;
+    const bool write_depth =
+        has_depth_target && blend_mode == runtime::RenderMeshBlendMode::OpaqueCutout;
     const SDL_GPUGraphicsPipelineCreateInfo create_info{
         .vertex_shader = vertex_shader,
         .fragment_shader = fragment_shader,
         .vertex_input_state = {
             .vertex_buffer_descriptions = vertex_buffers.data(),
-            .num_vertex_buffers = static_cast<std::uint32_t>(vertex_buffers.size()),
+            .num_vertex_buffers = vertex_slot_count,
             .vertex_attributes = vertex_attributes.data(),
-            .num_vertex_attributes = static_cast<std::uint32_t>(vertex_attributes.size()),
+            .num_vertex_attributes = vertex_slot_count,
         },
         .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = {
             .fill_mode = fill_mode,
+            // Hardware PS2 GS evidence: PS2 GS has no hardware backface culling and
+            // measured gameplay VUM geometry emits 35,281 CW vs 36,172 CCW parity-corrected
+            // sub-strip triangles. Keep cull_mode NONE and resolve occlusion via depth test.
             .cull_mode = SDL_GPU_CULLMODE_NONE,
             .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
             .enable_depth_clip = true,
@@ -632,9 +854,16 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         .multisample_state = {
             .sample_count = SDL_GPU_SAMPLECOUNT_1,
         },
+        .depth_stencil_state = {
+            .compare_op = SDL_GPU_COMPAREOP_LESS,
+            .enable_depth_test = has_depth_target,
+            .enable_depth_write = write_depth,
+        },
         .target_info = {
             .color_target_descriptions = &color_target,
             .num_color_targets = 1U,
+            .depth_stencil_format = depth_format,
+            .has_depth_stencil_target = has_depth_target,
         },
         .props = 0,
     };
@@ -664,33 +893,243 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
 
 [[nodiscard]] bool RecordMeshPass(SDL_GPUCommandBuffer* commands,
     SDL_GPUTexture* destination, const SDL_FColor clear_color,
+    const runtime::RenderSceneAtmosphere& atmosphere,
     const std::span<const runtime::RenderMeshDrawCommand> draw_commands,
     const std::span<const ResolvedMeshDraw> resolved_draws,
     SDL_GPUBuffer* color_buffer, SDL_GPUGraphicsPipeline* fill_pipeline,
-    SDL_GPUGraphicsPipeline* wireframe_pipeline) noexcept
+    SDL_GPUGraphicsPipeline* wireframe_pipeline,
+    SDL_GPUGraphicsPipeline* textured_pipeline,
+    SDL_GPUGraphicsPipeline* textured_alpha_blend_pipeline,
+    SDL_GPUGraphicsPipeline* textured_additive_pipeline,
+    SDL_GPUGraphicsPipeline* textured_subtractive_pipeline,
+    SDL_GPUSampler* sampler, SDL_GPUSampler* mip_sampler,
+    SDL_GPUSampler* clamp_sampler, SDL_GPUSampler* clamp_mip_sampler,
+    SDL_GPUSampler* aniso_sampler, SDL_GPUSampler* clamp_aniso_sampler,
+    SDL_GPUTexture* depth_texture, const SDL_GPUTextureFormat depth_format) noexcept
 {
     SDL_GPUColorTargetInfo target{};
     target.texture = destination;
     target.clear_color = clear_color;
     target.load_op = SDL_GPU_LOADOP_CLEAR;
     target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, &target, 1U, nullptr);
+
+    SDL_GPUDepthStencilTargetInfo depth_target{};
+    depth_target.texture = depth_texture;
+    depth_target.clear_depth = 1.0F;
+    depth_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth_target.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    if (MeshDepthFormatHasStencil(depth_format))
+    {
+        depth_target.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+        depth_target.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    }
+
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(
+        commands, &target, 1U, depth_texture != nullptr ? &depth_target : nullptr);
     if (pass == nullptr)
         return false;
+
+    const auto sanitize_unit = [](const float value, const float fallback) noexcept -> float {
+        return std::isfinite(value) ? std::clamp(value, 0.0F, 1.0F) : fallback;
+    };
+    const float fog_r = sanitize_unit(atmosphere.fog_color.x, 0.047F);
+    const float fog_g = sanitize_unit(atmosphere.fog_color.y, 0.063F);
+    const float fog_b = sanitize_unit(atmosphere.fog_color.z, 0.094F);
+    const float cutout_threshold = sanitize_unit(atmosphere.alpha_cutout_threshold, 0.25F);
+    const float fog_near =
+        (std::isfinite(atmosphere.fog_near) && atmosphere.fog_near >= 0.0F)
+            ? atmosphere.fog_near
+            : 95.0F;
+    const float raw_fog_far =
+        std::isfinite(atmosphere.fog_far) ? atmosphere.fog_far : 360.0F;
+    const float fog_far =
+        raw_fog_far > fog_near ? raw_fog_far : (fog_near + 1.0e-4F);
+    const float fog_strength = sanitize_unit(atmosphere.fog_max_strength, 0.65F);
+
+    float light_x = 0.4F;
+    float light_y = 0.9F;
+    float light_z = 0.3F;
+    if (std::isfinite(atmosphere.key_light_direction.x) &&
+        std::isfinite(atmosphere.key_light_direction.y) &&
+        std::isfinite(atmosphere.key_light_direction.z))
+    {
+        const float len_sq =
+            atmosphere.key_light_direction.x * atmosphere.key_light_direction.x +
+            atmosphere.key_light_direction.y * atmosphere.key_light_direction.y +
+            atmosphere.key_light_direction.z * atmosphere.key_light_direction.z;
+        if (std::isfinite(len_sq) && len_sq > 1.0e-12F)
+        {
+            light_x = atmosphere.key_light_direction.x;
+            light_y = atmosphere.key_light_direction.y;
+            light_z = atmosphere.key_light_direction.z;
+        }
+    }
+    const float light_inv_len =
+        1.0F / std::sqrt(light_x * light_x + light_y * light_y + light_z * light_z);
+    light_x *= light_inv_len;
+    light_y *= light_inv_len;
+    light_z *= light_inv_len;
+
+    struct FragUniforms
+    {
+        std::array<float, 4U> fog_color_and_cutout;
+        std::array<float, 4U> fog_range_and_strength;
+        std::array<float, 4U> key_light_and_flags;
+        std::array<float, 4U> point_light_meta;
+        std::array<std::array<float, 4U>, 4U> point_light_pos_inner;
+        std::array<std::array<float, 4U>, 4U> point_light_color_outer;
+        std::array<float, 4U> camera_world_pos_and_rim;
+    };
+    static_assert(sizeof(FragUniforms) == 208U);
+    const float enhanced_strength = sanitize_unit(atmosphere.enhanced_lighting_strength, 0.0F);
+    const float filmic_strength = sanitize_unit(atmosphere.filmic_tonemap_strength, 0.0F);
+    const float cam_x =
+        std::isfinite(atmosphere.camera_world_position.x) ? atmosphere.camera_world_position.x : 0.0F;
+    const float cam_y =
+        std::isfinite(atmosphere.camera_world_position.y) ? atmosphere.camera_world_position.y : 0.0F;
+    const float cam_z =
+        std::isfinite(atmosphere.camera_world_position.z) ? atmosphere.camera_world_position.z : 0.0F;
+
+    std::array<std::array<float, 4U>, 4U> point_light_pos_inner{};
+    std::array<std::array<float, 4U>, 4U> point_light_color_outer{};
+    std::uint32_t valid_point_lights = 0U;
+    const std::uint32_t raw_point_count = std::min<std::uint32_t>(
+        atmosphere.point_light_count,
+        static_cast<std::uint32_t>(runtime::kMaxRenderScenePointLights));
+    for (std::uint32_t i = 0U; i < raw_point_count; ++i)
+    {
+        const runtime::RenderScenePointLight& pl = atmosphere.point_lights[i];
+        if (!std::isfinite(pl.position.x) || !std::isfinite(pl.position.y) ||
+            !std::isfinite(pl.position.z) || !std::isfinite(pl.color_rgb.x) ||
+            !std::isfinite(pl.color_rgb.y) || !std::isfinite(pl.color_rgb.z) ||
+            !std::isfinite(pl.inner_radius) || !std::isfinite(pl.outer_radius) ||
+            !(pl.outer_radius > 0.0F))
+        {
+            continue;
+        }
+        const float outer = pl.outer_radius;
+        const float inner = std::clamp(pl.inner_radius, 0.0F, outer);
+        const float cr = std::clamp(pl.color_rgb.x, 0.0F, 4.0F);
+        const float cg = std::clamp(pl.color_rgb.y, 0.0F, 4.0F);
+        const float cb = std::clamp(pl.color_rgb.z, 0.0F, 4.0F);
+        point_light_pos_inner[valid_point_lights] = {
+            pl.position.x, pl.position.y, pl.position.z, inner};
+        point_light_color_outer[valid_point_lights] = {cr, cg, cb, outer};
+        ++valid_point_lights;
+    }
 
     for (std::size_t index = 0U; index < draw_commands.size(); ++index)
     {
         const runtime::RenderMeshDrawCommand& draw = draw_commands[index];
         const ResolvedMeshDraw& resolved = resolved_draws[index];
-        const std::array<float, 16U> matrix = ToShaderMatrix(draw.object_to_clip);
-        SDL_PushGPUVertexUniformData(
-            commands, 0U, matrix.data(), static_cast<std::uint32_t>(sizeof(matrix)));
+        const bool use_textured =
+            draw.raster_mode == runtime::RenderMeshRasterMode::Fill &&
+            resolved.albedo.texture != nullptr && textured_pipeline != nullptr &&
+            sampler != nullptr;
+        // The flat pipeline still reads just the 64 B matrix. Always send the
+        // complete 112 B textured block, including zero radius/origin/yaw on ordinary draws.
+        struct Uniforms
+        {
+            std::array<float, 16U> matrix;
+            std::array<float, 4U> cutout_fade;
+            std::array<float, 4U> lighting;
+            std::array<float, 4U> world_origin_and_yaw;
+        };
+        static_assert(sizeof(Uniforms) == 112U);
+        const auto& fade = draw.cutout_fade;
+        const Uniforms uniforms{ToShaderMatrix(draw.object_to_clip),
+            {fade.center.x, fade.center.y, fade.center.z, fade.radius},
+            {resolved.lighting == TexturedMeshLighting::VertexOnly ? 1.0F : 0.0F, 0.0F,
+                draw.spherical_reflection_uv ? 1.0F : 0.0F, 0.0F},
+            {draw.world_origin.x, draw.world_origin.y, draw.world_origin.z,
+                draw.normal_yaw_radians}};
+        SDL_PushGPUVertexUniformData(commands, 0U, &uniforms,
+            static_cast<std::uint32_t>(use_textured ? sizeof(uniforms) : sizeof(uniforms.matrix)));
 
+        SDL_GPUGraphicsPipeline* selected_textured_pipeline = textured_pipeline;
+        if (use_textured)
+        {
+            if (draw.blend_mode == runtime::RenderMeshBlendMode::AlphaBlend &&
+                textured_alpha_blend_pipeline != nullptr)
+            {
+                selected_textured_pipeline = textured_alpha_blend_pipeline;
+            }
+            else if (draw.blend_mode == runtime::RenderMeshBlendMode::Additive &&
+                     textured_additive_pipeline != nullptr)
+            {
+                selected_textured_pipeline = textured_additive_pipeline;
+            }
+            else if (draw.blend_mode == runtime::RenderMeshBlendMode::Subtractive &&
+                     textured_subtractive_pipeline != nullptr)
+            {
+                selected_textured_pipeline = textured_subtractive_pipeline;
+            }
+        }
         SDL_GPUGraphicsPipeline* pipeline =
-            draw.raster_mode == runtime::RenderMeshRasterMode::Fill
-                ? fill_pipeline
-                : wireframe_pipeline;
+            use_textured ? selected_textured_pipeline
+                         : (draw.raster_mode == runtime::RenderMeshRasterMode::Fill
+                                   ? fill_pipeline
+                                   : wireframe_pipeline);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        if (use_textured)
+        {
+            float blend_mode_flag = 0.0F;
+            if (selected_textured_pipeline == textured_subtractive_pipeline &&
+                textured_subtractive_pipeline != nullptr)
+            {
+                blend_mode_flag = 3.0F;
+            }
+            else if (selected_textured_pipeline == textured_additive_pipeline &&
+                     textured_additive_pipeline != nullptr)
+            {
+                blend_mode_flag = 2.0F;
+            }
+            else if (selected_textured_pipeline == textured_alpha_blend_pipeline &&
+                     textured_alpha_blend_pipeline != nullptr)
+            {
+                blend_mode_flag = 1.0F;
+            }
+            const FragUniforms frag_uniforms{
+                .fog_color_and_cutout = {fog_r, fog_g, fog_b, cutout_threshold},
+                .fog_range_and_strength =
+                    {fog_near, fog_far, fog_strength, draw.fog_enabled ? 1.0F : 0.0F},
+                .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},
+                .point_light_meta = {static_cast<float>(valid_point_lights), enhanced_strength,
+                    filmic_strength, RenderColorChannelToFloat(draw.color.alpha)},
+                .point_light_pos_inner = point_light_pos_inner,
+                .point_light_color_outer = point_light_color_outer,
+                .camera_world_pos_and_rim = {cam_x, cam_y, cam_z, draw.unlit_sky ? 1.0F : 0.0F},
+            };
+            SDL_PushGPUFragmentUniformData(commands, 0U, &frag_uniforms,
+                static_cast<std::uint32_t>(sizeof(frag_uniforms)));
+
+            SDL_GPUSampler* active_sampler = nullptr;
+            if (draw.address_mode == runtime::RenderMeshAddressMode::Clamp)
+            {
+                if (atmosphere.anisotropic_filtering && clamp_aniso_sampler != nullptr)
+                    active_sampler = clamp_aniso_sampler;
+                else if (resolved.albedo.has_mips && clamp_mip_sampler != nullptr)
+                    active_sampler = clamp_mip_sampler;
+                else if (clamp_sampler != nullptr)
+                    active_sampler = clamp_sampler;
+                else
+                    active_sampler = sampler;
+            }
+            else
+            {
+                if (atmosphere.anisotropic_filtering && aniso_sampler != nullptr)
+                    active_sampler = aniso_sampler;
+                else if (resolved.albedo.has_mips && mip_sampler != nullptr)
+                    active_sampler = mip_sampler;
+                else
+                    active_sampler = sampler;
+            }
+            const SDL_GPUTextureSamplerBinding texture_binding{
+                .texture = resolved.albedo.texture,
+                .sampler = active_sampler,
+            };
+            SDL_BindGPUFragmentSamplers(pass, 0U, &texture_binding, 1U);
+        }
         const std::array vertex_bindings{
             SDL_GPUBufferBinding{
                 .buffer = resolved.positions,
@@ -700,9 +1139,20 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                 .buffer = color_buffer,
                 .offset = static_cast<std::uint32_t>(index * sizeof(MeshColorRgbF)),
             },
+            SDL_GPUBufferBinding{
+                .buffer = resolved.uvs,
+                .offset = 0U,
+            },
+            SDL_GPUBufferBinding{
+                .buffer = resolved.vertex_colors,
+                .offset = 0U,
+            },
+            SDL_GPUBufferBinding{
+                .buffer = resolved.normals,
+                .offset = 0U,
+            },
         };
-        SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(),
-            static_cast<std::uint32_t>(vertex_bindings.size()));
+        SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), use_textured ? 5U : 3U);
         const SDL_GPUBufferBinding index_binding{
             .buffer = resolved.triangle_indices,
             .offset = 0U,
@@ -735,44 +1185,225 @@ struct PreparedTextureBlit
     SDL_GPUTexture* source = nullptr;
     runtime::RenderTextureBlitPlan plan{};
     SDL_GPUFilter filter = SDL_GPU_FILTER_NEAREST;
+    bool alpha_blend = false;
 };
+
+struct OverlayAlphaContext
+{
+    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    SDL_GPUBuffer* positions = nullptr;
+    SDL_GPUBuffer* indices = nullptr;
+    SDL_GPUBuffer* color = nullptr;
+    SDL_GPUBuffer* vertex_colors = nullptr;
+    SDL_GPUBuffer* normals = nullptr;
+    SDL_GPUBuffer* uvs = nullptr;
+    SDL_GPUSampler* clamp_nearest_sampler = nullptr;
+    SDL_GPUSampler* clamp_linear_sampler = nullptr;
+    std::uint32_t target_width = 0U;
+    std::uint32_t target_height = 0U;
+
+    [[nodiscard]] bool ready() const noexcept
+    {
+        return pipeline != nullptr && positions != nullptr && indices != nullptr &&
+               color != nullptr && vertex_colors != nullptr && normals != nullptr &&
+               uvs != nullptr && clamp_nearest_sampler != nullptr &&
+               clamp_linear_sampler != nullptr && target_width > 0U && target_height > 0U;
+    }
+};
+
+struct OverlayAlphaPipelineEntry
+{
+    SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+};
+
+[[nodiscard]] bool RecordOverlayUvUpload(SDL_GPUCommandBuffer* commands,
+    SDL_GPUTransferBuffer* transfer, SDL_GPUBuffer* destination,
+    const std::uint32_t byte_count) noexcept
+{
+    if (byte_count == 0U || transfer == nullptr || destination == nullptr)
+        return true;
+    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+    if (copy == nullptr)
+        return false;
+    const SDL_GPUTransferBufferLocation source{
+        .transfer_buffer = transfer,
+        .offset = 0U,
+    };
+    const SDL_GPUBufferRegion target{
+        .buffer = destination,
+        .offset = 0U,
+        .size = byte_count,
+    };
+    SDL_UploadToGPUBuffer(copy, &source, &target, true);
+    SDL_EndGPUCopyPass(copy);
+    return true;
+}
+
+void RecordSingleOpaqueBlit(SDL_GPUCommandBuffer* commands,
+    SDL_GPUTexture* destination, const PreparedTextureBlit& prepared) noexcept
+{
+    const runtime::RenderTextureBlitPlan& plan = prepared.plan;
+    const SDL_GPUBlitInfo blit{
+        .source = {
+            .texture = prepared.source,
+            .mip_level = 0,
+            .layer_or_depth_plane = 0,
+            .x = plan.source.left,
+            .y = plan.source.top,
+            .w = plan.source.right - plan.source.left,
+            .h = plan.source.bottom - plan.source.top,
+        },
+        .destination = {
+            .texture = destination,
+            .mip_level = 0,
+            .layer_or_depth_plane = 0,
+            .x = plan.destination.left,
+            .y = plan.destination.top,
+            .w = plan.destination.right - plan.destination.left,
+            .h = plan.destination.bottom - plan.destination.top,
+        },
+        .load_op = SDL_GPU_LOADOP_LOAD,
+        .clear_color = {},
+        .flip_mode = SDL_FLIP_NONE,
+        .filter = prepared.filter,
+        .cycle = false,
+        .padding1 = 0,
+        .padding2 = 0,
+        .padding3 = 0,
+    };
+    SDL_BlitGPUTexture(commands, &blit);
+}
 
 void RecordTextureBlits(SDL_GPUCommandBuffer* commands,
     SDL_GPUTexture* destination,
-    const std::span<const PreparedTextureBlit> blits) noexcept
+    const std::span<const PreparedTextureBlit> blits,
+    const OverlayAlphaContext* const alpha_ctx = nullptr) noexcept
 {
-    for (const PreparedTextureBlit& prepared : blits)
+    const bool alpha_ready = alpha_ctx != nullptr && alpha_ctx->ready();
+    struct OverlayVertexUniforms
     {
-        const runtime::RenderTextureBlitPlan& plan = prepared.plan;
-        const SDL_GPUBlitInfo blit{
-            .source = {
+        std::array<float, 16U> matrix;
+        std::array<float, 4U> cutout_fade;
+        std::array<float, 4U> lighting;
+        std::array<float, 4U> world_origin_and_yaw;
+    };
+    static_assert(sizeof(OverlayVertexUniforms) == 112U);
+    struct OverlayFragUniforms
+    {
+        std::array<float, 4U> fog_color_and_cutout;
+        std::array<float, 4U> fog_range_and_strength;
+        std::array<float, 4U> key_light_and_flags;
+        std::array<float, 4U> point_light_meta;
+        std::array<std::array<float, 4U>, 4U> point_light_pos_inner;
+        std::array<std::array<float, 4U>, 4U> point_light_color_outer;
+        std::array<float, 4U> camera_world_pos_and_rim;
+    };
+    static_assert(sizeof(OverlayFragUniforms) == 208U);
+    constexpr OverlayFragUniforms kNeutralAlphaFragUniforms{
+        .fog_color_and_cutout = {0.0F, 0.0F, 0.0F, 0.0F},
+        .fog_range_and_strength = {0.0F, 1.0F, 0.0F, 0.0F},
+        .key_light_and_flags = {0.0F, 0.0F, 1.0F, 1.0F},
+        .point_light_meta = {0.0F, 0.0F, 0.0F, 1.0F},
+        .point_light_pos_inner = {},
+        .point_light_color_outer = {},
+        .camera_world_pos_and_rim = {0.0F, 0.0F, 0.0F, 0.0F},
+    };
+
+    std::size_t index = 0U;
+    while (index < blits.size())
+    {
+        if (!blits[index].alpha_blend || !alpha_ready)
+        {
+            RecordSingleOpaqueBlit(commands, destination, blits[index]);
+            ++index;
+            continue;
+        }
+
+        SDL_GPUColorTargetInfo color_target{};
+        color_target.texture = destination;
+        color_target.load_op = SDL_GPU_LOADOP_LOAD;
+        color_target.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, &color_target, 1U, nullptr);
+        if (pass == nullptr)
+        {
+            RecordSingleOpaqueBlit(commands, destination, blits[index]);
+            ++index;
+            continue;
+        }
+
+        SDL_BindGPUGraphicsPipeline(pass, alpha_ctx->pipeline);
+        const float inv_w = 1.0F / static_cast<float>(alpha_ctx->target_width);
+        const float inv_h = 1.0F / static_cast<float>(alpha_ctx->target_height);
+
+        while (index < blits.size() && blits[index].alpha_blend)
+        {
+            const PreparedTextureBlit& prepared = blits[index];
+            const runtime::RenderTargetRectPixels& dst = prepared.plan.destination;
+            const float ndc_l = 2.0F * (static_cast<float>(dst.left) * inv_w) - 1.0F;
+            const float ndc_r = 2.0F * (static_cast<float>(dst.right) * inv_w) - 1.0F;
+            const float ndc_t = 1.0F - 2.0F * (static_cast<float>(dst.top) * inv_h);
+            const float ndc_b = 1.0F - 2.0F * (static_cast<float>(dst.bottom) * inv_h);
+            const asset::Matrix4x4IR mvp{
+                .row_major = {
+                    ndc_r - ndc_l, 0.0F,          0.0F, ndc_l,
+                    0.0F,          ndc_b - ndc_t, 0.0F, ndc_t,
+                    0.0F,          0.0F,          1.0F, 0.0F,
+                    0.0F,          0.0F,          0.0F, 1.0F,
+                },
+            };
+            const OverlayVertexUniforms vert_uniforms{
+                .matrix = ToShaderMatrix(mvp),
+                .cutout_fade = {0.0F, 0.0F, 0.0F, 0.0F},
+                .lighting = {1.0F, 0.0F, 0.0F, 0.0F},
+                .world_origin_and_yaw = {0.0F, 0.0F, 0.0F, 0.0F},
+            };
+            SDL_PushGPUVertexUniformData(commands, 0U, &vert_uniforms,
+                static_cast<std::uint32_t>(sizeof(vert_uniforms)));
+            SDL_PushGPUFragmentUniformData(commands, 0U, &kNeutralAlphaFragUniforms,
+                static_cast<std::uint32_t>(sizeof(kNeutralAlphaFragUniforms)));
+
+            SDL_GPUSampler* const sampler = prepared.filter == SDL_GPU_FILTER_LINEAR
+                ? alpha_ctx->clamp_linear_sampler
+                : alpha_ctx->clamp_nearest_sampler;
+            const SDL_GPUTextureSamplerBinding texture_binding{
                 .texture = prepared.source,
-                .mip_level = 0,
-                .layer_or_depth_plane = 0,
-                .x = plan.source.left,
-                .y = plan.source.top,
-                .w = plan.source.right - plan.source.left,
-                .h = plan.source.bottom - plan.source.top,
-            },
-            .destination = {
-                .texture = destination,
-                .mip_level = 0,
-                .layer_or_depth_plane = 0,
-                .x = plan.destination.left,
-                .y = plan.destination.top,
-                .w = plan.destination.right - plan.destination.left,
-                .h = plan.destination.bottom - plan.destination.top,
-            },
-            .load_op = SDL_GPU_LOADOP_LOAD,
-            .clear_color = {},
-            .flip_mode = SDL_FLIP_NONE,
-            .filter = prepared.filter,
-            .cycle = false,
-            .padding1 = 0,
-            .padding2 = 0,
-            .padding3 = 0,
-        };
-        SDL_BlitGPUTexture(commands, &blit);
+                .sampler = sampler,
+            };
+            SDL_BindGPUFragmentSamplers(pass, 0U, &texture_binding, 1U);
+
+            const std::array vertex_bindings{
+                SDL_GPUBufferBinding{
+                    .buffer = alpha_ctx->positions,
+                    .offset = 0U,
+                },
+                SDL_GPUBufferBinding{
+                    .buffer = alpha_ctx->color,
+                    .offset = 0U,
+                },
+                SDL_GPUBufferBinding{
+                    .buffer = alpha_ctx->uvs,
+                    .offset = static_cast<std::uint32_t>(index * 4U * sizeof(MeshUvF)),
+                },
+                SDL_GPUBufferBinding{
+                    .buffer = alpha_ctx->vertex_colors,
+                    .offset = 0U,
+                },
+                SDL_GPUBufferBinding{
+                    .buffer = alpha_ctx->normals,
+                    .offset = 0U,
+                },
+            };
+            SDL_BindGPUVertexBuffers(pass, 0U, vertex_bindings.data(), 5U);
+            const SDL_GPUBufferBinding index_binding{
+                .buffer = alpha_ctx->indices,
+                .offset = 0U,
+            };
+            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_DrawGPUIndexedPrimitives(pass, 6U, 1U, 0U, 0, 0U);
+            ++index;
+        }
+        SDL_EndGPURenderPass(pass);
     }
 }
 
@@ -787,12 +1418,21 @@ struct SdlGpuHost::Impl
           mesh_pool(std::move(mesh_pool_value)),
           mesh_slots(mesh_pool.Snapshot().slot_capacity)
     {
+        mesh_draw_scratch.reserve(runtime::kMaximumRenderMeshDrawsPerFrame);
+        mesh_color_scratch.reserve(runtime::kMaximumRenderMeshDrawsPerFrame);
     }
 
     ~Impl()
     {
         if (device != nullptr)
         {
+            if (headless_in_flight_fence != nullptr)
+            {
+                SDL_GPUFence* fence_to_wait =
+                    std::exchange(headless_in_flight_fence, nullptr);
+                static_cast<void>(SDL_WaitForGPUFences(device, true, &fence_to_wait, 1U));
+                SDL_ReleaseGPUFence(device, fence_to_wait);
+            }
             SDL_WaitForGPUIdle(device);
             for (SDL_GPUTexture*& texture : texture_slots)
             {
@@ -808,6 +1448,12 @@ struct SdlGpuHost::Impl
                     SDL_ReleaseGPUBuffer(device, mesh.positions);
                 if (mesh.triangle_indices != nullptr)
                     SDL_ReleaseGPUBuffer(device, mesh.triangle_indices);
+                if (mesh.uvs != nullptr)
+                    SDL_ReleaseGPUBuffer(device, mesh.uvs);
+                if (mesh.vertex_colors != nullptr)
+                    SDL_ReleaseGPUBuffer(device, mesh.vertex_colors);
+                if (mesh.normals != nullptr)
+                    SDL_ReleaseGPUBuffer(device, mesh.normals);
                 mesh = {};
             }
             if (mesh_color_buffer != nullptr)
@@ -830,15 +1476,148 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_wireframe_pipeline);
                 mesh_wireframe_pipeline = nullptr;
             }
+            if (mesh_textured_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_pipeline);
+                mesh_textured_pipeline = nullptr;
+            }
+            if (mesh_textured_alpha_blend_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_alpha_blend_pipeline);
+                mesh_textured_alpha_blend_pipeline = nullptr;
+            }
+            if (mesh_textured_additive_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_additive_pipeline);
+                mesh_textured_additive_pipeline = nullptr;
+            }
+            if (mesh_textured_subtractive_pipeline != nullptr)
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_subtractive_pipeline);
+                mesh_textured_subtractive_pipeline = nullptr;
+            }
+            if (mesh_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_sampler);
+                mesh_sampler = nullptr;
+            }
+            if (mesh_mip_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_mip_sampler);
+                mesh_mip_sampler = nullptr;
+            }
+            if (mesh_clamp_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_clamp_sampler);
+                mesh_clamp_sampler = nullptr;
+            }
+            if (mesh_clamp_mip_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_clamp_mip_sampler);
+                mesh_clamp_mip_sampler = nullptr;
+            }
+            if (mesh_aniso_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_aniso_sampler);
+                mesh_aniso_sampler = nullptr;
+            }
+            if (mesh_clamp_aniso_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, mesh_clamp_aniso_sampler);
+                mesh_clamp_aniso_sampler = nullptr;
+            }
+            if (internal_mesh_color_texture != nullptr)
+            {
+                SDL_ReleaseGPUTexture(device, internal_mesh_color_texture);
+                internal_mesh_color_texture = nullptr;
+                internal_mesh_color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+                internal_mesh_color_width = 0U;
+                internal_mesh_color_height = 0U;
+            }
+            if (mesh_depth_texture != nullptr)
+            {
+                SDL_ReleaseGPUTexture(device, mesh_depth_texture);
+                mesh_depth_texture = nullptr;
+                mesh_depth_width = 0U;
+                mesh_depth_height = 0U;
+            }
+            for (OverlayAlphaPipelineEntry& entry : overlay_alpha_pipelines)
+            {
+                if (entry.pipeline != nullptr)
+                {
+                    SDL_ReleaseGPUGraphicsPipeline(device, entry.pipeline);
+                    entry.pipeline = nullptr;
+                }
+                entry.format = SDL_GPU_TEXTUREFORMAT_INVALID;
+            }
+            if (overlay_clamp_nearest_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, overlay_clamp_nearest_sampler);
+                overlay_clamp_nearest_sampler = nullptr;
+            }
+            if (overlay_clamp_linear_sampler != nullptr)
+            {
+                SDL_ReleaseGPUSampler(device, overlay_clamp_linear_sampler);
+                overlay_clamp_linear_sampler = nullptr;
+            }
+            if (overlay_quad_positions != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_positions);
+                overlay_quad_positions = nullptr;
+            }
+            if (overlay_quad_indices != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_indices);
+                overlay_quad_indices = nullptr;
+            }
+            if (overlay_quad_color != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_color);
+                overlay_quad_color = nullptr;
+            }
+            if (overlay_quad_vertex_colors != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_vertex_colors);
+                overlay_quad_vertex_colors = nullptr;
+            }
+            if (overlay_quad_normals != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_normals);
+                overlay_quad_normals = nullptr;
+            }
+            if (overlay_quad_uvs != nullptr)
+            {
+                SDL_ReleaseGPUBuffer(device, overlay_quad_uvs);
+                overlay_quad_uvs = nullptr;
+            }
+            if (overlay_uv_transfer != nullptr)
+            {
+                SDL_ReleaseGPUTransferBuffer(device, overlay_uv_transfer);
+                overlay_uv_transfer = nullptr;
+            }
+            if (headless_color_texture != nullptr)
+            {
+                SDL_ReleaseGPUTexture(device, headless_color_texture);
+                headless_color_texture = nullptr;
+            }
             if (window_claimed && window != nullptr)
                 SDL_ReleaseWindowFromGPUDevice(device, window);
             SDL_DestroyGPUDevice(device);
         }
         if (window != nullptr)
+        {
+            if (!headless && SDL_GetWindowRelativeMouseMode(window))
+                static_cast<void>(SDL_SetWindowRelativeMouseMode(window, false));
             SDL_DestroyWindow(window);
+        }
         if (subsystems_initialized)
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
     }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
 
     runtime::RenderTexturePool texture_pool;
     std::vector<SDL_GPUTexture*> texture_slots;
@@ -846,13 +1625,61 @@ struct SdlGpuHost::Impl
     std::vector<MeshBackendSlot> mesh_slots;
     bool subsystems_initialized = false;
     bool window_claimed = false;
+    bool headless = false;
     SDL_Window* window = nullptr;
     SDL_GPUDevice* device = nullptr;
+    SDL_GPUTexture* headless_color_texture = nullptr;
+    SDL_GPUFence* headless_in_flight_fence = nullptr;
+
+    [[nodiscard]] std::expected<void, std::string> WaitAndReleaseHeadlessFence()
+    {
+        if (headless_in_flight_fence == nullptr)
+            return {};
+        SDL_GPUFence* fence_to_wait = std::exchange(headless_in_flight_fence, nullptr);
+        const bool waited = SDL_WaitForGPUFences(device, true, &fence_to_wait, 1U);
+        SDL_ReleaseGPUFence(device, fence_to_wait);
+        if (!waited)
+            return std::unexpected(SdlError("SDL_WaitForGPUFences(headless)"));
+        return {};
+    }
     SDL_GPUBuffer* mesh_color_buffer = nullptr;
     SDL_GPUTransferBuffer* mesh_color_transfer = nullptr;
     SDL_GPUGraphicsPipeline* mesh_fill_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* mesh_wireframe_pipeline = nullptr;
+    // Textured fill pipelines and samplers (null fail-soft on backends without DXIL).
+    SDL_GPUGraphicsPipeline* mesh_textured_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* mesh_textured_alpha_blend_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* mesh_textured_additive_pipeline = nullptr;
+    SDL_GPUGraphicsPipeline* mesh_textured_subtractive_pipeline = nullptr;
+    SDL_GPUSampler* mesh_sampler = nullptr;
+    SDL_GPUSampler* mesh_mip_sampler = nullptr;
+    SDL_GPUSampler* mesh_clamp_sampler = nullptr;
+    SDL_GPUSampler* mesh_clamp_mip_sampler = nullptr;
+    SDL_GPUSampler* mesh_aniso_sampler = nullptr;
+    SDL_GPUSampler* mesh_clamp_aniso_sampler = nullptr;
+    SDL_GPUTexture* internal_mesh_color_texture = nullptr;
+    SDL_GPUTextureFormat internal_mesh_color_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    std::uint32_t internal_mesh_color_width = 0U;
+    std::uint32_t internal_mesh_color_height = 0U;
     SDL_GPUTextureFormat mesh_pipeline_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    // Depth-stencil format resolved once at device setup so pipelines and depth textures agree.
+    SDL_GPUTextureFormat mesh_depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUTexture* mesh_depth_texture = nullptr;
+    std::uint32_t mesh_depth_width = 0U;
+    std::uint32_t mesh_depth_height = 0U;
+    // Internal 2D alpha-blended overlay pipelines (keyed by target texture format so
+    // swapchain B8G8R8A8_UNORM and offscreen readback R8G8B8A8_UNORM coexist cleanly),
+    // clamp samplers, and reusable quad buffers (outside RenderMeshPool/RenderTexturePool).
+    std::array<OverlayAlphaPipelineEntry, 4U> overlay_alpha_pipelines{};
+    SDL_GPUSampler* overlay_clamp_nearest_sampler = nullptr;
+    SDL_GPUSampler* overlay_clamp_linear_sampler = nullptr;
+    SDL_GPUBuffer* overlay_quad_positions = nullptr;
+    SDL_GPUBuffer* overlay_quad_indices = nullptr;
+    SDL_GPUBuffer* overlay_quad_color = nullptr;
+    SDL_GPUBuffer* overlay_quad_vertex_colors = nullptr;
+    SDL_GPUBuffer* overlay_quad_normals = nullptr;
+    SDL_GPUBuffer* overlay_quad_uvs = nullptr;
+    SDL_GPUTransferBuffer* overlay_uv_transfer = nullptr;
     std::string driver;
     std::uint64_t successful_uploads = 0U;
     std::uint64_t successful_upload_logical_bytes = 0U;
@@ -875,11 +1702,411 @@ struct SdlGpuHost::Impl
     // storage for the next invocation; an error moves its message to the caller,
     // and the next invocation restores the capacity before GPU acquisition.
     std::string render_frame_error_scratch;
+    // Pre-reserved main/render-thread frame scratch vectors (sized once at host
+    // creation to kMaximumRenderMeshDrawsPerFrame so RenderFrame and
+    // ReadbackFrameRgba8 avoid both large stack frames and per-frame allocations).
+    std::vector<ResolvedMeshDraw> mesh_draw_scratch;
+    std::vector<MeshColorRgbF> mesh_color_scratch;
+
+    // Resolves an optional mesh-draw albedo texture handle to its backend
+    // texture. An invalid/stale handle returns an empty result so the draw
+    // uses the flat pipeline instead of failing the frame.
+    [[nodiscard]] ResolvedAlbedo ResolveTextureSlot(
+        const runtime::RenderTextureHandle& handle) noexcept
+    {
+        if (!handle.valid())
+            return {};
+        auto metadata = texture_pool.Get(handle);
+        if (!metadata)
+            return {};
+        const std::uint32_t slot_index = metadata->handle.slot_index;
+        if (slot_index >= texture_slots.size())
+            return {};
+        return {texture_slots[slot_index], metadata->mip_count > 1U};
+    }
 
     [[nodiscard]] std::expected<void, std::string> EnsureMeshPipelines(
         SDL_GPUTextureFormat target_format, bool need_fill, bool need_wireframe,
         bool need_color_transfer);
+
+    [[nodiscard]] bool EnsureMeshDepthTexture(std::uint32_t width,
+        std::uint32_t height, SDL_GPUTexture*& depth_texture) noexcept;
+
+    [[nodiscard]] bool EnsureInternalMeshColorTexture(SDL_GPUTextureFormat format,
+        std::uint32_t width, std::uint32_t height, SDL_GPUTexture*& color_texture) noexcept;
+
+    [[nodiscard]] bool PrepareOverlayAlpha(SDL_GPUTextureFormat target_format,
+        std::span<const runtime::RenderTextureBlitCommand> texture_draws,
+        std::span<const ResolvedTextureBlit> resolved_blits,
+        std::span<const runtime::RenderSourceRectPixels> mapped_sources,
+        std::uint32_t target_width, std::uint32_t target_height,
+        OverlayAlphaContext& out_ctx, std::uint32_t& out_uv_bytes) noexcept;
 };
+
+bool SdlGpuHost::Impl::PrepareOverlayAlpha(const SDL_GPUTextureFormat target_format,
+    const std::span<const runtime::RenderTextureBlitCommand> texture_draws,
+    const std::span<const ResolvedTextureBlit> resolved_blits,
+    const std::span<const runtime::RenderSourceRectPixels> mapped_sources,
+    const std::uint32_t target_width, const std::uint32_t target_height,
+    OverlayAlphaContext& out_ctx, std::uint32_t& out_uv_bytes) noexcept
+{
+    out_ctx = {};
+    out_uv_bytes = 0U;
+    bool any_alpha = false;
+    for (const runtime::RenderTextureBlitCommand& draw : texture_draws)
+    {
+        if (draw.alpha_blend)
+        {
+            any_alpha = true;
+            break;
+        }
+    }
+    if (!any_alpha || target_format == SDL_GPU_TEXTUREFORMAT_INVALID)
+        return true;
+
+    // Locate or lazily create the format-matched alpha-blended 2D overlay pipeline.
+    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    for (const OverlayAlphaPipelineEntry& entry : overlay_alpha_pipelines)
+    {
+        if (entry.format == target_format && entry.pipeline != nullptr)
+        {
+            pipeline = entry.pipeline;
+            break;
+        }
+    }
+    if (pipeline == nullptr)
+    {
+        SDL_GPUShader* vert = CreateTexturedMeshShader(device, true);
+        SDL_GPUShader* frag = CreateTexturedMeshShader(device, false);
+        ShaderGuard vert_guard(device, vert);
+        ShaderGuard frag_guard(device, frag);
+        if (vert == nullptr || frag == nullptr)
+            return true; // Fail-soft on backends without DXIL.
+
+        pipeline = CreateMeshPipeline(device, vert, frag, target_format,
+            SDL_GPU_TEXTUREFORMAT_INVALID, SDL_GPU_FILLMODE_FILL, true,
+            runtime::RenderMeshBlendMode::AlphaBlend);
+        if (pipeline == nullptr)
+            return true;
+
+        bool stored = false;
+        for (OverlayAlphaPipelineEntry& entry : overlay_alpha_pipelines)
+        {
+            if (entry.pipeline == nullptr)
+            {
+                entry.format = target_format;
+                entry.pipeline = pipeline;
+                stored = true;
+                break;
+            }
+        }
+        if (!stored)
+        {
+            if (!SDL_WaitForGPUIdle(device))
+            {
+                SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
+                return false;
+            }
+            SDL_ReleaseGPUGraphicsPipeline(device, overlay_alpha_pipelines[0U].pipeline);
+            overlay_alpha_pipelines[0U] = {target_format, pipeline};
+        }
+    }
+
+    if (overlay_clamp_nearest_sampler == nullptr)
+    {
+        const SDL_GPUSamplerCreateInfo nearest_info{
+            .min_filter = SDL_GPU_FILTER_NEAREST,
+            .mag_filter = SDL_GPU_FILTER_NEAREST,
+            .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+            .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .max_lod = 0.0F,
+        };
+        overlay_clamp_nearest_sampler = SDL_CreateGPUSampler(device, &nearest_info);
+        if (overlay_clamp_nearest_sampler == nullptr)
+            return false;
+    }
+    if (overlay_clamp_linear_sampler == nullptr)
+    {
+        const SDL_GPUSamplerCreateInfo linear_info{
+            .min_filter = SDL_GPU_FILTER_LINEAR,
+            .mag_filter = SDL_GPU_FILTER_LINEAR,
+            .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+            .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .max_lod = 0.0F,
+        };
+        overlay_clamp_linear_sampler = SDL_CreateGPUSampler(device, &linear_info);
+        if (overlay_clamp_linear_sampler == nullptr)
+            return false;
+    }
+
+    constexpr std::uint32_t kUvBufferBytes = static_cast<std::uint32_t>(
+        runtime::kMaximumRenderTextureBlitsPerFrame * 4U * sizeof(MeshUvF));
+    if (overlay_quad_positions == nullptr)
+    {
+        constexpr std::array<asset::Float3IR, 4U> kQuadPositions{{
+            {.x = 0.0F, .y = 0.0F, .z = 0.0F},
+            {.x = 1.0F, .y = 0.0F, .z = 0.0F},
+            {.x = 1.0F, .y = 1.0F, .z = 0.0F},
+            {.x = 0.0F, .y = 1.0F, .z = 0.0F},
+        }};
+        constexpr std::array<std::uint32_t, 6U> kQuadIndices{{0U, 1U, 2U, 0U, 2U, 3U}};
+        constexpr MeshColorRgbF kWhiteColor{.red = 1.0F, .green = 1.0F, .blue = 1.0F};
+        constexpr std::array<asset::Float3IR, 4U> kQuadVertexColors{{
+            {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            {.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        }};
+        constexpr std::array<asset::Float3IR, 4U> kQuadNormals{};
+        constexpr std::uint32_t kPosBytes = static_cast<std::uint32_t>(sizeof(kQuadPositions));
+        constexpr std::uint32_t kIdxBytes = static_cast<std::uint32_t>(sizeof(kQuadIndices));
+        constexpr std::uint32_t kColBytes = static_cast<std::uint32_t>(sizeof(kWhiteColor));
+        constexpr std::uint32_t kVcBytes = static_cast<std::uint32_t>(sizeof(kQuadVertexColors));
+        constexpr std::uint32_t kNormBytes = static_cast<std::uint32_t>(sizeof(kQuadNormals));
+        constexpr std::uint32_t kTotalStaticBytes =
+            kPosBytes + kIdxBytes + kColBytes + kVcBytes + kNormBytes;
+
+        const SDL_GPUBufferCreateInfo pos_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kPosBytes, .props = 0};
+        SDL_GPUBuffer* new_pos = SDL_CreateGPUBuffer(device, &pos_info);
+        if (new_pos == nullptr)
+            return false;
+        BufferGuard pos_guard(device, new_pos);
+
+        const SDL_GPUBufferCreateInfo idx_info{
+            .usage = SDL_GPU_BUFFERUSAGE_INDEX, .size = kIdxBytes, .props = 0};
+        SDL_GPUBuffer* new_idx = SDL_CreateGPUBuffer(device, &idx_info);
+        if (new_idx == nullptr)
+            return false;
+        BufferGuard idx_guard(device, new_idx);
+
+        const SDL_GPUBufferCreateInfo col_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kColBytes, .props = 0};
+        SDL_GPUBuffer* new_col = SDL_CreateGPUBuffer(device, &col_info);
+        if (new_col == nullptr)
+            return false;
+        BufferGuard col_guard(device, new_col);
+
+        const SDL_GPUBufferCreateInfo vc_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kVcBytes, .props = 0};
+        SDL_GPUBuffer* new_vc = SDL_CreateGPUBuffer(device, &vc_info);
+        if (new_vc == nullptr)
+            return false;
+        BufferGuard vc_guard(device, new_vc);
+
+        const SDL_GPUBufferCreateInfo norm_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kNormBytes, .props = 0};
+        SDL_GPUBuffer* new_norm = SDL_CreateGPUBuffer(device, &norm_info);
+        if (new_norm == nullptr)
+            return false;
+        BufferGuard norm_guard(device, new_norm);
+
+        const SDL_GPUBufferCreateInfo uv_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = kUvBufferBytes, .props = 0};
+        SDL_GPUBuffer* new_uvs = SDL_CreateGPUBuffer(device, &uv_info);
+        if (new_uvs == nullptr)
+            return false;
+        BufferGuard uv_guard(device, new_uvs);
+
+        const SDL_GPUTransferBufferCreateInfo uv_tx_info{
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = kUvBufferBytes, .props = 0};
+        SDL_GPUTransferBuffer* new_uv_tx = SDL_CreateGPUTransferBuffer(device, &uv_tx_info);
+        if (new_uv_tx == nullptr)
+            return false;
+        TransferBufferGuard uv_tx_guard(device, new_uv_tx);
+
+        const SDL_GPUTransferBufferCreateInfo static_tx_info{
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = kTotalStaticBytes, .props = 0};
+        SDL_GPUTransferBuffer* static_tx = SDL_CreateGPUTransferBuffer(device, &static_tx_info);
+        if (static_tx == nullptr)
+            return false;
+        TransferBufferGuard static_tx_guard(device, static_tx);
+
+        void* mapped = SDL_MapGPUTransferBuffer(device, static_tx, false);
+        if (mapped == nullptr)
+            return false;
+        auto* dst_bytes = static_cast<std::byte*>(mapped);
+        std::memcpy(dst_bytes, kQuadPositions.data(), kPosBytes);
+        std::memcpy(dst_bytes + kPosBytes, kQuadIndices.data(), kIdxBytes);
+        std::memcpy(dst_bytes + kPosBytes + kIdxBytes, &kWhiteColor, kColBytes);
+        std::memcpy(dst_bytes + kPosBytes + kIdxBytes + kColBytes,
+            kQuadVertexColors.data(), kVcBytes);
+        std::memcpy(dst_bytes + kPosBytes + kIdxBytes + kColBytes + kVcBytes,
+            kQuadNormals.data(), kNormBytes);
+        SDL_UnmapGPUTransferBuffer(device, static_tx);
+
+        SDL_GPUCommandBuffer* init_cmds = SDL_AcquireGPUCommandBuffer(device);
+        if (init_cmds == nullptr)
+            return false;
+        CommandBufferGuard init_guard(init_cmds);
+        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(init_cmds);
+        if (copy == nullptr)
+            return false;
+        const SDL_GPUTransferBufferLocation pos_src{.transfer_buffer = static_tx, .offset = 0U};
+        const SDL_GPUBufferRegion pos_dst{.buffer = new_pos, .offset = 0U, .size = kPosBytes};
+        SDL_UploadToGPUBuffer(copy, &pos_src, &pos_dst, false);
+        const SDL_GPUTransferBufferLocation idx_src{
+            .transfer_buffer = static_tx, .offset = kPosBytes};
+        const SDL_GPUBufferRegion idx_dst{.buffer = new_idx, .offset = 0U, .size = kIdxBytes};
+        SDL_UploadToGPUBuffer(copy, &idx_src, &idx_dst, false);
+        const SDL_GPUTransferBufferLocation col_src{
+            .transfer_buffer = static_tx, .offset = kPosBytes + kIdxBytes};
+        const SDL_GPUBufferRegion col_dst{.buffer = new_col, .offset = 0U, .size = kColBytes};
+        SDL_UploadToGPUBuffer(copy, &col_src, &col_dst, false);
+        const SDL_GPUTransferBufferLocation vc_src{
+            .transfer_buffer = static_tx, .offset = kPosBytes + kIdxBytes + kColBytes};
+        const SDL_GPUBufferRegion vc_dst{.buffer = new_vc, .offset = 0U, .size = kVcBytes};
+        SDL_UploadToGPUBuffer(copy, &vc_src, &vc_dst, false);
+        const SDL_GPUTransferBufferLocation norm_src{
+            .transfer_buffer = static_tx, .offset = kPosBytes + kIdxBytes + kColBytes + kVcBytes};
+        const SDL_GPUBufferRegion norm_dst{.buffer = new_norm, .offset = 0U, .size = kNormBytes};
+        SDL_UploadToGPUBuffer(copy, &norm_src, &norm_dst, false);
+        SDL_EndGPUCopyPass(copy);
+        if (!init_guard.Submit())
+            return false;
+
+        overlay_quad_positions = new_pos;
+        overlay_quad_indices = new_idx;
+        overlay_quad_color = new_col;
+        overlay_quad_vertex_colors = new_vc;
+        overlay_quad_normals = new_norm;
+        overlay_quad_uvs = new_uvs;
+        overlay_uv_transfer = new_uv_tx;
+        pos_guard.Dismiss();
+        idx_guard.Dismiss();
+        col_guard.Dismiss();
+        vc_guard.Dismiss();
+        norm_guard.Dismiss();
+        uv_guard.Dismiss();
+        uv_tx_guard.Dismiss();
+    }
+
+    const std::uint32_t uv_bytes =
+        static_cast<std::uint32_t>(texture_draws.size() * 4U * sizeof(MeshUvF));
+    void* mapped_uvs = SDL_MapGPUTransferBuffer(device, overlay_uv_transfer, true);
+    if (mapped_uvs == nullptr)
+        return false;
+    auto* uv_out = static_cast<MeshUvF*>(mapped_uvs);
+    for (std::size_t i = 0U; i < texture_draws.size(); ++i)
+    {
+        const ResolvedTextureBlit& resolved = resolved_blits[i];
+        const runtime::RenderSourceRectPixels& src = mapped_sources[i];
+        const float inv_sw = resolved.width > 0U ? (1.0F / static_cast<float>(resolved.width)) : 0.0F;
+        const float inv_sh = resolved.height > 0U ? (1.0F / static_cast<float>(resolved.height)) : 0.0F;
+        const float u0 = static_cast<float>(src.left) * inv_sw;
+        const float u1 = static_cast<float>(src.right) * inv_sw;
+        const float v0 = static_cast<float>(src.top) * inv_sh;
+        const float v1 = static_cast<float>(src.bottom) * inv_sh;
+        uv_out[i * 4U + 0U] = MeshUvF{.u = u0, .v = v0};
+        uv_out[i * 4U + 1U] = MeshUvF{.u = u1, .v = v0};
+        uv_out[i * 4U + 2U] = MeshUvF{.u = u1, .v = v1};
+        uv_out[i * 4U + 3U] = MeshUvF{.u = u0, .v = v1};
+    }
+    SDL_UnmapGPUTransferBuffer(device, overlay_uv_transfer);
+
+    out_ctx = OverlayAlphaContext{
+        .pipeline = pipeline,
+        .positions = overlay_quad_positions,
+        .indices = overlay_quad_indices,
+        .color = overlay_quad_color,
+        .vertex_colors = overlay_quad_vertex_colors,
+        .normals = overlay_quad_normals,
+        .uvs = overlay_quad_uvs,
+        .clamp_nearest_sampler = overlay_clamp_nearest_sampler,
+        .clamp_linear_sampler = overlay_clamp_linear_sampler,
+        .target_width = target_width,
+        .target_height = target_height,
+    };
+    out_uv_bytes = uv_bytes;
+    return true;
+}
+
+bool SdlGpuHost::Impl::EnsureInternalMeshColorTexture(const SDL_GPUTextureFormat format,
+    const std::uint32_t width, const std::uint32_t height,
+    SDL_GPUTexture*& color_texture) noexcept
+{
+    color_texture = nullptr;
+    if (format == SDL_GPU_TEXTUREFORMAT_INVALID || width == 0U || height == 0U)
+        return false;
+    if (internal_mesh_color_texture != nullptr && internal_mesh_color_format == format &&
+        internal_mesh_color_width == width && internal_mesh_color_height == height)
+    {
+        color_texture = internal_mesh_color_texture;
+        return true;
+    }
+    const SDL_GPUTextureUsageFlags usage = static_cast<SDL_GPUTextureUsageFlags>(
+        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    if (!SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D, usage))
+        return false;
+    const SDL_GPUTextureCreateInfo info{
+        .type = SDL_GPU_TEXTURETYPE_2D,
+        .format = format,
+        .usage = usage,
+        .width = width,
+        .height = height,
+        .layer_count_or_depth = 1U,
+        .num_levels = 1U,
+        .sample_count = SDL_GPU_SAMPLECOUNT_1,
+        .props = 0,
+    };
+    SDL_GPUTexture* created = SDL_CreateGPUTexture(device, &info);
+    if (created == nullptr)
+        return false;
+    if (internal_mesh_color_texture != nullptr)
+        SDL_ReleaseGPUTexture(device, internal_mesh_color_texture);
+    internal_mesh_color_texture = created;
+    internal_mesh_color_format = format;
+    internal_mesh_color_width = width;
+    internal_mesh_color_height = height;
+    color_texture = created;
+    return true;
+}
+
+bool SdlGpuHost::Impl::EnsureMeshDepthTexture(const std::uint32_t width,
+    const std::uint32_t height, SDL_GPUTexture*& depth_texture) noexcept
+{
+    depth_texture = nullptr;
+    if (mesh_depth_format == SDL_GPU_TEXTUREFORMAT_INVALID)
+        return true;
+    if (width == 0U || height == 0U)
+        return false;
+
+    if (mesh_depth_texture != nullptr && mesh_depth_width == width &&
+        mesh_depth_height == height)
+    {
+        depth_texture = mesh_depth_texture;
+        return true;
+    }
+
+    const SDL_GPUTextureCreateInfo depth_info{
+        .type = SDL_GPU_TEXTURETYPE_2D,
+        .format = mesh_depth_format,
+        .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+        .width = width,
+        .height = height,
+        .layer_count_or_depth = 1U,
+        .num_levels = 1U,
+        .sample_count = SDL_GPU_SAMPLECOUNT_1,
+        .props = 0,
+    };
+    SDL_GPUTexture* created = SDL_CreateGPUTexture(device, &depth_info);
+    if (created == nullptr)
+        return false;
+
+    // Create the replacement before releasing the old depth target so a failed
+    // resize never leaves the host without a depth attachment.
+    if (mesh_depth_texture != nullptr)
+        SDL_ReleaseGPUTexture(device, mesh_depth_texture);
+    mesh_depth_texture = created;
+    mesh_depth_width = width;
+    mesh_depth_height = height;
+    depth_texture = created;
+    return true;
+}
 
 std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
     const SDL_GPUTextureFormat target_format, const bool need_fill,
@@ -951,7 +2178,8 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         if (create_fill)
         {
             new_fill = CreateMeshPipeline(device, *created_vertex_shader,
-                *created_fragment_shader, target_format, SDL_GPU_FILLMODE_FILL);
+                *created_fragment_shader, target_format, mesh_depth_format,
+                SDL_GPU_FILLMODE_FILL, false);
             if (new_fill == nullptr)
                 return std::unexpected(SdlError("render mesh fill pipeline create"));
         }
@@ -960,13 +2188,106 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         if (create_wireframe)
         {
             new_wireframe = CreateMeshPipeline(device, *created_vertex_shader,
-                *created_fragment_shader, target_format, SDL_GPU_FILLMODE_LINE);
+                *created_fragment_shader, target_format, mesh_depth_format,
+                SDL_GPU_FILLMODE_LINE, false);
             if (new_wireframe == nullptr)
                 return std::unexpected(SdlError("render mesh wireframe pipeline create"));
         }
         PipelineGuard wireframe_guard(device, new_wireframe);
 
-        if (!same_format && (mesh_fill_pipeline != nullptr || mesh_wireframe_pipeline != nullptr))
+        // Textured fill pipelines (DXIL only). Fail-soft: if the backend does not
+        // support DXIL or creation fails, textured pipelines remain null and
+        // draws fall back cleanly.
+        SDL_GPUGraphicsPipeline* new_textured = nullptr;
+        SDL_GPUGraphicsPipeline* new_textured_alpha_blend = nullptr;
+        SDL_GPUGraphicsPipeline* new_textured_additive = nullptr;
+        SDL_GPUGraphicsPipeline* new_textured_subtractive = nullptr;
+        if (create_fill)
+        {
+            SDL_GPUShader* textured_vertex = CreateTexturedMeshShader(device, true);
+            SDL_GPUShader* textured_fragment = CreateTexturedMeshShader(device, false);
+            if (textured_vertex != nullptr && textured_fragment != nullptr)
+            {
+                new_textured = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::OpaqueCutout);
+                new_textured_alpha_blend = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::AlphaBlend);
+                new_textured_additive = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::Additive);
+                new_textured_subtractive = CreateMeshPipeline(device, textured_vertex,
+                    textured_fragment, target_format, mesh_depth_format,
+                    SDL_GPU_FILLMODE_FILL, true,
+                    runtime::RenderMeshBlendMode::Subtractive);
+            }
+            if (textured_vertex != nullptr)
+                SDL_ReleaseGPUShader(device, textured_vertex);
+            if (textured_fragment != nullptr)
+                SDL_ReleaseGPUShader(device, textured_fragment);
+        }
+        PipelineGuard textured_guard(device, new_textured);
+        PipelineGuard textured_alpha_blend_guard(device, new_textured_alpha_blend);
+        PipelineGuard textured_additive_guard(device, new_textured_additive);
+        PipelineGuard textured_subtractive_guard(device, new_textured_subtractive);
+
+        if (mesh_sampler == nullptr)
+        {
+            const SDL_GPUSamplerCreateInfo sampler_info{
+                .min_filter = SDL_GPU_FILTER_LINEAR,
+                .mag_filter = SDL_GPU_FILTER_LINEAR,
+                .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+                .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+                // A zero-initialized upper clamp forces every sample to the
+                // base image. The texture view clamps partial chains again.
+                .max_lod = static_cast<float>(runtime::kMaximumRenderTextureMipCount - 1U),
+            };
+            mesh_sampler = SDL_CreateGPUSampler(device, &sampler_info);
+            auto clamp_info = sampler_info;
+            clamp_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            clamp_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            clamp_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            if (mesh_sampler != nullptr && mesh_clamp_sampler == nullptr)
+                mesh_clamp_sampler = SDL_CreateGPUSampler(device, &clamp_info);
+            // Grazing views can cover many texels along only one axis.
+            // Limit filtering to supplied chains and keep the ordinary
+            // trilinear sampler as a fallback if the backend declines it.
+            if (mesh_sampler && driver == "direct3d12")
+            {
+                auto filtered = sampler_info;
+                filtered.enable_anisotropy = true;
+                filtered.max_anisotropy = 4.0F;
+                mesh_mip_sampler = SDL_CreateGPUSampler(device, &filtered);
+                auto aniso = sampler_info;
+                aniso.enable_anisotropy = true;
+                aniso.max_anisotropy = 8.0F;
+                mesh_aniso_sampler = SDL_CreateGPUSampler(device, &aniso);
+                if (mesh_clamp_sampler != nullptr)
+                {
+                    auto filtered_clamp = clamp_info;
+                    filtered_clamp.enable_anisotropy = true;
+                    filtered_clamp.max_anisotropy = 4.0F;
+                    mesh_clamp_mip_sampler = SDL_CreateGPUSampler(device, &filtered_clamp);
+                    auto aniso_clamp = clamp_info;
+                    aniso_clamp.enable_anisotropy = true;
+                    aniso_clamp.max_anisotropy = 8.0F;
+                    mesh_clamp_aniso_sampler = SDL_CreateGPUSampler(device, &aniso_clamp);
+                }
+            }
+        }
+
+        if (!same_format && (mesh_fill_pipeline != nullptr ||
+                                mesh_wireframe_pipeline != nullptr ||
+                                mesh_textured_pipeline != nullptr ||
+                                mesh_textured_alpha_blend_pipeline != nullptr ||
+                                mesh_textured_additive_pipeline != nullptr ||
+                                mesh_textured_subtractive_pipeline != nullptr))
         {
             if (!SDL_WaitForGPUIdle(device))
                 return std::unexpected(SdlError("render mesh pipeline format transition idle wait"));
@@ -974,8 +2295,20 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_fill_pipeline);
             if (mesh_wireframe_pipeline != nullptr)
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_wireframe_pipeline);
+            if (mesh_textured_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_pipeline);
+            if (mesh_textured_alpha_blend_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_alpha_blend_pipeline);
+            if (mesh_textured_additive_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_additive_pipeline);
+            if (mesh_textured_subtractive_pipeline != nullptr)
+                SDL_ReleaseGPUGraphicsPipeline(device, mesh_textured_subtractive_pipeline);
             mesh_fill_pipeline = nullptr;
             mesh_wireframe_pipeline = nullptr;
+            mesh_textured_pipeline = nullptr;
+            mesh_textured_alpha_blend_pipeline = nullptr;
+            mesh_textured_additive_pipeline = nullptr;
+            mesh_textured_subtractive_pipeline = nullptr;
         }
 
         if (new_fill != nullptr)
@@ -987,6 +2320,26 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
         {
             mesh_wireframe_pipeline = new_wireframe;
             wireframe_guard.Dismiss();
+        }
+        if (new_textured != nullptr)
+        {
+            mesh_textured_pipeline = new_textured;
+            textured_guard.Dismiss();
+        }
+        if (new_textured_alpha_blend != nullptr)
+        {
+            mesh_textured_alpha_blend_pipeline = new_textured_alpha_blend;
+            textured_alpha_blend_guard.Dismiss();
+        }
+        if (new_textured_additive != nullptr)
+        {
+            mesh_textured_additive_pipeline = new_textured_additive;
+            textured_additive_guard.Dismiss();
+        }
+        if (new_textured_subtractive != nullptr)
+        {
+            mesh_textured_subtractive_pipeline = new_textured_subtractive;
+            textured_subtractive_guard.Dismiss();
         }
         mesh_pipeline_format = target_format;
     }
@@ -1004,17 +2357,35 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
     return {};
 }
 
+bool ResolveHeadlessPolicy(const char* const value) noexcept
+{
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool ReadHeadlessPolicyFromEnvironment() noexcept
+{
+    return ResolveHeadlessPolicy(SDL_getenv(kHeadlessEnvironmentVariable));
+}
+
 std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
     const SdlPlatformService& platform, const bool debug_device,
     const runtime::RenderTexturePoolConfig texture_config,
     const runtime::RenderMeshPoolConfig mesh_config,
-    const SdlGpuWindowIdentity window_identity)
+    const SdlGpuWindowIdentity window_identity,
+    const SdlGpuPresentationMode presentation_mode)
 {
     if (!platform.ready())
         return std::unexpected("SDL platform service is not ready");
     if (window_identity != SdlGpuWindowIdentity::NativeRuntime &&
         window_identity != SdlGpuWindowIdentity::DeveloperDiagnostics)
         return std::unexpected("SDL/GPU window identity is invalid");
+    if (presentation_mode != SdlGpuPresentationMode::Windowed &&
+        presentation_mode != SdlGpuPresentationMode::HeadlessOffscreen)
+        return std::unexpected("SDL/GPU presentation mode is invalid");
+
+    const bool headless =
+        (presentation_mode == SdlGpuPresentationMode::HeadlessOffscreen) ||
+        ReadHeadlessPolicyFromEnvironment();
 
     auto created_pool = runtime::RenderTexturePool::Create(texture_config);
     if (!created_pool)
@@ -1035,6 +2406,7 @@ std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
         return std::unexpected("render backend table allocation failed");
     }
 
+    impl->headless = headless;
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
         return std::unexpected(SdlError("SDL_InitSubSystem(video)"));
     impl->subsystems_initialized = true;
@@ -1043,8 +2415,10 @@ std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
         window_identity == SdlGpuWindowIdentity::DeveloperDiagnostics
             ? "OpenOmega - DEVELOPER DIAGNOSTICS"
             : "OpenOmega - native runtime";
-    impl->window = SDL_CreateWindow(window_title, 1280, 720,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    const SDL_WindowFlags window_flags = headless
+        ? (SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY)
+        : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    impl->window = SDL_CreateWindow(window_title, 1280, 720, window_flags);
     if (impl->window == nullptr)
         return std::unexpected(SdlError("SDL_CreateWindow"));
 
@@ -1053,9 +2427,45 @@ std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
     impl->device = SDL_CreateGPUDevice(shader_formats, debug_device, nullptr);
     if (impl->device == nullptr)
         return std::unexpected(SdlError("SDL_CreateGPUDevice"));
-    if (!SDL_ClaimWindowForGPUDevice(impl->device, impl->window))
-        return std::unexpected(SdlError("SDL_ClaimWindowForGPUDevice"));
-    impl->window_claimed = true;
+    if (headless)
+    {
+        constexpr SDL_GPUTextureFormat kHeadlessColorFormat =
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        constexpr SDL_GPUTextureUsageFlags kHeadlessColorUsage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if (!SDL_GPUTextureSupportsFormat(
+                impl->device, kHeadlessColorFormat, SDL_GPU_TEXTURETYPE_2D,
+                kHeadlessColorUsage))
+        {
+            return std::unexpected(
+                "SDL GPU headless offscreen RGBA8 color target format is unsupported");
+        }
+        const SDL_GPUTextureCreateInfo headless_color_info{
+            .type = SDL_GPU_TEXTURETYPE_2D,
+            .format = kHeadlessColorFormat,
+            .usage = kHeadlessColorUsage,
+            .width = 1280U,
+            .height = 720U,
+            .layer_count_or_depth = 1U,
+            .num_levels = 1U,
+            .sample_count = SDL_GPU_SAMPLECOUNT_1,
+            .props = 0,
+        };
+        impl->headless_color_texture =
+            SDL_CreateGPUTexture(impl->device, &headless_color_info);
+        if (impl->headless_color_texture == nullptr)
+            return std::unexpected(SdlError("SDL_CreateGPUTexture(headless)"));
+        impl->window_claimed = false;
+    }
+    else
+    {
+        if (!SDL_ClaimWindowForGPUDevice(impl->device, impl->window))
+            return std::unexpected(SdlError("SDL_ClaimWindowForGPUDevice"));
+        impl->window_claimed = true;
+    }
+
+    // Resolved once at device creation so pipelines and depth targets always agree.
+    impl->mesh_depth_format = ResolveMeshDepthFormat(impl->device);
 
     const char* driver = SDL_GetGPUDeviceDriver(impl->device);
     impl->driver = driver != nullptr ? driver : "unknown";
@@ -1086,10 +2496,32 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
         {
             return std::unexpected("render texture backend slot invariant failed");
         }
-        if (upload.pixels.size() > std::numeric_limits<std::uint32_t>::max())
+        // Pack the whole chain into one copy pass. D3D12 can copy directly
+        // from a 512-byte-aligned offset with a 256-byte-aligned row pitch.
+        // Padding is transient, never included in resident pixel accounting.
+        struct PlaneCopy
         {
-            return std::unexpected(
-                "render texture upload exceeds the SDL transfer-buffer size limit");
+            std::uint32_t offset;
+            std::uint32_t pitch;
+        };
+        std::array<PlaneCopy, runtime::kMaximumRenderTextureMipCount> copies{};
+        const auto level_at = [&](std::uint32_t i) noexcept {
+            return i == 0U
+                ? runtime::Rgba8TextureMipView{upload.width, upload.height, upload.pixels}
+                : upload.lower_levels[i - 1U];
+        };
+        constexpr std::uint64_t max_transfer = std::numeric_limits<std::uint32_t>::max();
+        std::uint64_t transfer_bytes = 0U;
+        for (std::uint32_t i = 0U; i < reservation->mip_count; ++i)
+        {
+            const auto image = level_at(i);
+            const std::uint64_t row = 4ULL * image.width;
+            const auto pitch = reservation->mip_count > 1U ? (row + 255ULL) & ~255ULL : row;
+            const auto start = (transfer_bytes + 511ULL) & ~511ULL;
+            if (start > max_transfer || pitch > (max_transfer - start) / image.height)
+                return std::unexpected("render texture upload exceeds the SDL transfer-buffer size limit");
+            copies[i] = {static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(pitch)};
+            transfer_bytes = start + pitch * image.height;
         }
 
         const SDL_GPUTextureCreateInfo texture_info{
@@ -1099,7 +2531,7 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
             .width = reservation->width,
             .height = reservation->height,
             .layer_count_or_depth = 1,
-            .num_levels = 1,
+            .num_levels = reservation->mip_count,
             .sample_count = SDL_GPU_SAMPLECOUNT_1,
             .props = 0,
         };
@@ -1110,7 +2542,7 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
 
         const SDL_GPUTransferBufferCreateInfo transfer_info{
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-            .size = static_cast<std::uint32_t>(upload.pixels.size()),
+            .size = static_cast<std::uint32_t>(transfer_bytes),
             .props = 0,
         };
         SDL_GPUTransferBuffer* transfer =
@@ -1122,7 +2554,17 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
         void* mapped = SDL_MapGPUTransferBuffer(impl_->device, transfer, false);
         if (mapped == nullptr)
             return std::unexpected(SdlError("render texture transfer-buffer map"));
-        std::memcpy(mapped, upload.pixels.data(), upload.pixels.size());
+        for (std::uint32_t i = 0U; i < reservation->mip_count; ++i)
+        {
+            const auto image = level_at(i);
+            auto* const dst = static_cast<std::byte*>(mapped) + copies[i].offset;
+            const auto row = static_cast<std::size_t>(image.width) * 4U;
+            if (row == copies[i].pitch)
+                std::memcpy(dst, image.pixels.data(), image.pixels.size());
+            else
+                for (std::size_t y = 0U; y < image.height; ++y)
+                    std::memcpy(dst + y * copies[i].pitch, image.pixels.data() + y * row, row);
+        }
         SDL_UnmapGPUTransferBuffer(impl_->device, transfer);
 
         SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
@@ -1139,24 +2581,23 @@ std::expected<runtime::RenderTextureHandle, std::string> SdlGpuHost::UploadRgba8
             return std::unexpected(std::move(error));
         }
 
-        const SDL_GPUTextureTransferInfo source{
-            .transfer_buffer = transfer,
-            .offset = 0,
-            .pixels_per_row = reservation->width,
-            .rows_per_layer = reservation->height,
-        };
-        const SDL_GPUTextureRegion destination{
-            .texture = texture,
-            .mip_level = 0,
-            .layer = 0,
-            .x = 0,
-            .y = 0,
-            .z = 0,
-            .w = reservation->width,
-            .h = reservation->height,
-            .d = 1,
-        };
-        SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        for (std::uint32_t i = 0U; i < reservation->mip_count; ++i)
+        {
+            const auto image = level_at(i);
+            const SDL_GPUTextureTransferInfo source{
+                .transfer_buffer = transfer,
+                .offset = copies[i].offset,
+                .pixels_per_row = copies[i].pitch / 4U,
+                .rows_per_layer = image.height,
+            };
+            const SDL_GPUTextureRegion destination{
+                .texture = texture,
+                .mip_level = i,
+                .layer = 0, .x = 0, .y = 0, .z = 0,
+                .w = image.width, .h = image.height, .d = 1,
+            };
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        }
         SDL_EndGPUCopyPass(copy);
         if (!command_guard.Submit())
             return std::unexpected(SdlError("render texture command-buffer submit"));
@@ -1208,7 +2649,8 @@ std::expected<void, std::string> SdlGpuHost::UpdateRgba8Texture(
             SaturatingIncrement(impl_->rejected_nondefault_texture_handles);
             return std::unexpected("render texture backend slot invariant failed during update");
         }
-        if (upload.width != metadata->width || upload.height != metadata->height ||
+        if (metadata->mip_count != 1U || !upload.lower_levels.empty() ||
+            upload.width != metadata->width || upload.height != metadata->height ||
             upload.pixels.size() != metadata->logical_bytes)
         {
             return std::unexpected("render texture update view does not match resident metadata");
@@ -1330,10 +2772,12 @@ std::expected<void, std::string> SdlGpuHost::ReleaseTexture(
 }
 
 std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMesh(
-    const runtime::RenderMeshUploadView upload)
+    const runtime::RenderMeshUploadView upload, const TexturedMeshLighting lighting)
 {
     try
     {
+        if (lighting == TexturedMeshLighting::VertexOnly && upload.vertex_colors.empty())
+            return std::unexpected("vertex-only lighting requires a color stream");
         auto reservation = impl_->mesh_pool.Reserve(upload);
         if (!reservation)
             return std::unexpected(PoolError("render mesh reserve", reservation.error()));
@@ -1344,7 +2788,9 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             return std::unexpected("render mesh backend slot invariant failed");
         const MeshBackendSlot& existing = impl_->mesh_slots[slot_index];
         if (existing.positions != nullptr || existing.triangle_indices != nullptr ||
-            existing.position_count != 0U || existing.triangle_index_count != 0U)
+            existing.uvs != nullptr || existing.vertex_colors != nullptr ||
+            existing.normals != nullptr || existing.position_count != 0U ||
+            existing.triangle_index_count != 0U || existing.uv_count != 0U)
         {
             return std::unexpected("render mesh backend slot invariant failed");
         }
@@ -1355,14 +2801,33 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             reservation->position_count * sizeof(asset::Float3IR);
         const std::uint64_t index_bytes =
             reservation->triangle_index_count * sizeof(std::uint32_t);
+        // The slot-2 UV buffer (zero-filled when upload.uvs is empty), slot-3 vertex-color
+        // buffer (uniform white {1, 1, 1} when upload.vertex_colors is empty), and slot-4 normal
+        // buffer (zero-filled {0, 0, 0} when upload.normals is empty) are always sized from
+        // position_count so every draw binds valid buffers matching its pipeline layout.
+        const std::uint64_t uv_bytes = reservation->position_count * sizeof(MeshUvF);
+        const std::uint64_t vertex_color_bytes =
+            reservation->position_count * sizeof(asset::Float3IR);
+        const std::uint64_t normal_bytes =
+            reservation->position_count * sizeof(asset::Float3IR);
         if (position_bytes > maximum_transfer_bytes || index_bytes > maximum_transfer_bytes ||
+            uv_bytes > maximum_transfer_bytes || vertex_color_bytes > maximum_transfer_bytes ||
+            normal_bytes > maximum_transfer_bytes ||
             reservation->logical_bytes > maximum_transfer_bytes ||
+            index_bytes > maximum_transfer_bytes - position_bytes ||
+            uv_bytes > maximum_transfer_bytes - (position_bytes + index_bytes) ||
+            vertex_color_bytes >
+                maximum_transfer_bytes - (position_bytes + index_bytes + uv_bytes) ||
+            normal_bytes > maximum_transfer_bytes -
+                               (position_bytes + index_bytes + uv_bytes + vertex_color_bytes) ||
             reservation->position_count > std::numeric_limits<std::uint32_t>::max() ||
             reservation->triangle_index_count > std::numeric_limits<std::uint32_t>::max())
         {
             return std::unexpected(
                 "render mesh upload exceeds the SDL buffer size limit");
         }
+        const std::uint64_t transfer_bytes =
+            position_bytes + index_bytes + uv_bytes + vertex_color_bytes + normal_bytes;
 
         const SDL_GPUBufferCreateInfo position_info{
             .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
@@ -1384,9 +2849,39 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             return std::unexpected(SdlError("render mesh index buffer create"));
         BufferGuard index_guard(impl_->device, triangle_indices);
 
+        const SDL_GPUBufferCreateInfo uv_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
+            .size = static_cast<std::uint32_t>(uv_bytes),
+            .props = 0,
+        };
+        SDL_GPUBuffer* uvs = SDL_CreateGPUBuffer(impl_->device, &uv_info);
+        if (uvs == nullptr)
+            return std::unexpected(SdlError("render mesh uv buffer create"));
+        BufferGuard uv_guard(impl_->device, uvs);
+
+        const SDL_GPUBufferCreateInfo vertex_color_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
+            .size = static_cast<std::uint32_t>(vertex_color_bytes),
+            .props = 0,
+        };
+        SDL_GPUBuffer* vertex_colors = SDL_CreateGPUBuffer(impl_->device, &vertex_color_info);
+        if (vertex_colors == nullptr)
+            return std::unexpected(SdlError("render mesh vertex-color buffer create"));
+        BufferGuard vertex_color_guard(impl_->device, vertex_colors);
+
+        const SDL_GPUBufferCreateInfo normal_info{
+            .usage = SDL_GPU_BUFFERUSAGE_VERTEX,
+            .size = static_cast<std::uint32_t>(normal_bytes),
+            .props = 0,
+        };
+        SDL_GPUBuffer* normals = SDL_CreateGPUBuffer(impl_->device, &normal_info);
+        if (normals == nullptr)
+            return std::unexpected(SdlError("render mesh normal buffer create"));
+        BufferGuard normal_guard(impl_->device, normals);
+
         const SDL_GPUTransferBufferCreateInfo transfer_info{
             .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-            .size = static_cast<std::uint32_t>(reservation->logical_bytes),
+            .size = static_cast<std::uint32_t>(transfer_bytes),
             .props = 0,
         };
         SDL_GPUTransferBuffer* transfer =
@@ -1402,6 +2897,36 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         std::memcpy(static_cast<std::byte*>(mapped) +
                 static_cast<std::size_t>(position_bytes),
             upload.triangle_indices.data(), static_cast<std::size_t>(index_bytes));
+        std::byte* const uv_staging = static_cast<std::byte*>(mapped) +
+            static_cast<std::size_t>(position_bytes) + static_cast<std::size_t>(index_bytes);
+        if (upload.uvs.empty())
+            std::memset(uv_staging, 0, static_cast<std::size_t>(uv_bytes));
+        else
+            std::memcpy(uv_staging, upload.uvs.data(), static_cast<std::size_t>(uv_bytes));
+        std::byte* const vertex_color_staging =
+            uv_staging + static_cast<std::size_t>(uv_bytes);
+        if (upload.vertex_colors.empty())
+        {
+            constexpr asset::Float3IR kWhite{.x = 1.0F, .y = 1.0F, .z = 1.0F};
+            for (std::size_t i = 0U;
+                 i < static_cast<std::size_t>(reservation->position_count); ++i)
+            {
+                std::memcpy(vertex_color_staging + i * sizeof(asset::Float3IR), &kWhite,
+                    sizeof(asset::Float3IR));
+            }
+        }
+        else
+        {
+            std::memcpy(vertex_color_staging, upload.vertex_colors.data(),
+                static_cast<std::size_t>(vertex_color_bytes));
+        }
+        std::byte* const normal_staging =
+            vertex_color_staging + static_cast<std::size_t>(vertex_color_bytes);
+        if (upload.normals.empty())
+            std::memset(normal_staging, 0, static_cast<std::size_t>(normal_bytes));
+        else
+            std::memcpy(normal_staging, upload.normals.data(),
+                static_cast<std::size_t>(normal_bytes));
         SDL_UnmapGPUTransferBuffer(impl_->device, transfer);
 
         SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
@@ -1437,6 +2962,37 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
             .size = static_cast<std::uint32_t>(index_bytes),
         };
         SDL_UploadToGPUBuffer(copy, &index_source, &index_target, false);
+        const SDL_GPUTransferBufferLocation uv_source{
+            .transfer_buffer = transfer,
+            .offset = static_cast<std::uint32_t>(position_bytes + index_bytes),
+        };
+        const SDL_GPUBufferRegion uv_target{
+            .buffer = uvs,
+            .offset = 0U,
+            .size = static_cast<std::uint32_t>(uv_bytes),
+        };
+        SDL_UploadToGPUBuffer(copy, &uv_source, &uv_target, false);
+        const SDL_GPUTransferBufferLocation vertex_color_source{
+            .transfer_buffer = transfer,
+            .offset = static_cast<std::uint32_t>(position_bytes + index_bytes + uv_bytes),
+        };
+        const SDL_GPUBufferRegion vertex_color_target{
+            .buffer = vertex_colors,
+            .offset = 0U,
+            .size = static_cast<std::uint32_t>(vertex_color_bytes),
+        };
+        SDL_UploadToGPUBuffer(copy, &vertex_color_source, &vertex_color_target, false);
+        const SDL_GPUTransferBufferLocation normal_source{
+            .transfer_buffer = transfer,
+            .offset = static_cast<std::uint32_t>(
+                position_bytes + index_bytes + uv_bytes + vertex_color_bytes),
+        };
+        const SDL_GPUBufferRegion normal_target{
+            .buffer = normals,
+            .offset = 0U,
+            .size = static_cast<std::uint32_t>(normal_bytes),
+        };
+        SDL_UploadToGPUBuffer(copy, &normal_source, &normal_target, false);
         SDL_EndGPUCopyPass(copy);
         if (!command_guard.Submit())
             return std::unexpected(SdlError("render mesh command-buffer submit"));
@@ -1453,12 +3009,20 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         impl_->mesh_slots[slot_index] = MeshBackendSlot{
             .positions = positions,
             .triangle_indices = triangle_indices,
+            .uvs = uvs,
+            .vertex_colors = vertex_colors,
+            .normals = normals,
             .position_count = static_cast<std::uint32_t>(reservation->position_count),
             .triangle_index_count =
                 static_cast<std::uint32_t>(reservation->triangle_index_count),
+            .uv_count = static_cast<std::uint32_t>(reservation->uv_count),
+            .lighting = lighting,
         };
         position_guard.Dismiss();
         index_guard.Dismiss();
+        uv_guard.Dismiss();
+        vertex_color_guard.Dismiss();
+        normal_guard.Dismiss();
         reservation_guard.Dismiss();
         SaturatingIncrement(impl_->successful_mesh_uploads);
         SaturatingAdd(
@@ -1509,8 +3073,11 @@ std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(
             }
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
-                mesh.triangle_index_count != metadata->triangle_index_count)
+                mesh.triangle_index_count != metadata->triangle_index_count ||
+                mesh.uv_count != metadata->uv_count)
             {
                 SaturatingIncrement(impl_->rejected_nondefault_mesh_handles);
                 return std::unexpected(
@@ -1526,6 +3093,9 @@ std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(
 
             SDL_ReleaseGPUBuffer(impl_->device, mesh.positions);
             SDL_ReleaseGPUBuffer(impl_->device, mesh.triangle_indices);
+            SDL_ReleaseGPUBuffer(impl_->device, mesh.uvs);
+            SDL_ReleaseGPUBuffer(impl_->device, mesh.vertex_colors);
+            SDL_ReleaseGPUBuffer(impl_->device, mesh.normals);
             impl_->mesh_slots[slot_index] = {};
             SaturatingIncrement(impl_->successful_mesh_releases);
             return {};
@@ -1539,6 +3109,12 @@ std::expected<void, std::string> SdlGpuHost::WaitForIdle()
         {
             if (!SDL_WaitForGPUIdle(impl_->device))
                 return std::unexpected(SdlError("SDL_WaitForGPUIdle"));
+            if (impl_->headless_in_flight_fence != nullptr)
+            {
+                SDL_GPUFence* fence_to_release =
+                    std::exchange(impl_->headless_in_flight_fence, nullptr);
+                SDL_ReleaseGPUFence(impl_->device, fence_to_release);
+            }
             return {};
         });
 }
@@ -1805,10 +3381,22 @@ SdlGpuHost::ReadbackBlitsForTesting(const runtime::RenderFramePacket& packet)
                 .source = resolved_blits[index].texture,
                 .plan = *plan,
                 .filter = mapped_filters[index],
+                .alpha_blend = draw.alpha_blend,
             };
         }
         const std::span<const PreparedTextureBlit> active_blits{
             prepared_blits.data(), draw_commands.size()};
+
+        OverlayAlphaContext overlay_alpha_ctx{};
+        std::uint32_t overlay_uv_bytes = 0U;
+        if (!impl_->PrepareOverlayAlpha(format, draw_commands,
+                std::span<const ResolvedTextureBlit>{resolved_blits.data(), draw_commands.size()},
+                std::span<const runtime::RenderSourceRectPixels>{
+                    mapped_sources.data(), draw_commands.size()},
+                width, height, overlay_alpha_ctx, overlay_uv_bytes))
+        {
+            return std::unexpected(SdlError("offscreen blit alpha overlay prepare"));
+        }
 
         if (!SDL_GPUTextureSupportsFormat(impl_->device, format,
                 SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
@@ -1865,6 +3453,19 @@ SdlGpuHost::ReadbackBlitsForTesting(const runtime::RenderFramePacket& packet)
         }
         CommandBufferGuard command_guard(commands);
 
+        if (overlay_uv_bytes > 0U &&
+            !RecordOverlayUvUpload(commands, impl_->overlay_uv_transfer,
+                impl_->overlay_quad_uvs, overlay_uv_bytes))
+        {
+            SetSdlErrorBounded(post_acquire_error, "offscreen blit overlay UV copy-pass begin");
+            if (!command_guard.Cancel())
+            {
+                AppendSdlErrorBounded(post_acquire_error,
+                    "SDL_CancelGPUCommandBuffer after offscreen blit overlay UV upload failure");
+            }
+            return std::unexpected(std::move(post_acquire_error));
+        }
+
         if (!RecordClearPass(commands, texture, clear_color))
         {
             SetSdlErrorBounded(post_acquire_error, "offscreen blit render-pass begin");
@@ -1875,7 +3476,7 @@ SdlGpuHost::ReadbackBlitsForTesting(const runtime::RenderFramePacket& packet)
             }
             return std::unexpected(std::move(post_acquire_error));
         }
-        RecordTextureBlits(commands, texture, active_blits);
+        RecordTextureBlits(commands, texture, active_blits, &overlay_alpha_ctx);
 
         SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
         if (copy == nullptr)
@@ -1976,10 +3577,10 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
         const std::span<const runtime::RenderMeshDrawCommand> mesh_draws =
             packet.mesh_draw_list.commands();
 
-        std::array<ResolvedMeshDraw,
-            runtime::kMaximumRenderMeshDrawsPerFrame> resolved_draws{};
-        std::array<MeshColorRgbF,
-            runtime::kMaximumRenderMeshDrawsPerFrame> colors{};
+        auto& resolved_draws = impl_->mesh_draw_scratch;
+        auto& colors = impl_->mesh_color_scratch;
+        resolved_draws.clear();
+        colors.clear();
         bool need_fill = false;
         bool need_wireframe = false;
         for (std::size_t index = 0U; index < mesh_draws.size(); ++index)
@@ -1996,15 +3597,23 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 return std::unexpected("mesh readback backend slot invariant failed");
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
-                mesh.triangle_index_count != metadata->triangle_index_count)
+                mesh.triangle_index_count != metadata->triangle_index_count ||
+                mesh.uv_count != metadata->uv_count)
                 return std::unexpected("mesh readback backend slot invariant failed");
-            resolved_draws[index] = ResolvedMeshDraw{
+            resolved_draws.push_back(ResolvedMeshDraw{
                 .positions = mesh.positions,
                 .triangle_indices = mesh.triangle_indices,
+                .uvs = mesh.uvs,
+                .vertex_colors = mesh.vertex_colors,
+                .normals = mesh.normals,
                 .triangle_index_count = mesh.triangle_index_count,
-            };
-            colors[index] = ToMeshColor(draw.color);
+                .albedo = impl_->ResolveTextureSlot(draw.texture),
+                .lighting = mesh.lighting,
+            });
+            colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
             {
             case runtime::RenderMeshRasterMode::Fill:
@@ -2088,7 +3697,23 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 .source = resolved.texture,
                 .plan = *plan,
                 .filter = mapped_filters[index],
+                .alpha_blend = draw.alpha_blend,
             };
+        }
+        if (impl_->headless)
+        {
+            if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+                return std::unexpected(std::move(waited.error()));
+        }
+        OverlayAlphaContext overlay_alpha_ctx{};
+        std::uint32_t overlay_uv_bytes = 0U;
+        if (!impl_->PrepareOverlayAlpha(format, texture_draws,
+                std::span<const ResolvedTextureBlit>{resolved_blits.data(), texture_draws.size()},
+                std::span<const runtime::RenderSourceRectPixels>{
+                    mapped_sources.data(), texture_draws.size()},
+                width, height, overlay_alpha_ctx, overlay_uv_bytes))
+        {
+            return std::unexpected(SdlError("mesh readback alpha overlay prepare"));
         }
         // Complete the only output-sized allocation before pipeline/resource
         // creation or command acquisition. Every post-acquisition operation is
@@ -2102,6 +3727,10 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
         }
         if (SDL_GPUTextureFormatTexelBlockSize(format) != 4U)
             return std::unexpected("mesh readback RGBA8 texel size is not four bytes");
+        SDL_GPUTexture* mesh_depth = nullptr;
+        SDL_GPUTexture* supersample_color = nullptr;
+        std::uint32_t mesh_render_width = width;
+        std::uint32_t mesh_render_height = height;
         if (!mesh_draws.empty())
         {
             auto pipelines =
@@ -2109,6 +3738,20 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                     format, need_fill, need_wireframe, false);
             if (!pipelines)
                 return std::unexpected(std::move(pipelines.error()));
+            if (packet.atmosphere.internal_render_scale_percent > 100U)
+            {
+                const ScaledRenderExtent scaled = ComputeSupersampledExtent(
+                    width, height, packet.atmosphere.internal_render_scale_percent);
+                if ((scaled.width > width || scaled.height > height) &&
+                    impl_->EnsureInternalMeshColorTexture(
+                        format, scaled.width, scaled.height, supersample_color))
+                {
+                    mesh_render_width = scaled.width;
+                    mesh_render_height = scaled.height;
+                }
+            }
+            if (!impl_->EnsureMeshDepthTexture(mesh_render_width, mesh_render_height, mesh_depth))
+                return std::unexpected(SdlError("mesh readback depth target create"));
         }
 
         const SDL_GPUTextureCreateInfo texture_info{
@@ -2194,15 +3837,67 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
             return std::unexpected(std::move(post_acquire_error));
         }
 
+        if (overlay_uv_bytes > 0U &&
+            !RecordOverlayUvUpload(commands, impl_->overlay_uv_transfer,
+                impl_->overlay_quad_uvs, overlay_uv_bytes))
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "mesh readback overlay UV copy-pass begin");
+            if (!command_guard.Cancel())
+            {
+                AppendSdlErrorBounded(post_acquire_error,
+                    "SDL_CancelGPUCommandBuffer after mesh readback overlay UV upload failure");
+            }
+            return std::unexpected(std::move(post_acquire_error));
+        }
+
+        SDL_GPUTexture* const mesh_color_target =
+            supersample_color != nullptr ? supersample_color : texture;
         const bool recorded_target = mesh_draws.empty()
             ? RecordClearPass(
                   commands, texture, ToSdlClearColor(packet.clear_color))
-            : RecordMeshPass(commands, texture,
-                  ToSdlClearColor(packet.clear_color), mesh_draws,
+            : RecordMeshPass(commands, mesh_color_target,
+                  ToSdlClearColor(packet.clear_color), packet.atmosphere, mesh_draws,
                   std::span<const ResolvedMeshDraw>{
                       resolved_draws.data(), mesh_draws.size()},
                   impl_->mesh_color_buffer, impl_->mesh_fill_pipeline,
-                  impl_->mesh_wireframe_pipeline);
+                  impl_->mesh_wireframe_pipeline, impl_->mesh_textured_pipeline,
+                  impl_->mesh_textured_alpha_blend_pipeline,
+                  impl_->mesh_textured_additive_pipeline,
+                  impl_->mesh_textured_subtractive_pipeline,
+                  impl_->mesh_sampler, impl_->mesh_mip_sampler,
+                  impl_->mesh_clamp_sampler, impl_->mesh_clamp_mip_sampler,
+                  impl_->mesh_aniso_sampler, impl_->mesh_clamp_aniso_sampler,
+                  mesh_depth, impl_->mesh_depth_format);
+        if (recorded_target && supersample_color != nullptr)
+        {
+            const SDL_GPUBlitInfo resolve_blit{
+                .source = {
+                    .texture = supersample_color,
+                    .mip_level = 0U,
+                    .layer_or_depth_plane = 0U,
+                    .x = 0U,
+                    .y = 0U,
+                    .w = mesh_render_width,
+                    .h = mesh_render_height,
+                },
+                .destination = {
+                    .texture = texture,
+                    .mip_level = 0U,
+                    .layer_or_depth_plane = 0U,
+                    .x = 0U,
+                    .y = 0U,
+                    .w = width,
+                    .h = height,
+                },
+                .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                .clear_color = {},
+                .flip_mode = SDL_FLIP_NONE,
+                .filter = SDL_GPU_FILTER_LINEAR,
+                .cycle = false,
+            };
+            SDL_BlitGPUTexture(commands, &resolve_blit);
+        }
         if (!recorded_target)
         {
             SetSdlErrorBounded(post_acquire_error, "mesh readback render-pass begin");
@@ -2216,7 +3911,8 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
 
         RecordTextureBlits(commands, texture,
             std::span<const PreparedTextureBlit>{
-                prepared_blits.data(), texture_draws.size()});
+                prepared_blits.data(), texture_draws.size()},
+            &overlay_alpha_ctx);
 
         SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
         if (copy == nullptr)
@@ -2303,6 +3999,471 @@ SdlGpuHost::CaptureFrameRgba8(const runtime::RenderFramePacket& packet)
         kMaximumFrameReadbackHeight);
 }
 
+std::expected<std::vector<std::uint8_t>, std::string>
+SdlGpuHost::CaptureScaledFrameRgba8(const runtime::RenderFramePacket& packet,
+    const std::uint32_t width, const std::uint32_t height) const
+{
+    try
+    {
+        if (!impl_ || impl_->device == nullptr)
+            return std::unexpected("scaled frame readback GPU host is not initialized");
+        if (width < kMinimumScaledFrameReadbackWidth ||
+            height < kMinimumScaledFrameReadbackHeight ||
+            width > kMaximumScaledFrameReadbackWidth ||
+            height > kMaximumScaledFrameReadbackHeight)
+        {
+            return std::unexpected("scaled frame readback extent is outside allowed bounds");
+        }
+
+        const std::size_t pixel_count =
+            static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        const std::size_t byte_count = pixel_count * 4U;
+        if (pixel_count > kMaximumScaledFrameReadbackPixelCount ||
+            byte_count > kMaximumScaledFrameReadbackByteCount ||
+            byte_count > std::numeric_limits<std::uint32_t>::max())
+        {
+            return std::unexpected("scaled frame readback byte count is outside allowed bounds");
+        }
+
+        const std::span<const runtime::RenderTextureBlitCommand> texture_draws =
+            packet.draw_list.commands();
+        const std::span<const runtime::RenderMeshDrawCommand> mesh_draws =
+            packet.mesh_draw_list.commands();
+
+        auto& resolved_draws = impl_->mesh_draw_scratch;
+        auto& colors = impl_->mesh_color_scratch;
+        resolved_draws.clear();
+        colors.clear();
+        bool need_fill = false;
+        bool need_wireframe = false;
+        for (std::size_t index = 0U; index < mesh_draws.size(); ++index)
+        {
+            const runtime::RenderMeshDrawCommand& draw = mesh_draws[index];
+            auto metadata = impl_->mesh_pool.Get(draw.mesh);
+            if (!metadata)
+            {
+                return std::unexpected(
+                    PoolError("scaled frame mesh draw resolve", metadata.error()));
+            }
+            const std::uint32_t slot_index = metadata->handle.slot_index;
+            if (slot_index >= impl_->mesh_slots.size())
+                return std::unexpected("scaled frame mesh backend slot invariant failed");
+            const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
+            if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
+                mesh.position_count != metadata->position_count ||
+                mesh.triangle_index_count != metadata->triangle_index_count ||
+                mesh.uv_count != metadata->uv_count)
+            {
+                return std::unexpected("scaled frame mesh backend slot invariant failed");
+            }
+            resolved_draws.push_back(ResolvedMeshDraw{
+                .positions = mesh.positions,
+                .triangle_indices = mesh.triangle_indices,
+                .uvs = mesh.uvs,
+                .vertex_colors = mesh.vertex_colors,
+                .normals = mesh.normals,
+                .triangle_index_count = mesh.triangle_index_count,
+                .albedo = impl_->ResolveTextureSlot(draw.texture),
+                .lighting = mesh.lighting,
+            });
+            colors.push_back(ToMeshColor(draw.color));
+            switch (draw.raster_mode)
+            {
+            case runtime::RenderMeshRasterMode::Fill:
+                need_fill = true;
+                break;
+            case runtime::RenderMeshRasterMode::Wireframe:
+                need_wireframe = true;
+                break;
+            default:
+                return std::unexpected("scaled frame mesh raster mode is invalid");
+            }
+        }
+
+        std::array<ResolvedTextureBlit,
+            runtime::kMaximumRenderTextureBlitsPerFrame> resolved_blits{};
+        std::array<runtime::RenderSourceRectPixels,
+            runtime::kMaximumRenderTextureBlitsPerFrame> mapped_sources{};
+        std::array<SDL_GPUFilter,
+            runtime::kMaximumRenderTextureBlitsPerFrame> mapped_filters{};
+        std::array<PreparedTextureBlit,
+            runtime::kMaximumRenderTextureBlitsPerFrame> prepared_blits{};
+        for (std::size_t index = 0U; index < texture_draws.size(); ++index)
+        {
+            const runtime::RenderTextureBlitCommand& draw = texture_draws[index];
+            auto metadata = impl_->texture_pool.Get(draw.texture);
+            if (!metadata)
+            {
+                return std::unexpected(
+                    PoolError("scaled frame overlay resolve", metadata.error()));
+            }
+            const std::uint32_t slot_index = metadata->handle.slot_index;
+            if (slot_index >= impl_->texture_slots.size() ||
+                impl_->texture_slots[slot_index] == nullptr)
+            {
+                return std::unexpected(
+                    "scaled frame overlay backend slot invariant failed");
+            }
+            resolved_blits[index] = ResolvedTextureBlit{
+                .texture = impl_->texture_slots[slot_index],
+                .width = metadata->width,
+                .height = metadata->height,
+            };
+        }
+        for (std::size_t index = 0U; index < texture_draws.size(); ++index)
+        {
+            const runtime::RenderTextureBlitCommand& draw = texture_draws[index];
+            const ResolvedTextureBlit& resolved = resolved_blits[index];
+            auto source = runtime::MapTextureSourceRect(
+                draw.source, resolved.width, resolved.height);
+            if (!source)
+            {
+                return std::unexpected(std::string(
+                    "scaled frame overlay source rectangle mapping failed: ") +
+                    std::string(source.error().message));
+            }
+            mapped_sources[index] = *source;
+            if (!TryMapTextureFilter(draw.filter_mode, mapped_filters[index]))
+                return std::unexpected("scaled frame overlay filter mode is invalid");
+
+            auto plan = runtime::PlanTextureBlit(
+                mapped_sources[index], draw.destination, draw.fit_mode, width, height);
+            if (!plan)
+            {
+                return std::unexpected(std::string(
+                    "scaled frame overlay planning failed: ") +
+                    std::string(plan.error().message));
+            }
+            prepared_blits[index] = PreparedTextureBlit{
+                .source = resolved.texture,
+                .plan = *plan,
+                .filter = mapped_filters[index],
+                .alpha_blend = draw.alpha_blend,
+            };
+        }
+
+        constexpr SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        constexpr SDL_GPUTextureUsageFlags target_usage = static_cast<SDL_GPUTextureUsageFlags>(
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        if (!SDL_GPUTextureSupportsFormat(impl_->device, format,
+                SDL_GPU_TEXTURETYPE_2D, target_usage))
+        {
+            return std::unexpected(
+                "scaled frame readback RGBA8 color target/sampler is unsupported");
+        }
+        if (SDL_GPUTextureFormatTexelBlockSize(format) != 4U)
+            return std::unexpected("scaled frame readback RGBA8 texel size is not four bytes");
+
+        // Allocate the full RGBA8 output buffer before GPU resource creation and command acquisition.
+        std::vector<std::uint8_t> pixels(byte_count);
+
+        if (impl_->headless)
+        {
+            if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+                return std::unexpected(std::move(waited.error()));
+        }
+
+        OverlayAlphaContext overlay_alpha_ctx{};
+        std::uint32_t overlay_uv_bytes = 0U;
+        if (!impl_->PrepareOverlayAlpha(format, texture_draws,
+                std::span<const ResolvedTextureBlit>{resolved_blits.data(), texture_draws.size()},
+                std::span<const runtime::RenderSourceRectPixels>{
+                    mapped_sources.data(), texture_draws.size()},
+                width, height, overlay_alpha_ctx, overlay_uv_bytes))
+        {
+            return std::unexpected(SdlError("scaled frame readback alpha overlay prepare"));
+        }
+
+        if (!mesh_draws.empty())
+        {
+            auto pipelines =
+                impl_->EnsureMeshPipelines(format, need_fill, need_wireframe, false);
+            if (!pipelines)
+                return std::unexpected(std::move(pipelines.error()));
+        }
+
+        const SDL_GPUTextureCreateInfo texture_info{
+            .type = SDL_GPU_TEXTURETYPE_2D,
+            .format = format,
+            .usage = target_usage,
+            .width = width,
+            .height = height,
+            .layer_count_or_depth = 1U,
+            .num_levels = 1U,
+            .sample_count = SDL_GPU_SAMPLECOUNT_1,
+            .props = 0,
+        };
+        SDL_GPUTexture* texture = SDL_CreateGPUTexture(impl_->device, &texture_info);
+        if (texture == nullptr)
+            return std::unexpected(SdlError("scaled frame readback target create"));
+        TextureGuard texture_guard(impl_->device, texture);
+
+        SDL_GPUTexture* supersample_color = nullptr;
+        std::uint32_t mesh_render_width = width;
+        std::uint32_t mesh_render_height = height;
+        if (!mesh_draws.empty() && packet.atmosphere.internal_render_scale_percent > 100U)
+        {
+            const ScaledRenderExtent scaled = ComputeSupersampledExtent(
+                width, height, packet.atmosphere.internal_render_scale_percent);
+            if (scaled.width > width || scaled.height > height)
+            {
+                const SDL_GPUTextureCreateInfo supersample_info{
+                    .type = SDL_GPU_TEXTURETYPE_2D,
+                    .format = format,
+                    .usage = target_usage,
+                    .width = scaled.width,
+                    .height = scaled.height,
+                    .layer_count_or_depth = 1U,
+                    .num_levels = 1U,
+                    .sample_count = SDL_GPU_SAMPLECOUNT_1,
+                    .props = 0,
+                };
+                supersample_color = SDL_CreateGPUTexture(impl_->device, &supersample_info);
+                if (supersample_color != nullptr)
+                {
+                    mesh_render_width = scaled.width;
+                    mesh_render_height = scaled.height;
+                }
+            }
+        }
+        TextureGuard supersample_guard(impl_->device, supersample_color);
+
+        SDL_GPUTexture* temp_depth = nullptr;
+        if (!mesh_draws.empty() && impl_->mesh_depth_format != SDL_GPU_TEXTUREFORMAT_INVALID)
+        {
+            const SDL_GPUTextureCreateInfo depth_info{
+                .type = SDL_GPU_TEXTURETYPE_2D,
+                .format = impl_->mesh_depth_format,
+                .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                .width = mesh_render_width,
+                .height = mesh_render_height,
+                .layer_count_or_depth = 1U,
+                .num_levels = 1U,
+                .sample_count = SDL_GPU_SAMPLECOUNT_1,
+                .props = 0,
+            };
+            temp_depth = SDL_CreateGPUTexture(impl_->device, &depth_info);
+            if (temp_depth == nullptr)
+                return std::unexpected(SdlError("scaled frame readback depth target create"));
+        }
+        TextureGuard depth_guard(impl_->device, temp_depth);
+
+        const SDL_GPUTransferBufferCreateInfo download_info{
+            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+            .size = static_cast<std::uint32_t>(byte_count),
+            .props = 0,
+        };
+        SDL_GPUTransferBuffer* download =
+            SDL_CreateGPUTransferBuffer(impl_->device, &download_info);
+        if (download == nullptr)
+        {
+            return std::unexpected(
+                SdlError("scaled frame readback download transfer-buffer create"));
+        }
+        TransferBufferGuard download_guard(impl_->device, download);
+
+        const std::size_t color_bytes = mesh_draws.size() * sizeof(MeshColorRgbF);
+        SDL_GPUTransferBuffer* color_transfer = nullptr;
+        TransferBufferGuard color_guard(impl_->device, nullptr);
+        if (!mesh_draws.empty())
+        {
+            const SDL_GPUTransferBufferCreateInfo color_info{
+                .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                .size = static_cast<std::uint32_t>(color_bytes),
+                .props = 0,
+            };
+            color_transfer = SDL_CreateGPUTransferBuffer(impl_->device, &color_info);
+            if (color_transfer == nullptr)
+            {
+                return std::unexpected(
+                    SdlError("scaled frame readback color transfer-buffer create"));
+            }
+            color_guard.Reset(color_transfer);
+            void* color_map = SDL_MapGPUTransferBuffer(impl_->device, color_transfer, false);
+            if (color_map == nullptr)
+            {
+                return std::unexpected(
+                    SdlError("scaled frame readback color transfer-buffer map"));
+            }
+            std::memcpy(color_map, colors.data(), color_bytes);
+            SDL_UnmapGPUTransferBuffer(impl_->device, color_transfer);
+        }
+
+        std::string post_acquire_error;
+        post_acquire_error.reserve(kPostAcquireErrorCapacity);
+        SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
+        if (commands == nullptr)
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "scaled frame readback command-buffer acquire");
+            return std::unexpected(std::move(post_acquire_error));
+        }
+        CommandBufferGuard command_guard(commands);
+
+        if (!mesh_draws.empty() &&
+            !RecordMeshColorUpload(commands, color_transfer,
+                impl_->mesh_color_buffer,
+                static_cast<std::uint32_t>(color_bytes)))
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "scaled frame readback color copy-pass begin");
+            if (!command_guard.Cancel())
+            {
+                AppendSdlErrorBounded(post_acquire_error,
+                    "SDL_CancelGPUCommandBuffer after scaled frame color upload failure");
+            }
+            return std::unexpected(std::move(post_acquire_error));
+        }
+
+        if (overlay_uv_bytes > 0U &&
+            !RecordOverlayUvUpload(commands, impl_->overlay_uv_transfer,
+                impl_->overlay_quad_uvs, overlay_uv_bytes))
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "scaled frame readback overlay UV copy-pass begin");
+            if (!command_guard.Cancel())
+            {
+                AppendSdlErrorBounded(post_acquire_error,
+                    "SDL_CancelGPUCommandBuffer after scaled frame overlay UV upload failure");
+            }
+            return std::unexpected(std::move(post_acquire_error));
+        }
+
+        SDL_GPUTexture* const mesh_color_target =
+            supersample_color != nullptr ? supersample_color : texture;
+        const bool recorded_target = mesh_draws.empty()
+            ? RecordClearPass(commands, texture, ToSdlClearColor(packet.clear_color))
+            : RecordMeshPass(commands, mesh_color_target,
+                  ToSdlClearColor(packet.clear_color), packet.atmosphere, mesh_draws,
+                  std::span<const ResolvedMeshDraw>{
+                      resolved_draws.data(), mesh_draws.size()},
+                  impl_->mesh_color_buffer, impl_->mesh_fill_pipeline,
+                  impl_->mesh_wireframe_pipeline, impl_->mesh_textured_pipeline,
+                  impl_->mesh_textured_alpha_blend_pipeline,
+                  impl_->mesh_textured_additive_pipeline,
+                  impl_->mesh_textured_subtractive_pipeline,
+                  impl_->mesh_sampler, impl_->mesh_mip_sampler,
+                  impl_->mesh_clamp_sampler, impl_->mesh_clamp_mip_sampler,
+                  impl_->mesh_aniso_sampler, impl_->mesh_clamp_aniso_sampler,
+                  temp_depth, impl_->mesh_depth_format);
+        if (!recorded_target)
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "scaled frame readback render-pass begin");
+            if (!command_guard.Cancel())
+            {
+                AppendSdlErrorBounded(post_acquire_error,
+                    "SDL_CancelGPUCommandBuffer after scaled frame render-pass failure");
+            }
+            return std::unexpected(std::move(post_acquire_error));
+        }
+
+        if (supersample_color != nullptr)
+        {
+            const SDL_GPUBlitInfo resolve_blit{
+                .source = {
+                    .texture = supersample_color,
+                    .mip_level = 0U,
+                    .layer_or_depth_plane = 0U,
+                    .x = 0U,
+                    .y = 0U,
+                    .w = mesh_render_width,
+                    .h = mesh_render_height,
+                },
+                .destination = {
+                    .texture = texture,
+                    .mip_level = 0U,
+                    .layer_or_depth_plane = 0U,
+                    .x = 0U,
+                    .y = 0U,
+                    .w = width,
+                    .h = height,
+                },
+                .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                .clear_color = {},
+                .flip_mode = SDL_FLIP_NONE,
+                .filter = SDL_GPU_FILTER_LINEAR,
+                .cycle = false,
+            };
+            SDL_BlitGPUTexture(commands, &resolve_blit);
+        }
+
+        RecordTextureBlits(commands, texture,
+            std::span<const PreparedTextureBlit>{
+                prepared_blits.data(), texture_draws.size()},
+            &overlay_alpha_ctx);
+
+        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+        if (copy == nullptr)
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "scaled frame readback copy-pass begin");
+            if (!command_guard.Cancel())
+            {
+                AppendSdlErrorBounded(post_acquire_error,
+                    "SDL_CancelGPUCommandBuffer after scaled frame copy-pass failure");
+            }
+            return std::unexpected(std::move(post_acquire_error));
+        }
+        const SDL_GPUTextureRegion source{
+            .texture = texture,
+            .mip_level = 0U,
+            .layer = 0U,
+            .x = 0U,
+            .y = 0U,
+            .z = 0U,
+            .w = width,
+            .h = height,
+            .d = 1U,
+        };
+        const SDL_GPUTextureTransferInfo destination{
+            .transfer_buffer = download,
+            .offset = 0U,
+            .pixels_per_row = 0U,
+            .rows_per_layer = 0U,
+        };
+        SDL_DownloadFromGPUTexture(copy, &source, &destination);
+        SDL_EndGPUCopyPass(copy);
+
+        SDL_GPUFence* fence =
+            SDL_SubmitGPUCommandBufferAndAcquireFence(command_guard.Take());
+        if (fence == nullptr)
+        {
+            SetSdlErrorBounded(post_acquire_error,
+                "scaled frame readback command-buffer submit and fence acquire");
+            return std::unexpected(std::move(post_acquire_error));
+        }
+        FenceGuard fence_guard(impl_->device, fence);
+        SDL_GPUFence* fence_to_wait = fence;
+        if (!SDL_WaitForGPUFences(impl_->device, true, &fence_to_wait, 1U))
+        {
+            SetSdlErrorBounded(post_acquire_error, "scaled frame readback fence wait");
+            return std::unexpected(std::move(post_acquire_error));
+        }
+
+        void* mapped = SDL_MapGPUTransferBuffer(impl_->device, download, false);
+        if (mapped == nullptr)
+        {
+            SetSdlErrorBounded(
+                post_acquire_error, "scaled frame readback download transfer-buffer map");
+            return std::unexpected(std::move(post_acquire_error));
+        }
+        TransferBufferMapGuard map_guard(impl_->device, download, mapped);
+        std::memcpy(pixels.data(), mapped, byte_count);
+        return pixels;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected("scaled frame readback error allocation failed");
+    }
+    catch (...)
+    {
+        return std::unexpected("scaled frame readback failed unexpectedly");
+    }
+}
+
 std::expected<std::array<runtime::RenderClearColorRgba8, 64U>, std::string>
 SdlGpuHost::ReadbackMeshesForTesting(const runtime::RenderFramePacket& packet)
 {
@@ -2335,10 +4496,10 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
             runtime::kMaximumRenderTextureBlitsPerFrame> mapped_filters{};
         std::array<PreparedTextureBlit,
             runtime::kMaximumRenderTextureBlitsPerFrame> prepared_blits{};
-        std::array<ResolvedMeshDraw,
-            runtime::kMaximumRenderMeshDrawsPerFrame> resolved_mesh_draws{};
-        std::array<MeshColorRgbF,
-            runtime::kMaximumRenderMeshDrawsPerFrame> mesh_colors{};
+        auto& resolved_mesh_draws = impl_->mesh_draw_scratch;
+        auto& mesh_colors = impl_->mesh_color_scratch;
+        resolved_mesh_draws.clear();
+        mesh_colors.clear();
 
         // Resolve both complete handle sets before interpreting any remaining command fields. A
         // stale later generation can never permit partial validation or any GPU-side prefix work.
@@ -2389,19 +4550,27 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
             }
             const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
             if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr ||
                 mesh.position_count != metadata->position_count ||
-                mesh.triangle_index_count != metadata->triangle_index_count)
+                mesh.triangle_index_count != metadata->triangle_index_count ||
+                mesh.uv_count != metadata->uv_count)
             {
                 SaturatingIncrement(impl_->rejected_nondefault_mesh_handles);
                 return std::unexpected(
                     "render frame draw mesh backend slot invariant failed");
             }
-            resolved_mesh_draws[index] = ResolvedMeshDraw{
+            resolved_mesh_draws.push_back(ResolvedMeshDraw{
                 .positions = mesh.positions,
                 .triangle_indices = mesh.triangle_indices,
+                .uvs = mesh.uvs,
+                .vertex_colors = mesh.vertex_colors,
+                .normals = mesh.normals,
                 .triangle_index_count = mesh.triangle_index_count,
-            };
-            mesh_colors[index] = ToMeshColor(draw.color);
+                .albedo = impl_->ResolveTextureSlot(draw.texture),
+                .lighting = mesh.lighting,
+            });
+            mesh_colors.push_back(ToMeshColor(draw.color));
             switch (draw.raster_mode)
             {
             case runtime::RenderMeshRasterMode::Fill:
@@ -2435,10 +4604,17 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 return std::unexpected("render frame texture filter mode is invalid");
         }
 
+        if (impl_->headless)
+        {
+            if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+                return waited;
+        }
+
+        const SDL_GPUTextureFormat target_format = impl_->headless
+            ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+            : SDL_GetGPUSwapchainTextureFormat(impl_->device, impl_->window);
         if (!mesh_draws.empty())
         {
-            const SDL_GPUTextureFormat target_format =
-                SDL_GetGPUSwapchainTextureFormat(impl_->device, impl_->window);
             auto pipelines = impl_->EnsureMeshPipelines(
                 target_format, need_fill_pipeline, need_wireframe_pipeline, true);
             if (!pipelines)
@@ -2455,6 +4631,17 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
             std::memcpy(mapped, mesh_colors.data(), color_bytes);
             SDL_UnmapGPUTransferBuffer(
                 impl_->device, impl_->mesh_color_transfer);
+        }
+
+        OverlayAlphaContext overlay_alpha_ctx{};
+        std::uint32_t overlay_uv_bytes = 0U;
+        if (!impl_->PrepareOverlayAlpha(target_format, texture_draws,
+                std::span<const ResolvedTextureBlit>{resolved_blits.data(), texture_draws.size()},
+                std::span<const runtime::RenderSourceRectPixels>{
+                    mapped_sources.data(), texture_draws.size()},
+                0U, 0U, overlay_alpha_ctx, overlay_uv_bytes))
+        {
+            return std::unexpected(SdlError("render frame alpha overlay prepare"));
         }
 
         // Convert the project-owned packet value before acquiring GPU work. The
@@ -2478,8 +4665,14 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
         SDL_GPUTexture* swapchain = nullptr;
         std::uint32_t width = 0U;
         std::uint32_t height = 0U;
-        if (!SDL_WaitAndAcquireGPUSwapchainTexture(
-                gpu_commands, impl_->window, &swapchain, &width, &height))
+        if (impl_->headless)
+        {
+            swapchain = impl_->headless_color_texture;
+            width = 1280U;
+            height = 720U;
+        }
+        else if (!SDL_WaitAndAcquireGPUSwapchainTexture(
+                     gpu_commands, impl_->window, &swapchain, &width, &height))
         {
             SetSdlErrorBounded(
                 post_acquire_error, "SDL_WaitAndAcquireGPUSwapchainTexture");
@@ -2526,12 +4719,29 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                         .source = resolved_blits[index].texture,
                         .plan = *plan,
                         .filter = mapped_filters[index],
+                        .alpha_blend = draw.alpha_blend,
                     };
                 }
                 submission_kind = texture_draws.empty()
                                       ? FrameSubmissionKind::Mesh
                                       : FrameSubmissionKind::Blit;
             }
+
+            if (overlay_uv_bytes > 0U &&
+                !RecordOverlayUvUpload(gpu_commands, impl_->overlay_uv_transfer,
+                    impl_->overlay_quad_uvs, overlay_uv_bytes))
+            {
+                SetSdlErrorBounded(post_acquire_error,
+                    "render frame overlay UV copy-pass begin");
+                if (!command_guard.Submit())
+                {
+                    AppendSdlErrorBounded(post_acquire_error,
+                        "command-buffer submit after overlay UV upload failure");
+                }
+                return std::unexpected(std::move(post_acquire_error));
+            }
+            overlay_alpha_ctx.target_width = width;
+            overlay_alpha_ctx.target_height = height;
 
             if (!mesh_draws.empty())
             {
@@ -2551,17 +4761,87 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 }
             }
 
+            SDL_GPUTexture* mesh_depth = nullptr;
+            SDL_GPUTexture* supersample_color = nullptr;
+            std::uint32_t mesh_render_width = width;
+            std::uint32_t mesh_render_height = height;
+            if (!mesh_draws.empty() && packet.atmosphere.internal_render_scale_percent > 100U)
+            {
+                const ScaledRenderExtent scaled = ComputeSupersampledExtent(
+                    width, height, packet.atmosphere.internal_render_scale_percent);
+                if ((scaled.width > width || scaled.height > height) &&
+                    impl_->EnsureInternalMeshColorTexture(
+                        impl_->mesh_pipeline_format, scaled.width, scaled.height, supersample_color))
+                {
+                    mesh_render_width = scaled.width;
+                    mesh_render_height = scaled.height;
+                }
+            }
+            if (!mesh_draws.empty() &&
+                !impl_->EnsureMeshDepthTexture(mesh_render_width, mesh_render_height, mesh_depth))
+            {
+                SetSdlErrorBounded(
+                    post_acquire_error, "render frame mesh depth target create");
+                if (!command_guard.Submit())
+                {
+                    AppendSdlErrorBounded(post_acquire_error,
+                        "command-buffer submit after mesh depth target failure");
+                }
+                return std::unexpected(std::move(post_acquire_error));
+            }
+
+            SDL_GPUTexture* const mesh_color_target =
+                supersample_color != nullptr ? supersample_color : swapchain;
             const bool recorded_target = mesh_draws.empty()
                                              ? RecordClearPass(
                                                    gpu_commands, swapchain, clear_color)
-                                             : RecordMeshPass(gpu_commands, swapchain,
-                                                   clear_color, mesh_draws,
+                                             : RecordMeshPass(gpu_commands, mesh_color_target,
+                                                   clear_color, packet.atmosphere, mesh_draws,
                                                    std::span<const ResolvedMeshDraw>{
                                                        resolved_mesh_draws.data(),
                                                        mesh_draws.size()},
                                                    impl_->mesh_color_buffer,
                                                    impl_->mesh_fill_pipeline,
-                                                   impl_->mesh_wireframe_pipeline);
+                                                   impl_->mesh_wireframe_pipeline,
+                                                   impl_->mesh_textured_pipeline,
+                                                   impl_->mesh_textured_alpha_blend_pipeline,
+                                                   impl_->mesh_textured_additive_pipeline,
+                                                   impl_->mesh_textured_subtractive_pipeline,
+                                                   impl_->mesh_sampler, impl_->mesh_mip_sampler,
+                                                   impl_->mesh_clamp_sampler,
+                                                   impl_->mesh_clamp_mip_sampler,
+                                                   impl_->mesh_aniso_sampler,
+                                                   impl_->mesh_clamp_aniso_sampler, mesh_depth,
+                                                   impl_->mesh_depth_format);
+            if (recorded_target && supersample_color != nullptr)
+            {
+                const SDL_GPUBlitInfo resolve_blit{
+                    .source = {
+                        .texture = supersample_color,
+                        .mip_level = 0U,
+                        .layer_or_depth_plane = 0U,
+                        .x = 0U,
+                        .y = 0U,
+                        .w = mesh_render_width,
+                        .h = mesh_render_height,
+                    },
+                    .destination = {
+                        .texture = swapchain,
+                        .mip_level = 0U,
+                        .layer_or_depth_plane = 0U,
+                        .x = 0U,
+                        .y = 0U,
+                        .w = width,
+                        .h = height,
+                    },
+                    .load_op = SDL_GPU_LOADOP_DONT_CARE,
+                    .clear_color = {},
+                    .flip_mode = SDL_FLIP_NONE,
+                    .filter = SDL_GPU_FILTER_LINEAR,
+                    .cycle = false,
+                };
+                SDL_BlitGPUTexture(gpu_commands, &resolve_blit);
+            }
             if (!recorded_target)
             {
                 SetSdlErrorBounded(post_acquire_error, "SDL_BeginGPURenderPass");
@@ -2575,10 +4855,23 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
 
             RecordTextureBlits(gpu_commands, swapchain,
                 std::span<const PreparedTextureBlit>{
-                    prepared_blits.data(), texture_draws.size()});
+                    prepared_blits.data(), texture_draws.size()},
+                &overlay_alpha_ctx);
         }
 
-        if (!command_guard.Submit())
+        if (impl_->headless)
+        {
+            SDL_GPUFence* const submitted_fence =
+                SDL_SubmitGPUCommandBufferAndAcquireFence(command_guard.Take());
+            if (submitted_fence == nullptr)
+            {
+                SetSdlErrorBounded(
+                    post_acquire_error, "SDL_SubmitGPUCommandBufferAndAcquireFence");
+                return std::unexpected(std::move(post_acquire_error));
+            }
+            impl_->headless_in_flight_fence = submitted_fence;
+        }
+        else if (!command_guard.Submit())
         {
             SetSdlErrorBounded(post_acquire_error, "SDL_SubmitGPUCommandBuffer");
             return std::unexpected(std::move(post_acquire_error));
@@ -2622,9 +4915,32 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
     }
 }
 
+bool SdlGpuHost::SetRelativeMouseMode(const bool enabled) noexcept
+{
+    if (!impl_ || impl_->headless || impl_->window == nullptr)
+        return false;
+    return SDL_SetWindowRelativeMouseMode(impl_->window, enabled);
+}
+
+bool SdlGpuHost::RelativeMouseMode() const noexcept
+{
+    return impl_ && !impl_->headless && impl_->window != nullptr &&
+           SDL_GetWindowRelativeMouseMode(impl_->window);
+}
+
+bool SdlGpuHost::headless() const noexcept
+{
+    return impl_ && impl_->headless;
+}
+
 runtime::RenderTexturePoolSnapshot SdlGpuHost::TextureSnapshot() const noexcept
 {
     return impl_->texture_pool.Snapshot();
+}
+
+std::uint64_t SdlGpuHost::AvailableTextureBytes() const noexcept
+{
+    return impl_->texture_pool.AvailableLogicalBytes();
 }
 
 runtime::RenderMeshPoolSnapshot SdlGpuHost::MeshSnapshot() const noexcept

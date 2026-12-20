@@ -4,6 +4,7 @@
 #include "omega/retail/col_spatial_mesh_decoder.h"
 #include "omega/retail/container_descriptors.h"
 #include "omega/retail/ska_container_descriptor.h"
+#include "omega/retail/skas_text_envelope_decoder.h"
 #include "omega/retail/skl_container_descriptor.h"
 #include "omega/retail/skm_container_descriptor.h"
 #include "omega/retail/tdx_texture_storage_decoder.h"
@@ -51,6 +52,7 @@ enum class InputKind
     Ska,
     Skm,
     Skl,
+    Skas,
 };
 
 struct FormatStats
@@ -114,21 +116,40 @@ struct VumSemanticStats
     std::uint64_t middle_span_704 = 0;
 };
 
+// Structural counters only. Every figure is a sum of bounded descriptor fields; none assigns
+// vertex, bone, animation, timing, channel, or transform meaning, and no playback is verified.
 struct SkmStructuralStats
 {
     std::uint64_t chunks = 0;
     std::uint64_t qwords = 0;
     std::uint64_t logical_bytes = 0;
+    std::uint64_t secondaries = 0;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t tail_bytes = 0;
 };
 
 struct SkaStructuralStats
 {
     std::uint64_t logical_bytes = 0;
+    std::uint64_t groups = 0;
+    std::uint64_t counted_words = 0;
+    std::uint64_t counted_bytes = 0;
+    std::uint64_t tail_bytes = 0;
+};
+
+struct SkasStructuralStats
+{
+    std::uint64_t lines = 0;
+    std::uint64_t blank_lines = 0;
+    std::uint64_t single_colon_lines = 0;
+    std::uint64_t padding_bytes = 0;
+    std::uint64_t logical_text_bytes = 0;
 };
 
 struct SklStructuralStats
 {
     std::uint64_t records = 0;
+    std::uint64_t blank_records = 0;
     std::uint64_t logical_bytes = 0;
     std::uint64_t carriage_return_assets = 0;
     std::uint64_t carriage_return_line_feed_assets = 0;
@@ -154,6 +175,7 @@ struct VerificationStats
     FormatStats ska;
     FormatStats skm;
     FormatStats skl;
+    FormatStats skas;
     ExtentStats col_extents;
     ExtentStats vum_extents;
     ExtentStats tdx_extents;
@@ -166,6 +188,7 @@ struct VerificationStats
     SkaStructuralStats ska_structural;
     SkmStructuralStats skm_structural;
     SklStructuralStats skl_structural;
+    SkasStructuralStats skas_structural;
     bool stopped_at_safety_limit = false;
 };
 
@@ -188,6 +211,8 @@ struct VerificationStats
         return InputKind::Skm;
     if (extension == ".skl")
         return InputKind::Skl;
+    if (extension == ".skas")
+        return InputKind::Skas;
     return InputKind::Other;
 }
 
@@ -409,6 +434,57 @@ void StopAtSafetyLimit(VerificationStats& stats, const std::string_view message)
     return true;
 }
 
+// Independent restatement of the derived-layout invariants. A violation means the descriptor's
+// regions and totals no longer tile the validated chunk table, so the asset counts as an error.
+[[nodiscard]] bool SkmLayoutConsistent(const retail::SkmContainerDescriptor& descriptor)
+{
+    std::uint64_t qwords = 0;
+    std::uint64_t secondaries = 0;
+    std::uint64_t cursor = descriptor.aligned_header_region.size;
+    for (const auto& chunk : descriptor.chunks)
+    {
+        if (chunk.payload_region.offset != cursor ||
+            chunk.payload_region.size != std::uint64_t{chunk.qword_count} * 16U)
+            return false;
+        cursor += chunk.payload_region.size;
+        qwords += chunk.qword_count;
+        secondaries += chunk.observed_secondary_count;
+    }
+    return descriptor.payload_region.offset == descriptor.aligned_header_region.size &&
+           descriptor.payload_region.size == cursor - descriptor.aligned_header_region.size &&
+           descriptor.payload_region.size == qwords * 16U &&
+           descriptor.total_qword_count == qwords &&
+           descriptor.total_secondary_count == secondaries &&
+           descriptor.tail_region.offset == cursor &&
+           descriptor.aligned_header_region.size + descriptor.payload_region.size +
+                   descriptor.tail_region.size == descriptor.logical_extent.input_bytes &&
+           descriptor.logical_extent.observed_bytes == cursor;
+}
+
+[[nodiscard]] bool SkaLayoutConsistent(const retail::SkaContainerDescriptor& descriptor)
+{
+    std::uint64_t counted_words = 0;
+    if (descriptor.counted_group_count != 0 &&
+        descriptor.counted_words_per_group >
+            std::numeric_limits<std::uint64_t>::max() / descriptor.counted_group_count)
+        return false;
+    counted_words = descriptor.counted_group_count * descriptor.counted_words_per_group;
+    if (descriptor.header_region.offset != 0 || descriptor.counted_region.offset !=
+                                                    descriptor.header_region.size ||
+        descriptor.counted_region.size != counted_words * 4U ||
+        descriptor.header_region.size + descriptor.counted_region.size !=
+            descriptor.logical_extent.observed_bytes)
+        return false;
+    if (descriptor.logical_extent.relation == retail::ObservedExtentRelation::ExceedsInput)
+    {
+        return descriptor.tail_region.size == 0 &&
+               descriptor.tail_region.offset == descriptor.logical_extent.input_bytes;
+    }
+    return descriptor.tail_region.offset == descriptor.logical_extent.observed_bytes &&
+           descriptor.tail_region.offset + descriptor.tail_region.size ==
+               descriptor.logical_extent.input_bytes;
+}
+
 [[nodiscard]] bool RecordSkmStructure(
     const retail::SkmContainerDescriptor& descriptor, VerificationStats& stats)
 {
@@ -422,14 +498,43 @@ void StopAtSafetyLimit(VerificationStats& stats, const std::string_view message)
             return false;
     }
     return AddSemanticCounter(stats.skm_structural.logical_bytes,
-        descriptor.logical_extent.observed_bytes, stats, "SKM logical byte count");
+               descriptor.logical_extent.observed_bytes, stats, "SKM logical byte count") &&
+           AddSemanticCounter(stats.skm_structural.secondaries,
+               descriptor.total_secondary_count, stats, "SKM secondary count") &&
+           AddSemanticCounter(stats.skm_structural.payload_bytes,
+               descriptor.payload_region.size, stats, "SKM payload byte count") &&
+           AddSemanticCounter(stats.skm_structural.tail_bytes, descriptor.tail_region.size,
+               stats, "SKM tail byte count");
 }
 
 [[nodiscard]] bool RecordSkaStructure(
     const retail::SkaContainerDescriptor& descriptor, VerificationStats& stats)
 {
     return AddSemanticCounter(stats.ska_structural.logical_bytes,
-        descriptor.logical_extent.observed_bytes, stats, "SKA logical byte count");
+               descriptor.logical_extent.observed_bytes, stats, "SKA logical byte count") &&
+           AddSemanticCounter(stats.ska_structural.groups, descriptor.counted_group_count,
+               stats, "SKA counted group count") &&
+           AddSemanticCounter(stats.ska_structural.counted_words,
+               descriptor.counted_region.size / 4U, stats, "SKA counted word count") &&
+           AddSemanticCounter(stats.ska_structural.counted_bytes,
+               descriptor.counted_region.size, stats, "SKA counted byte count") &&
+           AddSemanticCounter(stats.ska_structural.tail_bytes, descriptor.tail_region.size,
+               stats, "SKA tail byte count");
+}
+
+[[nodiscard]] bool RecordSkasStructure(
+    const asset::SkasTextEnvelopeIR& envelope, VerificationStats& stats)
+{
+    return AddSemanticCounter(stats.skas_structural.lines, envelope.lines.size(), stats,
+               "SKAS line count") &&
+           AddSemanticCounter(stats.skas_structural.blank_lines, envelope.blank_line_count,
+               stats, "SKAS blank line count") &&
+           AddSemanticCounter(stats.skas_structural.single_colon_lines,
+               envelope.single_colon_line_count, stats, "SKAS single-colon line count") &&
+           AddSemanticCounter(stats.skas_structural.padding_bytes, envelope.padding_bytes,
+               stats, "SKAS padding byte count") &&
+           AddSemanticCounter(stats.skas_structural.logical_text_bytes,
+               envelope.logical_text.size(), stats, "SKAS logical text byte count");
 }
 
 [[nodiscard]] bool RecordSklStructure(
@@ -439,6 +544,13 @@ void StopAtSafetyLimit(VerificationStats& stats, const std::string_view message)
             "SKL record count") ||
         !AddSemanticCounter(stats.skl_structural.logical_bytes,
             descriptor.logical_extent.observed_bytes, stats, "SKL logical byte count"))
+        return false;
+
+    std::uint64_t blank_records = 0;
+    for (const auto& record : descriptor.records)
+        blank_records += record.token_region.size == 0 ? 1U : 0U;
+    if (!AddSemanticCounter(stats.skl_structural.blank_records, blank_records, stats,
+            "SKL blank record count"))
         return false;
 
     auto& line_ending_assets =
@@ -491,6 +603,8 @@ void StopAtSafetyLimit(VerificationStats& stats, const std::string_view message)
         return stats.skm;
     if (kind == InputKind::Skl)
         return stats.skl;
+    if (kind == InputKind::Skas)
+        return stats.skas;
     return stats.tdx;
 }
 
@@ -608,6 +722,12 @@ void InspectAssetRange(const std::filesystem::path& backing_path,
             PrintAssetError(backing_path, entry_name, descriptor.error().message);
             return;
         }
+        if (!SkmLayoutConsistent(*descriptor))
+        {
+            ++stats.skm.errors;
+            PrintAssetError(backing_path, entry_name, "SKM derived layout is inconsistent");
+            return;
+        }
         if (!RecordSkmStructure(*descriptor, stats))
             return;
         ++stats.skm.valid;
@@ -621,6 +741,12 @@ void InspectAssetRange(const std::filesystem::path& backing_path,
         {
             ++stats.ska.errors;
             PrintAssetError(backing_path, entry_name, descriptor.error().message);
+            return;
+        }
+        if (!SkaLayoutConsistent(*descriptor))
+        {
+            ++stats.ska.errors;
+            PrintAssetError(backing_path, entry_name, "SKA derived layout is inconsistent");
             return;
         }
         if (!RecordSkaStructure(*descriptor, stats))
@@ -642,6 +768,20 @@ void InspectAssetRange(const std::filesystem::path& backing_path,
             return;
         ++stats.skl.valid;
         RecordExtent(stats.skl_extents, descriptor->logical_extent.relation);
+        return;
+    }
+    if (kind == InputKind::Skas)
+    {
+        auto envelope = retail::DecodeSkasTextEnvelope(*bytes);
+        if (!envelope)
+        {
+            ++stats.skas.errors;
+            PrintAssetError(backing_path, entry_name, envelope.error().message);
+            return;
+        }
+        if (!RecordSkasStructure(*envelope, stats))
+            return;
+        ++stats.skas.valid;
         return;
     }
 
@@ -850,7 +990,8 @@ int AssetMetadataVerifyTree(const std::filesystem::path& root)
     }
 
     const std::uint64_t asset_errors = stats.col.errors + stats.vum.errors + stats.tdx.errors +
-                                       stats.ska.errors + stats.skm.errors + stats.skl.errors;
+                                       stats.ska.errors + stats.skm.errors + stats.skl.errors +
+                                       stats.skas.errors;
     const std::uint64_t total_errors = stats.hog_errors + stats.safety_errors + asset_errors;
     std::cout << std::format(
         "{{\"top_level_hogs\":{},\"top_level_hog_valid\":{},\"nested_hogs\":{},"
@@ -877,14 +1018,19 @@ int AssetMetadataVerifyTree(const std::filesystem::path& root)
         "\"implicit_zero_textures\":{},\"implicit_zero_bytes\":{}}},"
         "\"ska\":{{\"candidates\":{},\"valid\":{},\"errors\":{},\"exact\":{},"
         "\"zero_tail\":{},\"nonzero_tail\":{},\"exceeds\":{},"
-        "\"logical_bytes\":{}}},"
+        "\"logical_bytes\":{},\"groups\":{},\"counted_words\":{},"
+        "\"counted_bytes\":{},\"tail_bytes\":{}}},"
         "\"skm\":{{\"candidates\":{},\"valid\":{},\"errors\":{},\"exact\":{},"
         "\"zero_tail\":{},\"nonzero_tail\":{},\"exceeds\":{},"
-        "\"chunks\":{},\"qwords\":{},\"logical_bytes\":{}}},"
+        "\"chunks\":{},\"qwords\":{},\"logical_bytes\":{},\"secondaries\":{},"
+        "\"payload_bytes\":{},\"tail_bytes\":{}}},"
         "\"skl\":{{\"candidates\":{},\"valid\":{},\"errors\":{},\"exact\":{},"
         "\"zero_tail\":{},\"nonzero_tail\":{},\"exceeds\":{},"
         "\"records\":{},\"logical_bytes\":{},\"cr\":{},\"crlf\":{},"
-        "\"unterminated_final\":{}}},"
+        "\"unterminated_final\":{},\"blank_records\":{}}},"
+        "\"skas\":{{\"candidates\":{},\"valid\":{},\"errors\":{},"
+        "\"lines\":{},\"blank_lines\":{},\"single_colon_lines\":{},"
+        "\"padding_bytes\":{},\"logical_text_bytes\":{}}},"
         "\"errors\":{}}}\n",
         stats.top_level_hogs, stats.top_level_hog_valid, stats.nested_hogs,
         stats.nested_hog_valid, stats.nested_hog_bytes, stats.indexed_entries,
@@ -917,18 +1063,26 @@ int AssetMetadataVerifyTree(const std::filesystem::path& root)
         stats.ska.candidates, stats.ska.valid, stats.ska.errors, stats.ska_extents.exact,
         stats.ska_extents.zero_padded_tail, stats.ska_extents.nonzero_tail,
         stats.ska_extents.exceeds_input, stats.ska_structural.logical_bytes,
+        stats.ska_structural.groups, stats.ska_structural.counted_words,
+        stats.ska_structural.counted_bytes, stats.ska_structural.tail_bytes,
         stats.skm.candidates, stats.skm.valid, stats.skm.errors, stats.skm_extents.exact,
         stats.skm_extents.zero_padded_tail, stats.skm_extents.nonzero_tail,
         stats.skm_extents.exceeds_input, stats.skm_structural.chunks,
         stats.skm_structural.qwords, stats.skm_structural.logical_bytes,
+        stats.skm_structural.secondaries, stats.skm_structural.payload_bytes,
+        stats.skm_structural.tail_bytes,
         stats.skl.candidates, stats.skl.valid, stats.skl.errors, stats.skl_extents.exact,
         stats.skl_extents.zero_padded_tail, stats.skl_extents.nonzero_tail,
         stats.skl_extents.exceeds_input, stats.skl_structural.records,
         stats.skl_structural.logical_bytes, stats.skl_structural.carriage_return_assets,
         stats.skl_structural.carriage_return_line_feed_assets,
-        stats.skl_structural.unterminated_final_assets, total_errors);
+        stats.skl_structural.unterminated_final_assets, stats.skl_structural.blank_records,
+        stats.skas.candidates, stats.skas.valid, stats.skas.errors,
+        stats.skas_structural.lines, stats.skas_structural.blank_lines,
+        stats.skas_structural.single_colon_lines, stats.skas_structural.padding_bytes,
+        stats.skas_structural.logical_text_bytes, total_errors);
     if (stats.asset_candidates == 0)
-        std::cerr << "no COL, VUM, TDX, SKA, SKM, or SKL assets were found\n";
+        std::cerr << "no COL, VUM, TDX, SKA, SKAS, SKM, or SKL assets were found\n";
     return total_errors == 0 && stats.asset_candidates != 0 &&
             !stats.stopped_at_safety_limit
         ? 0

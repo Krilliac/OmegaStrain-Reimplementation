@@ -2,6 +2,7 @@
 
 #include "omega/asset/render_mesh_ir.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -33,11 +34,24 @@ static_assert(std::is_trivially_copyable_v<RenderMeshHandle>);
 static_assert(std::is_standard_layout_v<RenderMeshHandle>);
 
 // Borrowed upload data for one synchronous Reserve preflight and backend upload. The caller owns
-// both spans and keeps them alive through backend completion; neither span survives in the pool.
+// every span and keeps them alive through backend completion; no span survives in the pool.
 struct RenderMeshUploadView
 {
-    std::span<const asset::Float3IR> positions;
-    std::span<const std::uint32_t> triangle_indices;
+    std::span<const asset::Float3IR> positions{};
+    std::span<const std::uint32_t> triangle_indices{};
+    // Optional per-vertex texture coordinates, index-parallel with positions. An empty span means
+    // the mesh carries no UVs (every pre-existing caller remains source-compatible and receives
+    // zero-filled slot-2 UVs on upload); a non-empty span must have positions.size() finite pairs.
+    std::span<const std::array<float, 2>> uvs{};
+    // Optional per-vertex RGB lighting/tint color, index-parallel with positions. An empty span
+    // means uniform white {1, 1, 1} on upload (preserving bit-exact behavior for all existing
+    // callers); a non-empty span must have positions.size() finite RGB triples.
+    std::span<const asset::Float3IR> vertex_colors{};
+    // Optional per-vertex smooth shading normals, index-parallel with positions. An empty span
+    // means the mesh carries no smooth normals (preserving bit-exact logical_bytes and zero-filled
+    // slot-4 normals on upload so the textured pixel shader falls back to derivative face normals);
+    // a non-empty span must have positions.size() finite triples.
+    std::span<const asset::Float3IR> normals{};
 };
 
 struct RenderMeshPoolConfig
@@ -46,8 +60,8 @@ struct RenderMeshPoolConfig
     std::size_t slot_capacity = 64U;
     std::uint64_t maximum_resident_positions = 4ULL << 20U;
     std::uint64_t maximum_resident_triangle_indices = 12ULL << 20U;
-    // Position and index payload bytes only; not allocator capacity, transfer storage, process RSS,
-    // or GPU allocation size.
+    // Position, index, and (when present) UV, vertex-color, and normal payload bytes only; not
+    // allocator capacity, transfer storage, process RSS, or GPU allocation size.
     std::uint64_t maximum_resident_logical_bytes = 128ULL * 1024ULL * 1024ULL;
 };
 
@@ -136,6 +150,8 @@ struct RenderMeshReservation
     RenderMeshHandle handle;
     std::uint64_t position_count = 0U;
     std::uint64_t triangle_index_count = 0U;
+    // Zero for a mesh uploaded without UVs; otherwise equal to position_count.
+    std::uint64_t uv_count = 0U;
     std::uint64_t logical_bytes = 0U;
 };
 
@@ -144,6 +160,8 @@ struct RenderMeshMetadata
     RenderMeshHandle handle;
     std::uint64_t position_count = 0U;
     std::uint64_t triangle_index_count = 0U;
+    // Zero for a mesh uploaded without UVs; otherwise equal to position_count.
+    std::uint64_t uv_count = 0U;
     std::uint64_t logical_bytes = 0U;
 };
 
@@ -158,6 +176,8 @@ struct RenderMeshPoolSnapshot
     std::uint64_t resident_positions = 0U;
     std::uint64_t reserved_triangle_indices = 0U;
     std::uint64_t resident_triangle_indices = 0U;
+    std::uint64_t reserved_uvs = 0U;
+    std::uint64_t resident_uvs = 0U;
     std::uint64_t reserved_logical_bytes = 0U;
     std::uint64_t resident_logical_bytes = 0U;
 

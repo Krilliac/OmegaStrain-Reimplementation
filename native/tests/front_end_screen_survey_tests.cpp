@@ -58,6 +58,8 @@ int main()
     using omega::content::SurveyFrontEndVisibleButtons;
 
     static_assert(kAllFrontEndScreenKeys.size() == 3U);
+    static_assert(kKnownFrontEndButtonIdentifiers.size() == 3U);
+    static_assert(kKnownFrontEndButtonIdentifiers[2U] == "options");
     static_assert(FrontEndScreenSurveyKeyName(FrontEndScreenKey::Title) == "title");
     static_assert(FrontEndScreenSurveyKeyName(FrontEndScreenKey::CreateAgent) == "create_agent");
     static_assert(FrontEndScreenSurveyKeyName(FrontEndScreenKey::LoadAgent) == "load_agent");
@@ -66,7 +68,9 @@ int main()
     {
         const FrontEndButtonSurvey survey;
         Check(survey.known[0U].identifier == kKnownFrontEndButtonIdentifiers[0U] &&
-                  survey.known[1U].identifier == kKnownFrontEndButtonIdentifiers[1U],
+                  survey.known[1U].identifier == kKnownFrontEndButtonIdentifiers[1U] &&
+                  survey.known[2U].identifier == kKnownFrontEndButtonIdentifiers[2U] &&
+                  survey.known[2U].identifier == "options",
               "default report retains the fixed known-identifier schema");
     }
 
@@ -127,7 +131,40 @@ int main()
         Check(survey.empty_identifier_count == 1U, "empty identifier is counted separately");
         Check(survey.known[0U].present && survey.known[0U].ordinal == 0U,
               "exact known identifier is retained");
-        Check(!survey.known[1U].present, "absent known identifier remains absent");
+        Check(!survey.known[1U].present && !survey.known[2U].present,
+              "absent known identifiers remain absent");
+    }
+
+    // Synthetic Title screen containing the published "options" route reports
+    // present=true with its exact preorder ordinal and emits it in JSON.
+    {
+        const auto survey = SurveyFrontEndVisibleButtons(MakeContainer({
+            MakeButton("newagent"),
+            MakeContainer({MakeButton("options")}),
+            MakeButton("loadagent"),
+        }));
+        Check(survey.visible_button_count == 3U, "all three known Title routes are counted");
+        Check(survey.unknown_identifier_count == 0U, "options route is not classified unknown");
+        Check(survey.known[0U].present && survey.known[0U].ordinal == 0U,
+              "newagent receives preorder ordinal zero");
+        Check(survey.known[2U].present && survey.known[2U].ordinal == 1U,
+              "options receives its exact preorder ordinal when present on Title");
+        Check(survey.known[1U].present && survey.known[1U].ordinal == 2U,
+              "loadagent receives preorder ordinal two");
+        Check(survey.known[2U].identifier.data() == kKnownFrontEndButtonIdentifiers[2U].data(),
+              "options observation borrows repository allowlist storage");
+
+        omega::tool::FrontEndScreenSurveyReport report;
+        report.screens[0U].loaded = true;
+        report.screens[1U].loaded = true;
+        report.screens[2U].loaded = true;
+        report.title_observed = true;
+        report.title_buttons = survey;
+        std::ostringstream output;
+        omega::tool::WriteFrontEndScreenSurveyReport(output, report);
+        Check(output.str().find(R"json({"identifier":"options","present":true,"ordinal":1})json") !=
+                  std::string::npos,
+              "serializer emits options present=true with its exact ordinal");
     }
 
     {
@@ -196,6 +233,7 @@ int main()
         const auto survey = SurveyFrontEndVisibleButtons(MakeContainer({
             MakeButton("newagent"),
             MakeButton("loadagent"),
+            MakeButton("options"),
             MakeButton("owner-private-sentinel"),
         }));
         bool all_from_allowlist = true;
@@ -242,6 +280,8 @@ int main()
                                      "\"truncated\":false,\"known\":["
                                      "{\"identifier\":\"newagent\",\"present\":true,\"ordinal\":0},"
                                      "{\"identifier\":\"loadagent\",\"present\":false,"
+                                     "\"ordinal\":null},"
+                                     "{\"identifier\":\"options\",\"present\":false,"
                                      "\"ordinal\":null}]}}\n";
         Check(output.str() == expected, "serializer emits the exact fixed v1 schema");
         Check(output.str().find("owner-private-sentinel") == std::string::npos &&
@@ -287,7 +327,8 @@ int main()
             R"json("duplicate_known_identifier_count":0,"nodes_visited":4,)json"
             R"json("truncated":false,"known":[)json"
             R"json({"identifier":"newagent","present":true,"ordinal":0},)json"
-            R"json({"identifier":"loadagent","present":false,"ordinal":null}]}})json";
+            R"json({"identifier":"loadagent","present":false,"ordinal":null},)json"
+            R"json({"identifier":"options","present":false,"ordinal":null}]}})json";
         expected.push_back('\n');
         Check(result == 0, "partial screen failure keeps the command successful");
         Check(output.str() == expected, "observed report emits all rows in exact v1 order");
@@ -330,7 +371,8 @@ int main()
             R"json("duplicate_known_identifier_count":0,"nodes_visited":0,)json"
             R"json("truncated":false,"known":[)json"
             R"json({"identifier":"newagent","present":false,"ordinal":null},)json"
-            R"json({"identifier":"loadagent","present":false,"ordinal":null}]}})json";
+            R"json({"identifier":"loadagent","present":false,"ordinal":null},)json"
+            R"json({"identifier":"options","present":false,"ordinal":null}]}})json";
         expected.push_back('\n');
         Check(result == 0 && output.str() == expected,
               "unavailable Title emits exact stable v1 schema");
@@ -364,7 +406,8 @@ int main()
             R"json("duplicate_known_identifier_count":0,"nodes_visited":0,)json"
             R"json("truncated":false,"known":[)json"
             R"json({"identifier":"newagent","present":false,"ordinal":null},)json"
-            R"json({"identifier":"loadagent","present":false,"ordinal":null}]}})json";
+            R"json({"identifier":"loadagent","present":false,"ordinal":null},)json"
+            R"json({"identifier":"options","present":false,"ordinal":null}]}})json";
         expected.push_back('\n');
         Check(result == 0 && probe_calls == kAllFrontEndScreenKeys.size(),
               "screen exceptions remain observations and probing continues");

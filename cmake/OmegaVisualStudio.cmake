@@ -374,6 +374,7 @@ function(omega_configure_visual_studio)
             ENVIRONMENT
                 "LOCALAPPDATA=${CMAKE_BINARY_DIR}/visual-studio-profiles/${library_target}/$<CONFIG>"
                 "OPENOMEGA_DISABLE_STARTUP_DIALOG=1"
+                "OPENOMEGA_HEADLESS=1"
                 "SDL_AUDIO_DRIVER=dummy")
     endforeach()
 

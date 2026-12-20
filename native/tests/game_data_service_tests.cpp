@@ -1,6 +1,7 @@
 #include "omega/content/game_data_service.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/content_startup_diagnostic.h"
+#include "omega/vfs/virtual_file_system.h"
 #include "pop_commands.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <barrier>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <initializer_list>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <string>
@@ -680,6 +683,18 @@ void CheckDecodeError(const std::expected<Value, omega::content::GameDataError>&
         message);
 }
 
+// Exact failure path: DecodeFailed + LimitExceeded and the specific decode detail message.
+template <typename Value>
+void CheckLimit(const std::expected<Value, omega::content::GameDataError>& result,
+    const std::string_view detail, const std::string_view message)
+{
+    Check(!result && result.error().code == omega::content::GameDataErrorCode::DecodeFailed &&
+              result.error().decode_error &&
+              result.error().decode_error->code == omega::asset::DecodeErrorCode::LimitExceeded &&
+              result.error().decode_error->message == detail,
+        message);
+}
+
 std::expected<omega::asset::LevelSpatialIR, omega::content::GameDataError>
 LoadSpatialWithLimits(const std::filesystem::path& root,
     const omega::asset::LevelManifestIR& manifest, const omega::asset::DecodeLimits limits,
@@ -720,6 +735,159 @@ LoadContentWithLimits(const std::filesystem::path& root,
     if (!service)
         return std::unexpected(service.error());
     return service->LoadLevelContent(manifest);
+}
+
+// Synchronous fixture owner: borrows root, owns each service and result, and removes only its
+// two synthetic subtrees before returning. No shared state or thread affinity beyond Check().
+void RunModelInspectionServiceLimitTests(const std::filesystem::path& root)
+{
+    using omega::content::GameDataErrorCode;
+    using omega::content::GameDataService;
+    using omega::content::GameDataServiceConfig;
+    const auto level_root = root / "GAMEDATA" / "MODTEST";
+    const auto common_root = root / "GAMEDATA" / "COMMON";
+    {
+        auto service = GameDataService::Open({.root = root});
+        Check(service.has_value(), "model scope absence fixture opens");
+        if (service)
+        {
+            CheckError(service->InspectCommonModels(), GameDataErrorCode::MissingRequiredFile,
+                "absent common scope is unavailable");
+            CheckError(service->InspectLevelModels("MODTEST"), GameDataErrorCode::MissingRequiredFile,
+                "absent level scope is unavailable");
+            CheckError(service->InspectLevelModels("../MODTEST"), GameDataErrorCode::InvalidLevelCode,
+                "model inspection rejects invalid level codes");
+        }
+    }
+    std::error_code error;
+    std::filesystem::create_directories(level_root, error);
+    Check(!error, "model level fixture directory is created");
+    std::filesystem::create_directories(common_root, error);
+    Check(!error && WriteText(level_root / "DATA.POP", "synthetic") &&
+              WriteText(common_root / "README.TXT", "synthetic"),
+        "present empty model scopes are created");
+    {
+        auto service = GameDataService::Open({.root = root});
+        Check(service.has_value(), "empty model scope fixture opens");
+        if (service)
+        {
+            const auto level = service->InspectLevelModels("modtest");
+            const auto common = service->InspectCommonModels();
+            Check(level && common && level->candidates == 0 && common->candidates == 0 &&
+                      !level->truncated && !common->truncated,
+                "present scopes with no models return complete empty inventories");
+        }
+    }
+    // Same deterministic structural SKM envelope as the standalone model-member tests.
+    std::vector<std::byte> model(160U, std::byte{0});
+    model[0] = std::byte{2};
+    model[1] = std::byte{3};
+    model[2] = std::byte{4};
+    model[3] = std::byte{1};
+    model[4] = std::byte{5};
+    model[5] = std::byte{2};
+    for (const auto& scope : {level_root, common_root})
+        Check(WriteBytes(scope / "A.SKM", model) && WriteBytes(scope / "B.SKM", model),
+            "two model members are created per service scope");
+    for (unsigned limit_case = 0; limit_case < 5U; ++limit_case)
+    {
+        GameDataServiceConfig config{.root = root};
+        if (limit_case == 1U)
+            config.decode_limits.maximum_input_bytes = model.size();
+        else if (limit_case == 2U)
+            config.decode_limits.maximum_input_bytes = 0;
+        else if (limit_case == 3U)
+            config.decode_limits.maximum_output_bytes = 0;
+        else if (limit_case == 4U)
+            config.decode_limits.maximum_items = 0;
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "service with model inspection limits opens");
+        if (!service)
+            continue;
+        for (const auto& inventory :
+            {service->InspectLevelModels("MODTEST"), service->InspectCommonModels()})
+        {
+            Check(inventory.has_value(), "bounded model inspection returns an inventory");
+            if (!inventory)
+                continue;
+            const auto expected_models = limit_case == 0U ? 2U : limit_case == 1U ? 1U : 0U;
+            Check(inventory->skm == expected_models && inventory->truncated == (limit_case != 0U),
+                "both service scopes enforce zero and cumulative tighter model limits");
+        }
+    }
+    for (const auto& scope : {level_root, common_root})
+        Check(WriteBytes(scope / "DATA.HOG", MakeHog({HogMember{"C.SKM", model}})),
+            "nested model archive fixture is created");
+    for (const bool deny_nesting : {false, true})
+    {
+        GameDataServiceConfig config{.root = root};
+        config.maximum_nested_hog_bytes = 1U;
+        if (deny_nesting)
+            config.decode_limits.maximum_nesting_depth = 0;
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "metadata-only archive inspection fixture opens");
+        if (!service)
+            continue;
+        for (const auto& inventory :
+            {service->InspectLevelModels("MODTEST"), service->InspectCommonModels()})
+            Check(inventory && inventory->skm == (deny_nesting ? 2U : 3U) &&
+                      inventory->truncated == deny_nesting &&
+                      inventory->archive_skipped == (deny_nesting ? 1U : 0U),
+                "service nesting limits tighten ranged inspection without a whole-HOG size cap");
+    }
+    const auto inner = MakeHog({HogMember{"N.SKM", model}});
+    const auto outer = MakeHog({HogMember{"CHILD.HOG", inner}});
+    const auto prefix_bytes = outer.size() - inner.size();
+    for (const auto& scope : {level_root, common_root})
+        Check(WriteBytes(scope / "DATA.HOG", outer), "nested inventory archive installed");
+    for (unsigned which = 0; which != 3U; ++which)
+    {
+        GameDataServiceConfig config{.root = root};
+        config.maximum_data_hog_bytes = prefix_bytes - (which == 1U ? 1U : 0U);
+        config.maximum_nested_hog_bytes = inner.size() - (which == 2U ? 1U : 0U);
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "bounded model service opens for both archive scopes");
+        if (!service)
+            continue;
+        for (const auto& inventory :
+            {service->InspectLevelModels("MODTEST"), service->InspectCommonModels()})
+        {
+            Check(inventory && inventory->skm == (which == 0U ? 3U : 2U) &&
+                      inventory->truncated == (which != 0U) &&
+                      inventory->archives == (which == 1U ? 1U : 2U) &&
+                      inventory->archive_skipped == (which == 0U ? 0U : 1U) &&
+                      inventory->archive_failures == 0U,
+                "ranged model reads honor exact and one-short top directory and nested range limits");
+        }
+    }
+    // A structurally valid SKAS envelope is always larger than the generic
+    // 4096-byte per-string ceiling. Retain its fixed format limit by default.
+    std::string envelope(5129U - (67U * 5U + 5U * 2U), 'X');
+    for (unsigned line = 0; line < 67U; ++line)
+        envelope += "K:V\r\n";
+    for (unsigned blank = 0; blank < 5U; ++blank)
+        envelope += "\r\n";
+    envelope.append(3U, '\0');
+    Check(envelope.size() == 5132U && WriteBytes(common_root / "ANIM.SKAS", Bytes(envelope)),
+        "synthetic shared text envelope installed");
+    for (const std::uint32_t text_limit : {4096U, 4095U, 5128U, 5129U})
+    {
+        GameDataServiceConfig config{.root = root};
+        config.decode_limits.maximum_string_bytes = text_limit;
+        auto service = GameDataService::Open(std::move(config));
+        Check(service.has_value(), "shared model string budget fixture opens");
+        if (!service)
+            continue;
+        const auto inventory = service->InspectCommonModels();
+        const bool accepted = text_limit == 4096U || text_limit == 5129U;
+        Check(inventory && inventory->skas == (accepted ? 1U : 0U) &&
+                  inventory->truncated == !accepted && inventory->failed == (accepted ? 0U : 1U),
+            "shared model string budgets preserve SKAS defaults and honor tighter limits");
+    }
+    std::filesystem::remove_all(level_root, error);
+    Check(!error, "model level fixture is removed");
+    std::filesystem::remove_all(common_root, error);
+    Check(!error, "model common fixture is removed");
 }
 
 void RunSourceResolverTests(const std::filesystem::path& root)
@@ -961,6 +1129,4216 @@ void RunSourceResolverTests(const std::filesystem::path& root)
             "service move construction preserves source identity");
     }
 }
+
+void AppendS16(std::vector<std::byte>& bytes, const std::int16_t value)
+{
+    const auto raw = static_cast<std::uint16_t>(value);
+    bytes.push_back(static_cast<std::byte>(raw & 0xFFU));
+    bytes.push_back(static_cast<std::byte>((raw >> 8U) & 0xFFU));
+}
+
+void AppendF32(std::vector<std::byte>& bytes, const float value)
+{
+    AppendU32(bytes, std::bit_cast<std::uint32_t>(value));
+}
+
+void AppendVifCode(
+    std::vector<std::byte>& bytes, const std::uint8_t cmd, const std::uint8_t num)
+{
+    bytes.push_back(std::byte{0});
+    bytes.push_back(std::byte{0});
+    bytes.push_back(static_cast<std::byte>(num));
+    bytes.push_back(static_cast<std::byte>(cmd));
+}
+
+void PadBytesTo(std::vector<std::byte>& bytes, const std::size_t alignment)
+{
+    while ((bytes.size() % alignment) != 0U)
+        bytes.push_back(std::byte{0});
+}
+
+std::vector<std::byte> MakeVumWithVisualGeometry(const std::string_view first_name,
+    const float anchor_a_x, const float anchor_b_x, const std::uint8_t vertex_count)
+{
+    constexpr std::uint32_t names_end = 132U;
+    constexpr std::uint32_t materials_end = 316U;
+    constexpr std::uint32_t payload_a = 368U;
+    constexpr std::uint32_t payload_b = 384U;
+    constexpr std::uint32_t first_material = names_end;
+    constexpr std::uint32_t second_material = names_end + 92U;
+    constexpr std::uint32_t metadata_t = materials_end;
+    constexpr std::uint32_t metadata_q = materials_end + 16U;
+    constexpr std::uint32_t metadata_p = materials_end + 32U;
+
+    if (first_name.size() != 8U || vertex_count < 3U)
+        return {};
+
+    std::vector<std::byte> vif_bytes;
+    // V4-32 anchor box (cmd 0x6C, num=2)
+    AppendVifCode(vif_bytes, 0x6CU, 2U);
+    AppendF32(vif_bytes, anchor_a_x);
+    AppendF32(vif_bytes, -2.0F);
+    AppendF32(vif_bytes, -1.0F);
+    AppendF32(vif_bytes, 1.0F);
+    AppendF32(vif_bytes, anchor_b_x);
+    AppendF32(vif_bytes, 2.0F);
+    AppendF32(vif_bytes, 1.0F);
+    AppendF32(vif_bytes, 1.0F);
+
+    // V3-16 signed box-fraction positions (cmd 0x69)
+    AppendVifCode(vif_bytes, 0x69U, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        std::int16_t sample = 0;
+        if (index == 1U)
+            sample = 32767;
+        else if (index == 2U)
+            sample = -32768;
+        else if (index == 3U)
+            sample = 16384;
+        AppendS16(vif_bytes, sample);
+        AppendS16(vif_bytes, sample);
+        AppendS16(vif_bytes, sample);
+    }
+    PadBytesTo(vif_bytes, 4U);
+
+    // V3-8 diffuse colors (cmd 0x6A)
+    AppendVifCode(vif_bytes, 0x6AU, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        vif_bytes.push_back(std::byte{255});
+        vif_bytes.push_back(std::byte{128});
+        vif_bytes.push_back(std::byte{64});
+    }
+    PadBytesTo(vif_bytes, 4U);
+
+    // V2-16 UVs (cmd 0x65)
+    AppendVifCode(vif_bytes, 0x65U, vertex_count);
+    for (std::uint8_t index = 0U; index < vertex_count; ++index)
+    {
+        AppendS16(vif_bytes, static_cast<std::int16_t>(index == 0U ? 4096 : 2048));
+        AppendS16(vif_bytes, static_cast<std::int16_t>(index == 0U ? 2048 : 1024));
+    }
+    PadBytesTo(vif_bytes, 16U);
+
+    const std::uint32_t primary_end = payload_b + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, first_name);
+    WriteText(bytes, 121U, "DETAIL.TDX");
+    WriteVumMaterial(bytes, first_material, {0U});
+    WriteVumMaterial(bytes, second_material, {1U, 0U, 1U});
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::ranges::copy(vif_bytes, bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5});
+    return bytes;
+}
+
+std::vector<std::byte> MakeVumWithCustomVif(
+    const std::string_view first_name, std::vector<std::byte> vif_bytes)
+{
+    constexpr std::uint32_t names_end = 132U;
+    constexpr std::uint32_t materials_end = 316U;
+    constexpr std::uint32_t payload_a = 368U;
+    constexpr std::uint32_t payload_b = 384U;
+    constexpr std::uint32_t first_material = names_end;
+    constexpr std::uint32_t second_material = names_end + 92U;
+    constexpr std::uint32_t metadata_t = materials_end;
+    constexpr std::uint32_t metadata_q = materials_end + 16U;
+    constexpr std::uint32_t metadata_p = materials_end + 32U;
+
+    if (first_name.size() != 8U)
+        return {};
+    if (vif_bytes.size() < 48U)
+        vif_bytes.resize(48U, std::byte{0});
+    PadBytesTo(vif_bytes, 16U);
+
+    const std::uint32_t primary_end = payload_b + static_cast<std::uint32_t>(vif_bytes.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, first_name);
+    WriteText(bytes, 121U, "DETAIL.TDX");
+    WriteVumMaterial(bytes, first_material, {0U});
+    WriteVumMaterial(bytes, second_material, {1U, 0U, 1U});
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::ranges::copy(vif_bytes, bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5});
+    return bytes;
+}
+
+std::vector<std::byte> MakeMultiCellPop(
+    const std::initializer_list<std::string_view> vum_names)
+{
+    std::vector<std::byte> bytes;
+    AppendU32(bytes, 70U);
+    AppendText(bytes, "TER:");
+    AppendU32(bytes, static_cast<std::uint32_t>(vum_names.size()));
+    std::uint32_t observed_index = 10U;
+    for (const std::string_view vum_name : vum_names)
+    {
+        AppendU32(bytes, 4U);
+        AppendU32(bytes, observed_index);
+        observed_index += 10U;
+        AppendText(bytes, vum_name);
+        bytes.push_back(std::byte{0});
+        while ((bytes.size() % 4U) != 0U)
+            bytes.push_back(std::byte{0});
+    }
+    AppendText(bytes, "GOB:");
+    return bytes;
+}
+
+void AppendPopNpcRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
+    const std::string_view model, const float x, const float y, const float z)
+{
+    const std::size_t record_start = bytes.size();
+    AppendU32(bytes, 12U);
+    AppendU32(bytes, id);
+    AppendText(bytes, model);
+    bytes.push_back(std::byte{0});
+    while (((bytes.size() - record_start) % 4U) != 0U)
+        bytes.push_back(std::byte{0});
+    AppendU32(bytes, 0xFFFFFF00U);
+    AppendU32(bytes, 200U);
+    AppendU32(bytes, 100U);
+    AppendF32(bytes, x);
+    AppendF32(bytes, y);
+    AppendF32(bytes, z);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 0.0F);
+    AppendF32(bytes, 1.0F);
+}
+
+void AppendPopNodRecord(std::vector<std::byte>& bytes, const std::uint32_t id,
+    const float x, const float y, const float z,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& links)
+{
+    AppendU32(bytes, 12U);
+    AppendU32(bytes, id);
+    AppendU32(bytes, 0U);
+    AppendU32(bytes, 0U);
+    AppendF32(bytes, x);
+    AppendF32(bytes, y);
+    AppendF32(bytes, z);
+    for (int index = 0; index < 6; ++index)
+        AppendF32(bytes, 0.0F);
+    AppendU32(bytes, static_cast<std::uint32_t>(links.size()));
+    for (const auto& [neighbor, weight] : links)
+    {
+        AppendU32(bytes, neighbor);
+        AppendU32(bytes, weight);
+    }
+}
+
+std::vector<std::byte> MakeIsoPopWithGameObjects()
+{
+    std::vector<std::byte> bytes = MakeSpatialPop();
+    AppendText(bytes, "NPC:");
+    AppendU32(bytes, 2U);
+    AppendPopNpcRecord(bytes, 0x1001U, "guard_a.mdl", 12.0F, 24.0F, 36.0F);
+    AppendPopNpcRecord(bytes, 0x1002U, "officer.mdl", -4.0F, 8.0F, -2.0F);
+    AppendText(bytes, "WPN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "NOD:");
+    AppendU32(bytes, 2U);
+    AppendPopNodRecord(bytes, 100U, 1.0F, 2.0F, 3.0F, {{1U, 50U}});
+    AppendPopNodRecord(bytes, 101U, 10.0F, 20.0F, 30.0F, {{0U, 75U}});
+    AppendText(bytes, "GEN:");
+    AppendU32(bytes, 0U);
+    AppendText(bytes, "BOX:");
+    AppendU32(bytes, 5U);
+    return bytes;
+}
+
+std::vector<std::byte> MakeSyntheticVag(
+    const std::uint8_t flags, const std::uint8_t nibble_byte)
+{
+    std::vector<std::byte> bytes(48U + 16U, std::byte{0});
+    bytes[0] = std::byte{'V'};
+    bytes[1] = std::byte{'A'};
+    bytes[2] = std::byte{'G'};
+    bytes[3] = std::byte{'p'};
+    bytes[0x0FU] = std::byte{16};
+    bytes[0x12U] = std::byte{0x56};
+    bytes[0x13U] = std::byte{0x22};
+    bytes[48U] = std::byte{0x04};
+    bytes[49U] = static_cast<std::byte>(flags);
+    for (std::size_t index = 0U; index < 14U; ++index)
+        bytes[50U + index] = static_cast<std::byte>(nibble_byte);
+    return bytes;
+}
+
+constexpr std::size_t kTestIsoSectorBytes = 2048U;
+
+struct SyntheticIsoFile
+{
+    std::string name;
+    std::vector<std::byte> payload;
+};
+
+struct SyntheticIsoDir
+{
+    std::string name;
+    std::vector<SyntheticIsoFile> files;
+    std::vector<SyntheticIsoDir> subdirs;
+};
+
+void WriteIsoBothEndianU16(
+    std::vector<std::byte>& bytes, const std::size_t offset, const std::uint16_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+void WriteIsoBothEndianU32(
+    std::vector<std::byte>& bytes, const std::size_t offset, const std::uint32_t value)
+{
+    bytes[offset] = static_cast<std::byte>(value & 0xFFU);
+    bytes[offset + 1U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 2U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 3U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 4U] = static_cast<std::byte>((value >> 24U) & 0xFFU);
+    bytes[offset + 5U] = static_cast<std::byte>((value >> 16U) & 0xFFU);
+    bytes[offset + 6U] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    bytes[offset + 7U] = static_cast<std::byte>(value & 0xFFU);
+}
+
+std::size_t IsoRecordLength(const std::size_t identifier_length) noexcept
+{
+    return 33U + identifier_length + ((identifier_length % 2U) == 0U ? 1U : 0U);
+}
+
+void AdvanceIsoDirectoryCursor(std::size_t& cursor, const std::size_t record_length) noexcept
+{
+    const std::size_t offset_in_sector = cursor % kTestIsoSectorBytes;
+    if (offset_in_sector + record_length > kTestIsoSectorBytes)
+        cursor += kTestIsoSectorBytes - offset_in_sector;
+}
+
+void WriteIsoDirectoryRecord(std::vector<std::byte>& image, std::size_t& cursor,
+    const std::uint32_t extent_sector, const std::uint32_t data_length,
+    const bool is_directory, const std::span<const std::byte> identifier)
+{
+    const std::size_t record_length = IsoRecordLength(identifier.size());
+    AdvanceIsoDirectoryCursor(cursor, record_length);
+    const std::size_t start = cursor;
+    image[start] = static_cast<std::byte>(record_length);
+    WriteIsoBothEndianU32(image, start + 2U, extent_sector);
+    WriteIsoBothEndianU32(image, start + 10U, data_length);
+    image[start + 25U] = is_directory ? std::byte{0x02} : std::byte{0};
+    WriteIsoBothEndianU16(image, start + 28U, 1U);
+    image[start + 32U] = static_cast<std::byte>(identifier.size());
+    std::ranges::copy(identifier, image.begin() + static_cast<std::ptrdiff_t>(start + 33U));
+    cursor += record_length;
+}
+
+std::vector<std::byte> BuildSyntheticIso9660Image(const SyntheticIsoDir& root)
+{
+    struct FlatDir
+    {
+        const SyntheticIsoDir* spec = nullptr;
+        std::size_t parent_index = 0U;
+        std::vector<std::size_t> child_dir_indices;
+        std::vector<std::size_t> child_file_indices;
+        std::uint32_t extent_sector = 0U;
+        std::uint32_t data_length = 0U;
+    };
+    struct FlatFile
+    {
+        const SyntheticIsoFile* spec = nullptr;
+        std::uint32_t extent_sector = 0U;
+    };
+
+    std::vector<FlatDir> dirs;
+    std::vector<FlatFile> files;
+    const auto flatten = [&](const auto& self, const SyntheticIsoDir& dir,
+                             const std::size_t parent_index) -> std::size_t {
+        const std::size_t my_index = dirs.size();
+        dirs.push_back(FlatDir{
+            .spec = &dir,
+            .parent_index = parent_index,
+            .child_dir_indices = {},
+            .child_file_indices = {},
+            .extent_sector = 0U,
+            .data_length = 0U,
+        });
+        for (const auto& file : dir.files)
+        {
+            const std::size_t file_index = files.size();
+            files.push_back(FlatFile{.spec = &file, .extent_sector = 0U});
+            dirs[my_index].child_file_indices.push_back(file_index);
+        }
+        for (const auto& sub : dir.subdirs)
+        {
+            const std::size_t sub_index = self(self, sub, my_index);
+            dirs[my_index].child_dir_indices.push_back(sub_index);
+        }
+        return my_index;
+    };
+    flatten(flatten, root, 0U);
+
+    std::uint32_t next_sector = 18U;
+    for (auto& dir : dirs)
+    {
+        std::size_t cursor = 0U;
+        cursor += IsoRecordLength(1U);
+        cursor += IsoRecordLength(1U);
+        for (const std::size_t file_index : dir.child_file_indices)
+        {
+            const std::size_t rec = IsoRecordLength(files[file_index].spec->name.size() + 2U);
+            AdvanceIsoDirectoryCursor(cursor, rec);
+            cursor += rec;
+        }
+        for (const std::size_t child_index : dir.child_dir_indices)
+        {
+            const std::size_t rec = IsoRecordLength(dirs[child_index].spec->name.size());
+            AdvanceIsoDirectoryCursor(cursor, rec);
+            cursor += rec;
+        }
+        const std::size_t sectors =
+            std::max<std::size_t>(1U, (cursor + kTestIsoSectorBytes - 1U) / kTestIsoSectorBytes);
+        dir.extent_sector = next_sector;
+        dir.data_length = static_cast<std::uint32_t>(sectors * kTestIsoSectorBytes);
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+    for (auto& file : files)
+    {
+        const std::size_t sectors = std::max<std::size_t>(
+            1U, (file.spec->payload.size() + kTestIsoSectorBytes - 1U) / kTestIsoSectorBytes);
+        file.extent_sector = next_sector;
+        next_sector += static_cast<std::uint32_t>(sectors);
+    }
+
+    const std::uint32_t volume_sectors = next_sector;
+    std::vector<std::byte> image(
+        static_cast<std::size_t>(volume_sectors) * kTestIsoSectorBytes, std::byte{0});
+
+    constexpr std::array<std::byte, 5> signature{
+        std::byte{'C'}, std::byte{'D'}, std::byte{'0'}, std::byte{'0'}, std::byte{'1'}};
+    const std::size_t primary = 16U * kTestIsoSectorBytes;
+    image[primary] = std::byte{1};
+    std::ranges::copy(signature, image.begin() + static_cast<std::ptrdiff_t>(primary + 1U));
+    image[primary + 6U] = std::byte{1};
+    WriteIsoBothEndianU32(image, primary + 80U, volume_sectors);
+    WriteIsoBothEndianU16(image, primary + 120U, 1U);
+    WriteIsoBothEndianU16(image, primary + 124U, 1U);
+    WriteIsoBothEndianU16(image, primary + 128U, static_cast<std::uint16_t>(kTestIsoSectorBytes));
+    image[primary + 881U] = std::byte{1};
+    constexpr std::array<std::byte, 1> current_dir_id{std::byte{0}};
+    constexpr std::array<std::byte, 1> parent_dir_id{std::byte{1}};
+    std::size_t root_descriptor_cursor = primary + 156U;
+    WriteIsoDirectoryRecord(image, root_descriptor_cursor, dirs[0].extent_sector,
+        dirs[0].data_length, true, current_dir_id);
+
+    const std::size_t terminator = 17U * kTestIsoSectorBytes;
+    image[terminator] = std::byte{0xFF};
+    std::ranges::copy(signature, image.begin() + static_cast<std::ptrdiff_t>(terminator + 1U));
+    image[terminator + 6U] = std::byte{1};
+
+    for (const auto& dir : dirs)
+    {
+        std::size_t cursor = static_cast<std::size_t>(dir.extent_sector) * kTestIsoSectorBytes;
+        const auto& parent = dirs[dir.parent_index];
+        WriteIsoDirectoryRecord(
+            image, cursor, dir.extent_sector, dir.data_length, true, current_dir_id);
+        WriteIsoDirectoryRecord(
+            image, cursor, parent.extent_sector, parent.data_length, true, parent_dir_id);
+        for (const std::size_t file_index : dir.child_file_indices)
+        {
+            const std::string iso_name = files[file_index].spec->name + ";1";
+            WriteIsoDirectoryRecord(image, cursor, files[file_index].extent_sector,
+                static_cast<std::uint32_t>(files[file_index].spec->payload.size()), false,
+                std::as_bytes(std::span(iso_name.data(), iso_name.size())));
+        }
+        for (const std::size_t child_index : dir.child_dir_indices)
+        {
+            const std::string& sub_name = dirs[child_index].spec->name;
+            WriteIsoDirectoryRecord(image, cursor, dirs[child_index].extent_sector,
+                dirs[child_index].data_length, true,
+                std::as_bytes(std::span(sub_name.data(), sub_name.size())));
+        }
+    }
+    for (const auto& file : files)
+    {
+        if (!file.spec->payload.empty())
+        {
+            const std::size_t offset =
+                static_cast<std::size_t>(file.extent_sector) * kTestIsoSectorBytes;
+            std::ranges::copy(
+                file.spec->payload, image.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+    }
+    return image;
+}
+
+void RunLevelAudioCueTests(const std::int64_t nonce)
+{
+    using omega::content::GameDataService;
+    using omega::content::GameDataErrorCode;
+    using omega::asset::MonoPcm16IR;
+
+    // This is the previous app's selection policy, intentionally independent of
+    // IsShortLevelAudioCue and of the new incremental discovery implementation.
+    const auto short_cue = [](const MonoPcm16IR& pcm) {
+        return pcm.sample_rate_hz != 0U && !pcm.samples.empty() &&
+               static_cast<std::uint64_t>(pcm.samples.size()) * 20ULL <=
+                   static_cast<std::uint64_t>(pcm.sample_rate_hz) * 9ULL;
+    };
+    MonoPcm16IR boundary{.sample_rate_hz = 20U, .samples = std::vector<std::int16_t>(9U)};
+    Check(omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility includes exactly 0.45 seconds");
+    boundary.samples.push_back(0);
+    Check(!omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility excludes the first sample beyond 0.45 seconds");
+    boundary.samples.clear();
+    Check(!omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility excludes empty PCM");
+    boundary.samples.push_back(0);
+    boundary.sample_rate_hz = 0U;
+    Check(!omega::content::IsShortLevelAudioCue(boundary),
+        "cue eligibility excludes zero sample rate");
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-audio-cues-" + std::to_string(nonce));
+    Check(MakeValidTree(root), "cue discovery synthetic tree is created");
+    // Long clips differ only by their ADPCM nibble byte, so each decodes to distinct samples while
+    // keeping identical sizes and item counts for the budget-boundary tests.
+    const auto long_vag_with = [](const std::uint8_t nibble_byte) {
+        // Repeat the existing one-frame synthetic fixture, using the same
+        // 48-byte header / 16-byte frame layout as vag_adpcm_decoder_tests.
+        const auto frame = MakeSyntheticVag(0x02U, nibble_byte);
+        auto bytes = frame;
+        constexpr std::uint32_t frame_count = 355U;
+        for (std::uint32_t i = 1U; i < frame_count; ++i)
+            bytes.insert(bytes.end(), frame.begin() + 48, frame.end());
+        constexpr std::uint32_t payload_bytes = frame_count * 16U;
+        for (unsigned i = 0U; i < 4U; ++i)
+            bytes[0x0CU + i] = static_cast<std::byte>(payload_bytes >> (24U - i * 8U));
+        return bytes;
+    };
+    const auto long_vag = long_vag_with(0x31U);
+    const auto make_files = [&](const std::size_t count,
+                                const std::initializer_list<std::size_t> eligible) {
+        std::vector<SyntheticIsoFile> files;
+        files.reserve(count);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            const auto number = std::to_string(1000U + i);
+            const bool is_short = std::ranges::find(eligible, i) != eligible.end();
+            files.push_back({.name = "A" + number + ".VAG",
+                .payload = is_short ? MakeSyntheticVag(static_cast<std::uint8_t>(i % 8U),
+                                          static_cast<std::uint8_t>(0x11U + i % 64U))
+                                    : long_vag_with(static_cast<std::uint8_t>(0x11U + i))});
+        }
+        return files;
+    };
+    const auto as_hog = [](const std::vector<SyntheticIsoFile>& files) {
+        std::vector<HogMember> members;
+        for (const auto& file : files)
+            members.push_back({.name = file.name, .payload = file.payload});
+        return MakeHog(members);
+    };
+    const auto install = [&](const std::string_view level,
+                             const std::vector<SyntheticIsoFile>& files) {
+        const auto directory = root / "GAMEDATA" / level;
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        Check(!error, "cue discovery level directory is created");
+        for (const auto& file : files)
+            Check(WriteBytes(directory / file.name, file.payload),
+                "cue discovery synthetic audio file is written");
+    };
+    install("EMPTY", {{.name = "EMPTY.BIN", .payload = Bytes("empty")}});
+    install("EIGHT", make_files(8U, {}));
+    install("NINE", make_files(9U, {}));
+    install("EXACT32", make_files(32U, {}));
+    install("THIRTY3", make_files(33U, {}));
+    install("EXACT128", make_files(128U, {}));
+    install("CEILING", make_files(129U, {}));
+    install("MIXED", make_files(5U, {1U, 4U}));
+    install("TWOEARLY", make_files(40U, {0U, 7U}));
+    install("TWOLATE", make_files(40U, {8U, 9U}));
+    install("MANY", make_files(20U, {0U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U}));
+    auto preview_limit = make_files(70U, {});
+    for (std::size_t i = 32U; i < preview_limit.size(); ++i)
+        preview_limit[i].payload = MakeSyntheticVag(0x02U, static_cast<std::uint8_t>(0x80U + i));
+    install("PREVIEW", preview_limit);
+    install("ONE", make_files(33U, {0U}));
+
+    auto trailing = make_files(2U, {0U, 1U});
+    auto top = make_files(8U, {});
+    top.push_back({.name = "Z_AFTER.HOG", .payload = as_hog(trailing)});
+    install("TOPPROBE", top);
+    auto nested = make_files(8U, {});
+    nested.push_back({.name = "Z_INNER.HOG", .payload = as_hog(trailing)});
+    install("NESTPROB", {{.name = "A_OUTER.HOG", .payload = as_hog(nested)}});
+    auto quiet = make_files(8U, {});
+    quiet.push_back({.name = "Z_QUIET.HOG", .payload = MakeHog({
+        {.name = "INNER.HOG", .payload = MakeHog({{.name = "NO.BIN", .payload = Bytes("ok")}})}})});
+    install("QUIET", quiet);
+    // Use the same prefix as Z_QUIET.HOG so ordering is explicit on both
+    // sides of the archive even with ASCII punctuation in the filenames.
+    quiet.push_back({.name = "Z_NEXT.VAG", .payload = trailing.front().payload});
+    install("BEFORE", quiet);
+    quiet.back().name = "Z_TAIL.VAG";
+    install("GAP", quiet);
+
+    // A top-level archive of clips followed by a direct clip later in sort order.
+    const auto short_file = [](std::string name, const std::uint8_t flags,
+                               const std::uint8_t nibble_byte) {
+        return SyntheticIsoFile{.name = std::move(name),
+            .payload = MakeSyntheticVag(flags, nibble_byte)};
+    };
+    install("TOPCLIPS", {
+        {.name = "B_CLIPS.HOG", .payload = as_hog({short_file("A1.VAG", 0x00U, 0x51U),
+             short_file("A2.VAG", 0x01U, 0x52U), short_file("A3.VAG", 0x02U, 0x53U)})},
+        short_file("C_LATE.VAG", 0x03U, 0x54U)});
+    // A nested archive that sorts between two clips of its parent archive.
+    install("NESTMID", {{.name = "A_OUTER.HOG", .payload = as_hog({
+        short_file("A1000.VAG", 0x00U, 0x61U),
+        {.name = "M_INNER.HOG", .payload = as_hog({short_file("B1.VAG", 0x01U, 0x62U),
+             short_file("B2.VAG", 0x02U, 0x63U)})},
+        short_file("Z1000.VAG", 0x03U, 0x64U)})}});
+    // Index-mode limit fixtures. Every archive here has a 48-byte directory prefix.
+    const auto simple_hog = [&] {
+        return as_hog({short_file("A.VAG", 0x00U, 0x71U)});
+    };
+    const auto nested_hog = [&] {
+        return as_hog({{.name = "N.HOG", .payload = simple_hog()}});
+    };
+    install("HOGDIR1", {{.name = "A.HOG", .payload = simple_hog()}});
+    install("HOGNEST", {{.name = "A.HOG", .payload = nested_hog()}});
+    // Equal-length names keep the per-entry listing charge identical.
+    install("HOGSCR1", {{.name = "A.HOG", .payload = simple_hog()}});
+    install("HOGSCR2", {{.name = "A.HOG", .payload = nested_hog()}});
+
+    auto corrupt = make_files(11U, {0U, 8U, 9U});
+    corrupt.back().payload = Bytes("bad-vag");
+    install("FAIL10", corrupt);
+    corrupt = make_files(35U, {});
+    corrupt.back().payload = Bytes("bad-vag");
+    install("FAIL34", corrupt);
+    install("FAIL0", {{.name = "A.VAG", .payload = Bytes("bad-vag")}});
+
+    const auto compare = [&](const GameDataService& service, const std::string_view level,
+                             const std::uint32_t expected_examined,
+                             const std::uint32_t expected_eligible,
+                             const bool expected_truncated, const bool expected_failed,
+                             const std::uint32_t expected_decoded) {
+        auto reference = service.LoadLevelAudioClips(level, 8U);
+        Check(reference.has_value(), "cue reference initial catalog succeeds");
+        if (!reference)
+            return;
+        auto eligible = [&] {
+            return static_cast<std::uint32_t>(std::count_if(reference->clips.begin(),
+                reference->clips.end(), [&](const auto& entry) { return short_cue(entry.pcm); }));
+        };
+        bool failed = false;
+        for (const std::size_t limit : {32U, 128U})
+        {
+            if (!reference->truncated_by_max_clips || eligible() >= 2U)
+                break;
+            auto expanded = service.LoadLevelAudioClips(level, limit);
+            if (!expanded)
+            {
+                failed = true;
+                break;
+            }
+            reference = std::move(expanded);
+        }
+        const auto examined = static_cast<std::uint32_t>(reference->clips.size());
+        const auto eligible_count = eligible();
+        std::vector<MonoPcm16IR> retained;
+        for (const auto& entry : reference->clips)
+        {
+            if ((failed || (examined > 8U && eligible_count > 0U)) && !short_cue(entry.pcm))
+                continue;
+            if (retained.size() < 8U)
+                retained.push_back(entry.pcm);
+        }
+        Check(examined == expected_examined && eligible_count == expected_eligible &&
+                  reference->truncated_by_max_clips == expected_truncated && failed == expected_failed,
+            "cue reference reaches the expected checkpoint: " + std::string(level));
+        auto actual = service.LoadLevelAudioCues(level);
+        Check(actual.has_value(), "incremental cue discovery succeeds: " + std::string(level));
+        if (!actual)
+            return;
+        Check(actual->examined == examined && actual->eligible == eligible_count &&
+                  actual->truncated == reference->truncated_by_max_clips && actual->read_failed == failed,
+            "cue discovery preserves reference counts and flags: " + std::string(level));
+        Check(actual->clips == retained,
+            "cue discovery preserves ordered samples, rates and frame flags: " + std::string(level));
+        Check(actual->decoded == expected_decoded,
+            "cue discovery counts each successful decoder call once: " + std::string(level));
+        auto previews = service.LoadLevelAudioPreviews(level);
+        Check(previews && previews->examined == actual->examined &&
+                  previews->eligible == actual->eligible && previews->decoded == actual->decoded &&
+                  previews->read_failed == actual->read_failed && previews->truncated == actual->truncated,
+            "preview retention leaves scan boundaries and rollback unchanged: " + std::string(level));
+        std::vector<MonoPcm16IR> short_only;
+        for (const auto& entry : reference->clips)
+            if (short_cue(entry.pcm) && short_only.size() < 32U)
+                short_only.push_back(entry.pcm);
+        Check(previews && previews->clips == short_only,
+            "preview retains only short clips in source order with exact samples: " + std::string(level));
+    };
+    auto service = GameDataService::Open({.root = root});
+    Check(service.has_value(), "cue discovery service opens");
+    if (service)
+    {
+        compare(*service, "EMPTY", 0U, 0U, false, false, 0U);
+        compare(*service, "EIGHT", 8U, 0U, false, false, 8U);
+        compare(*service, "NINE", 9U, 0U, false, false, 9U);
+        compare(*service, "EXACT32", 32U, 0U, false, false, 32U);
+        compare(*service, "THIRTY3", 33U, 0U, false, false, 33U);
+        compare(*service, "EXACT128", 128U, 0U, false, false, 128U);
+        compare(*service, "CEILING", 128U, 0U, true, false, 128U);
+        compare(*service, "MIXED", 5U, 2U, false, false, 5U);
+        compare(*service, "TWOEARLY", 8U, 2U, true, false, 8U);
+        compare(*service, "TWOLATE", 32U, 2U, true, false, 32U);
+        compare(*service, "MANY", 20U, 10U, false, false, 20U);
+        compare(*service, "PREVIEW", 70U, 38U, false, false, 70U);
+        compare(*service, "ONE", 33U, 1U, false, false, 33U);
+        compare(*service, "TOPPROBE", 10U, 2U, false, false, 10U);
+        compare(*service, "NESTPROB", 10U, 2U, false, false, 10U);
+        compare(*service, "QUIET", 8U, 0U, false, false, 8U);
+        compare(*service, "BEFORE", 9U, 1U, false, false, 9U);
+        compare(*service, "GAP", 9U, 1U, false, false, 9U);
+        compare(*service, "FAIL10", 8U, 1U, true, true, 10U);
+        compare(*service, "FAIL34", 32U, 0U, true, true, 34U);
+        CheckError(service->LoadLevelAudioCues("FAIL0"), GameDataErrorCode::DecodeFailed,
+            "cue discovery propagates initial decode failure");
+        CheckError(service->LoadLevelAudioPreviews("FAIL0"), GameDataErrorCode::DecodeFailed,
+            "audio preview cannot publish clips after an initial decode failure");
+        CheckError(service->LoadLevelAudioCues("../NINE"), GameDataErrorCode::InvalidLevelCode,
+            "cue discovery rejects invalid level codes");
+        CheckError(service->LoadLevelAudioCues("ABSENT"), GameDataErrorCode::MissingRequiredFile,
+            "cue discovery propagates missing-level errors");
+        // Indexing is independent of PCM validity. Only a selected entry
+        // is decoded, in the same order as the eager catalog.
+        for (const auto level : {"EMPTY", "MIXED", "MANY", "TOPPROBE", "NESTPROB", "GAP", "TOPCLIPS",
+                 "NESTMID", "NINE", "EXACT128"})
+        {
+            const auto catalog = service->LoadLevelAudioClips(level, 128U);
+            const auto index = service->IndexLevelAudio(level);
+            Check(catalog && index && !index->truncated() && index->size() == catalog->clips.size(),
+                "indexed audio matches complete direct and archived catalogs");
+            if (!catalog || !index || index->size() != catalog->clips.size())
+                continue;
+            // Clip identity must be observable: no two clips of a level decode identically,
+            // so a swap of any pair would fail the reverse comparison below.
+            for (std::size_t a = 0U; a < catalog->clips.size(); ++a)
+                for (std::size_t b = a + 1U; b < catalog->clips.size(); ++b)
+                    if (catalog->clips[a].pcm == catalog->clips[b].pcm)
+                        Check(false, "synthetic audio clips are pairwise distinct: " +
+                                         std::string(level));
+            if (std::string_view(level) == "TOPCLIPS" || std::string_view(level) == "NESTMID")
+                Check(index->size() == 4U, "mixed archive fixture indexes four clips");
+            for (std::size_t i = index->size(); i > 0U; --i)
+            {
+                auto selected = service->LoadIndexedLevelAudio(*index, i - 1U);
+                Check(selected && *selected == catalog->clips[i - 1U].pcm,
+                    "reverse selection matches eager samples and source frame flags");
+            }
+            CheckError(service->LoadIndexedLevelAudio(*index, index->size()),
+                GameDataErrorCode::InvalidConfiguration, "one-past-end selection is rejected");
+        }
+        auto prefix = service->IndexLevelAudio("NESTPROB", 9U);
+        auto exact = service->IndexLevelAudio("NESTPROB", 10U);
+        Check(prefix && prefix->size() == 9U && prefix->truncated() &&
+                  exact && exact->size() == 10U && !exact->truncated(),
+            "nested lookahead distinguishes a capped index from an exact fit");
+        auto partial = service->IndexLevelAudio("FAIL10");
+        Check(partial && partial->size() == 11U &&
+                  service->LoadIndexedLevelAudio(*partial, 9U).has_value(),
+            "a later malformed sound does not prevent earlier selections");
+        if (partial)
+            CheckError(service->LoadIndexedLevelAudio(*partial, 10U), GameDataErrorCode::DecodeFailed,
+                "malformed selected sound fails during decode");
+        CheckError(service->IndexLevelAudio("MIXED", 0U), GameDataErrorCode::InvalidConfiguration,
+            "zero index capacity rejected");
+        CheckError(service->IndexLevelAudio("MIXED", 513U), GameDataErrorCode::InvalidConfiguration,
+            "excess index capacity rejected");
+        auto other = GameDataService::Open({.root = root});
+        Check(other.has_value(), "second mount opens");
+        if (other && prefix)
+            CheckError(other->LoadIndexedLevelAudio(*prefix, 0U), GameDataErrorCode::ForeignService,
+                "a second mount of the same source cannot resolve an index");
+        auto moved = std::move(*service);
+        if (prefix)
+        {
+            CheckError(service->LoadIndexedLevelAudio(*prefix, 0U), GameDataErrorCode::ForeignService,
+                "moved-from mount cannot resolve its previous index");
+            Check(moved.LoadIndexedLevelAudio(*prefix, 8U).has_value(),
+                "audio index follows the service implementation after a move");
+        }
+        CheckError(service->LoadLevelAudioCues("NINE"), GameDataErrorCode::ForeignService,
+            "moved-from service rejects cue discovery");
+        compare(moved, "NINE", 9U, 0U, false, false, 9U);
+    }
+    {
+        auto config = omega::content::GameDataServiceConfig{.root = root};
+        config.decode_limits.maximum_input_bytes = long_vag.size();
+        auto one = GameDataService::Open(config);
+        Check(one.has_value(), "single sound budget opens");
+        if (one)
+        {
+            const auto index = one->IndexLevelAudio("NINE");
+            Check(index && index->size() == 9U && one->LoadIndexedLevelAudio(*index, 8U),
+                "only the chosen direct file consumes the clip read budget");
+        }
+        config.decode_limits.maximum_input_bytes = 19U;
+        auto tight = GameDataService::Open(config);
+        Check(tight.has_value(), "narrow directory budget opens");
+        if (tight)
+        {
+            CheckError(tight->IndexLevelAudio("NESTPROB"), GameDataErrorCode::DecodeFailed,
+                "archive preflight observes the directory input ceiling");
+            const auto index = tight->IndexLevelAudio("NINE");
+            Check(index.has_value(), "tight input budget still indexes direct files");
+            if (index)
+                CheckLimit(tight->LoadIndexedLevelAudio(*index, 0U),
+                    "selected clip exceeds the read limit",
+                    "an oversized selected member is rejected before allocation");
+        }
+    }
+    // Index-mode directory limits. Directory-prefix size is 48 bytes for every fixture:
+    // top-level cost = 20 (header preflight) + 20 (header read) + 48 (directory read) = 88,
+    // each nested archive adds the same 88 again (its own preflight + header + directory).
+    {
+        const auto open_limited = [&](const std::uint64_t input, const std::uint64_t scratch) {
+            auto config = omega::content::GameDataServiceConfig{.root = root};
+            config.decode_limits.maximum_input_bytes = input;
+            config.decode_limits.maximum_scratch_bytes = scratch;
+            return GameDataService::Open(std::move(config));
+        };
+        constexpr std::uint64_t default_scratch = 72ULL * 1024ULL * 1024ULL;
+        constexpr std::string_view read_budget = "audio directory exceeds the read budget";
+        constexpr std::string_view input_limit = "audio directory input limit";
+        const auto expect_index = [&](const std::string_view level, const std::uint64_t input,
+                                      const std::uint64_t scratch, const std::string_view detail,
+                                      const std::string_view label) {
+            auto limited = open_limited(input, scratch);
+            Check(limited.has_value(), "index limit fixture opens: " + std::string(label));
+            if (!limited)
+                return;
+            const auto result = limited->IndexLevelAudio(level);
+            if (detail.empty())
+                Check(result.has_value() && result->size() == 1U, label);
+            else
+                CheckLimit(result, detail, label);
+        };
+        // data_offset must fit in the remaining input once the 20-byte header is paid.
+        expect_index("HOGDIR1", 67U, default_scratch, read_budget,
+            "top-level data_offset beyond remaining input is rejected");
+        // Header and prefix pass the pre-check, then the directory read hits the ceiling.
+        expect_index("HOGDIR1", 68U, default_scratch, input_limit,
+            "top-level directory read at the input ceiling (lower bound) is limited");
+        expect_index("HOGDIR1", 87U, default_scratch, input_limit,
+            "top-level directory read one byte short of the ceiling is limited");
+        expect_index("HOGDIR1", 88U, default_scratch, {}, "top-level exact input fit indexes");
+        // Nested: 88 for the parent, then 20 preflight + 20 header + 48 directory.
+        expect_index("HOGNEST", 155U, default_scratch, read_budget,
+            "nested data_offset beyond remaining input is rejected");
+        expect_index("HOGNEST", 156U, default_scratch, input_limit,
+            "nested directory read at the input ceiling (lower bound) is limited");
+        expect_index("HOGNEST", 175U, default_scratch, input_limit,
+            "nested directory read one byte short of the ceiling is limited");
+        expect_index("HOGNEST", 176U, default_scratch, {}, "nested exact input fit indexes");
+
+        // Directory scratch: per-entry listing charge, then per-archive estimates.
+        const std::uint64_t listing = sizeof(omega::vfs::VfsFileEntry) +
+            std::string_view("GAMEDATA/HOGSCR1/A.HOG").size();
+        constexpr std::uint64_t huge_input = 72ULL * 1024ULL * 1024ULL;
+        expect_index("HOGSCR1", huge_input, listing - 1U, "audio listing exceeds scratch limit",
+            "listing charge one byte short of scratch is rejected");
+        expect_index("HOGSCR1", huge_input, 1U, "audio listing exceeds scratch limit",
+            "listing charge with minimal scratch is rejected");
+        // The archive estimate is 4 * data_offset + count * (entry bytes + 64); find the smallest
+        // scratch that admits one simple archive rather than hardcoding library struct sizes.
+        const auto admits = [&](const std::uint64_t scratch) {
+            auto limited = open_limited(huge_input, scratch);
+            return limited && limited->IndexLevelAudio("HOGSCR1").has_value();
+        };
+        std::uint64_t one_archive = 0U;
+        if (admits(listing + 4096U) && !admits(listing))
+        {
+            std::uint64_t low = listing;         // rejected
+            std::uint64_t high = listing + 4096U; // admitted
+            while (high - low > 1U)
+            {
+                const std::uint64_t mid = low + (high - low) / 2U;
+                (admits(mid) ? high : low) = mid;
+            }
+            one_archive = high;
+        }
+        Check(one_archive >= listing + 4U * 48U + 64U,
+            "per-archive scratch estimate is at least the 4x directory plus per-entry slack");
+        if (one_archive != 0U)
+        {
+            expect_index("HOGSCR1", huge_input, one_archive - 1U, read_budget,
+                "per-archive scratch estimate one byte short is rejected");
+            expect_index("HOGSCR1", huge_input, one_archive, {},
+                "per-archive scratch estimate exact fit indexes");
+            // Same listing size, but two archives: the second estimate must be charged cumulatively.
+            expect_index("HOGSCR2", huge_input, one_archive, read_budget,
+                "nested archive estimate is charged in addition to its parent's");
+            expect_index("HOGSCR2", huge_input, 2U * one_archive - listing, {},
+                "two archive estimates fit when scratch covers both");
+        }
+    }
+    for (const auto maximum : {8U, 9U})
+    {
+        auto config = omega::content::GameDataServiceConfig{.root = root};
+        config.decode_limits.maximum_input_bytes = maximum * long_vag.size();
+        auto budget_service = GameDataService::Open(std::move(config));
+        Check(budget_service.has_value(), "cue discovery budget service opens");
+        if (budget_service)
+            compare(*budget_service, "NINE", maximum, 0U, maximum == 8U, maximum == 8U, maximum);
+    }
+    // The narrow pass can probe a quiet archive without reading its entire
+    // body. The wider pass must still pay for the body before the next VAG.
+    {
+        auto config = omega::content::GameDataServiceConfig{.root = root};
+        config.decode_limits.maximum_input_bytes = 8U * long_vag.size() + trailing.front().payload.size();
+        auto limited = GameDataService::Open(std::move(config));
+        Check(limited.has_value(), "quiet archive input budget fixture opens");
+        if (limited)
+        {
+            // With the clip first, expansion can decode one extra clip.
+            // Either ordering must roll back to the original eight.
+            compare(*limited, "BEFORE", 8U, 0U, true, true, 9U);
+            compare(*limited, "GAP", 8U, 0U, true, true, 8U);
+        }
+    }
+    // One directory item per loose file or HOG member, plus one item for
+    // each PCM header and each frame. Probe charges cannot be counted twice.
+    constexpr std::uint64_t long_items = 1U + 355U;
+    // long_vag_with keeps every long clip the same size as the shared long_vag fixture.
+    Check(long_vag_with(0x11U).size() == long_vag.size(), "long clip variants keep one size");
+    constexpr std::uint64_t short_items = 1U + 1U;
+    const auto item_boundary = [&](std::string_view level, std::uint64_t exact,
+                                   std::uint32_t length, std::uint32_t eligible) {
+        for (const bool shortfall : {true, false})
+        {
+            auto config = omega::content::GameDataServiceConfig{.root = root};
+            config.decode_limits.maximum_items = exact - (shortfall ? 1U : 0U);
+            auto limited = GameDataService::Open(std::move(config));
+            Check(limited.has_value(), "lookahead item boundary fixture opens");
+            if (limited)
+                compare(*limited, level, shortfall ? 8U : length, shortfall ? 0U : eligible,
+                    shortfall, shortfall, shortfall ? length - 1U : length);
+        }
+    };
+    item_boundary("NINE", 9U * (1U + long_items), 9U, 0U);
+    item_boundary("TOPPROBE", 8U * (1U + long_items) + 1U + 2U + 2U * short_items, 10U, 2U);
+    item_boundary("NESTPROB", 1U + 9U + 8U * long_items + 2U + 2U * short_items, 10U, 2U);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    Check(!error, "cue discovery synthetic tree is removed");
+}
+
+void RunRichIsoLoaderTests(const std::int64_t nonce)
+{
+    const std::string sentinel = "PrivateIsoOwnerVault";
+    const auto iso_dir = std::filesystem::temp_directory_path() /
+        ("openomega-" + sentinel + "-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::create_directories(iso_dir, dir_error);
+    Check(!dir_error, "rich ISO test temporary directory is created");
+    if (dir_error)
+        return;
+
+    const auto check_no_host_path = [&](const omega::content::GameDataError& err,
+                                        const std::string_view label) {
+        Check(err.message.find(sentinel) == std::string::npos &&
+                  err.message.find(iso_dir.string()) == std::string::npos &&
+                  (!err.decode_error ||
+                      (err.decode_error->message.find(sentinel) == std::string::npos &&
+                          err.decode_error->message.find(iso_dir.string()) ==
+                              std::string::npos)),
+            label);
+    };
+
+    const auto vag_ambient = MakeSyntheticVag(0x02U, 0x21U);
+    const auto vag_alpha = MakeSyntheticVag(0x00U, 0x31U);
+    const auto vag_zebra = MakeSyntheticVag(0x01U, 0x42U);
+    const auto vum_a = MakeVumWithVisualGeometry("CELL.TDX", -10.0F, -6.0F, 4U);
+    const auto vum_b = MakeVumWithVisualGeometry("BASE.TDX", 2.0F, 6.0F, 3U);
+    const auto col_a = MakeDirectLeafCol(1.0F, 3);
+    const auto col_b = MakeDirectLeafCol(2.0F, 5);
+    const auto cell_a = MakeCellHog("CeLlA.vUm", vum_a,
+        {HogMember{.name = "aLpHa.CoL", .payload = col_a},
+            HogMember{.name = "Ambient.Vag", .payload = vag_ambient}});
+    const auto cell_b = MakeCellHog(
+        "cElLb.VuM", vum_b, {HogMember{.name = "BeTa.cOl", .payload = col_b}});
+    const auto data_hog = MakeSpatialDataHog(cell_a, cell_b);
+    const auto pop_with_objects = MakeIsoPopWithGameObjects();
+    const auto sfx_hog = MakeHog({
+        HogMember{.name = "Zebra.Vag", .payload = vag_zebra},
+        HogMember{.name = "alpha.vag", .payload = vag_alpha},
+    });
+    // Include malformed .VAG data inside TEX.HOG and MAPTEX.HOG to verify they are skipped.
+    const auto skipped_tex_hog =
+        MakeHog({HogMember{.name = "IGNORED.VAG", .payload = Bytes("bad-vag")}});
+    const auto movie_hog = MakeHog({
+        HogMember{.name = "Z_Outro.PSS", .payload = Bytes("outro-movie-payload-bytes")},
+        HogMember{.name = "a_intro.pss", .payload = Bytes("intro-bytes")},
+    });
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes(
+                        "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "ZMEDIA",
+                    .files = {SyntheticIsoFile{.name = "ZMOVIES.HOG", .payload = movie_hog}},
+                    .subdirs = {},
+                },
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "DATA.POP", .payload = pop_with_objects},
+                                        SyntheticIsoFile{
+                                            .name = "DATA.HOG", .payload = data_hog},
+                                        SyntheticIsoFile{
+                                            .name = "TEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "MAPTEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "NPCTEX.HOG", .payload = skipped_tex_hog},
+                                        SyntheticIsoFile{
+                                            .name = "SFX.HOG", .payload = sfx_hog},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "CUSTOM1",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{.name = "DATA.POP", .payload = MakePop()},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "COMMON",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "FONTS.HOG", .payload = MakeEmptyHog()},
+                                    },
+                                .subdirs = {},
+                            },
+                            SyntheticIsoDir{
+                                .name = "BAD_CODE",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{.name = "DATA.POP", .payload = MakePop()},
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+
+    const auto iso_path = iso_dir / (sentinel + "-disc.iso");
+    const auto iso_bytes = BuildSyntheticIso9660Image(iso_root);
+    Check(WriteBytes(iso_path, iso_bytes), "rich synthetic ISO9660 disc image is written");
+
+    auto service = omega::content::GameDataService::Open({.root = iso_path});
+    Check(service.has_value(), "rich synthetic ISO9660 disc mounts in GameDataService");
+    if (service)
+    {
+        // 1. ListAvailableLevels()
+        auto levels = service->ListAvailableLevels();
+        Check(levels && levels->size() == 2U,
+            "ISO ListAvailableLevels enumerates valid level directories with canonical files");
+        if (levels && levels->size() == 2U)
+        {
+            const auto& custom = (*levels)[0];
+            Check(custom.level_code == "CUSTOM1" && !custom.is_known_retail_level &&
+                      custom.has_pop && !custom.has_data_hog && !custom.has_tex_hog &&
+                      !custom.has_maptex_hog && !custom.is_complete(),
+                "ISO ListAvailableLevels reports CUSTOM1 first as incomplete non-retail level");
+            const auto& minsk = (*levels)[1];
+            Check(minsk.level_code == "MINSK" && minsk.is_known_retail_level && minsk.has_pop &&
+                      minsk.has_data_hog && minsk.has_tex_hog && minsk.has_maptex_hog &&
+                      minsk.is_complete(),
+                "ISO ListAvailableLevels reports MINSK second as complete known retail level");
+        }
+
+        // 2. ListOpeningMovieMembers()
+        auto movies = service->ListOpeningMovieMembers();
+        Check(movies && movies->size() == 2U,
+            "ISO ListOpeningMovieMembers lists all members from mounted ZMOVIES.HOG");
+        if (movies && movies->size() == 2U)
+        {
+            Check((*movies)[0].member_name == "A_INTRO.PSS" &&
+                      (*movies)[0].byte_size == std::string_view("intro-bytes").size() &&
+                      (*movies)[1].member_name == "Z_OUTRO.PSS" &&
+                      (*movies)[1].byte_size ==
+                          std::string_view("outro-movie-payload-bytes").size(),
+                "ISO ListOpeningMovieMembers returns deterministically sorted names and exact sizes");
+        }
+
+        // 3. LoadLevelGameObjects("minsk")
+        auto objects = service->LoadLevelGameObjects("minsk");
+        Check(objects.has_value(), "ISO LoadLevelGameObjects decodes post-TER POP sections");
+        if (objects)
+        {
+            Check(objects->npc_section_count == 2U && objects->nav_node_count == 2U &&
+                      objects->hotbox_count == 5U,
+                "ISO LoadLevelGameObjects reports declared NPC/NOD/BOX section counts");
+            Check(objects->npc_spawns.size() == 2U &&
+                      objects->npc_spawns[0].id == 0x1001U &&
+                      objects->npc_spawns[0].model == "guard_a.mdl" &&
+                      objects->npc_spawns[0].position ==
+                          omega::asset::Float3IR{12.0F, 24.0F, 36.0F} &&
+                      objects->npc_spawns[1].id == 0x1002U &&
+                      objects->npc_spawns[1].model == "officer.mdl" &&
+                      objects->npc_spawns[1].position ==
+                          omega::asset::Float3IR{-4.0F, 8.0F, -2.0F},
+                "ISO LoadLevelGameObjects decodes exact NPC spawn records");
+            Check(objects->nav_nodes.size() == 2U &&
+                      objects->nav_nodes[0].id == 100U &&
+                      objects->nav_nodes[0].position ==
+                          omega::asset::Float3IR{1.0F, 2.0F, 3.0F} &&
+                      objects->nav_nodes[0].links.size() == 1U &&
+                      objects->nav_nodes[0].links[0] ==
+                          omega::retail::PopNavLink{.neighbor = 1U, .weight = 50U} &&
+                      objects->nav_nodes[1].id == 101U &&
+                      objects->nav_nodes[1].links.size() == 1U &&
+                      objects->nav_nodes[1].links[0] ==
+                          omega::retail::PopNavLink{.neighbor = 0U, .weight = 75U},
+                "ISO LoadLevelGameObjects decodes exact NOD nav nodes and adjacency links");
+        }
+
+        auto missing_objects = service->LoadLevelGameObjects("MISSING9");
+        CheckError(missing_objects, omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ISO LoadLevelGameObjects fails closed on a missing level");
+        if (!missing_objects)
+            check_no_host_path(
+                missing_objects.error(), "missing-level game objects error omits host path");
+
+        auto invalid_objects = service->LoadLevelGameObjects("../MINSK");
+        CheckError(invalid_objects, omega::content::GameDataErrorCode::InvalidLevelCode,
+            "ISO LoadLevelGameObjects rejects invalid level codes");
+
+        // Tight maximum_input_bytes rejects DATA.POP with DecodeFailed(LimitExceeded).
+        {
+            auto tight_pop_config = omega::content::GameDataServiceConfig{.root = iso_path};
+            tight_pop_config.decode_limits.maximum_input_bytes = pop_with_objects.size() - 1U;
+            auto tight_pop_service =
+                omega::content::GameDataService::Open(std::move(tight_pop_config));
+            Check(tight_pop_service.has_value(), "tight POP input budget ISO service opens");
+            if (tight_pop_service)
+            {
+                auto limited_pop = tight_pop_service->LoadLevelGameObjects("minsk");
+                CheckDecodeError(limited_pop, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "ISO LoadLevelGameObjects enforces decode_limits.maximum_input_bytes");
+                if (!limited_pop)
+                    check_no_host_path(
+                        limited_pop.error(), "tight POP input error omits host path");
+            }
+        }
+
+        // 4. LoadLevelVisualGeometry(manifest)
+        auto manifest = service->LoadLevelManifest("minsk");
+        Check(manifest && manifest->terrain_cells.size() == 2U,
+            "ISO LoadLevelManifest decodes two-cell manifest from ISO");
+        if (manifest)
+        {
+            auto visual = service->LoadLevelVisualGeometry(*manifest);
+            Check(visual && visual->terrain_cells.size() == 2U,
+                "ISO LoadLevelVisualGeometry decodes one visual-geometry container per cell");
+            if (visual && visual->terrain_cells.size() == 2U)
+            {
+                // Manifest order is CELLB (3 verts, anchor [2, 6]) then CELLA (4 verts, anchor [-10, -6]).
+                const auto& cell0 = visual->terrain_cells[0];
+                const auto& cell1 = visual->terrain_cells[1];
+                Check(cell0.meshes.size() == 1U && cell0.meshes[0].positions.size() == 3U &&
+                          cell0.meshes[0].triangle_indices.size() == 3U &&
+                          std::fabs(cell0.meshes[0].positions[0].x - 4.0F) < 0.02F,
+                    "ISO LoadLevelVisualGeometry preserves manifest order for cell 0 (CELLB)");
+                Check(cell1.meshes.size() == 1U && cell1.meshes[0].positions.size() == 4U &&
+                          cell1.meshes[0].triangle_indices.size() == 6U &&
+                          std::fabs(cell1.meshes[0].positions[0].x - (-8.0F)) < 0.02F,
+                    "ISO LoadLevelVisualGeometry preserves manifest order for cell 1 (CELLA)");
+            }
+
+            // Tight budget fails closed with DecodeFailed (LimitExceeded).
+            auto tight_visual_config = omega::content::GameDataServiceConfig{.root = iso_path};
+            tight_visual_config.decode_limits.maximum_output_bytes =
+                sizeof(omega::content::LevelVisualGeometryIR) +
+                2U * sizeof(omega::retail::VumVisualGeometryIR);
+            auto tight_visual_service =
+                omega::content::GameDataService::Open(std::move(tight_visual_config));
+            Check(tight_visual_service.has_value(),
+                "tight visual-geometry budget ISO service opens");
+            if (tight_visual_service)
+            {
+                auto over_budget = tight_visual_service->LoadLevelVisualGeometry(*manifest);
+                CheckDecodeError(over_budget, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "ISO LoadLevelVisualGeometry enforces shared output budget without partial output");
+                if (!over_budget)
+                    check_no_host_path(over_budget.error(),
+                        "visual-geometry budget failure omits host path");
+            }
+        }
+
+        // 5. LoadLevelAudioClips("minsk")
+        auto audio = service->LoadLevelAudioClips("minsk");
+        Check(audio && !audio->truncated_by_max_clips && audio->clips.size() == 3U,
+            "ISO LoadLevelAudioClips decodes nested DATA.HOG and SFX.HOG clips while skipping TEX/MAPTEX");
+        if (audio && audio->clips.size() == 3U)
+        {
+            Check(audio->clips[0].normalized_member_name == "DATA.HOG/CELLA.HOG/AMBIENT.VAG" &&
+                      audio->clips[1].normalized_member_name == "SFX.HOG/ALPHA.VAG" &&
+                      audio->clips[2].normalized_member_name == "SFX.HOG/ZEBRA.VAG",
+                "ISO LoadLevelAudioClips returns deterministically sorted normalized member names");
+            Check(audio->clips[0].pcm.sample_rate_hz == 22050U &&
+                      audio->clips[0].pcm.samples.size() == 28U &&
+                      audio->clips[0].pcm.source_frames.size() == 1U &&
+                      audio->clips[0].pcm.source_frames[0].source_flags == 0x02U &&
+                      audio->clips[1].pcm.samples.size() == 28U &&
+                      audio->clips[2].pcm.samples.size() == 28U,
+                "ISO LoadLevelAudioClips decodes valid canonical mono PCM16 waveforms");
+        }
+
+        auto truncated_audio = service->LoadLevelAudioClips("minsk", 2U);
+        Check(truncated_audio && truncated_audio->truncated_by_max_clips &&
+                  truncated_audio->clips.size() == 2U &&
+                  truncated_audio->clips[0].normalized_member_name ==
+                      "DATA.HOG/CELLA.HOG/AMBIENT.VAG" &&
+                  truncated_audio->clips[1].normalized_member_name == "SFX.HOG/ALPHA.VAG",
+            "ISO LoadLevelAudioClips max_clips=2 stops early with truncated_by_max_clips=true");
+
+        auto exact_audio = service->LoadLevelAudioClips("minsk", 3U);
+        Check(exact_audio && !exact_audio->truncated_by_max_clips &&
+                  exact_audio->clips.size() == 3U,
+            "ISO LoadLevelAudioClips exact max_clips=3 reports truncated_by_max_clips=false");
+
+        auto empty_level_audio = service->LoadLevelAudioClips("custom1");
+        Check(empty_level_audio && empty_level_audio->clips.empty() &&
+                  !empty_level_audio->truncated_by_max_clips,
+            "ISO LoadLevelAudioClips succeeds with zero clips on a valid clip-free level");
+
+        CheckError(service->LoadLevelAudioClips("minsk", 0U),
+            omega::content::GameDataErrorCode::InvalidConfiguration,
+            "LoadLevelAudioClips rejects max_clips == 0 with InvalidConfiguration");
+        CheckError(service->LoadLevelAudioClips(
+                       "minsk", omega::content::kHardMaximumLevelAudioClips + 1U),
+            omega::content::GameDataErrorCode::InvalidConfiguration,
+            "LoadLevelAudioClips rejects max_clips > kHardMaximumLevelAudioClips");
+
+        auto missing_audio = service->LoadLevelAudioClips("MISSING9");
+        CheckError(missing_audio, omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ISO LoadLevelAudioClips fails closed on a missing level");
+        if (!missing_audio)
+            check_no_host_path(
+                missing_audio.error(), "missing-level audio error omits host path");
+
+        // 6. Moved-from service fails closed with ForeignService on all 5 new loaders.
+        omega::content::GameDataService moved_target = std::move(*service);
+        (void)moved_target;
+        auto moved_levels = service->ListAvailableLevels();
+        CheckError(moved_levels, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service ListAvailableLevels fails with ForeignService");
+        auto moved_movies = service->ListOpeningMovieMembers();
+        CheckError(moved_movies, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service ListOpeningMovieMembers fails with ForeignService");
+        auto moved_objects = service->LoadLevelGameObjects("minsk");
+        CheckError(moved_objects, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelGameObjects fails with ForeignService");
+        if (manifest)
+        {
+            auto moved_visual = service->LoadLevelVisualGeometry(*manifest);
+            CheckError(moved_visual, omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadLevelVisualGeometry fails with ForeignService");
+        }
+        auto moved_audio = service->LoadLevelAudioClips("minsk");
+        CheckError(moved_audio, omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelAudioClips fails with ForeignService");
+        if (!moved_audio)
+            check_no_host_path(moved_audio.error(), "moved-from service error omits host path");
+    }
+
+    // Malformed .VAG fails closed with DecodeFailed and omits host path.
+    SyntheticIsoDir malformed_vag_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "DIRECT.VAG", .payload = vag_alpha},
+                                        SyntheticIsoFile{
+                                            .name = "SFX.HOG",
+                                            .payload = MakeHog({HogMember{
+                                                .name = "CORRUPT.VAG",
+                                                .payload = Bytes("not-a-valid-vag-file")}}),
+                                        },
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+    const auto bad_vag_iso_path = iso_dir / (sentinel + "-bad-vag.iso");
+    Check(WriteBytes(bad_vag_iso_path, BuildSyntheticIso9660Image(malformed_vag_root)),
+        "malformed-VAG synthetic ISO image is written");
+    auto bad_vag_service = omega::content::GameDataService::Open({.root = bad_vag_iso_path});
+    Check(bad_vag_service.has_value(), "malformed-VAG ISO service opens");
+    if (bad_vag_service)
+    {
+        auto direct_only = bad_vag_service->LoadLevelAudioClips("minsk", 1U);
+        Check(direct_only && direct_only->truncated_by_max_clips &&
+                  direct_only->clips.size() == 1U &&
+                  direct_only->clips[0].normalized_member_name == "DIRECT.VAG",
+            "ISO LoadLevelAudioClips decodes direct .VAG files and stops honestly before malformed trailing clip when capped");
+
+        auto failed_audio = bad_vag_service->LoadLevelAudioClips("minsk");
+        CheckDecodeError(failed_audio, omega::asset::DecodeErrorCode::Truncated,
+            "ISO LoadLevelAudioClips fails closed with DecodeFailed on truncated .VAG");
+        if (!failed_audio)
+            check_no_host_path(failed_audio.error(), "truncated VAG error omits host path");
+    }
+
+    // 64-byte malformed .VAG (bad magic) also fails closed with DecodeFailed (Malformed).
+    std::vector<std::byte> bad_magic_vag = MakeSyntheticVag(0x00U, 0x11U);
+    bad_magic_vag[0] = std::byte{'X'};
+    SyntheticIsoDir bad_magic_root{
+        .name = "",
+        .files =
+            {
+                SyntheticIsoFile{
+                    .name = "SYSTEM.CNF",
+                    .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                },
+                SyntheticIsoFile{
+                    .name = "SCUS_972.64",
+                    .payload = Bytes("synthetic boot placeholder"),
+                },
+            },
+        .subdirs =
+            {
+                SyntheticIsoDir{
+                    .name = "GAMEDATA",
+                    .files = {},
+                    .subdirs =
+                        {
+                            SyntheticIsoDir{
+                                .name = "MINSK",
+                                .files =
+                                    {
+                                        SyntheticIsoFile{
+                                            .name = "BADMAGIC.VAG", .payload = bad_magic_vag},
+                                    },
+                                .subdirs = {},
+                            },
+                        },
+                },
+            },
+    };
+    const auto bad_magic_iso_path = iso_dir / (sentinel + "-bad-magic.iso");
+    Check(WriteBytes(bad_magic_iso_path, BuildSyntheticIso9660Image(bad_magic_root)),
+        "bad-magic-VAG synthetic ISO image is written");
+    auto bad_magic_service = omega::content::GameDataService::Open({.root = bad_magic_iso_path});
+    Check(bad_magic_service.has_value(), "bad-magic-VAG ISO service opens");
+    if (bad_magic_service)
+    {
+        auto failed_magic = bad_magic_service->LoadLevelAudioClips("minsk");
+        CheckDecodeError(failed_magic, omega::asset::DecodeErrorCode::Malformed,
+            "ISO LoadLevelAudioClips fails closed with DecodeFailed on bad-magic .VAG");
+        if (!failed_magic)
+            check_no_host_path(failed_magic.error(), "bad-magic VAG error omits host path");
+    }
+
+    // Negative LoadLevelGameObjects tests: empty (0-byte), truncated, and bad-magic DATA.POP
+    // (including a bad-magic payload embedding fake NPC: records to prove TER:/GOB: validation).
+    {
+        std::vector<std::byte> truncated_pop;
+        AppendU32(truncated_pop, 70U);
+        AppendText(truncated_pop, "TER:");
+        AppendU32(truncated_pop, 1U);
+        AppendU32(truncated_pop, 4U);
+
+        std::vector<std::byte> bad_magic_pop = Bytes("BADMAGIC");
+        AppendText(bad_magic_pop, "NPC:");
+        AppendU32(bad_magic_pop, 1U);
+        AppendPopNpcRecord(bad_magic_pop, 0x1001U, "guard_a.mdl", 1.0F, 2.0F, 3.0F);
+        AppendText(bad_magic_pop, "WPN:");
+        AppendU32(bad_magic_pop, 0U);
+
+        SyntheticIsoDir bad_pop_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "EMPTY1",
+                                    .files = {SyntheticIsoFile{.name = "DATA.POP", .payload = {}}},
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "TRUNC1",
+                                    .files = {SyntheticIsoFile{
+                                        .name = "DATA.POP", .payload = truncated_pop}},
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADMAG1",
+                                    .files = {SyntheticIsoFile{
+                                        .name = "DATA.POP", .payload = bad_magic_pop}},
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+        const auto bad_pop_iso_path = iso_dir / (sentinel + "-bad-pop.iso");
+        Check(WriteBytes(bad_pop_iso_path, BuildSyntheticIso9660Image(bad_pop_root)),
+            "bad-POP synthetic ISO image is written");
+        auto bad_pop_service = omega::content::GameDataService::Open({.root = bad_pop_iso_path});
+        Check(bad_pop_service.has_value(), "bad-POP ISO service opens");
+        if (bad_pop_service)
+        {
+            auto empty_res = bad_pop_service->LoadLevelGameObjects("empty1");
+            CheckDecodeError(empty_res, omega::asset::DecodeErrorCode::Truncated,
+                "LoadLevelGameObjects rejects 0-byte DATA.POP with DecodeFailed(Truncated)");
+            if (!empty_res)
+                check_no_host_path(empty_res.error(), "empty DATA.POP error omits host path");
+
+            auto trunc_res = bad_pop_service->LoadLevelGameObjects("trunc1");
+            CheckDecodeError(trunc_res, omega::asset::DecodeErrorCode::Truncated,
+                "LoadLevelGameObjects rejects truncated DATA.POP with DecodeFailed(Truncated)");
+            if (!trunc_res)
+                check_no_host_path(trunc_res.error(), "truncated DATA.POP error omits host path");
+
+            auto bad_magic_res = bad_pop_service->LoadLevelGameObjects("badmag1");
+            CheckDecodeError(bad_magic_res, omega::asset::DecodeErrorCode::Malformed,
+                "LoadLevelGameObjects rejects bad-magic DATA.POP even with embedded NPC: tag");
+            if (!bad_magic_res)
+                check_no_host_path(
+                    bad_magic_res.error(), "bad-magic DATA.POP error omits host path");
+        }
+    }
+
+    // LoadLevelAudioClips budget, depth, preflight, probing, and malformed-archive tests.
+    {
+        // 1. Depth enforcement: depth 0 allows direct .VAG + skipped texture HOGs, rejects .HOG;
+        //    depth 1 allows top-level .HOG, rejects nested .HOG; depth 2 allows nested .HOG.
+        SyntheticIsoDir depth_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "DIRECT0",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "A.VAG", .payload = vag_alpha},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = skipped_tex_hog},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = skipped_tex_hog},
+                                            SyntheticIsoFile{
+                                                .name = "NPCTEX.HOG", .payload = skipped_tex_hog},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "TOP1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "SFX.HOG", .payload = sfx_hog},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "NESTED2",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG", .payload = data_hog},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADHOG1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "SFX.HOG", .payload = Bytes("not-a-hog")},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADNEST",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = MakeHog({HogMember{
+                                                    .name = "BROKEN.HOG",
+                                                    .payload = Bytes("not-a-nested-hog")}}),
+                                            },
+                                        },
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+        const auto depth_iso_path = iso_dir / (sentinel + "-audio-bounds.iso");
+        Check(WriteBytes(depth_iso_path, BuildSyntheticIso9660Image(depth_root)),
+            "audio bounds synthetic ISO image is written");
+
+        // Depth == 0
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_nesting_depth = 0U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "depth-0 audio ISO service opens");
+            if (svc)
+            {
+                auto direct_ok = svc->LoadLevelAudioClips("direct0");
+                Check(direct_ok && direct_ok->clips.size() == 1U &&
+                          !direct_ok->truncated_by_max_clips,
+                    "LoadLevelAudioClips depth 0 succeeds for direct .VAG plus skipped texture HOGs");
+                auto top_denied = svc->LoadLevelAudioClips("top1");
+                CheckDecodeError(top_denied, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips depth 0 rejects top-level non-texture .HOG");
+                if (!top_denied)
+                    check_no_host_path(top_denied.error(), "depth-0 error omits host path");
+            }
+        }
+
+        // Depth == 1
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_nesting_depth = 1U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "depth-1 audio ISO service opens");
+            if (svc)
+            {
+                auto top_ok = svc->LoadLevelAudioClips("top1");
+                Check(top_ok && top_ok->clips.size() == 2U && !top_ok->truncated_by_max_clips,
+                    "LoadLevelAudioClips depth 1 succeeds for top-level .HOG without nested .HOG");
+                auto nested_denied = svc->LoadLevelAudioClips("nested2");
+                CheckDecodeError(nested_denied, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips depth 1 rejects nested .HOG");
+                if (!nested_denied)
+                    check_no_host_path(nested_denied.error(), "depth-1 error omits host path");
+            }
+        }
+
+        // Depth == 2 + malformed top-level & nested HOG + tight budgets
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_nesting_depth = 2U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "depth-2 audio ISO service opens");
+            if (svc)
+            {
+                auto nested_ok = svc->LoadLevelAudioClips("nested2");
+                Check(nested_ok && nested_ok->clips.size() == 1U,
+                    "LoadLevelAudioClips depth 2 decodes nested .HOG clip");
+
+                auto bad_top = svc->LoadLevelAudioClips("badhog1");
+                CheckError(bad_top, omega::content::GameDataErrorCode::MalformedArchive,
+                    "LoadLevelAudioClips rejects malformed top-level .HOG with MalformedArchive");
+                if (!bad_top)
+                    check_no_host_path(bad_top.error(), "malformed top HOG omits host path");
+
+                auto bad_nested = svc->LoadLevelAudioClips("badnest");
+                CheckError(bad_nested, omega::content::GameDataErrorCode::MalformedArchive,
+                    "LoadLevelAudioClips rejects malformed nested .HOG with MalformedArchive");
+                if (!bad_nested)
+                    check_no_host_path(
+                        bad_nested.error(), "malformed nested HOG omits host path");
+            }
+        }
+
+        // Tight maximum_items (rejects HOG directory entry preflight, nested HOG preflight, and VFS entries)
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_items = 2U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-items audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("top1"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_items on HOG directory preflight");
+                CheckDecodeError(svc->LoadLevelAudioClips("direct0"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_items on VFS entries + clip items");
+            }
+
+            auto nested_items_cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            // DATA.HOG VFS entry (1) + DATA.HOG dir count (2) = 3; CELLA.HOG dir count (3) -> 6 > 4.
+            nested_items_cfg.decode_limits.maximum_items = 4U;
+            auto nested_items_svc =
+                omega::content::GameDataService::Open(std::move(nested_items_cfg));
+            Check(nested_items_svc.has_value(), "tight-nested-items audio ISO service opens");
+            if (nested_items_svc)
+            {
+                CheckDecodeError(nested_items_svc->LoadLevelAudioClips("nested2"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_items on nested HOG directory preflight");
+            }
+        }
+
+        // Tight maximum_input_bytes
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_input_bytes = 32U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-input audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("direct0"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_input_bytes on direct .VAG");
+                CheckDecodeError(svc->LoadLevelAudioClips("top1"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_input_bytes on .HOG archive");
+            }
+        }
+
+        // Tight maximum_output_bytes
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.decode_limits.maximum_output_bytes = sizeof(omega::content::LevelAudioCatalogIR);
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-output audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("direct0"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces tight maximum_output_bytes");
+            }
+        }
+
+        // Tight maximum_nested_hog_bytes
+        {
+            auto cfg = omega::content::GameDataServiceConfig{.root = depth_iso_path};
+            cfg.maximum_nested_hog_bytes = cell_a.size() - 1U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "tight-nested-hog audio ISO service opens");
+            if (svc)
+            {
+                CheckDecodeError(svc->LoadLevelAudioClips("nested2"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "LoadLevelAudioClips enforces maximum_nested_hog_bytes");
+            }
+        }
+
+        // Probing past max_clips uses HogIndex::Open via ReadRange without full-archive read
+        // or input-budget consumption.
+        {
+            const std::vector<std::byte> filler(4096U, std::byte{0x33});
+            const auto big_with_vag = MakeHog({
+                HogMember{.name = "FILLER.BIN", .payload = filler},
+                HogMember{.name = "TRAIL.VAG", .payload = vag_zebra},
+            });
+            const auto big_with_nested_vag = MakeHog({
+                HogMember{.name = "FILLER.BIN", .payload = filler},
+                HogMember{
+                    .name = "INNER.HOG",
+                    .payload = MakeHog({HogMember{.name = "DEEP.VAG", .payload = vag_zebra}}),
+                },
+            });
+            const auto big_without_vag = MakeHog({
+                HogMember{.name = "FILLER.BIN", .payload = filler},
+                HogMember{
+                    .name = "INNER.HOG",
+                    .payload = MakeHog({HogMember{.name = "NOAUDIO.BIN", .payload = Bytes("ok")}}),
+                },
+            });
+
+            SyntheticIsoDir probe_root{
+                .name = "",
+                .files =
+                    {
+                        SyntheticIsoFile{
+                            .name = "SYSTEM.CNF",
+                            .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                        },
+                        SyntheticIsoFile{
+                            .name = "SCUS_972.64",
+                            .payload = Bytes("synthetic boot placeholder"),
+                        },
+                    },
+                .subdirs =
+                    {
+                        SyntheticIsoDir{
+                            .name = "GAMEDATA",
+                            .files = {},
+                            .subdirs =
+                                {
+                                    SyntheticIsoDir{
+                                        .name = "PROBE1",
+                                        .files =
+                                            {
+                                                SyntheticIsoFile{
+                                                    .name = "A_FIRST.VAG", .payload = vag_alpha},
+                                                SyntheticIsoFile{
+                                                    .name = "Z_BIG.HOG", .payload = big_with_vag},
+                                            },
+                                        .subdirs = {},
+                                    },
+                                    SyntheticIsoDir{
+                                        .name = "PROBE2",
+                                        .files =
+                                            {
+                                                SyntheticIsoFile{
+                                                    .name = "A_FIRST.VAG", .payload = vag_alpha},
+                                                SyntheticIsoFile{.name = "Z_NESTED.HOG",
+                                                    .payload = big_with_nested_vag},
+                                            },
+                                        .subdirs = {},
+                                    },
+                                    SyntheticIsoDir{
+                                        .name = "PROBE3",
+                                        .files =
+                                            {
+                                                SyntheticIsoFile{
+                                                    .name = "A_FIRST.VAG", .payload = vag_alpha},
+                                                SyntheticIsoFile{.name = "Z_QUIET.HOG",
+                                                    .payload = big_without_vag},
+                                            },
+                                        .subdirs = {},
+                                    },
+                                },
+                        },
+                    },
+            };
+            const auto probe_iso_path = iso_dir / (sentinel + "-audio-probe.iso");
+            Check(WriteBytes(probe_iso_path, BuildSyntheticIso9660Image(probe_root)),
+                "audio probe synthetic ISO image is written");
+            auto cfg = omega::content::GameDataServiceConfig{.root = probe_iso_path};
+            // Enough for A_FIRST.VAG (64 bytes), far smaller than the 4 KiB trailing .HOGs!
+            cfg.decode_limits.maximum_input_bytes = 128U;
+            auto svc = omega::content::GameDataService::Open(std::move(cfg));
+            Check(svc.has_value(), "audio probe ISO service opens");
+            if (svc)
+            {
+                auto p1 = svc->LoadLevelAudioClips("probe1", 1U);
+                Check(p1 && p1->clips.size() == 1U && p1->truncated_by_max_clips,
+                    "probing trailing top-level .HOG past max_clips avoids full read and detects .VAG");
+                auto p2 = svc->LoadLevelAudioClips("probe2", 1U);
+                Check(p2 && p2->clips.size() == 1U && p2->truncated_by_max_clips,
+                    "probing trailing nested .HOG past max_clips avoids full read and detects .VAG");
+                auto p3 = svc->LoadLevelAudioClips("probe3", 1U);
+                Check(p3 && p3->clips.size() == 1U && !p3->truncated_by_max_clips,
+                    "probing trailing .HOG with no .VAG reports truncated_by_max_clips=false");
+            }
+        }
+
+        // Direct .VAG preflight cap (> 4 MiB + 48 + 2032 ceiling and > maximum_data_hog_bytes)
+        {
+            const auto oversized_vag_dir = iso_dir / "oversized-vag-tree";
+            std::error_code vag_dir_err;
+            std::filesystem::create_directories(
+                oversized_vag_dir / "GAMEDATA" / "MINSK", vag_dir_err);
+            Check(!vag_dir_err &&
+                      WriteText(oversized_vag_dir / "SYSTEM.CNF",
+                          "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+                      WriteText(oversized_vag_dir / "SCUS_972.64", "placeholder"),
+                "oversized direct-VAG fixture root created");
+            const auto huge_vag_path =
+                oversized_vag_dir / "GAMEDATA" / "MINSK" / "OVERSIZED.VAG";
+            constexpr std::uint64_t kOverVagCeiling =
+                48ULL + 4ULL * 1024ULL * 1024ULL + 2032ULL + 1ULL;
+            {
+                std::ofstream out(huge_vag_path, std::ios::binary | std::ios::trunc);
+                out.seekp(static_cast<std::streamoff>(kOverVagCeiling - 1U), std::ios::beg);
+                out.put('\0');
+                Check(out.good(), "sparse oversized direct .VAG file written");
+            }
+            auto svc = omega::content::GameDataService::Open({.root = oversized_vag_dir});
+            Check(svc.has_value(), "oversized direct-VAG service opens");
+            if (svc)
+            {
+                auto res = svc->LoadLevelAudioClips("minsk");
+                CheckDecodeError(res, omega::asset::DecodeErrorCode::LimitExceeded,
+                    "direct .VAG exceeding fixed VAG preflight ceiling is rejected pre-read");
+                if (!res)
+                    check_no_host_path(
+                        res.error(), "oversized direct .VAG error omits host path");
+            }
+
+            // Also verify direct .VAG capped by maximum_data_hog_bytes.
+            Check(WriteBytes(huge_vag_path, vag_alpha), "small direct .VAG replaces sparse file");
+            auto small_cap_cfg = omega::content::GameDataServiceConfig{.root = oversized_vag_dir};
+            small_cap_cfg.maximum_data_hog_bytes = vag_alpha.size() - 1U;
+            auto small_cap_svc =
+                omega::content::GameDataService::Open(std::move(small_cap_cfg));
+            Check(small_cap_svc.has_value(), "small maximum_data_hog_bytes service opens");
+            if (small_cap_svc)
+            {
+                CheckDecodeError(small_cap_svc->LoadLevelAudioClips("minsk"),
+                    omega::asset::DecodeErrorCode::LimitExceeded,
+                    "direct .VAG exceeding maximum_data_hog_bytes is rejected pre-read");
+            }
+        }
+    }
+
+    // LoadLevelVisualGeometryDiagnostic synthetic ISO tests.
+    {
+        const auto check_reconciled = [&](
+                                          const omega::content::LevelVisualGeometryDiagnosticReport&
+                                              report,
+                                          const std::string_view label) {
+            const std::uint64_t accounted =
+                static_cast<std::uint64_t>(report.decoded_cells) +
+                static_cast<std::uint64_t>(report.unsupported_variant_cells) +
+                static_cast<std::uint64_t>(report.malformed_cells) +
+                static_cast<std::uint64_t>(report.limit_skipped_cells);
+            Check(accounted == report.total_manifest_cells &&
+                      report.decoded_cells == report.geometry.terrain_cells.size() &&
+                      report.decoded_cells == report.decoded_cell_indices.size() &&
+                      report.truncated_by_budget == (report.limit_skipped_cells > 0U),
+                label);
+        };
+
+        const auto diag_vum0 = MakeVumWithVisualGeometry("BASE.TDX", 2.0F, 6.0F, 3U);
+        // Fill-mode STCYCL (CL=1, WL=2 -> WL > CL) returns DecodeErrorCode::UnsupportedVariant.
+        const std::vector<std::byte> fill_stcycl_vif{
+            std::byte{0x01}, std::byte{0x02}, std::byte{0x00}, std::byte{0x01}};
+        const auto diag_vum1_unsupported = MakeVumWithCustomVif("UNSP.TDX", fill_stcycl_vif);
+        const auto diag_vum2 = MakeVumWithVisualGeometry("CELL.TDX", -10.0F, -6.0F, 4U);
+
+        std::vector<std::byte> bad_anchor_vif;
+        AppendVifCode(bad_anchor_vif, 0x6CU, 2U);
+        AppendF32(bad_anchor_vif, 2.0e6F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 1.0F);
+        AppendF32(bad_anchor_vif, 3.0e6F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 0.0F);
+        AppendF32(bad_anchor_vif, 1.0F);
+        const auto diag_vum_bad_anchor = MakeVumWithCustomVif("BAD0.TDX", bad_anchor_vif);
+        auto diag_vum_extreme_materials = diag_vum0;
+        WriteU32(diag_vum_extreme_materials, 24U, 0xFFFFFFFFU);
+
+        const auto diag_cell0 = MakeCellHog(
+            "CELL0.VUM", diag_vum0, {HogMember{.name = "C0.COL", .payload = col_a}});
+        const auto diag_cell1_unsupported = MakeCellHog(
+            "CELL1.VUM", diag_vum1_unsupported, {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell2 = MakeCellHog(
+            "CELL2.VUM", diag_vum2, {HogMember{.name = "C2.COL", .payload = col_b}});
+
+        const auto diag_cell_truncated_vum = MakeCellHog(
+            "CELL1.VUM", Bytes("not-vum"), {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell_bad_anchor = MakeCellHog(
+            "CELL2.VUM", diag_vum_bad_anchor, {HogMember{.name = "C2.COL", .payload = col_b}});
+        const auto diag_cell_extreme_materials = MakeCellHog(
+            "CELL1.VUM", diag_vum_extreme_materials, {HogMember{.name = "C1.COL", .payload = col_a}});
+        const auto diag_cell_no_vum = MakeHog(
+            {HogMember{.name = "C0.COL", .payload = col_a}}, 11U);
+
+        const auto diag_pop3 = MakeMultiCellPop({"CELL0.VUM", "CELL1.VUM", "CELL2.VUM"});
+        const auto diag_pop2 = MakeMultiCellPop({"CELL0.VUM", "CELL1.VUM"});
+        const auto diag_pop1 = MakeMultiCellPop({"CELL0.VUM"});
+
+        const auto diag_data_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell1_unsupported},
+            HogMember{.name = "CELL2.HOG", .payload = diag_cell2},
+        });
+        const auto diag_malformed_vums_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell_truncated_vum},
+            HogMember{.name = "CELL2.HOG", .payload = diag_cell_bad_anchor},
+        });
+        const auto diag_extreme_materials_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{.name = "CELL1.HOG", .payload = diag_cell_extreme_materials},
+        });
+        const auto diag_corrupt_cell_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell0},
+            HogMember{
+                .name = "CELL1.HOG",
+                .payload = Bytes("corrupt-nested-cell-hog-payload-over-24-bytes"),
+            },
+        });
+        const auto diag_no_vum_data_hog = MakeHog({
+            HogMember{.name = "CELL0.HOG", .payload = diag_cell_no_vum},
+        });
+
+        SyntheticIsoDir diag_root{
+            .name = "",
+            .files =
+                {
+                    SyntheticIsoFile{
+                        .name = "SYSTEM.CNF",
+                        .payload = Bytes("BOOT2 = cdrom0:\\SCUS_972.64;1\r\n"),
+                    },
+                    SyntheticIsoFile{
+                        .name = "SCUS_972.64",
+                        .payload = Bytes("synthetic boot placeholder"),
+                    },
+                },
+            .subdirs =
+                {
+                    SyntheticIsoDir{
+                        .name = "GAMEDATA",
+                        .files = {},
+                        .subdirs =
+                            {
+                                SyntheticIsoDir{
+                                    .name = "MINSK",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop3},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG", .payload = diag_data_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "MALFORM1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop3},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_malformed_vums_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "MALFORM2",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop2},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_extreme_materials_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADDATA",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = Bytes("not-a-valid-data-hog")},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "BADCELL",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop2},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_corrupt_cell_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                                SyntheticIsoDir{
+                                    .name = "NOVUM1",
+                                    .files =
+                                        {
+                                            SyntheticIsoFile{
+                                                .name = "DATA.POP", .payload = diag_pop1},
+                                            SyntheticIsoFile{
+                                                .name = "DATA.HOG",
+                                                .payload = diag_no_vum_data_hog},
+                                            SyntheticIsoFile{
+                                                .name = "TEX.HOG", .payload = MakeEmptyHog()},
+                                            SyntheticIsoFile{
+                                                .name = "MAPTEX.HOG", .payload = MakeEmptyHog()},
+                                        },
+                                    .subdirs = {},
+                                },
+                            },
+                    },
+                },
+        };
+
+        const auto diag_iso_path = iso_dir / (sentinel + "-visual-diag.iso");
+        Check(WriteBytes(diag_iso_path, BuildSyntheticIso9660Image(diag_root)),
+            "visual-geometry diagnostic synthetic ISO image is written");
+
+        auto diag_service = omega::content::GameDataService::Open({.root = diag_iso_path});
+        Check(diag_service.has_value(), "visual-geometry diagnostic ISO service opens");
+        if (diag_service)
+        {
+            auto manifest = diag_service->LoadLevelManifest("minsk");
+            Check(manifest && manifest->terrain_cells.size() == 3U,
+                "diagnostic 3-cell ISO manifest loads cleanly");
+            if (manifest)
+            {
+                // Strict loader fails closed on UnsupportedVariant in cell 1.
+                auto strict_res = diag_service->LoadLevelVisualGeometry(*manifest);
+                CheckDecodeError(strict_res, omega::asset::DecodeErrorCode::UnsupportedVariant,
+                    "strict LoadLevelVisualGeometry still fails closed on UnsupportedVariant cell");
+
+                // Fail-soft diagnostic loader returns cells 0 and 2 and counts cell 1 honestly.
+                auto diag_res = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest);
+                Check(diag_res.has_value(),
+                    "LoadLevelVisualGeometryDiagnostic succeeds across mixed UnsupportedVariant cells");
+                if (diag_res)
+                {
+                    check_reconciled(*diag_res,
+                        "diagnostic report reconciles decoded + skipped counters to manifest total");
+                    Check(diag_res->total_manifest_cells == 3U &&
+                              diag_res->cells_attempted == 3U &&
+                              diag_res->decoded_cells == 2U &&
+                              diag_res->unsupported_variant_cells == 1U &&
+                              diag_res->malformed_cells == 0U &&
+                              diag_res->limit_skipped_cells == 0U &&
+                              !diag_res->truncated_by_budget &&
+                              diag_res->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U, 2U} &&
+                              diag_res->geometry.terrain_cells.size() == 2U,
+                        "diagnostic report records exact counts and preserves cell indices {0, 2}");
+                    if (diag_res->geometry.terrain_cells.size() == 2U)
+                    {
+                        const auto& c0 = diag_res->geometry.terrain_cells[0];
+                        const auto& c2 = diag_res->geometry.terrain_cells[1];
+                        Check(c0.meshes.size() == 1U && c0.meshes[0].positions.size() == 3U &&
+                                  c0.meshes[0].triangle_indices.size() == 3U &&
+                                  std::fabs(c0.meshes[0].positions[0].x - 4.0F) < 0.02F,
+                            "diagnostic cell 0 preserves expected decoded geometry");
+                        Check(c2.meshes.size() == 1U && c2.meshes[0].positions.size() == 4U &&
+                                  c2.meshes[0].triangle_indices.size() == 6U &&
+                                  std::fabs(c2.meshes[0].positions[0].x - (-8.0F)) < 0.02F,
+                            "diagnostic cell 2 preserves expected decoded geometry");
+                    }
+                }
+
+                // max_cells = 1 caps attempted cells and reconciles remaining cells to limit_skipped.
+                auto capped1 = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest, 1U);
+                Check(capped1.has_value(),
+                    "LoadLevelVisualGeometryDiagnostic max_cells=1 succeeds");
+                if (capped1)
+                {
+                    check_reconciled(*capped1,
+                        "max_cells=1 diagnostic report reconciles to total_manifest_cells");
+                    Check(capped1->total_manifest_cells == 3U &&
+                              capped1->cells_attempted == 1U &&
+                              capped1->decoded_cells == 1U &&
+                              capped1->unsupported_variant_cells == 0U &&
+                              capped1->malformed_cells == 0U &&
+                              capped1->limit_skipped_cells == 2U &&
+                              capped1->truncated_by_budget &&
+                              capped1->decoded_cell_indices == std::vector<std::uint32_t>{0U} &&
+                              capped1->geometry.terrain_cells.size() == 1U,
+                        "max_cells=1 returns cell 0, skips 2 cells, and sets truncated_by_budget");
+                }
+
+                // Empty manifest succeeds with zero counts and no truncation.
+                auto empty_manifest = *manifest;
+                empty_manifest.terrain_cells.clear();
+                auto empty_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(empty_manifest);
+                Check(empty_diag && empty_diag->total_manifest_cells == 0U &&
+                          empty_diag->cells_attempted == 0U &&
+                          empty_diag->decoded_cells == 0U &&
+                          empty_diag->unsupported_variant_cells == 0U &&
+                          empty_diag->malformed_cells == 0U &&
+                          empty_diag->limit_skipped_cells == 0U &&
+                          !empty_diag->truncated_by_budget &&
+                          empty_diag->decoded_cell_indices.empty() &&
+                          empty_diag->geometry.terrain_cells.empty(),
+                    "empty manifest produces clean zeroed diagnostic report");
+
+                // Tight decode_limits.maximum_output_bytes keeps cell 0 and skips over-budget cells.
+                constexpr std::uint64_t cell0_output_bytes =
+                    sizeof(omega::retail::VumVisualGeometryIR) +
+                    sizeof(omega::retail::VumVisualMeshIR) +
+                    3U * (sizeof(omega::asset::Float3IR) + sizeof(std::array<float, 2>) +
+                             sizeof(omega::asset::Float3IR)) +
+                    3U * sizeof(std::uint32_t);
+                {
+                    // Exact fit for cell 0 plus root struct for cell 1, too small for cell 2 mesh.
+                    auto tight_out_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    tight_out_cfg.decode_limits.maximum_output_bytes =
+                        sizeof(omega::content::LevelVisualGeometryIR) + cell0_output_bytes +
+                        sizeof(omega::retail::VumVisualGeometryIR);
+                    auto tight_out_svc =
+                        omega::content::GameDataService::Open(std::move(tight_out_cfg));
+                    Check(tight_out_svc.has_value(),
+                        "tight output-budget diagnostic ISO service opens");
+                    if (tight_out_svc)
+                    {
+                        auto tight_res =
+                            tight_out_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(tight_res.has_value(),
+                            "tight maximum_output_bytes diagnostic call succeeds with partial cells");
+                        if (tight_res)
+                        {
+                            check_reconciled(*tight_res,
+                                "tight output-budget report reconciles to total_manifest_cells");
+                            Check(tight_res->total_manifest_cells == 3U &&
+                                      tight_res->cells_attempted == 3U &&
+                                      tight_res->decoded_cells == 1U &&
+                                      tight_res->unsupported_variant_cells == 1U &&
+                                      tight_res->malformed_cells == 0U &&
+                                      tight_res->limit_skipped_cells == 1U &&
+                                      tight_res->truncated_by_budget &&
+                                      tight_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U} &&
+                                      tight_res->geometry.terrain_cells.size() == 1U,
+                                "tight output budget retains cell 0, classifies cell 1 unsupported, and skips cell 2");
+                        }
+                    }
+                }
+                {
+                    // Exact fit for cell 0 only (zero output headroom left after cell 0).
+                    auto exact_cell0_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    exact_cell0_cfg.decode_limits.maximum_output_bytes =
+                        sizeof(omega::content::LevelVisualGeometryIR) + cell0_output_bytes;
+                    auto exact_cell0_svc =
+                        omega::content::GameDataService::Open(std::move(exact_cell0_cfg));
+                    Check(exact_cell0_svc.has_value(),
+                        "exact-cell0 output-budget diagnostic ISO service opens");
+                    if (exact_cell0_svc)
+                    {
+                        auto exact_res =
+                            exact_cell0_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(exact_res.has_value(),
+                            "exact-cell0 output budget returns cell 0 and skips remaining cells");
+                        if (exact_res)
+                        {
+                            check_reconciled(*exact_res,
+                                "exact-cell0 report reconciles to total_manifest_cells");
+                            Check(exact_res->decoded_cells == 1U &&
+                                      exact_res->limit_skipped_cells == 2U &&
+                                      exact_res->truncated_by_budget &&
+                                      exact_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "zero remaining output bytes skips subsequent cells without error");
+                        }
+                    }
+                }
+
+                // Tight maximum_nested_hog_bytes skips oversized cell 2 while retaining cell 0.
+                {
+                    auto nested_cap_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    nested_cap_cfg.maximum_nested_hog_bytes =
+                        std::max(diag_cell0.size(), diag_cell1_unsupported.size());
+                    Check(diag_cell2.size() > nested_cap_cfg.maximum_nested_hog_bytes,
+                        "diagnostic cell 2 exceeds nested-HOG cap chosen from cells 0 and 1");
+                    auto nested_cap_svc =
+                        omega::content::GameDataService::Open(std::move(nested_cap_cfg));
+                    Check(nested_cap_svc.has_value(),
+                        "nested-HOG cap diagnostic ISO service opens");
+                    if (nested_cap_svc)
+                    {
+                        auto nested_res =
+                            nested_cap_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(nested_res.has_value(),
+                            "nested-HOG cap skips oversized cell and retains smaller cells");
+                        if (nested_res)
+                        {
+                            check_reconciled(*nested_res,
+                                "nested-HOG cap report reconciles to total_manifest_cells");
+                            Check(nested_res->decoded_cells == 1U &&
+                                      nested_res->unsupported_variant_cells == 1U &&
+                                      nested_res->limit_skipped_cells == 1U &&
+                                      nested_res->truncated_by_budget &&
+                                      nested_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "nested-HOG cap skips cell 2 atomically and counts it as limit_skipped");
+                        }
+                    }
+                }
+
+                // Caller-tightened maximum_items (< standalone default) remains enforced rather
+                // than being widened by the whole-level diagnostic default item allowance.
+                {
+                    auto tight_items_cfg =
+                        omega::content::GameDataServiceConfig{.root = diag_iso_path};
+                    tight_items_cfg.decode_limits.maximum_items = 30U;
+                    auto tight_items_svc =
+                        omega::content::GameDataService::Open(std::move(tight_items_cfg));
+                    Check(tight_items_svc.has_value(),
+                        "tight maximum_items diagnostic ISO service opens");
+                    if (tight_items_svc)
+                    {
+                        auto tight_items_res =
+                            tight_items_svc->LoadLevelVisualGeometryDiagnostic(*manifest);
+                        Check(tight_items_res.has_value(),
+                            "tight maximum_items diagnostic call succeeds with partial cells");
+                        if (tight_items_res)
+                        {
+                            check_reconciled(*tight_items_res,
+                                "tight maximum_items report reconciles to total_manifest_cells");
+                            Check(tight_items_res->decoded_cells == 1U &&
+                                      tight_items_res->unsupported_variant_cells == 1U &&
+                                      tight_items_res->limit_skipped_cells == 1U &&
+                                      tight_items_res->truncated_by_budget &&
+                                      tight_items_res->decoded_cell_indices ==
+                                          std::vector<std::uint32_t>{0U},
+                                "caller-tightened maximum_items retains cell 0 and skips cell 2");
+                        }
+                    }
+                }
+            }
+
+            // Malformed / truncated VUM payloads are counted under malformed_cells.
+            auto malform_manifest = diag_service->LoadLevelManifest("malform1");
+            Check(malform_manifest && malform_manifest->terrain_cells.size() == 3U,
+                "malformed-VUM 3-cell manifest loads");
+            if (malform_manifest)
+            {
+                auto malform_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(*malform_manifest);
+                Check(malform_diag.has_value(),
+                    "diagnostic loader skips truncated and malformed VUM payloads");
+                if (malform_diag)
+                {
+                    check_reconciled(*malform_diag,
+                        "malformed-VUM diagnostic report reconciles to total_manifest_cells");
+                    Check(malform_diag->total_manifest_cells == 3U &&
+                              malform_diag->cells_attempted == 3U &&
+                              malform_diag->decoded_cells == 1U &&
+                              malform_diag->unsupported_variant_cells == 0U &&
+                              malform_diag->malformed_cells == 2U &&
+                              malform_diag->limit_skipped_cells == 0U &&
+                              !malform_diag->truncated_by_budget &&
+                              malform_diag->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U},
+                        "truncated and out-of-range-anchor VUM cells count as malformed_cells");
+                }
+            }
+
+            // Corrupt extreme header counts count as malformed_cells, never truncated_by_budget.
+            auto malform2_manifest = diag_service->LoadLevelManifest("malform2");
+            Check(malform2_manifest && malform2_manifest->terrain_cells.size() == 2U,
+                "corrupt-header VUM 2-cell manifest loads");
+            if (malform2_manifest)
+            {
+                auto malform2_diag =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(*malform2_manifest);
+                Check(malform2_diag.has_value(),
+                    "diagnostic loader skips corrupt-header VUM payload without aborting");
+                if (malform2_diag)
+                {
+                    check_reconciled(*malform2_diag,
+                        "corrupt-header VUM diagnostic report reconciles to total_manifest_cells");
+                    Check(malform2_diag->total_manifest_cells == 2U &&
+                              malform2_diag->cells_attempted == 2U &&
+                              malform2_diag->decoded_cells == 1U &&
+                              malform2_diag->unsupported_variant_cells == 0U &&
+                              malform2_diag->malformed_cells == 1U &&
+                              malform2_diag->limit_skipped_cells == 0U &&
+                              !malform2_diag->truncated_by_budget &&
+                              malform2_diag->decoded_cell_indices ==
+                                  std::vector<std::uint32_t>{0U},
+                        "corrupt-header VUM cell counts as malformed_cells with truncated_by_budget=false");
+                }
+            }
+
+            // Container/archive corruption and broken references still fail closed.
+            if (manifest)
+            {
+                auto bad_data_manifest = *manifest;
+                bad_data_manifest.data_hog_source.game_path = "GAMEDATA/BADDATA/DATA.HOG";
+                auto bad_data_res =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(bad_data_manifest);
+                CheckError(bad_data_res, omega::content::GameDataErrorCode::MalformedArchive,
+                    "diagnostic loader fails closed with MalformedArchive on corrupt DATA.HOG");
+                if (!bad_data_res)
+                    check_no_host_path(
+                        bad_data_res.error(), "corrupt DATA.HOG error omits host path");
+
+                auto missing_cell_manifest = *manifest;
+                missing_cell_manifest.terrain_cells[1].data_hog_entry = "MISSING.HOG";
+                auto missing_cell_res =
+                    diag_service->LoadLevelVisualGeometryDiagnostic(missing_cell_manifest);
+                CheckDecodeError(missing_cell_res, omega::asset::DecodeErrorCode::InvalidReference,
+                    "diagnostic loader fails closed with DecodeFailed on missing cell entry");
+                if (!missing_cell_res)
+                    check_no_host_path(
+                        missing_cell_res.error(), "missing cell entry error omits host path");
+            }
+
+            auto bad_cell_manifest = diag_service->LoadLevelManifest("badcell");
+            Check(bad_cell_manifest.has_value(), "corrupt cell-HOG manifest loads");
+            if (bad_cell_manifest)
+            {
+                auto res = diag_service->LoadLevelVisualGeometryDiagnostic(*bad_cell_manifest);
+                CheckError(res, omega::content::GameDataErrorCode::MalformedArchive,
+                    "diagnostic loader fails closed with MalformedArchive on corrupt cell HOG");
+                if (!res)
+                    check_no_host_path(res.error(), "corrupt cell HOG error omits host path");
+            }
+
+            auto no_vum_manifest = diag_service->LoadLevelManifest("novum1");
+            Check(no_vum_manifest.has_value(), "missing VUM-member manifest loads");
+            if (no_vum_manifest)
+            {
+                auto res = diag_service->LoadLevelVisualGeometryDiagnostic(*no_vum_manifest);
+                CheckDecodeError(res, omega::asset::DecodeErrorCode::InvalidReference,
+                    "diagnostic loader fails closed with DecodeFailed when cell HOG lacks VUM");
+                if (!res)
+                    check_no_host_path(res.error(), "missing VUM member error omits host path");
+            }
+
+            // Moved-from service fails closed with ForeignService.
+            if (manifest)
+            {
+                omega::content::GameDataService moved_diag_service = std::move(*diag_service);
+                (void)moved_diag_service;
+                auto moved_res = diag_service->LoadLevelVisualGeometryDiagnostic(*manifest);
+                CheckError(moved_res, omega::content::GameDataErrorCode::ForeignService,
+                    "moved-from service LoadLevelVisualGeometryDiagnostic fails with ForeignService");
+                if (!moved_res)
+                    check_no_host_path(
+                        moved_res.error(), "moved-from diagnostic error omits host path");
+            }
+        }
+    }
+
+    std::filesystem::remove_all(iso_dir, dir_error);
+    Check(!dir_error, "rich ISO test temporary directory is removed");
+}
+
+void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
+{
+    static_assert(omega::content::kMaxAgentBodyVariants == 12U);
+    static_assert(omega::content::kMaxAgentHeadVariants == 12U);
+    static_assert(omega::content::PackAgentVariant(3U, 7U) == 0x0703U);
+    static_assert(omega::content::UnpackAgentBodyVariant(0x0703U) == 3U);
+    static_assert(omega::content::UnpackAgentHeadVariant(0x0703U) == 7U);
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-wave30-core-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+
+    auto push_u8 = [](std::vector<std::byte>& out, const std::uint8_t v) {
+        out.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& out, const std::uint16_t v) {
+        push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto push_u32 = [&](std::vector<std::byte>& out, const std::uint32_t v) {
+        push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+    };
+    auto push_f32 = [&](std::vector<std::byte>& out, const float v) {
+        push_u32(out, std::bit_cast<std::uint32_t>(v));
+    };
+    auto push_vif = [&](std::vector<std::byte>& out, const std::uint8_t cmd,
+                        const std::uint8_t num, const std::uint16_t imm) {
+        push_u32(out, static_cast<std::uint32_t>(imm) |
+                          (static_cast<std::uint32_t>(num) << 16U) |
+                          (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+
+    auto build_skel21 = [&](const float neck_z_bias) {
+        std::vector<std::byte> out;
+        push_u32(out, 21U);
+        push_u32(out, 0U);
+        push_u32(out, 0U);
+        push_u32(out, 0U);
+        for (std::uint32_t i = 0U; i < 21U; ++i)
+        {
+            const std::int8_t parent =
+                (i == 0U) ? static_cast<std::int8_t>(-1) : static_cast<std::int8_t>(i - 1U);
+            push_u8(out, static_cast<std::uint8_t>(parent));
+            push_u8(out, static_cast<std::uint8_t>(i));
+            push_u8(out, 0U);
+            push_u8(out, 0U);
+            push_u32(out, 0U);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+            push_f32(out, i == 0U ? 0.0F : (0.12F + (i == 9U ? neck_z_bias : 0.0F)));
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+        }
+        return out;
+    };
+
+    auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
+                              const float z0, const float z1,
+                              const std::int16_t nx_fp = 0, const std::int16_t ny_fp = 256,
+                              const std::int16_t nz_fp = 0) {
+        const auto to_fp = [](const float v) -> std::int16_t {
+            return static_cast<std::int16_t>(std::lround(v * 256.0F));
+        };
+        const std::array<std::array<std::int16_t, 3>, 4> pts{{
+            {to_fp(x0), 0, to_fp(z0)},
+            {to_fp(x0 + 0.5F), 0, to_fp(z0)},
+            {to_fp(x0), 0, to_fp(z1)},
+            {to_fp(x0 + 0.5F), 0, to_fp(z1)},
+        }};
+        const auto vu1_reg = static_cast<std::uint16_t>(133U + bone_index * 7U);
+
+        std::vector<std::byte> chunk;
+        push_vif(chunk, 0x6CU, 1U, 117U);
+        push_f32(chunk, 0.0F);
+        push_f32(chunk, 1.0F);
+        push_f32(chunk, -1.0F);
+        push_f32(chunk, 16.0F);
+
+        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, vu1_reg);
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+
+        push_vif(chunk, 0x05U, 0U, 1U);
+        push_vif(chunk, 0x6DU, 8U, 0x4004U);
+        for (const auto& pt : pts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[0]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
+        }
+
+        push_vif(chunk, 0x05U, 0U, 0U);
+        push_vif(chunk, 0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+
+        push_vif(chunk, 0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            push_u32(chunk, 0U);
+
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, 4U);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+
+    auto build_skl_manifest = [](const std::string_view skel_file,
+                                 const std::initializer_list<std::pair<std::string_view,
+                                                                       std::string_view>> parts) {
+        std::string text = "NONE_BON\r\nPRESET\r\nNONE_SHADOW\r\n";
+        text.append(skel_file);
+        text += "\r\n";
+        for (const auto& [skm, tdx] : parts)
+        {
+            text.append(skm);
+            text += "\r\n";
+            text.append(tdx);
+            text += "\r\n";
+        }
+        return Bytes(text);
+    };
+
+    auto build_gun_rig = [&](const float barrel_span) {
+        std::vector<std::byte> buf;
+        for (int j = 0; j < 2; ++j)
+        {
+            push_f32(buf, 0.0F);
+            push_f32(buf, 0.0F);
+            push_f32(buf, 0.0F);
+            push_f32(buf, 1.0F);
+            push_f32(buf, j == 0 ? 0.0F : barrel_span);
+            push_f32(buf, 0.0F);
+            push_f32(buf, 0.0F);
+            push_u32(buf, 0U);
+        }
+        push_f32(buf, 0.0F);
+        push_f32(buf, 0.0F);
+        push_f32(buf, 0.0F);
+        push_u32(buf, 1U);
+        return buf;
+    };
+
+    auto build_adpcm_block = [](const std::uint8_t pred, const std::uint8_t shift,
+                                const std::uint8_t flags, const std::uint8_t nibble_pair) {
+        std::array<std::byte, 16> blk{};
+        blk[0] = static_cast<std::byte>(((pred & 0x0FU) << 4U) | (shift & 0x0FU));
+        blk[1] = static_cast<std::byte>(flags);
+        for (std::size_t i = 2U; i < 16U; ++i)
+            blk[i] = static_cast<std::byte>(nibble_pair);
+        return blk;
+    };
+
+    auto build_bnk = [&](const std::vector<std::array<std::byte, 16>>& blocks) {
+        constexpr std::uint32_t kTableBytes = 16U;
+        const auto payload_bytes = static_cast<std::uint32_t>(blocks.size() * 16U);
+        std::vector<std::byte> out;
+        push_u32(out, 3U);
+        push_u32(out, 2U);
+        push_u32(out, 24U);
+        push_u32(out, kTableBytes);
+        push_u32(out, 24U + kTableBytes);
+        push_u32(out, payload_bytes);
+        out.push_back(std::byte{'S'});
+        out.push_back(std::byte{'B'});
+        out.push_back(std::byte{'N'});
+        out.push_back(std::byte{'K'});
+        push_u32(out, 3U);
+        push_u32(out, 12U);
+        push_u32(out, 0U);
+        for (const auto& blk : blocks)
+            out.insert(out.end(), blk.begin(), blk.end());
+        return out;
+    };
+
+    // Build synthetic .BNK containing:
+    // - 2-block lead-out (< 4 blocks, skipped)
+    // - 4-block quiet clip (peak < 64, skipped)
+    // - 620-block ambient stream (truncated to 600 blocks = 0.7619s > 0.75s, excluded from cues)
+    // - 5-block cue 1 + exact duplicate 5-block cue 1 (deduplicated!)
+    // - 14-block cue 2 (distinct duration/energy)
+    // - 28-block cue 3 (distinct duration/energy)
+    std::vector<std::array<std::byte, 16>> bnk_blocks;
+    bnk_blocks.push_back(build_adpcm_block(0U, 3U, 0x00U, 0x52U));
+    bnk_blocks.push_back(build_adpcm_block(0U, 3U, 0x01U, 0x52U));
+    for (std::size_t i = 0U; i < 4U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(0U, 12U, i == 3U ? 0x01U : 0x00U, 0x11U));
+    for (std::size_t i = 0U; i < 620U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(1U, 4U, i == 619U ? 0x01U : 0x00U, 0x4AU));
+    for (int dup = 0; dup < 2; ++dup)
+    {
+        for (std::size_t i = 0U; i < 5U; ++i)
+            bnk_blocks.push_back(build_adpcm_block(2U, 2U, i == 4U ? 0x01U : 0x00U, 0x6AU));
+    }
+    for (std::size_t i = 0U; i < 14U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(1U, 5U, i == 13U ? 0x01U : 0x00U, 0x3DU));
+    for (std::size_t i = 0U; i < 28U; ++i)
+        bnk_blocks.push_back(build_adpcm_block(3U, 3U, i == 27U ? 0x01U : 0x00U, 0x79U));
+    const auto combat_bnk = build_bnk(bnk_blocks);
+
+    std::vector<HogMember> char_members{
+        HogMember{.name = "HERO_0.SKEL", .payload = build_skel21(0.0F)},
+        HogMember{.name = "OTHER_1.SKEL", .payload = build_skel21(0.15F)},
+        HogMember{.name = "TEX0.TDX", .payload = MakeDirect24Tdx(0x10U)},
+        HogMember{.name = "TEX1.TDX", .payload = MakeDirect24Tdx(0x30U)},
+        HogMember{.name = "TEX2.TDX", .payload = MakeDirect24Tdx(0x50U)},
+        HogMember{.name = "TEX3.TDX", .payload = MakeDirect24Tdx(0x70U)},
+        // Suit A body parts (8 parts, !uses_joint_14, x = 0.0)
+        HogMember{.name = "SA_TORSO1.SKM", .payload = build_quad_skm(2U, 0.0F, 0.0F, 0.6F)},
+        HogMember{.name = "SA_TORSO2.SKM", .payload = build_quad_skm(5U, 0.0F, 0.6F, 1.1F)},
+        HogMember{.name = "SA_SHL.SKM", .payload = build_quad_skm(8U, 0.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SA_SHR.SKM", .payload = build_quad_skm(10U, 0.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SA_ARML.SKM", .payload = build_quad_skm(17U, 0.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SA_ARMR.SKM", .payload = build_quad_skm(18U, 0.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SA_LEGL.SKM", .payload = build_quad_skm(12U, 0.0F, -3.0F, 0.0F)},
+        HogMember{.name = "SA_LEGR.SKM", .payload = build_quad_skm(16U, 0.0F, -3.0F, 0.0F)},
+        // Headless Base Suit B parts (9 parts, !uses_joint_14, x = 2.0)
+        HogMember{.name = "SB_TORSO1.SKM", .payload = build_quad_skm(2U, 2.0F, 0.0F, 0.6F)},
+        HogMember{.name = "SB_TORSO2.SKM", .payload = build_quad_skm(5U, 2.0F, 0.6F, 1.1F)},
+        HogMember{.name = "SB_PACK.SKM", .payload = build_quad_skm(5U, 2.0F, 0.4F, 1.0F)},
+        HogMember{.name = "SB_SHL.SKM", .payload = build_quad_skm(8U, 2.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SB_SHR.SKM", .payload = build_quad_skm(10U, 2.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SB_ARML.SKM", .payload = build_quad_skm(19U, 2.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SB_ARMR.SKM", .payload = build_quad_skm(20U, 2.0F, 0.2F, 1.0F)},
+        HogMember{.name = "SB_LEGL.SKM", .payload = build_quad_skm(12U, 2.0F, -3.0F, 0.0F)},
+        HogMember{.name = "SB_LEGR.SKM", .payload = build_quad_skm(16U, 2.0F, -3.0F, 0.0F)},
+        // Head clusters on joint 14 (HEAD_B* carry distinct +Z normals to test modular normal merge)
+        HogMember{.name = "HEAD_A.SKM", .payload = build_quad_skm(14U, 0.0F, 1.6F, 2.10F)},
+        HogMember{.name = "HEAD_B1.SKM",
+            .payload = build_quad_skm(14U, 0.25F, 1.6F, 2.00F, 0, 0, 256)},
+        HogMember{.name = "HEAD_B2.SKM",
+            .payload = build_quad_skm(14U, 0.25F, 2.00F, 2.35F, 0, 0, 256)},
+        HogMember{.name = "HEAD_OTHER.SKM",
+            .payload = build_quad_skm(14U, -1.0F, 1.6F, 2.90F, 256, 0, 0)},
+        // 1. AGENT_A.SKL (headed on HERO_0.SKEL: 8 Suit A + 1 HEAD_A = 9 parts)
+        HogMember{
+            .name = "A_AGENT1.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX0"},
+                }),
+        },
+        // 2. AGENT_B.SKL (headed on HERO_0.SKEL: 8 Suit A + 2 HEAD_B* = 10 parts)
+        HogMember{
+            .name = "B_AGENT2.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
+                }),
+        },
+        // 3. C_OTHER_SKEL.SKL (headed on OTHER_1.SKEL: 8 Suit A + HEAD_OTHER = 9 parts)
+        HogMember{
+            .name = "C_OTHER.SKL",
+            .payload = build_skl_manifest("OTHER_1.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"},   {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},      {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},     {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},     {"SA_LEGR", "TEX3"},
+                    {"HEAD_OTHER", "TEX3"},
+                }),
+        },
+        // 4. D_BASE_SUIT.SKL (headless full-body base suit on HERO_0.SKEL: 9 parts, 0 joint-14)
+        HogMember{
+            .name = "D_BASESUIT.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SB_TORSO1", "TEX0"}, {"SB_TORSO2", "TEX0"}, {"SB_PACK", "TEX1"},
+                    {"SB_SHL", "TEX1"},    {"SB_SHR", "TEX1"},    {"SB_ARML", "TEX2"},
+                    {"SB_ARMR", "TEX2"},   {"SB_LEGL", "TEX3"},   {"SB_LEGR", "TEX3"},
+                }),
+        },
+    };
+
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "MINSK", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "QUIET", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "WPNTEST", dir_error);
+
+    auto build_strip_skm = [&](const std::uint8_t vert_count, const float x0, const float x1,
+                               const float y1, const float z1, const std::int16_t nx_fp,
+                               const std::int16_t ny_fp, const std::int16_t nz_fp) {
+        const auto to_fp = [](const float v) -> std::int16_t {
+            return static_cast<std::int16_t>(std::lround(v * 256.0F));
+        };
+        std::vector<std::byte> chunk;
+        push_vif(chunk, 0x6CU, 1U, 117U);
+        push_f32(chunk, 0.0F);
+        push_f32(chunk, 1.0F);
+        push_f32(chunk, -1.0F);
+        push_f32(chunk, 16.0F);
+        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+        push_u16(chunk, 0U);
+        push_u16(chunk, vert_count);
+        push_u16(chunk, 133U);
+        push_u16(chunk, 0U);
+        push_u16(chunk, vert_count);
+        push_u16(chunk, vert_count);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(chunk, 0x05U, 0U, 1U);
+        push_vif(chunk, 0x6DU, static_cast<std::uint8_t>(vert_count * 2U), 0x4004U);
+        for (std::uint8_t i = 0U; i < vert_count; ++i)
+        {
+            const float t = vert_count > 1U
+                                ? static_cast<float>(i) / static_cast<float>(vert_count - 1U)
+                                : 0.0F;
+            const float px = x0 + (x1 - x0) * t;
+            const float py = (i & 1U) != 0U ? y1 : 0.0F;
+            const float pz = (i & 2U) != 0U ? z1 : 0.0F;
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(px)) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(py)) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(pz)) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
+        }
+        push_vif(chunk, 0x05U, 0U, 0U);
+        const auto adc_qwords = static_cast<std::uint8_t>((vert_count + 3U) / 4U);
+        push_vif(chunk, 0x6EU, adc_qwords, 80U);
+        for (std::uint8_t vi = 0U; vi < adc_qwords * 4U; ++vi)
+        {
+            if (vi < vert_count)
+                push_u8(chunk, static_cast<std::uint8_t>((vi < 2U ? 0x80U : 0x00U) | vi));
+            else
+                push_u8(chunk, 0x80U);
+        }
+        push_vif(chunk, 0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            push_u32(chunk, 0U);
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, vert_count);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+    const auto wpn_hog = MakeHog({
+        HogMember{.name = "GUNSKL.GUN", .payload = build_gun_rig(2.40F)},
+        HogMember{
+            .name = "GUNSKL.SKL",
+            .payload = build_skl_manifest(
+                "GUNSKL.SKEL", {{"GS_A", "NONE_TEX"}, {"GS_B", "NONE_TEX"}, {"GS_B", "NONE_TEX"}}),
+        },
+        HogMember{.name = "GS_A.SKM",
+            .payload = build_strip_skm(28U, 0.0F, 1.0F, 0.20F, 0.20F, 0, 256, 0)},
+        HogMember{.name = "GS_B.SKM",
+            .payload = build_strip_skm(4U, 1.0F, 1.2F, 0.20F, 0.20F, 0, 0, 256)},
+        HogMember{.name = "COMPACT.SKM",
+            .payload = build_strip_skm(8U, 0.0F, 0.85F, 0.18F, 0.18F, 0, 0, -256)},
+    });
+    const auto vag_single = MakeSyntheticVag(0x01U, 0x35U);
+    const auto level_sfx_hog = MakeHog({
+        HogMember{.name = "ONLY.VAG", .payload = vag_single},
+        HogMember{.name = "COMBAT.BNK", .payload = combat_bnk},
+        HogMember{.name = "SIDEARM.GUN", .payload = build_gun_rig(1.50F)},
+        HogMember{.name = "RIFLE.GUN", .payload = build_gun_rig(2.40F)},
+    });
+    const bool ok =
+        !dir_error &&
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "CHARS.HOG", MakeHog(char_members)) &&
+        WriteBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "MINSK" / "SFX.HOG", level_sfx_hog) &&
+        WriteBytes(root / "GAMEDATA" / "QUIET" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "WPNTEST" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "WPNTEST" / "WPN.HOG", wpn_hog);
+    Check(ok, "Wave 30 modular actor / .GUN / .BNK synthetic fixture written");
+    if (!ok)
+        return;
+
+    auto svc = omega::content::GameDataService::Open({.root = root});
+    Check(svc.has_value(), "Wave 30 synthetic GameDataService opens");
+    if (svc)
+    {
+        // 1. Modular (body, head) composition tests
+        const auto v_0_0 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(0U, 0U));
+        const auto v_0_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
+        const auto v_1_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(1U, 1U));
+        const auto v_2_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(2U, 1U));
+        const auto v_2_2 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(2U, 2U));
+
+        Check(v_0_0.has_value() && v_0_1.has_value() && v_1_1.has_value() &&
+                  v_2_1.has_value() && v_2_2.has_value(),
+            "modular PackAgentVariant(body, head) bundles all decode cleanly");
+
+        if (v_0_0 && v_0_1 && v_1_1 && v_2_1 && v_2_2)
+        {
+            auto max_z_of = [](const omega::content::LoadedSkinnedActorBundle& b) {
+                float mz = -100.0F;
+                for (const auto& p : b.model.mesh.positions)
+                    mz = std::max(mz, p.z);
+                return mz;
+            };
+            auto has_joint_14 = [](const omega::content::LoadedSkinnedActorBundle& b) {
+                if (!b.model.skin_influences)
+                    return false;
+                for (const auto& inf : *b.model.skin_influences)
+                {
+                    for (std::size_t k = 0U; k < inf.used_influences; ++k)
+                    {
+                        if (inf.joint_indices[k] == 14U && inf.weights[k] > 0.0F)
+                            return true;
+                    }
+                }
+                return false;
+            };
+
+            Check(v_0_0->decoded_part_count == 9U && v_0_1->decoded_part_count == 10U &&
+                      v_0_0->model.mesh.positions.size() == 36U &&
+                      v_0_1->model.mesh.positions.size() == 40U,
+                "PackAgentVariant(0, 1) swaps 1-part HEAD_A for 2-part HEAD_B cluster on Suit A");
+            Check(std::equal(v_0_0->model.mesh.positions.begin(),
+                      v_0_0->model.mesh.positions.begin() + 32,
+                      v_0_1->model.mesh.positions.begin()) &&
+                      has_joint_14(*v_0_1) &&
+                      max_z_of(*v_0_0) < 2.20F &&
+                      max_z_of(*v_0_1) > 2.30F && max_z_of(*v_0_1) < 2.60F,
+                "head swap preserves Suit A body vertices, keeps joint 14, and excludes mismatched SKEL head");
+            Check(max_z_of(*v_1_1) > 2.80F && has_joint_14(*v_1_1),
+                "body on OTHER_1.SKEL matches only its own OTHER_1.SKEL head cluster");
+            Check(v_2_1->decoded_part_count == 10U && v_2_2->decoded_part_count == 11U &&
+                      v_2_1->model.mesh.positions.front().x >= 1.9F &&
+                      has_joint_14(*v_2_1) && has_joint_14(*v_2_2) &&
+                      v_2_1->model.mesh.positions != v_2_2->model.mesh.positions,
+                "headless full-body base suit D_BASESUIT.SKL composes distinct HERO_0 head clusters cleanly");
+
+            Check(v_0_0->part_normals.size() == v_0_0->model.mesh.positions.size() &&
+                      v_0_1->part_normals.size() == v_0_1->model.mesh.positions.size() &&
+                      v_1_1->part_normals.size() == v_1_1->model.mesh.positions.size() &&
+                      v_2_1->part_normals.size() == v_2_1->model.mesh.positions.size() &&
+                      v_2_2->part_normals.size() == v_2_2->model.mesh.positions.size(),
+                "LoadSkinnedActorBundle populates part_normals index-parallel with positions across all modular variants");
+            Check(std::fabs(v_0_1->part_normals[0].y - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_0_1->part_normals[31].y - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_0_1->part_normals[32].z - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_0_1->part_normals[39].z - 1.0F) < 1.0e-4F &&
+                      std::fabs(v_1_1->part_normals[32].x - 1.0F) < 1.0e-4F,
+                "modular head swap preserves Suit A (+Y) body normals and merges swapped head (+Z/+X) normals");
+        }
+
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Unknown) == 0U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Carbine) == 1U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Smg) == 2U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Marksman) == 3U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Sidearm) == 4U);
+        static_assert(static_cast<std::uint8_t>(omega::content::WeaponMeshArchetype::Gadget) == 5U);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(-0.1F) ==
+                      omega::content::WeaponMeshArchetype::Unknown);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(1.50F) ==
+                      omega::content::WeaponMeshArchetype::Sidearm);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(2.05F) ==
+                      omega::content::WeaponMeshArchetype::Smg);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(2.45F) ==
+                      omega::content::WeaponMeshArchetype::Carbine);
+        static_assert(omega::content::ClassifyWeaponArchetypeFromBarrelSpan(2.90F) ==
+                      omega::content::WeaponMeshArchetype::Marksman);
+
+        const auto wpn_meshes = svc->LoadWeaponPreviewMeshes("WPNTEST", 3U);
+        Check(wpn_meshes.has_value() && wpn_meshes->size() == 2U &&
+                  (*wpn_meshes)[0].stem == "GUNSKL" &&
+                  (*wpn_meshes)[0].archetype == omega::content::WeaponMeshArchetype::Carbine &&
+                  (*wpn_meshes)[0].normals.size() == (*wpn_meshes)[0].model.mesh.positions.size() &&
+                  (*wpn_meshes)[0].normals.size() == 36U &&
+                  std::fabs((*wpn_meshes)[0].normals[0].y - 1.0F) < 1.0e-4F &&
+                  std::fabs((*wpn_meshes)[0].normals[28].z - 1.0F) < 1.0e-4F &&
+                  (*wpn_meshes)[1].stem == "COMPACT" &&
+                  (*wpn_meshes)[1].archetype == omega::content::WeaponMeshArchetype::Sidearm &&
+                  (*wpn_meshes)[1].normals.size() == (*wpn_meshes)[1].model.mesh.positions.size() &&
+                  (*wpn_meshes)[1].normals.size() == 8U &&
+                  std::fabs((*wpn_meshes)[1].normals[0].z - (-1.0F)) < 1.0e-4F,
+            "LoadWeaponPreviewMeshes populates .SKM smooth normals and archetypes across multi-part .GUN .SKL and standalone .SKM");
+
+        // 1b. Slot-class sorting ([0]=Primary, [1]=Sidearm, [2]=Gadget), shared-scope .GUN/.TDX
+        //     resolution, .SKL->.TDX material binding, and bulky dumbbell/spool prop rejection.
+        {
+            // Builds a valid 2-chunk .SKM container (each chunk <= 30 verts per SKM version-3
+            // kMaximumSecondaryCount=30). When weld_seam is true, chunk 1 welds at x_mid into a
+            // single 100%-connected mesh; when false, chunk 1 is separated across a gap to model
+            // a disconnected 2-cylinder world prop (50% < 65% primary component).
+            auto build_two_chunk_strip_skm = [&](const std::uint8_t per_chunk_verts, const float x0,
+                                                 const float x1, const float y1, const float z1,
+                                                 const std::int16_t nx_fp, const std::int16_t ny_fp,
+                                                 const std::int16_t nz_fp,
+                                                 const bool weld_seam = true) {
+                const auto to_fp = [](const float v) -> std::int16_t {
+                    return static_cast<std::int16_t>(std::lround(v * 256.0F));
+                };
+                const float span = x1 - x0;
+                const float c0_end = weld_seam ? (x0 + 0.5F * span) : (x0 + 0.25F * span);
+                const float c1_start = weld_seam ? c0_end : (x0 + 0.75F * span);
+                auto build_chunk = [&](const bool with_model_header, const float cx0,
+                                       const float cx1) {
+                    std::vector<std::byte> chunk;
+                    if (with_model_header)
+                    {
+                        push_vif(chunk, 0x6CU, 1U, 117U);
+                        push_f32(chunk, 0.0F);
+                        push_f32(chunk, 1.0F);
+                        push_f32(chunk, -1.0F);
+                        push_f32(chunk, 16.0F);
+                    }
+                    push_vif(
+                        chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+                    push_u16(chunk, 0U);
+                    push_u16(chunk, per_chunk_verts);
+                    push_u16(chunk, 133U);
+                    push_u16(chunk, 0U);
+                    push_u16(chunk, per_chunk_verts);
+                    push_u16(chunk, per_chunk_verts);
+                    push_u16(chunk, 1U);
+                    push_u16(chunk, 3U);
+                    push_vif(chunk, 0x05U, 0U, 1U);
+                    push_vif(
+                        chunk, 0x6DU, static_cast<std::uint8_t>(per_chunk_verts * 2U), 0x4004U);
+                    for (std::uint8_t i = 0U; i < per_chunk_verts; ++i)
+                    {
+                        const float t =
+                            (weld_seam && !with_model_header && i <= 1U)
+                                ? 0.0F
+                                : (per_chunk_verts > 1U
+                                       ? static_cast<float>(i) /
+                                             static_cast<float>(per_chunk_verts - 1U)
+                                       : 0.0F);
+                        const float px = cx0 + (cx1 - cx0) * t;
+                        const float py = (i & 1U) != 0U ? y1 : 0.0F;
+                        const float pz = (i & 2U) != 0U ? z1 : 0.0F;
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(px)) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(py)) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(pz)) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
+                        push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+                        push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
+                        push_u16(chunk,
+                            static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
+                    }
+                    push_vif(chunk, 0x05U, 0U, 0U);
+                    const auto adc_qwords = static_cast<std::uint8_t>((per_chunk_verts + 3U) / 4U);
+                    push_vif(chunk, 0x6EU, adc_qwords, 80U);
+                    for (std::uint8_t vi = 0U; vi < adc_qwords * 4U; ++vi)
+                    {
+                        if (vi < per_chunk_verts)
+                            push_u8(chunk, static_cast<std::uint8_t>((vi < 2U ? 0x80U : 0x00U) | vi));
+                        else
+                            push_u8(chunk, 0x80U);
+                    }
+                    push_vif(chunk, 0x14U, 0U, 0U);
+                    while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+                        push_u32(chunk, 0U);
+                    return chunk;
+                };
+                const std::vector<std::byte> chunk0 = build_chunk(true, x0, c0_end);
+                const std::vector<std::byte> chunk1 = build_chunk(false, c1_start, x1);
+                std::vector<std::byte> skm;
+                push_u8(skm, 2U);
+                push_u8(skm, 3U);
+                push_u8(skm, static_cast<std::uint8_t>(chunk0.size() / 16U));
+                push_u8(skm, per_chunk_verts);
+                push_u8(skm, static_cast<std::uint8_t>(chunk1.size() / 16U));
+                push_u8(skm, per_chunk_verts);
+                while ((skm.size() % 16U) != 0U)
+                    push_u8(skm, 0U);
+                skm.insert(skm.end(), chunk0.begin(), chunk0.end());
+                skm.insert(skm.end(), chunk1.begin(), chunk1.end());
+                return skm;
+            };
+
+            const auto sort_root = std::filesystem::temp_directory_path() /
+                ("openomega-wave32-wpnsort-" + std::to_string(nonce));
+            std::error_code sort_err;
+            std::filesystem::remove_all(sort_root, sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "COMMON", sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "TORONTO1", sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "MINSK", sort_err);
+            std::filesystem::create_directories(sort_root / "GAMEDATA" / "BELARUS2", sort_err);
+
+            // Level archive places bulky spools, an OBJ_-prefixed prop colliding with Z_CARBINE,
+            // a .GUN-stem radial pinwheel/dish (aspect < 1.80), and a .GUN-stem disconnected
+            // 2-cylinder prop FIRST, followed by a compact gadget and a genuine .GUN sidearm;
+            // the primary carbine + its .TDX live in COMMON.
+            const auto level_wpn_hog = MakeHog({
+                HogMember{.name = "A_SPOOL_HEAVY.SKM",
+                    .payload = build_two_chunk_strip_skm(26U, 0.0F, 1.60F, 0.85F, 0.82F, 0, 256, 0)},
+                HogMember{.name = "A_SPOOL_HEAVY.TDX", .payload = MakeDirect24Tdx(0x11U)},
+                HogMember{.name = "A_SPOOL_PROP.SKM",
+                    .payload = build_strip_skm(24U, 0.0F, 1.60F, 0.85F, 0.82F, 0, 256, 0)},
+                HogMember{.name = "A_SPOOL_PROP.TDX", .payload = MakeDirect24Tdx(0x22U)},
+                HogMember{.name = "OBJ_Z_CARBINE_01.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 2.45F, 0.24F, 0.12F, 0, 256, 0)},
+                HogMember{.name = "OBJ_Z_CARBINE_01.TDX", .payload = MakeDirect24Tdx(0x31U)},
+                HogMember{.name = "Z_CARBINE_02.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 1.10F, 0.82F, 0.14F, 0, 256, 0)},
+                HogMember{.name = "Z_CARBINE_02.TDX", .payload = MakeDirect24Tdx(0x32U)},
+                HogMember{.name = "B_PISTOL_02.SKM",
+                    .payload = build_two_chunk_strip_skm(
+                        26U, 0.0F, 2.30F, 0.24F, 0.12F, 0, 256, 0, false)},
+                HogMember{.name = "B_PISTOL_02.TDX", .payload = MakeDirect24Tdx(0x33U)},
+                HogMember{.name = "A_GADGET.SKM",
+                    .payload = build_strip_skm(12U, 0.0F, 0.48F, 0.18F, 0.13F, 0, 256, 0)},
+                HogMember{.name = "B_PISTOL.GUN", .payload = build_gun_rig(1.42F)},
+                HogMember{.name = "B_PISTOL.SKM",
+                    .payload = build_strip_skm(26U, 0.0F, 0.44F, 0.20F, 0.06F, 0, 256, 0)},
+                HogMember{.name = "B_PISTOL.TDX", .payload = MakeDirect24Tdx(0x44U)},
+            });
+            const auto common_wpn_hog = MakeHog({
+                HogMember{.name = "Z_CARBINE.GUN", .payload = build_gun_rig(2.48F)},
+                HogMember{.name = "W_Z_CARBINE_01.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 1.35F, 0.24F, 0.10F, 0, 256, 0)},
+                HogMember{.name = "Z_CARBINE_TEX.TDX", .payload = MakeDirect24Tdx(0x66U)},
+            });
+            // .SKL-bound shared weapon atlas + Marksman > SMG primary priority within same scope.
+            // MARK_RIFLE uses the same 2-chunk 52-vert/48-tri builder with elongated rifle extents,
+            // proving at runtime that build_two_chunk_strip_skm decodes cleanly and A_SPOOL_HEAVY /
+            // B_PISTOL_02 above are rejected purely by geometry/connectivity.
+            const auto skl_tex_hog = MakeHog({
+                HogMember{.name = "SMG_UNIT.GUN", .payload = build_gun_rig(2.08F)},
+                HogMember{.name = "W_SMG_UNIT.SKL",
+                    .payload = build_skl_manifest("WRAPPER.SKEL",
+                        {
+                            {"SMG_PART_A", "SHARED_ATLAS"},
+                            {"SMG_SUB", "SHARED_ATLAS"},
+                            {"SMG_SUB", "SHARED_ATLAS"},
+                        })},
+                HogMember{.name = "SMG_PART_A.SKM",
+                    .payload = build_strip_skm(28U, 0.0F, 0.95F, 0.24F, 0.09F, 0, 256, 0)},
+                HogMember{.name = "SMG_SUB.SKM",
+                    .payload = build_strip_skm(4U, 0.95F, 1.05F, 0.24F, 0.09F, 0, 256, 0)},
+                HogMember{.name = "SHARED_ATLAS.TDX", .payload = MakeDirect24Tdx(0x88U)},
+                HogMember{.name = "MARK_RIFLE.GUN", .payload = build_gun_rig(2.95F)},
+                HogMember{.name = "MARK_RIFLE.SKM",
+                    .payload = build_two_chunk_strip_skm(26U, 0.0F, 1.55F, 0.22F, 0.09F, 0, 256, 0)},
+                HogMember{.name = "MARK_RIFLE.TDX", .payload = MakeDirect24Tdx(0x99U)},
+            });
+            // Non-.GUN level prop with Carbine-like geometry + texture must never displace a
+            // COMMON .GUN rifle (Slot 0) or an untextured .GUN sidearm (Slot 1).
+            const auto prop_priority_hog = MakeHog({
+                HogMember{.name = "LONG_PIPE_PROP.SKM",
+                    .payload = build_two_chunk_strip_skm(26U, 0.0F, 2.10F, 0.24F, 0.18F, 0, 256, 0)},
+                HogMember{.name = "LONG_PIPE_PROP.TDX", .payload = MakeDirect24Tdx(0x55U)},
+                HogMember{.name = "SIDE_HANDGUN.GUN", .payload = build_gun_rig(1.40F)},
+                HogMember{.name = "SIDE_HANDGUN.SKM",
+                    .payload = build_strip_skm(26U, 0.0F, 0.44F, 0.20F, 0.06F, 0, 256, 0)},
+            });
+
+            const bool sort_wrote =
+                !sort_err &&
+                WriteText(sort_root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+                WriteText(sort_root / "SCUS_972.64", "placeholder") &&
+                WriteBytes(sort_root / "GAMEDATA" / "COMMON" / "WEAPONS.HOG", common_wpn_hog) &&
+                WriteBytes(sort_root / "GAMEDATA" / "TORONTO1" / "DATA.POP", MakePop()) &&
+                WriteBytes(sort_root / "GAMEDATA" / "TORONTO1" / "LEVEL.HOG", level_wpn_hog) &&
+                WriteBytes(sort_root / "GAMEDATA" / "MINSK" / "DATA.POP", MakePop()) &&
+                WriteBytes(sort_root / "GAMEDATA" / "MINSK" / "LEVEL.HOG", skl_tex_hog) &&
+                WriteBytes(sort_root / "GAMEDATA" / "BELARUS2" / "DATA.POP", MakePop()) &&
+                WriteBytes(sort_root / "GAMEDATA" / "BELARUS2" / "LEVEL.HOG", prop_priority_hog);
+            Check(sort_wrote, "Wave 32 weapon slot-sorting & prop-rejection fixture written");
+            if (sort_wrote)
+            {
+                auto sort_svc = omega::content::GameDataService::Open({.root = sort_root});
+                Check(sort_svc.has_value(), "Wave 32 weapon slot-sorting service opens");
+                if (sort_svc)
+                {
+                    const auto sorted = sort_svc->LoadWeaponPreviewMeshes("TORONTO1", 3U);
+                    Check(sorted.has_value() && sorted->size() == 3U,
+                        "LoadWeaponPreviewMeshes returns 3 slot-sorted weapons while rejecting spool, OBJ_, radial pinwheel, and disconnected props");
+                    if (sorted && sorted->size() == 3U)
+                    {
+                        Check((*sorted)[0].stem == "W_Z_CARBINE_01" &&
+                                  (*sorted)[0].archetype ==
+                                      omega::content::WeaponMeshArchetype::Carbine &&
+                                  (*sorted)[0].texture.has_value() &&
+                                  (*sorted)[1].stem == "B_PISTOL" &&
+                                  (*sorted)[1].archetype ==
+                                      omega::content::WeaponMeshArchetype::Sidearm &&
+                                  (*sorted)[1].texture.has_value() &&
+                                  (*sorted)[2].stem == "A_GADGET" &&
+                                  (*sorted)[2].archetype ==
+                                      omega::content::WeaponMeshArchetype::Gadget,
+                            "LoadWeaponPreviewMeshes assigns [0]=Carbine (with COMMON .TDX), [1]=Sidearm, [2]=Gadget");
+                    }
+
+                    const auto skl_tx = sort_svc->LoadWeaponPreviewMeshes("MINSK", 3U);
+                    Check(skl_tx.has_value() && skl_tx->size() == 3U &&
+                              (*skl_tx)[0].stem == "MARK_RIFLE" &&
+                              (*skl_tx)[0].archetype ==
+                                  omega::content::WeaponMeshArchetype::Marksman &&
+                              (*skl_tx)[0].model.mesh.positions.size() == 52U &&
+                              (*skl_tx)[0].model.mesh.triangle_indices.size() == 48U * 3U &&
+                              (*skl_tx)[0].texture.has_value() &&
+                              (*skl_tx)[1].stem == "W_SMG_UNIT" &&
+                              (*skl_tx)[1].archetype == omega::content::WeaponMeshArchetype::Smg &&
+                              (*skl_tx)[1].texture.has_value() &&
+                              (*skl_tx)[2].stem == "W_Z_CARBINE_01" &&
+                              (*skl_tx)[2].archetype ==
+                                  omega::content::WeaponMeshArchetype::Carbine,
+                        "LoadWeaponPreviewMeshes prioritizes Marksman/Carbine over SMG in Slot 0 and resolves .SKL-bound shared atlas .TDX");
+
+                    const auto gun_over_prop = sort_svc->LoadWeaponPreviewMeshes("BELARUS2", 3U);
+                    Check(gun_over_prop.has_value() && gun_over_prop->size() == 3U &&
+                              (*gun_over_prop)[0].stem == "W_Z_CARBINE_01" &&
+                              (*gun_over_prop)[0].archetype ==
+                                  omega::content::WeaponMeshArchetype::Carbine &&
+                              (*gun_over_prop)[1].stem == "SIDE_HANDGUN" &&
+                              (*gun_over_prop)[1].archetype ==
+                                  omega::content::WeaponMeshArchetype::Sidearm &&
+                              (*gun_over_prop)[2].stem == "LONG_PIPE_PROP",
+                        "LoadWeaponPreviewMeshes ranks COMMON .GUN rifle and untextured .GUN sidearm strictly ahead of textured non-.GUN level Carbine prop in Slots 0/1");
+
+                    const auto multi_band_curves = sort_svc->LoadLevelWeaponCurves("MINSK", 8U);
+                    Check(multi_band_curves.has_value() && multi_band_curves->size() == 3U,
+                        "LoadLevelWeaponCurves loads Marksman/SMG/Carbine curves for MINSK");
+                    if (multi_band_curves && multi_band_curves->size() == 3U)
+                    {
+                        // Sorted alphabetically: MARK_RIFLE, SMG_UNIT, Z_CARBINE
+                        const auto& marksman = (*multi_band_curves)[0];
+                        const auto& smg = (*multi_band_curves)[1];
+                        const auto& carbine = (*multi_band_curves)[2];
+                        Check(marksman.stem == "MARK_RIFLE" &&
+                                  smg.stem == "SMG_UNIT" &&
+                                  carbine.stem == "Z_CARBINE" &&
+                                  std::isfinite(smg.reload_duration_seconds) &&
+                                  std::isfinite(carbine.reload_duration_seconds) &&
+                                  std::isfinite(marksman.reload_duration_seconds) &&
+                                  smg.reload_duration_seconds >= 0.90F &&
+                                  smg.reload_duration_seconds <= 2.40F &&
+                                  carbine.reload_duration_seconds >= 0.90F &&
+                                  carbine.reload_duration_seconds <= 2.40F &&
+                                  marksman.reload_duration_seconds >= 0.90F &&
+                                  marksman.reload_duration_seconds <= 2.40F &&
+                                  smg.reload_duration_seconds < carbine.reload_duration_seconds &&
+                                  carbine.reload_duration_seconds < marksman.reload_duration_seconds,
+                            "LoadLevelWeaponCurves computes bounded deterministic reload_duration_seconds ordered SMG < Carbine < Marksman");
+                    }
+                }
+            }
+            std::filesystem::remove_all(sort_root, sort_err);
+        }
+
+        // 2. .GUN weapon curves tests
+        const auto curves = svc->LoadLevelWeaponCurves("MINSK", 8U);
+        Check(curves.has_value() && curves->size() == 2U,
+            "LoadLevelWeaponCurves loads nested .HOG .GUN rigs");
+        if (curves && curves->size() == 2U)
+        {
+            Check((*curves)[0].stem == "RIFLE" && !(*curves)[0].is_sidearm &&
+                      (*curves)[0].archetype == omega::content::WeaponMeshArchetype::Carbine &&
+                      (*curves)[0].magazine_capacity == 30U &&
+                      std::isfinite((*curves)[0].recoil_kick_radians) &&
+                      (*curves)[0].recoil_kick_radians >= 0.008F &&
+                      (*curves)[0].recoil_kick_radians <= 0.065F &&
+                      std::isfinite((*curves)[0].reload_duration_seconds) &&
+                      (*curves)[0].reload_duration_seconds >= 0.90F &&
+                      (*curves)[0].reload_duration_seconds <= 2.40F &&
+                      (*curves)[1].stem == "SIDEARM" && (*curves)[1].is_sidearm &&
+                      (*curves)[1].archetype == omega::content::WeaponMeshArchetype::Sidearm &&
+                      (*curves)[1].magazine_capacity == 15U &&
+                      std::isfinite((*curves)[1].recoil_kick_radians) &&
+                      (*curves)[1].recoil_kick_radians >= 0.008F &&
+                      (*curves)[1].recoil_kick_radians <= 0.065F &&
+                      std::isfinite((*curves)[1].reload_duration_seconds) &&
+                      (*curves)[1].reload_duration_seconds >= 0.90F &&
+                      (*curves)[1].reload_duration_seconds <= 2.40F &&
+                      (*curves)[0].recoil_kick_radians != (*curves)[1].recoil_kick_radians &&
+                      (*curves)[1].reload_duration_seconds < (*curves)[0].reload_duration_seconds,
+                "LoadLevelWeaponCurves sorts stems deterministically and assigns curve specs, archetypes, bounded recoil, and ordered reload duration");
+        }
+        const auto no_curves = svc->LoadLevelWeaponCurves("QUIET", 8U);
+        Check(no_curves.has_value() && no_curves->empty(),
+            "LoadLevelWeaponCurves returns empty vector when no .GUN exists");
+
+        // 3. .BNK combat/UI audio cue tests + strict .VAG isolation check
+        const auto bnk_cues = svc->LoadLevelSoundBankCues("MINSK", 8U);
+        Check(bnk_cues.has_value() && bnk_cues->size() == 3U,
+            "LoadLevelSoundBankCues extracts 3 distinct short cues while skipping <4-blk, <64-peak, >0.75s, and duplicates");
+        if (bnk_cues && bnk_cues->size() == 3U)
+        {
+            Check((*bnk_cues)[0].samples.size() == 5U * 28U &&
+                      (*bnk_cues)[1].samples.size() == 14U * 28U &&
+                      (*bnk_cues)[2].samples.size() == 28U * 28U,
+                "LoadLevelSoundBankCues returns exact deduplicated short PCM16 clips");
+        }
+        const auto no_bnk_cues = svc->LoadLevelSoundBankCues("QUIET", 8U);
+        Check(no_bnk_cues.has_value() && no_bnk_cues->empty(),
+            "LoadLevelSoundBankCues returns empty vector cleanly when no .BNK exists");
+
+        const auto vag_index = svc->IndexLevelAudio("MINSK");
+        const auto vag_clips = svc->LoadLevelAudioClips("MINSK");
+        Check(vag_index.has_value() && vag_index->size() == 1U &&
+                  vag_clips.has_value() && vag_clips->clips.size() == 1U,
+            "IndexLevelAudio and LoadLevelAudioClips remain strictly .VAG-only alongside .BNK");
+
+        CheckError(svc->LoadLevelSoundBankCues("../MINSK"),
+            omega::content::GameDataErrorCode::InvalidLevelCode,
+            "LoadLevelSoundBankCues rejects invalid level codes");
+
+        omega::content::GameDataService moved_svc = std::move(*svc);
+        (void)moved_svc;
+        CheckError(svc->LoadLevelWeaponCurves("MINSK"),
+            omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelWeaponCurves fails with ForeignService");
+        CheckError(svc->LoadLevelSoundBankCues("MINSK"),
+            omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelSoundBankCues fails with ForeignService");
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 30 synthetic test tree is removed");
+}
+
+void RunWave36ModalUiScreenTests(const std::uint64_t nonce)
+{
+    const auto root =
+        std::filesystem::temp_directory_path() / ("openomega-wave36-ui-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
+    Check(!dir_error, "Wave 36 modal UI test directories are created");
+    if (dir_error)
+        return;
+
+    auto append_u16 = [](std::vector<std::byte>& b, const std::uint16_t v) {
+        b.push_back(static_cast<std::byte>(v & 0xFFU));
+        b.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    };
+    auto append_u32 = [](std::vector<std::byte>& b, const std::uint32_t v) {
+        for (unsigned s = 0U; s < 32U; s += 8U)
+            b.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+    };
+    auto append_f32 = [&](std::vector<std::byte>& b, const float v) {
+        append_u32(b, std::bit_cast<std::uint32_t>(v));
+    };
+    auto append_cstr = [](std::vector<std::byte>& b, const std::string_view s) {
+        for (const char ch : s)
+            b.push_back(static_cast<std::byte>(ch));
+        b.push_back(std::byte{0});
+    };
+    auto align4 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 3U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto align16 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 15U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto write_u64 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint64_t v) {
+        for (unsigned s = 0U; s < 64U; s += 8U)
+            b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+    };
+
+    const auto make_indexed_tdx = [&](const std::uint8_t seed) {
+        constexpr std::size_t kHdr = 64U;
+        constexpr std::size_t kPalObj = kHdr + 0x40U;
+        constexpr std::size_t kPriObj = kHdr + 0xC0U;
+        constexpr std::size_t kPalData = kHdr + 0x120U;
+        constexpr std::size_t kPriData = kHdr + 0x520U;
+        constexpr std::uint16_t width = 32U;
+        constexpr std::uint16_t height = 32U;
+        constexpr std::uint16_t up_w = 16U;
+        constexpr std::uint16_t up_h = 16U;
+        constexpr std::uint32_t pri_bytes = up_w * up_h * 4U;
+        constexpr std::uint32_t pal_bytes = 16U * 16U * 4U;
+        constexpr std::uint32_t stride = 0x520U + pri_bytes;
+        std::vector<std::byte> b(kHdr + stride, std::byte{0});
+        WriteU16(b, 0x00U, 5U);
+        WriteU16(b, 0x02U, 5U);
+        WriteU16(b, 0x04U, width);
+        WriteU16(b, 0x06U, height);
+        WriteU16(b, 0x08U, 8U);
+        WriteU16(b, 0x0AU, 0x13U);
+        WriteU16(b, 0x0CU, 2U);
+        WriteU16(b, 0x0EU, 4U);
+        WriteU16(b, 0x10U, 16U);
+        WriteU16(b, 0x12U, 16U);
+        WriteU16(b, 0x14U, 32U);
+        WriteU16(b, 0x18U, 1U);
+        WriteU16(b, 0x1AU, 4U);
+        WriteU16(b, 0x22U, 1U);
+        WriteU16(b, 0x24U, 1U);
+        WriteU16(b, 0x26U, 1U);
+        WriteU16(b, 0x34U, 128U);
+        WriteU16(b, 0x36U, 128U);
+        WriteU32(b, 0x38U, stride);
+        WriteU32(b, kHdr + 0x00U, 0x20U);
+        WriteU32(b, kHdr + 0x14U, 0x20U);
+        WriteU32(b, kHdr + 0x18U, 0xA0U);
+        WriteU32(b, kHdr + 0x1CU, 0x20U);
+        for (const std::size_t p : {kHdr + 0x20U, kHdr + 0xA0U})
+        {
+            WriteU32(b, p + 0x00U, (1U << 28U) | 6U);
+            write_u64(b, p + 0x10U, (1ULL << 60U) | 4U);
+            write_u64(b, p + 0x18U, 0x0EULL);
+        }
+        auto write_pkt = [&](const std::size_t obj, const std::uint16_t w, const std::uint16_t h,
+                             const std::uint32_t payload) {
+            const std::uint32_t qw = payload / 16U;
+            WriteU32(b, obj + 0x04U, 1U << 16U);
+            write_u64(b, obj + 0x08U, 0x50U);
+            write_u64(b, obj + 0x18U, 0x51U);
+            WriteU32(b, obj + 0x20U, w);
+            WriteU32(b, obj + 0x24U, h);
+            write_u64(b, obj + 0x28U, 0x52U);
+            write_u64(b, obj + 0x38U, 0x53U);
+            WriteU32(b, obj + 0x40U, qw);
+            WriteU32(b, obj + 0x44U, 0x08000000U);
+            WriteU32(b, obj + 0x50U, 0x30000000U | qw);
+        };
+        write_pkt(kPriObj, up_w, up_h, pri_bytes);
+        write_pkt(kPalObj, 16U, 16U, pal_bytes);
+        for (std::uint32_t i = 0U; i < 256U; ++i)
+        {
+            b[kPalData + i * 4U] = static_cast<std::byte>(i & 0xFFU);
+            b[kPalData + i * 4U + 1U] = static_cast<std::byte>(seed);
+            b[kPalData + i * 4U + 2U] = std::byte{0x44};
+            b[kPalData + i * 4U + 3U] = std::byte{0x80};
+        }
+        for (std::uint32_t i = 0U; i < pri_bytes; ++i)
+            b[kPriData + i] = static_cast<std::byte>((i + seed) & 0xFFU);
+        return b;
+    };
+
+    const auto make_fnt = [&]() {
+        constexpr std::string_view kAtlas = "SYNTH001.TDX";
+        constexpr std::size_t kGlyphOff = 19U;
+        std::vector<std::byte> b(kGlyphOff + 18U + 11U, std::byte{0});
+        WriteU16(b, 0U, 3U);
+        b[2U] = std::byte{13};
+        for (std::size_t i = 0U; i < kAtlas.size(); ++i)
+            b[3U + i] = static_cast<std::byte>(kAtlas[i]);
+        b[16U] = std::byte{4};
+        b[17U] = std::byte{9};
+        b[18U] = std::byte{1};
+        WriteF32(b, kGlyphOff + 0U, 0.0F);
+        WriteF32(b, kGlyphOff + 4U, 0.25F);
+        WriteF32(b, kGlyphOff + 8U, 0.0F);
+        WriteF32(b, kGlyphOff + 12U, 0.5F);
+        b[kGlyphOff + 16U] = std::byte{5};
+        return b;
+    };
+
+    const auto make_strings = [&]() {
+        std::vector<std::byte> b;
+        append_u32(b, 1U);
+        align4(b);
+        const std::size_t k_off = b.size();
+        b.resize(k_off + 16U, std::byte{0});
+        const std::string_view key = "ModalOk";
+        for (std::size_t i = 0U; i < key.size(); ++i)
+            b[k_off + i] = static_cast<std::byte>(key[i]);
+        const std::string_view val = "Synthetic Modal Label";
+        append_u32(b, static_cast<std::uint32_t>(val.size() + 1U));
+        append_cstr(b, val);
+        align4(b);
+        return b;
+    };
+
+    const auto make_modal_gui = [&](const std::string_view id, const bool use_slider_child) {
+        std::vector<std::byte> b{
+            std::byte{'G'}, std::byte{'U'}, std::byte{'I'},
+            std::byte{0x7E}, std::byte{0x34}, std::byte{0x12}};
+        auto append_node = [&](const std::string_view factory, const std::string_view node_id,
+                               const bool is_text, const std::uint16_t children) {
+            append_cstr(b, factory);
+            append_cstr(b, "");
+            append_cstr(b, node_id);
+            align4(b);
+            append_f32(b, 0.0F);
+            append_f32(b, 0.0F);
+            append_f32(b, 640.0F);
+            append_f32(b, 448.0F);
+            append_u16(b, 1U);
+            append_u16(b, 0U);
+            if (is_text)
+            {
+                append_cstr(b, "$ModalOk");
+                append_cstr(b, "default");
+                align4(b);
+                append_f32(b, 0.8F);
+                append_f32(b, 0.9F);
+                append_f32(b, 1.0F);
+                append_u32(b, 0U);
+            }
+            append_u16(b, children);
+        };
+        append_node("GuiWidget", id, false, 2U);
+        append_node("GuiTextWidget", "title_text", true, 0U);
+        append_node(use_slider_child ? "GuiSliderWidget" : "GuiWidget", "body_ctrl", false, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_modal_ie = [&](const std::string_view id, const std::string_view tex_stem) {
+        std::vector<std::byte> b{
+            std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+        auto append_ie = [&](const std::string_view node_id, const std::string_view tex,
+                             const std::uint32_t children) {
+            append_cstr(b, node_id);
+            append_cstr(b, tex);
+            align4(b);
+            for (unsigned i = 0U; i < 12U; ++i)
+                append_f32(b, static_cast<float>(i));
+            for (unsigned i = 0U; i < 6U; ++i)
+                append_u32(b, 0U);
+            append_u32(b, children);
+        };
+        append_ie(std::string(id) + "_root", "", 1U);
+        append_ie("panel_bg", tex_stem, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_modal_hog = [&](const std::string_view stem, const std::string_view tex_stem,
+                                    const std::uint8_t seed, const bool use_slider) {
+        return MakeHog({
+            HogMember{.name = std::string(stem) + ".GUI", .payload = make_modal_gui(stem, use_slider)},
+            HogMember{.name = std::string(stem) + ".IE", .payload = make_modal_ie(stem, tex_stem)},
+            HogMember{.name = std::string(tex_stem) + ".TDX", .payload = make_indexed_tdx(seed)},
+            HogMember{.name = "EXTRA_CHROME.TDX", .payload = make_indexed_tdx(static_cast<std::uint8_t>(seed + 1U))},
+        });
+    };
+
+    const auto ntsc_hog = MakeHog({
+        HogMember{.name = "AGENTNEW.HOG", .payload = make_modal_hog("AGENTNEW", "CREATETEX", 0x10U, true)},
+        HogMember{.name = "GAMEOPT.HOG", .payload = make_modal_hog("GAMEOPT", "OPTTEX", 0x20U, true)},
+        HogMember{.name = "AGENTOPN.HOG", .payload = make_modal_hog("AGENTOPN", "AGNTTEX", 0x30U, false)},
+        HogMember{.name = "SHELL.HOG", .payload = make_modal_hog("SHELL", "SHELLTEX", 0x40U, true)},
+        HogMember{.name = "JOINMIS.HOG", .payload = make_modal_hog("JOINMIS", "JOINTEX", 0x50U, true)},
+    });
+    const auto fonts_hog = MakeHog({
+        HogMember{.name = "DEFAULT.FNT", .payload = make_fnt()},
+        HogMember{.name = "SYNTH001.TDX", .payload = make_indexed_tdx(0x77U)},
+    });
+
+    const bool wrote =
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "NTSC.HOG", ntsc_hog) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "FONTS.HOG", fonts_hog) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "STRINGS.DAT", make_strings());
+    Check(wrote, "Wave 36 modal UI test fixture is written");
+    if (wrote)
+    {
+        auto svc = omega::content::GameDataService::Open({.root = root});
+        Check(svc.has_value(), "Wave 36 modal UI service opens");
+        if (svc)
+        {
+            // Strict LoadFrontEndScreen preserves allow_extended_ui_records = false.
+            CheckDecodeError(svc->LoadFrontEndScreen(omega::content::FrontEndScreenKey::CreateAgent),
+                omega::asset::DecodeErrorCode::UnsupportedVariant,
+                "LoadFrontEndScreen preserves allow_extended_ui_records=false strictness");
+
+            const std::array<std::pair<omega::content::RetailUiScreenKey, std::string_view>, 4U> cases{{
+                {omega::content::RetailUiScreenKey::OptionsMenu, "GAMEOPT"},
+                {omega::content::RetailUiScreenKey::AgentMenu, "AGENTOPN"},
+                {omega::content::RetailUiScreenKey::ShellModal, "SHELL"},
+                {omega::content::RetailUiScreenKey::MpJoinLobby, "JOINMIS"},
+            }};
+            for (const auto& [screen_key, expected_scope] : cases)
+            {
+                const auto bundle = svc->LoadRetailUiScreen(screen_key);
+                Check(bundle.has_value() && bundle->primary_scope() == expected_scope &&
+                          bundle->screen_textures().contains("EXTRA_CHROME.TDX"),
+                    "LoadRetailUiScreen loads modal bundle with extended UI records and retained primary .TDX");
+            }
+
+            omega::content::GameDataService moved_svc = std::move(*svc);
+            (void)moved_svc;
+            CheckError(svc->LoadRetailUiScreen(omega::content::RetailUiScreenKey::OptionsMenu),
+                omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadRetailUiScreen fails with ForeignService");
+        }
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 36 modal UI synthetic test tree is removed");
+}
+
+void RunWave52MovieSubtitleTests(const std::uint64_t nonce)
+{
+    const auto root =
+        std::filesystem::temp_directory_path() / ("openomega-wave52-sub-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+    std::filesystem::create_directories(root / "ZMEDIA", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_error);
+    Check(!dir_error, "Wave 52 movie subtitle test directories are created");
+    if (dir_error)
+        return;
+
+    const std::string intro_sub =
+        "# synthetic movie subtitle fixture\n"
+        "0:01:00 0:03:50 [OP_CTRL]\n"
+        "Signal lock confirmed.\n"
+        "0:04:00 0:07:25 [OP_LEAD]\n"
+        "Proceed to waypoint.\n";
+    const std::string other_sub =
+        "0:00:50 0:02:00 [OTHER]\n"
+        "Wrong stem cue.\n";
+    const std::string direct_sub =
+        "0:02:00 0:05:00 [DIRECT]\n"
+        "Direct folder subtitle.\n";
+    const std::string frontend_sub =
+        "0:01:25 0:04:00 [SHELL]\n"
+        "Frontend fallback subtitle.\n";
+
+    const auto zmovies_hog = MakeHog({
+        HogMember{.name = "INTRO.PSS", .payload = Bytes("synthetic-movie-bytes")},
+        HogMember{.name = "OTHER.SUB", .payload = Bytes(other_sub)},
+        HogMember{.name = "intro.sub", .payload = Bytes(intro_sub)},
+    });
+
+    const bool wrote =
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "ZMEDIA" / "ZMOVIES.HOG", zmovies_hog) &&
+        WriteText(root / "ZMEDIA" / "DIRECT_CLIP.SUB", direct_sub) &&
+        WriteText(root / "GAMEDATA" / "FRONTEND" / "MENU_CLIP.SUB", frontend_sub);
+    Check(wrote, "Wave 52 movie subtitle test fixture is written");
+    if (wrote)
+    {
+        auto svc = omega::content::GameDataService::Open({.root = root});
+        Check(svc.has_value(), "Wave 52 movie subtitle service opens");
+        if (svc)
+        {
+            const auto from_pss = svc->LoadMovieSubtitles("INTRO.PSS");
+            Check(from_pss.has_value() && from_pss->size() == 2U &&
+                      (*from_pss)[0].speaker_tag == "[OP_CTRL]" &&
+                      (*from_pss)[0].text == "Signal lock confirmed." &&
+                      (*from_pss)[1].speaker_tag == "[OP_LEAD]" &&
+                      (*from_pss)[1].text == "Proceed to waypoint.",
+                "LoadMovieSubtitles resolves INTRO.PSS to exact INTRO.SUB cues");
+
+            const auto from_stem = svc->LoadMovieSubtitles("intro");
+            Check(from_stem.has_value() && from_stem->size() == 2U && *from_stem == *from_pss,
+                "LoadMovieSubtitles resolves lowercase bare stem case-insensitively");
+
+            const auto clamped = svc->LoadMovieSubtitles("INTRO.SUB", 1U);
+            Check(clamped.has_value() && clamped->size() == 1U &&
+                      (*clamped)[0] == (*from_pss)[0],
+                "LoadMovieSubtitles strips .SUB suffix and clamps to max_cues");
+
+            const auto direct = svc->LoadMovieSubtitles("DIRECT_CLIP");
+            Check(direct.has_value() && direct->size() == 1U &&
+                      (*direct)[0].speaker_tag == "[DIRECT]" &&
+                      (*direct)[0].text == "Direct folder subtitle.",
+                "LoadMovieSubtitles falls back to direct ZMEDIA/ .SUB files");
+
+            const auto frontend = svc->LoadMovieSubtitles("menu_clip.pss");
+            Check(frontend.has_value() && frontend->size() == 1U &&
+                      (*frontend)[0].speaker_tag == "[SHELL]" &&
+                      (*frontend)[0].text == "Frontend fallback subtitle.",
+                "LoadMovieSubtitles falls back to GAMEDATA/FRONTEND/ .SUB files");
+
+            const auto missing = svc->LoadMovieSubtitles("MISSING_MOVIE");
+            Check(missing.has_value() && missing->empty(),
+                "LoadMovieSubtitles returns empty vector cleanly when stem is absent");
+
+            const auto zero_max = svc->LoadMovieSubtitles("INTRO", 0U);
+            Check(zero_max.has_value() && zero_max->empty(),
+                "LoadMovieSubtitles returns empty vector when max_cues is 0");
+
+            for (const std::string_view bad :
+                 {"", ".", "..", "../INTRO", "ZMEDIA/INTRO", "A\\INTRO", ".PSS", ".SUB"})
+            {
+                const auto rejected = svc->LoadMovieSubtitles(bad);
+                Check(rejected.has_value() && rejected->empty(),
+                    "LoadMovieSubtitles rejects empty and path-traversal movie stems cleanly");
+            }
+
+            omega::content::GameDataService moved_svc = std::move(*svc);
+            (void)moved_svc;
+            CheckError(svc->LoadMovieSubtitles("INTRO"),
+                omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadMovieSubtitles fails with ForeignService");
+        }
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 52 movie subtitle synthetic test tree is removed");
+}
+
+void RunWave53ExtendedRetailUiScreenTests(const std::uint64_t nonce)
+{
+    const auto root =
+        std::filesystem::temp_directory_path() / ("openomega-wave53-ui-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
+    Check(!dir_error, "Wave 53 extended retail UI test directories are created");
+    if (dir_error)
+        return;
+
+    auto append_u16 = [](std::vector<std::byte>& b, const std::uint16_t v) {
+        b.push_back(static_cast<std::byte>(v & 0xFFU));
+        b.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    };
+    auto append_u32 = [](std::vector<std::byte>& b, const std::uint32_t v) {
+        for (unsigned s = 0U; s < 32U; s += 8U)
+            b.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+    };
+    auto append_f32 = [&](std::vector<std::byte>& b, const float v) {
+        append_u32(b, std::bit_cast<std::uint32_t>(v));
+    };
+    auto append_cstr = [](std::vector<std::byte>& b, const std::string_view s) {
+        for (const char ch : s)
+            b.push_back(static_cast<std::byte>(ch));
+        b.push_back(std::byte{0});
+    };
+    auto align4 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 3U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto align16 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 15U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto write_u64 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint64_t v) {
+        for (unsigned s = 0U; s < 64U; s += 8U)
+            b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+    };
+
+    const auto make_indexed_tdx = [&](const std::uint8_t seed) {
+        constexpr std::size_t kHdr = 64U;
+        constexpr std::size_t kPalObj = kHdr + 0x40U;
+        constexpr std::size_t kPriObj = kHdr + 0xC0U;
+        constexpr std::size_t kPalData = kHdr + 0x120U;
+        constexpr std::size_t kPriData = kHdr + 0x520U;
+        constexpr std::uint16_t width = 32U;
+        constexpr std::uint16_t height = 32U;
+        constexpr std::uint16_t up_w = 16U;
+        constexpr std::uint16_t up_h = 16U;
+        constexpr std::uint32_t pri_bytes = up_w * up_h * 4U;
+        constexpr std::uint32_t pal_bytes = 16U * 16U * 4U;
+        constexpr std::uint32_t stride = 0x520U + pri_bytes;
+        std::vector<std::byte> b(kHdr + stride, std::byte{0});
+        WriteU16(b, 0x00U, 5U);
+        WriteU16(b, 0x02U, 5U);
+        WriteU16(b, 0x04U, width);
+        WriteU16(b, 0x06U, height);
+        WriteU16(b, 0x08U, 8U);
+        WriteU16(b, 0x0AU, 0x13U);
+        WriteU16(b, 0x0CU, 2U);
+        WriteU16(b, 0x0EU, 4U);
+        WriteU16(b, 0x10U, 16U);
+        WriteU16(b, 0x12U, 16U);
+        WriteU16(b, 0x14U, 32U);
+        WriteU16(b, 0x18U, 1U);
+        WriteU16(b, 0x1AU, 4U);
+        WriteU16(b, 0x22U, 1U);
+        WriteU16(b, 0x24U, 1U);
+        WriteU16(b, 0x26U, 1U);
+        WriteU16(b, 0x34U, 128U);
+        WriteU16(b, 0x36U, 128U);
+        WriteU32(b, 0x38U, stride);
+        WriteU32(b, kHdr + 0x00U, 0x20U);
+        WriteU32(b, kHdr + 0x14U, 0x20U);
+        WriteU32(b, kHdr + 0x18U, 0xA0U);
+        WriteU32(b, kHdr + 0x1CU, 0x20U);
+        for (const std::size_t p : {kHdr + 0x20U, kHdr + 0xA0U})
+        {
+            WriteU32(b, p + 0x00U, (1U << 28U) | 6U);
+            write_u64(b, p + 0x10U, (1ULL << 60U) | 4U);
+            write_u64(b, p + 0x18U, 0x0EULL);
+        }
+        auto write_pkt = [&](const std::size_t obj, const std::uint16_t w, const std::uint16_t h,
+                             const std::uint32_t payload) {
+            const std::uint32_t qw = payload / 16U;
+            WriteU32(b, obj + 0x04U, 1U << 16U);
+            write_u64(b, obj + 0x08U, 0x50U);
+            write_u64(b, obj + 0x18U, 0x51U);
+            WriteU32(b, obj + 0x20U, w);
+            WriteU32(b, obj + 0x24U, h);
+            write_u64(b, obj + 0x28U, 0x52U);
+            write_u64(b, obj + 0x38U, 0x53U);
+            WriteU32(b, obj + 0x40U, qw);
+            WriteU32(b, obj + 0x44U, 0x08000000U);
+            WriteU32(b, obj + 0x50U, 0x30000000U | qw);
+        };
+        write_pkt(kPriObj, up_w, up_h, pri_bytes);
+        write_pkt(kPalObj, 16U, 16U, pal_bytes);
+        for (std::uint32_t i = 0U; i < 256U; ++i)
+        {
+            b[kPalData + i * 4U] = static_cast<std::byte>(i & 0xFFU);
+            b[kPalData + i * 4U + 1U] = static_cast<std::byte>(seed);
+            b[kPalData + i * 4U + 2U] = std::byte{0x44};
+            b[kPalData + i * 4U + 3U] = std::byte{0x80};
+        }
+        for (std::uint32_t i = 0U; i < pri_bytes; ++i)
+            b[kPriData + i] = static_cast<std::byte>((i + seed) & 0xFFU);
+        return b;
+    };
+
+    const auto make_fnt = [&]() {
+        constexpr std::string_view kAtlas = "SYNTH001.TDX";
+        constexpr std::size_t kGlyphOff = 19U;
+        std::vector<std::byte> b(kGlyphOff + 18U + 11U, std::byte{0});
+        WriteU16(b, 0U, 3U);
+        b[2U] = std::byte{13};
+        for (std::size_t i = 0U; i < kAtlas.size(); ++i)
+            b[3U + i] = static_cast<std::byte>(kAtlas[i]);
+        b[16U] = std::byte{4};
+        b[17U] = std::byte{9};
+        b[18U] = std::byte{1};
+        WriteF32(b, kGlyphOff + 0U, 0.0F);
+        WriteF32(b, kGlyphOff + 4U, 0.25F);
+        WriteF32(b, kGlyphOff + 8U, 0.0F);
+        WriteF32(b, kGlyphOff + 12U, 0.5F);
+        b[kGlyphOff + 16U] = std::byte{5};
+        return b;
+    };
+
+    const auto make_strings = [&]() {
+        std::vector<std::byte> b;
+        append_u32(b, 1U);
+        align4(b);
+        const std::size_t k_off = b.size();
+        b.resize(k_off + 16U, std::byte{0});
+        const std::string_view key = "SubViewOk";
+        for (std::size_t i = 0U; i < key.size(); ++i)
+            b[k_off + i] = static_cast<std::byte>(key[i]);
+        const std::string_view val = "Synthetic SubView Label";
+        append_u32(b, static_cast<std::uint32_t>(val.size() + 1U));
+        append_cstr(b, val);
+        align4(b);
+        return b;
+    };
+
+    const auto make_gui = [&](const std::string_view id) {
+        std::vector<std::byte> b{
+            std::byte{'G'}, std::byte{'U'}, std::byte{'I'},
+            std::byte{0x7E}, std::byte{0x34}, std::byte{0x12}};
+        auto append_node = [&](const std::string_view factory, const std::string_view node_id,
+                               const bool is_text, const std::uint16_t children) {
+            append_cstr(b, factory);
+            append_cstr(b, "");
+            append_cstr(b, node_id);
+            align4(b);
+            append_f32(b, 0.0F);
+            append_f32(b, 0.0F);
+            append_f32(b, 640.0F);
+            append_f32(b, 448.0F);
+            append_u16(b, 1U);
+            append_u16(b, 0U);
+            if (is_text)
+            {
+                append_cstr(b, "$SubViewOk");
+                append_cstr(b, "default");
+                align4(b);
+                append_f32(b, 0.8F);
+                append_f32(b, 0.9F);
+                append_f32(b, 1.0F);
+                append_u32(b, 0U);
+            }
+            append_u16(b, children);
+        };
+        append_node("GuiWidget", id, false, 2U);
+        append_node("GuiTextWidget", "title_text", true, 0U);
+        append_node("GuiSliderWidget", "ext_ctrl", false, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_ie = [&](const std::string_view id, const std::string_view tex_stem) {
+        std::vector<std::byte> b{
+            std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+        auto append_ie = [&](const std::string_view node_id, const std::string_view tex,
+                             const std::uint32_t children) {
+            append_cstr(b, node_id);
+            append_cstr(b, tex);
+            align4(b);
+            for (unsigned i = 0U; i < 12U; ++i)
+                append_f32(b, static_cast<float>(i));
+            for (unsigned i = 0U; i < 6U; ++i)
+                append_u32(b, 0U);
+            append_u32(b, children);
+        };
+        append_ie(std::string(id) + "_root", "", 1U);
+        append_ie("panel_bg", tex_stem, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_screen_hog = [&](const std::string_view stem, const std::string_view tex_stem,
+                                     const std::uint8_t seed) {
+        return MakeHog({
+            HogMember{.name = std::string(stem) + ".GUI", .payload = make_gui(stem)},
+            HogMember{.name = std::string(stem) + ".IE", .payload = make_ie(stem, tex_stem)},
+            HogMember{.name = std::string(tex_stem) + ".TDX", .payload = make_indexed_tdx(seed)},
+            HogMember{.name = "EXTRA_CHROME.TDX",
+                .payload = make_indexed_tdx(static_cast<std::uint8_t>(seed + 1U))},
+        });
+    };
+
+    struct ExtendedRouteCase
+    {
+        omega::content::RetailUiScreenKey key;
+        std::string_view stem;
+        std::string_view tex_stem;
+        std::uint8_t seed;
+    };
+    constexpr std::array<ExtendedRouteCase, 8U> cases{{
+        {omega::content::RetailUiScreenKey::Briefing, "BRIEFING", "BRFTEX", 0x10U},
+        {omega::content::RetailUiScreenKey::Dossiers, "DOSSIERS", "DOSTEX", 0x20U},
+        {omega::content::RetailUiScreenKey::EquipSetup, "EQSETUP", "EQSTEX", 0x30U},
+        {omega::content::RetailUiScreenKey::EquipModify, "EQMODIFY", "EQMTEX", 0x40U},
+        {omega::content::RetailUiScreenKey::OptionsAdvanced, "GAMEOPT2", "OP2TEX", 0x50U},
+        {omega::content::RetailUiScreenKey::Medals, "MEDALS", "MEDTEX", 0x60U},
+        {omega::content::RetailUiScreenKey::Ranks, "RANKS", "RNKTEX", 0x70U},
+        {omega::content::RetailUiScreenKey::Stats, "STATS", "STATEX", 0x80U},
+    }};
+
+    std::vector<HogMember> ntsc_members;
+    std::vector<std::vector<std::byte>> ntsc_payloads;
+    ntsc_payloads.reserve(cases.size() + 1U);
+    ntsc_payloads.push_back(make_screen_hog("AGENTNEW", "CRTTEX", 0x05U));
+    ntsc_members.push_back(HogMember{.name = "AGENTNEW.HOG", .payload = ntsc_payloads.back()});
+    std::vector<std::string> archive_names;
+    archive_names.reserve(cases.size());
+    for (const auto& c : cases)
+    {
+        archive_names.push_back(std::string(c.stem) + ".HOG");
+        ntsc_payloads.push_back(make_screen_hog(c.stem, c.tex_stem, c.seed));
+        ntsc_members.push_back(
+            HogMember{.name = archive_names.back(), .payload = ntsc_payloads.back()});
+    }
+
+    const auto fonts_hog = MakeHog({
+        HogMember{.name = "DEFAULT.FNT", .payload = make_fnt()},
+        HogMember{.name = "SYNTH001.TDX", .payload = make_indexed_tdx(0x99U)},
+    });
+
+    const bool wrote =
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "NTSC.HOG", MakeHog(ntsc_members)) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "FONTS.HOG", fonts_hog) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "STRINGS.DAT", make_strings());
+    Check(wrote, "Wave 53 extended retail UI test fixture is written");
+    if (wrote)
+    {
+        auto svc = omega::content::GameDataService::Open({.root = root});
+        Check(svc.has_value(), "Wave 53 extended retail UI service opens");
+        if (svc)
+        {
+            CheckDecodeError(svc->LoadFrontEndScreen(omega::content::FrontEndScreenKey::CreateAgent),
+                omega::asset::DecodeErrorCode::UnsupportedVariant,
+                "Wave 53 LoadFrontEndScreen preserves allow_extended_ui_records=false strictness");
+
+            for (const auto& c : cases)
+            {
+                const auto bundle = svc->LoadRetailUiScreen(c.key);
+                Check(bundle.has_value() && bundle->primary_scope() == c.stem &&
+                          bundle->screen_textures().contains("EXTRA_CHROME.TDX"),
+                    "LoadRetailUiScreen loads Wave 53 extended sub-view bundle with retained .TDX");
+            }
+
+            CheckError(
+                svc->LoadRetailUiScreen(static_cast<omega::content::RetailUiScreenKey>(255U)),
+                omega::content::GameDataErrorCode::InvalidConfiguration,
+                "LoadRetailUiScreen rejects unknown key 255 with InvalidConfiguration");
+
+            omega::content::GameDataService moved_svc = std::move(*svc);
+            (void)moved_svc;
+            CheckError(svc->LoadRetailUiScreen(omega::content::RetailUiScreenKey::Briefing),
+                omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadRetailUiScreen(Briefing) fails with ForeignService");
+        }
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 53 extended retail UI synthetic test tree is removed");
+}
+
+void RunWave54ExtendedGuiFactoriesTests(const std::uint64_t nonce)
+{
+    const auto root =
+        std::filesystem::temp_directory_path() / ("openomega-wave54-ui-" + std::to_string(nonce));
+    std::error_code dir_error;
+    std::filesystem::remove_all(root, dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_error);
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_error);
+    Check(!dir_error, "Wave 54 extended GUI factory test directories are created");
+    if (dir_error)
+        return;
+
+    auto append_u16 = [](std::vector<std::byte>& b, const std::uint16_t v) {
+        b.push_back(static_cast<std::byte>(v & 0xFFU));
+        b.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    };
+    auto append_u32 = [](std::vector<std::byte>& b, const std::uint32_t v) {
+        for (unsigned s = 0U; s < 32U; s += 8U)
+            b.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+    };
+    auto append_f32 = [&](std::vector<std::byte>& b, const float v) {
+        append_u32(b, std::bit_cast<std::uint32_t>(v));
+    };
+    auto append_cstr = [](std::vector<std::byte>& b, const std::string_view s) {
+        for (const char ch : s)
+            b.push_back(static_cast<std::byte>(ch));
+        b.push_back(std::byte{0});
+    };
+    auto align4 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 3U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto align16 = [](std::vector<std::byte>& b) {
+        while ((b.size() & 15U) != 0U)
+            b.push_back(std::byte{0});
+    };
+    auto write_u64 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint64_t v) {
+        for (unsigned s = 0U; s < 64U; s += 8U)
+            b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+    };
+
+    const auto make_indexed_tdx = [&](const std::uint8_t seed, const std::uint16_t flags) {
+        constexpr std::size_t kHdr = 64U;
+        constexpr std::size_t kPalObj = kHdr + 0x40U;
+        constexpr std::size_t kPriObj = kHdr + 0xC0U;
+        constexpr std::size_t kPalData = kHdr + 0x120U;
+        constexpr std::size_t kPriData = kHdr + 0x520U;
+        constexpr std::uint16_t width = 32U;
+        constexpr std::uint16_t height = 32U;
+        constexpr std::uint16_t up_w = 16U;
+        constexpr std::uint16_t up_h = 16U;
+        constexpr std::uint32_t pri_bytes = up_w * up_h * 4U;
+        constexpr std::uint32_t pal_bytes = 16U * 16U * 4U;
+        constexpr std::uint32_t stride = 0x520U + pri_bytes;
+        std::vector<std::byte> b(kHdr + stride, std::byte{0});
+        WriteU16(b, 0x00U, 5U);
+        WriteU16(b, 0x02U, flags);
+        WriteU16(b, 0x04U, width);
+        WriteU16(b, 0x06U, height);
+        WriteU16(b, 0x08U, 8U);
+        WriteU16(b, 0x0AU, 0x13U);
+        WriteU16(b, 0x0CU, 2U);
+        WriteU16(b, 0x0EU, 4U);
+        WriteU16(b, 0x10U, 16U);
+        WriteU16(b, 0x12U, 16U);
+        WriteU16(b, 0x14U, 32U);
+        WriteU16(b, 0x18U, 1U);
+        WriteU16(b, 0x1AU, 4U);
+        WriteU16(b, 0x22U, 1U);
+        WriteU16(b, 0x24U, 1U);
+        WriteU16(b, 0x26U, 1U);
+        WriteU16(b, 0x34U, 128U);
+        WriteU16(b, 0x36U, 128U);
+        WriteU32(b, 0x38U, stride);
+        WriteU32(b, kHdr + 0x00U, 0x20U);
+        WriteU32(b, kHdr + 0x14U, 0x20U);
+        WriteU32(b, kHdr + 0x18U, 0xA0U);
+        WriteU32(b, kHdr + 0x1CU, 0x20U);
+        for (const std::size_t p : {kHdr + 0x20U, kHdr + 0xA0U})
+        {
+            WriteU32(b, p + 0x00U, (1U << 28U) | 6U);
+            write_u64(b, p + 0x10U, (1ULL << 60U) | 4U);
+            write_u64(b, p + 0x18U, 0x0EULL);
+        }
+        auto write_pkt = [&](const std::size_t obj, const std::uint16_t w, const std::uint16_t h,
+                             const std::uint32_t payload) {
+            const std::uint32_t qw = payload / 16U;
+            WriteU32(b, obj + 0x04U, 1U << 16U);
+            write_u64(b, obj + 0x08U, 0x50U);
+            write_u64(b, obj + 0x18U, 0x51U);
+            WriteU32(b, obj + 0x20U, w);
+            WriteU32(b, obj + 0x24U, h);
+            write_u64(b, obj + 0x28U, 0x52U);
+            write_u64(b, obj + 0x38U, 0x53U);
+            WriteU32(b, obj + 0x40U, qw);
+            WriteU32(b, obj + 0x44U, 0x08000000U);
+            WriteU32(b, obj + 0x50U, 0x30000000U | qw);
+        };
+        write_pkt(kPriObj, up_w, up_h, pri_bytes);
+        write_pkt(kPalObj, 16U, 16U, pal_bytes);
+        for (std::uint32_t i = 0U; i < 256U; ++i)
+        {
+            b[kPalData + i * 4U] = static_cast<std::byte>(i & 0xFFU);
+            b[kPalData + i * 4U + 1U] = static_cast<std::byte>(seed);
+            b[kPalData + i * 4U + 2U] = std::byte{0x44};
+            b[kPalData + i * 4U + 3U] = std::byte{0x80};
+        }
+        for (std::uint32_t i = 0U; i < pri_bytes; ++i)
+            b[kPriData + i] = static_cast<std::byte>((i + seed) & 0xFFU);
+        return b;
+    };
+
+    const auto make_fnt = [&]() {
+        constexpr std::string_view kAtlas = "SYNTH001.TDX";
+        constexpr std::size_t kGlyphOff = 19U;
+        std::vector<std::byte> b(kGlyphOff + 18U + 11U, std::byte{0});
+        WriteU16(b, 0U, 3U);
+        b[2U] = std::byte{13};
+        for (std::size_t i = 0U; i < kAtlas.size(); ++i)
+            b[3U + i] = static_cast<std::byte>(kAtlas[i]);
+        b[16U] = std::byte{4};
+        b[17U] = std::byte{9};
+        b[18U] = std::byte{1};
+        WriteF32(b, kGlyphOff + 0U, 0.0F);
+        WriteF32(b, kGlyphOff + 4U, 0.25F);
+        WriteF32(b, kGlyphOff + 8U, 0.0F);
+        WriteF32(b, kGlyphOff + 12U, 0.5F);
+        b[kGlyphOff + 16U] = std::byte{5};
+        return b;
+    };
+
+    const auto make_strings = [&]() {
+        std::vector<std::byte> b;
+        append_u32(b, 1U);
+        align4(b);
+        const std::size_t k_off = b.size();
+        b.resize(k_off + 16U, std::byte{0});
+        const std::string_view key = "ExtGuiOk";
+        for (std::size_t i = 0U; i < key.size(); ++i)
+            b[k_off + i] = static_cast<std::byte>(key[i]);
+        const std::string_view val = "Extended GUI Label";
+        append_u32(b, static_cast<std::uint32_t>(val.size() + 1U));
+        append_cstr(b, val);
+        align4(b);
+        return b;
+    };
+
+    const auto make_gui_with_factories = [&](const std::string_view id,
+                                             const std::span<const std::string_view> factories) {
+        std::vector<std::byte> b{
+            std::byte{'G'}, std::byte{'U'}, std::byte{'I'},
+            std::byte{0x7E}, std::byte{0x34}, std::byte{0x12}};
+        auto append_node = [&](const std::string_view factory, const std::string_view node_id,
+                               const bool is_text, const std::uint16_t children) {
+            append_cstr(b, factory);
+            append_cstr(b, "");
+            append_cstr(b, node_id);
+            align4(b);
+            append_f32(b, 0.0F);
+            append_f32(b, 0.0F);
+            append_f32(b, 640.0F);
+            append_f32(b, 448.0F);
+            append_u16(b, 1U);
+            append_u16(b, 0U);
+            if (is_text)
+            {
+                append_cstr(b, "$ExtGuiOk");
+                append_cstr(b, "default");
+                align4(b);
+                append_f32(b, 0.8F);
+                append_f32(b, 0.9F);
+                append_f32(b, 1.0F);
+                append_u32(b, 0U);
+            }
+            append_u16(b, children);
+        };
+        append_node("GuiWidget", id, false, static_cast<std::uint16_t>(1U + factories.size()));
+        append_node("GuiTextWidget", "title_text", true, 0U);
+        for (std::size_t i = 0U; i < factories.size(); ++i)
+            append_node(factories[i], "ext_ctrl_" + std::to_string(i), false, 0U);
+        align16(b);
+        return b;
+    };
+
+    const auto make_ie = [&](const std::string_view id, const std::string_view tex_stem) {
+        std::vector<std::byte> b{
+            std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+        auto append_ie = [&](const std::string_view node_id, const std::string_view tex,
+                             const std::uint32_t children) {
+            append_cstr(b, node_id);
+            append_cstr(b, tex);
+            align4(b);
+            for (unsigned i = 0U; i < 12U; ++i)
+                append_f32(b, static_cast<float>(i));
+            for (unsigned i = 0U; i < 6U; ++i)
+                append_u32(b, 0U);
+            append_u32(b, children);
+        };
+        append_ie(std::string(id) + "_root", "", 1U);
+        append_ie("panel_bg", tex_stem, 0U);
+        align16(b);
+        return b;
+    };
+
+    constexpr std::array<std::string_view, 7U> kNewFactories{{
+        "GuiScrollBarWidget",
+        "GuiMLTextWidget",
+        "GuiWeaponDisplay",
+        "GuiBitmapWidget",
+        "GuiChatWindow",
+        "GuiMissionList",
+        "GuiTextArrayWidget",
+    }};
+
+    const auto fonts_hog = MakeHog({
+        HogMember{.name = "DEFAULT.FNT", .payload = make_fnt()},
+        HogMember{.name = "SYNTH001.TDX", .payload = make_indexed_tdx(0x99U, 5U)},
+    });
+
+    const bool base_wrote =
+        WriteText(root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+        WriteText(root / "SCUS_972.64", "placeholder") &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "FONTS.HOG", fonts_hog) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "STRINGS.DAT", make_strings());
+    Check(base_wrote, "Wave 54 base test files written");
+    if (base_wrote)
+    {
+        // Combined test: all 7 factories + flags=1 indexed8 TDX load under LoadRetailUiScreen.
+        const auto gameopt_hog = MakeHog({
+            HogMember{.name = "GAMEOPT.GUI", .payload = make_gui_with_factories("GAMEOPT", kNewFactories)},
+            HogMember{.name = "GAMEOPT.IE", .payload = make_ie("GAMEOPT", "OPTTEX")},
+            HogMember{.name = "OPTTEX.TDX", .payload = make_indexed_tdx(0x21U, 1U)},
+        });
+        const auto ntsc_hog = MakeHog({
+            HogMember{.name = "GAMEOPT.HOG", .payload = gameopt_hog},
+        });
+        if (WriteBytes(root / "GAMEDATA" / "FRONTEND" / "NTSC.HOG", ntsc_hog))
+        {
+            auto svc = omega::content::GameDataService::Open({.root = root});
+            Check(svc.has_value(), "Wave 54 extended GUI service opens");
+            if (svc)
+            {
+                const auto bundle = svc->LoadRetailUiScreen(omega::content::RetailUiScreenKey::OptionsMenu);
+                Check(bundle.has_value() && bundle->primary_scope() == "GAMEOPT" &&
+                          bundle->screen_textures().contains("OPTTEX.TDX"),
+                    "LoadRetailUiScreen decodes all 7 extended container factories and flags=1 .TDX");
+            }
+        }
+
+        // Strictness test: each of the 7 new factories still fails with UnsupportedVariant under LoadFrontEndScreen.
+        for (const std::string_view factory : kNewFactories)
+        {
+            const std::array<std::string_view, 1U> one_factory{factory};
+            const auto title_hog = MakeHog({
+                HogMember{.name = "TITLESCR.GUI",
+                    .payload = make_gui_with_factories("TITLESCR", one_factory)},
+                HogMember{.name = "TITLESCR.IE", .payload = make_ie("TITLESCR", "TTEX")},
+                HogMember{.name = "TTEX.TDX", .payload = make_indexed_tdx(0x31U, 5U)},
+            });
+            const auto strict_ntsc = MakeHog({
+                HogMember{.name = "TITLESCR.HOG", .payload = title_hog},
+            });
+            if (WriteBytes(root / "GAMEDATA" / "FRONTEND" / "NTSC.HOG", strict_ntsc))
+            {
+                auto svc = omega::content::GameDataService::Open({.root = root});
+                Check(svc.has_value(), "Wave 54 strictness service opens");
+                if (svc)
+                {
+                    CheckDecodeError(
+                        svc->LoadFrontEndScreen(omega::content::FrontEndScreenKey::Title),
+                        omega::asset::DecodeErrorCode::UnsupportedVariant,
+                        "LoadFrontEndScreen rejects extended container factory with UnsupportedVariant");
+                }
+            }
+        }
+    }
+
+    std::filesystem::remove_all(root, dir_error);
+    Check(!dir_error, "Wave 54 extended GUI factory synthetic test tree is removed");
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -1046,6 +5424,7 @@ int GameDataServiceFailureCount()
     Check(MakeValidTree(root), "synthetic NTSC-U-like data tree is created");
 
     RunSourceResolverTests(root);
+    RunModelInspectionServiceLimitTests(root);
 
     auto service = omega::content::GameDataService::Open({.root = root});
     Check(service.has_value(), "valid owner-supplied data tree opens");
@@ -1723,6 +6102,9 @@ int GameDataServiceFailureCount()
             CheckDecodeError(spatial_service->LoadLevelContent(*spatial_manifest),
                 omega::asset::DecodeErrorCode::InvalidReference,
                 "single-pass content requires exactly one VUM member per cell");
+            CheckDecodeError(spatial_service->LoadLevelVisualGeometry(*spatial_manifest),
+                omega::asset::DecodeErrorCode::InvalidReference,
+                "LoadLevelVisualGeometry rejects cell archive with zero VUM members");
             const auto failed_material_startup = omega::runtime::StartContent(startup_options);
             Check(!failed_material_startup &&
                       failed_material_startup.error().code ==
@@ -1752,6 +6134,9 @@ int GameDataServiceFailureCount()
             CheckDecodeError(spatial_service->LoadLevelContent(*spatial_manifest),
                 omega::asset::DecodeErrorCode::DuplicateReference,
                 "single-pass content rejects multiple VUM members per cell");
+            CheckDecodeError(spatial_service->LoadLevelVisualGeometry(*spatial_manifest),
+                omega::asset::DecodeErrorCode::DuplicateReference,
+                "LoadLevelVisualGeometry rejects cell archive with duplicate VUM members");
 
             const auto colliding_vum_names = MakeHog(
                 {HogMember{.name = "CeLlA.vUm", .payload = spatial_fixture.vum_a},
@@ -1776,6 +6161,9 @@ int GameDataServiceFailureCount()
             CheckDecodeError(spatial_service->LoadLevelContent(*spatial_manifest),
                 omega::asset::DecodeErrorCode::Truncated,
                 "typed VUM decoder failures survive the single-pass content boundary");
+            CheckDecodeError(spatial_service->LoadLevelVisualGeometry(*spatial_manifest),
+                omega::asset::DecodeErrorCode::Truncated,
+                "LoadLevelVisualGeometry rejects malformed/truncated VUM member");
 
             Check(WriteBytes(root / "GAMEDATA" / "MINSK" / "DATA.HOG",
                       spatial_fixture.data_hog),
@@ -2090,6 +6478,9 @@ int GameDataServiceFailureCount()
                   missing_archive.error().message.find("PrivateOwner") == std::string::npos &&
                   missing_archive.error().message.find("ZMEDIA") == std::string::npos,
             "missing movie-archive diagnostics contain no path or member identity");
+        CheckError(missing_movie_archive_service->ListOpeningMovieMembers(),
+            omega::content::GameDataErrorCode::MissingRequiredFile,
+            "ListOpeningMovieMembers reports MissingRequiredFile when ZMOVIES.HOG is absent");
     }
 
     Check(WriteText(movie_archive_path, "not a HOG"),
@@ -2110,6 +6501,9 @@ int GameDataServiceFailureCount()
                       std::string::npos &&
                   malformed_archive.error().message.find("ZMEDIA") == std::string::npos,
             "malformed movie-archive diagnostics contain no path or member identity");
+        CheckError(malformed_movie_archive_service->ListOpeningMovieMembers(),
+            omega::content::GameDataErrorCode::MalformedArchive,
+            "ListOpeningMovieMembers reports MalformedArchive when ZMOVIES.HOG is malformed");
     }
 
     constexpr std::uint64_t oversized_movie_bytes =
@@ -2125,6 +6519,11 @@ int GameDataServiceFailureCount()
         "an indexed archive with an oversized member does not block game-data startup");
     if (oversized_movie_archive_service)
     {
+        auto oversized_members = oversized_movie_archive_service->ListOpeningMovieMembers();
+        Check(oversized_members && oversized_members->size() == 1U &&
+                  (*oversized_members)[0].member_name == "SYNTHETIC-OVERSIZED.PSS" &&
+                  (*oversized_members)[0].byte_size == oversized_movie_bytes,
+            "ListOpeningMovieMembers enumerates a >512 MiB member without materializing it");
         auto oversized_member = oversized_movie_archive_service->LoadOpeningMovieSource(
             "synthetic-oversized.pss");
         CheckDecodeError(oversized_member,
@@ -2162,6 +6561,14 @@ int GameDataServiceFailureCount()
     CheckError(omega::content::GameDataService::Open({}),
         omega::content::GameDataErrorCode::InvalidConfiguration,
         "an empty service configuration is rejected before filesystem access");
+
+    RunLevelAudioCueTests(nonce);
+    RunRichIsoLoaderTests(nonce);
+    RunWave30ModularActorWeaponAndBnkTests(nonce);
+    RunWave36ModalUiScreenTests(nonce);
+    RunWave52MovieSubtitleTests(nonce);
+    RunWave53ExtendedRetailUiScreenTests(nonce);
+    RunWave54ExtendedGuiFactoriesTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

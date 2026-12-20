@@ -35,7 +35,7 @@ constexpr wchar_t kWindowTitle[] = L"OpenOmega - Game Data Setup";
 constexpr float kDefaultClientWidth = 980.0F;
 constexpr float kDefaultClientHeight = 680.0F;
 constexpr float kMinimumWindowWidth = 780.0F;
-constexpr float kMinimumWindowHeight = 610.0F;
+constexpr float kMinimumWindowHeight = 656.0F;
 
 // Posted to the launcher window (from a thread-pool wait callback) once the
 // supervised game process exits. wParam carries the process exit code.
@@ -46,7 +46,13 @@ enum class FocusTarget : std::uint8_t
     None,
     ExtractedFolder,
     OwnedIso,
+    GraphicsMode,
+    UiStyle,
     Gamepad,
+    HighContrastHud,
+    AudioCaptions,
+    ToggleAim,
+    HudScale,
     DeveloperDiagnostics,
     Play,
     Quit,
@@ -63,14 +69,21 @@ enum class StatusTone : std::uint8_t
 {
     Neutral,
     Busy,
+    Warning,
     Valid,
     Error,
 };
 
-constexpr std::array<FocusTarget, 6> kFocusOrder{
+constexpr std::array<FocusTarget, 12> kFocusOrder{
     FocusTarget::ExtractedFolder,
     FocusTarget::OwnedIso,
+    FocusTarget::GraphicsMode,
+    FocusTarget::UiStyle,
     FocusTarget::Gamepad,
+    FocusTarget::HighContrastHud,
+    FocusTarget::AudioCaptions,
+    FocusTarget::ToggleAim,
+    FocusTarget::HudScale,
     FocusTarget::DeveloperDiagnostics,
     FocusTarget::Play,
     FocusTarget::Quit,
@@ -82,7 +95,13 @@ struct LauncherLayout
     D2D1_RECT_F extracted_folder{};
     D2D1_RECT_F owned_iso{};
     D2D1_RECT_F settings_card{};
+    D2D1_RECT_F graphics_mode{};
+    D2D1_RECT_F ui_style{};
     D2D1_RECT_F gamepad{};
+    D2D1_RECT_F high_contrast_hud{};
+    D2D1_RECT_F audio_captions{};
+    D2D1_RECT_F toggle_aim{};
+    D2D1_RECT_F hud_scale{};
     D2D1_RECT_F developer_diagnostics{};
     D2D1_RECT_F play{};
     D2D1_RECT_F quit{};
@@ -413,6 +432,10 @@ class LauncherWindow final
 
     LauncherWindow(const LauncherWindow&) = delete;
     LauncherWindow& operator=(const LauncherWindow&) = delete;
+    // WindowProcedure parks this pointer in GWLP_USERDATA, so the object can never
+    // be relocated; spell the move operations out rather than leaving them implicit.
+    LauncherWindow(LauncherWindow&&) = delete;
+    LauncherWindow& operator=(LauncherWindow&&) = delete;
 
     ~LauncherWindow()
     {
@@ -474,7 +497,9 @@ class LauncherWindow final
         return true;
     }
 
-    [[nodiscard]] int RunMessageLoop() const
+    // Pumps the calling thread's queue rather than this window's, so it needs no
+    // instance state.
+    [[nodiscard]] static int RunMessageLoop()
     {
         MSG message{};
         while (true)
@@ -736,14 +761,48 @@ class LauncherWindow final
         const D2D1_SIZE_F size = ClientSizeInDips();
         const float left = 44.0F;
         const float right = std::max(left + 690.0F, size.width - 44.0F);
-        const float footer_top = std::max(526.0F, size.height - 80.0F);
+        const float footer_top = std::max(580.0F, size.height - 80.0F);
 
         LauncherLayout layout{};
         layout.source_card = D2D1::RectF(left, 151.0F, right, 386.0F);
         layout.extracted_folder = D2D1::RectF(left + 22.0F, 218.0F, left + 238.0F, 262.0F);
         layout.owned_iso = D2D1::RectF(left + 250.0F, 218.0F, left + 466.0F, 262.0F);
-        layout.settings_card = D2D1::RectF(left, 402.0F, right, 500.0F);
-        layout.gamepad = D2D1::RectF(right - 268.0F, 424.0F, right - 20.0F, 480.0F);
+        layout.settings_card = D2D1::RectF(left, 402.0F, right, 560.0F);
+        constexpr float kGamepadWidth = 156.0F;
+        constexpr float kControlGap = 10.0F;
+        layout.gamepad = D2D1::RectF(right - 20.0F - kGamepadWidth, 418.0F, right - 20.0F, 472.0F);
+        const float mid_left = left + 178.0F;
+        const float mid_right = std::max(mid_left + 260.0F, layout.gamepad.left - kControlGap);
+        const float mid_avail = std::max(240.0F, mid_right - mid_left - kControlGap);
+        // At default 980px client width (`right - left == 892`, `mid_avail == 518`), keep
+        // `graphics_mode` at `[left + 178 .. left + 398]` (`220` DIPs) or wider proportional split,
+        // while scaling gracefully down to `780px` minimum width (`mid_avail == 318`) with >= 154
+        // DIPs per card so neither title nor badge ever clips.
+        const float gfx_width =
+            mid_avail >= 440.0F
+                ? 220.0F
+                : static_cast<float>(static_cast<int>(mid_avail * 0.51F + 0.5F));
+        layout.graphics_mode =
+            D2D1::RectF(mid_left, 418.0F, mid_left + gfx_width, 472.0F);
+        layout.ui_style =
+            D2D1::RectF(layout.graphics_mode.right + kControlGap, 418.0F, mid_right, 472.0F);
+
+        const float a11y_left = left + 22.0F;
+        const float a11y_right = right - 20.0F;
+        const float a11y_gap = 10.0F;
+        const float a11y_col = (a11y_right - a11y_left - 3.0F * a11y_gap) / 4.0F;
+        const float a11y_top = 492.0F;
+        const float a11y_bottom = 546.0F;
+        layout.high_contrast_hud =
+            D2D1::RectF(a11y_left, a11y_top, a11y_left + a11y_col, a11y_bottom);
+        layout.audio_captions = D2D1::RectF(a11y_left + (a11y_col + a11y_gap), a11y_top,
+                                            a11y_left + 2.0F * a11y_col + a11y_gap, a11y_bottom);
+        layout.toggle_aim =
+            D2D1::RectF(a11y_left + 2.0F * (a11y_col + a11y_gap), a11y_top,
+                        a11y_left + 3.0F * a11y_col + 2.0F * a11y_gap, a11y_bottom);
+        layout.hud_scale = D2D1::RectF(a11y_left + 3.0F * (a11y_col + a11y_gap), a11y_top,
+                                       a11y_right, a11y_bottom);
+
         layout.quit = D2D1::RectF(right - 106.0F, footer_top, right, footer_top + 48.0F);
         layout.play = D2D1::RectF(layout.quit.left - 202.0F, footer_top, layout.quit.left - 12.0F,
                                   footer_top + 48.0F);
@@ -775,8 +834,16 @@ class LauncherWindow final
         FillRectangle(D2D1::RectF(0.0F, 90.0F, size.width, 92.0F), CyanColor());
         FillRectangle(D2D1::RectF(44.0F, 90.0F, 132.0F, 94.0F), AmberColor());
 
-        for (float x = 44.0F; x < size.width; x += 72.0F)
+        // Step the backdrop rules on an integer index: a float loop counter
+        // accumulates rounding drift across wide client areas. The negated compare
+        // keeps the original "draw nothing" behaviour for a degenerate width.
+        for (int index = 0;; ++index)
         {
+            const float x = 44.0F + (static_cast<float>(index) * 72.0F);
+            if (!(x < size.width))
+            {
+                break;
+            }
             DrawLine(D2D1::Point2F(x, 94.0F), D2D1::Point2F(x, size.height),
                      Rgba(27U, 52U, 65U, 0.24F), 1.0F);
         }
@@ -824,19 +891,39 @@ class LauncherWindow final
                                layout.source_card.right - 22.0F, 365.0F));
 
         DrawPanel(layout.settings_card);
-        DrawText(L"INPUT", label_format_.Get(),
-                 D2D1::RectF(layout.settings_card.left + 22.0F, 420.0F,
-                             layout.settings_card.left + 280.0F, 439.0F),
+        const float controls_summary_right =
+            std::max(layout.settings_card.left + 168.0F, layout.graphics_mode.left - 10.0F);
+        DrawText(L"INPUT & CONTROLS", label_format_.Get(),
+                 D2D1::RectF(layout.settings_card.left + 22.0F, 414.0F,
+                             controls_summary_right, 433.0F),
                  CyanColor());
         DrawText(L"KEYBOARD + MOUSE", body_format_.Get(),
-                 D2D1::RectF(layout.settings_card.left + 22.0F, 442.0F,
-                             layout.settings_card.left + 290.0F, 465.0F),
+                 D2D1::RectF(layout.settings_card.left + 22.0F, 434.0F,
+                             controls_summary_right, 455.0F),
                  PrimaryTextColor());
         DrawText(L"Always enabled", status_format_.Get(),
-                 D2D1::RectF(layout.settings_card.left + 22.0F, 465.0F,
-                             layout.settings_card.left + 290.0F, 486.0F),
+                 D2D1::RectF(layout.settings_card.left + 22.0F, 455.0F,
+                             controls_summary_right, 474.0F),
                  GreenColor());
+        DrawGraphicsModeControl(layout.graphics_mode);
+        DrawUiStyleControl(layout.ui_style);
         DrawGamepadControl(layout.gamepad);
+        DrawLine(D2D1::Point2F(layout.settings_card.left + 22.0F, 482.0F),
+                 D2D1::Point2F(layout.settings_card.right - 20.0F, 482.0F),
+                 BorderColor(), 1.0F);
+        DrawToggleControl(FocusTarget::HighContrastHud, layout.high_contrast_hud,
+                          L"HIGH CONTRAST",
+                          preferences_.accessibility.high_contrast_hud ? L"Enabled" : L"Off",
+                          preferences_.accessibility.high_contrast_hud);
+        DrawToggleControl(FocusTarget::AudioCaptions, layout.audio_captions,
+                          L"AUDIO CAPTIONS",
+                          preferences_.accessibility.audio_cue_captions ? L"Enabled" : L"Off",
+                          preferences_.accessibility.audio_cue_captions);
+        DrawToggleControl(FocusTarget::ToggleAim, layout.toggle_aim,
+                          L"TOGGLE AIM",
+                          preferences_.accessibility.toggle_aim ? L"Toggle" : L"Hold",
+                          preferences_.accessibility.toggle_aim);
+        DrawHudScaleControl(layout.hud_scale);
 
         DrawText(L"Tab / arrows navigate    Enter selects    Esc closes", status_format_.Get(),
                  D2D1::RectF(44.0F, layout.play.top + 14.0F,
@@ -854,20 +941,20 @@ class LauncherWindow final
         }
     }
 
-    void FillRectangle(const D2D1_RECT_F& rectangle, const D2D1_COLOR_F color)
+    void FillRectangle(const D2D1_RECT_F& rectangle, const D2D1_COLOR_F color) const
     {
         brush_->SetColor(color);
         render_target_->FillRectangle(rectangle, brush_.Get());
     }
 
     void DrawLine(const D2D1_POINT_2F start, const D2D1_POINT_2F end, const D2D1_COLOR_F color,
-                  const float width)
+                  const float width) const
     {
         brush_->SetColor(color);
         render_target_->DrawLine(start, end, brush_.Get(), width);
     }
 
-    void DrawPanel(const D2D1_RECT_F& rectangle)
+    void DrawPanel(const D2D1_RECT_F& rectangle) const
     {
         brush_->SetColor(PanelColor());
         render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
@@ -881,7 +968,8 @@ class LauncherWindow final
         const std::wstring_view text, IDWriteTextFormat* format, const D2D1_RECT_F& rectangle,
         const D2D1_COLOR_F color,
         const DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING,
-        const DWRITE_PARAGRAPH_ALIGNMENT paragraph_alignment = DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+        const DWRITE_PARAGRAPH_ALIGNMENT paragraph_alignment =
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR) const
     {
         if (text.empty())
         {
@@ -965,12 +1053,16 @@ class LauncherWindow final
                      2.0F);
         }
 
+        const float card_width = rectangle.right - rectangle.left;
+        const std::wstring_view gamepad_subtitle =
+            preferences_.gamepad_enabled
+                ? (card_width >= 195.0F ? L"Optional / enabled" : L"Enabled")
+                : (card_width >= 195.0F ? L"Optional / off by default" : L"Optional / off");
         DrawText(L"GAMEPAD INPUT", label_format_.Get(),
                  D2D1::RectF(rectangle.left + 43.0F, rectangle.top + 8.0F, rectangle.right - 10.0F,
                              rectangle.top + 27.0F),
                  PrimaryTextColor());
-        DrawText(preferences_.gamepad_enabled ? L"Optional / enabled"
-                                              : L"Optional / off by default",
+        DrawText(gamepad_subtitle,
                  status_format_.Get(),
                  D2D1::RectF(rectangle.left + 43.0F, rectangle.top + 29.0F, rectangle.right - 10.0F,
                              rectangle.bottom - 4.0F),
@@ -987,12 +1079,212 @@ class LauncherWindow final
         }
     }
 
+    void DrawToggleControl(const FocusTarget target, const D2D1_RECT_F& rectangle,
+                           const std::wstring_view title, const std::wstring_view state_text,
+                           const bool checked)
+    {
+        const bool hovered = hovered_target_ == target;
+        brush_->SetColor(hovered ? PanelHoverColor() : Rgba(10U, 27U, 40U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
+                                             brush_.Get());
+        brush_->SetColor(BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
+                                             1.0F);
+
+        const D2D1_RECT_F checkbox = D2D1::RectF(rectangle.left + 10.0F, rectangle.top + 18.0F,
+                                                 rectangle.left + 26.0F, rectangle.top + 34.0F);
+        brush_->SetColor(checked ? TealColor() : BackgroundColor());
+        render_target_->FillRectangle(checkbox, brush_.Get());
+        brush_->SetColor(checked ? CyanColor() : SecondaryTextColor());
+        render_target_->DrawRectangle(checkbox, brush_.Get(), 1.5F);
+        if (checked)
+        {
+            DrawLine(D2D1::Point2F(checkbox.left + 3.0F, checkbox.top + 8.0F),
+                     D2D1::Point2F(checkbox.left + 7.0F, checkbox.bottom - 3.0F),
+                     PrimaryTextColor(), 2.0F);
+            DrawLine(D2D1::Point2F(checkbox.left + 7.0F, checkbox.bottom - 3.0F),
+                     D2D1::Point2F(checkbox.right - 2.0F, checkbox.top + 3.0F), PrimaryTextColor(),
+                     2.0F);
+        }
+
+        DrawText(title, label_format_.Get(),
+                 D2D1::RectF(rectangle.left + 34.0F, rectangle.top + 8.0F, rectangle.right - 6.0F,
+                             rectangle.top + 27.0F),
+                 PrimaryTextColor());
+        DrawText(state_text, status_format_.Get(),
+                 D2D1::RectF(rectangle.left + 34.0F, rectangle.top + 28.0F, rectangle.right - 6.0F,
+                             rectangle.bottom - 4.0F),
+                 checked ? GreenColor() : SecondaryTextColor());
+
+        if (focused_target_ == target && ::GetFocus() == window_)
+        {
+            const D2D1_RECT_F focus_rectangle =
+                D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
+                            rectangle.bottom - 2.0F);
+            brush_->SetColor(CyanColor());
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(focus_rectangle, 2.0F, 2.0F),
+                                                 brush_.Get(), 1.5F);
+        }
+    }
+
+    void DrawGraphicsModeControl(const D2D1_RECT_F& rectangle)
+    {
+        const bool enhanced =
+            preferences_.graphics.preset == runtime::RenderingPreset::EnhancedPc;
+        const bool hovered = hovered_target_ == FocusTarget::GraphicsMode;
+        brush_->SetColor(hovered ? PanelHoverColor() : Rgba(10U, 27U, 40U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
+                                             brush_.Get());
+        brush_->SetColor(enhanced ? CyanColor() : BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
+                                             enhanced ? 1.5F : 1.0F);
+
+        const std::uint32_t scale_percent = std::clamp(
+            preferences_.graphics.internal_scale_percent, runtime::kMinRenderScalePercent,
+            runtime::kMaxRenderScalePercent);
+        const std::wstring scale_badge = std::to_wstring(scale_percent) + L"%";
+        constexpr float kBadgeWidth = 48.0F;
+        const float badge_right = rectangle.right - 10.0F;
+        const float badge_left = std::max(rectangle.left + 12.0F, badge_right - kBadgeWidth);
+        const D2D1_RECT_F badge_rect =
+            D2D1::RectF(badge_left, rectangle.top + 7.0F, badge_right, rectangle.top + 25.0F);
+        brush_->SetColor(enhanced ? TealColor() : Rgba(20U, 46U, 62U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get());
+        brush_->SetColor(enhanced ? CyanColor() : BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get(), 1.0F);
+        DrawText(scale_badge, label_format_.Get(), badge_rect,
+                 enhanced ? PrimaryTextColor() : SecondaryTextColor(),
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const float card_width = rectangle.right - rectangle.left;
+        const std::wstring_view title = L"GRAPHICS MODE";
+        const std::wstring_view subtitle =
+            enhanced ? (card_width >= 340.0F
+                            ? L"ENHANCED PC: 1280x896 2x upscale, shadows, lighting, 8x aniso"
+                            : (card_width >= 210.0F ? L"ENHANCED PC: 1280x896 2x upscale"
+                                                    : L"ENHANCED PC: 1280x896"))
+                     : (card_width >= 300.0F
+                            ? L"PS2 CLASSIC: 640x448 native GS lighting, 1x scale"
+                            : (card_width >= 210.0F ? L"PS2 CLASSIC: 640x448 1x native"
+                                                    : L"PS2 CLASSIC: 640x448"));
+        const float title_right = std::max(rectangle.left + 12.0F, badge_rect.left - 8.0F);
+        DrawText(title, label_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 7.0F, title_right,
+                             rectangle.top + 26.0F),
+                 enhanced ? CyanColor() : PrimaryTextColor());
+        DrawText(subtitle, status_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 10.0F,
+                             rectangle.bottom - 4.0F),
+                 enhanced ? GreenColor() : SecondaryTextColor());
+
+        if (focused_target_ == FocusTarget::GraphicsMode && ::GetFocus() == window_)
+        {
+            const D2D1_RECT_F focus_rectangle =
+                D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
+                            rectangle.bottom - 2.0F);
+            brush_->SetColor(CyanColor());
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(focus_rectangle, 2.0F, 2.0F),
+                                                 brush_.Get(), 1.5F);
+        }
+    }
+
+    void DrawUiStyleControl(const D2D1_RECT_F& rectangle)
+    {
+        const bool vanilla =
+            preferences_.graphics.ui_style == runtime::UiThemeStyle::VanillaDisc;
+        const bool hovered = hovered_target_ == FocusTarget::UiStyle;
+        brush_->SetColor(hovered ? PanelHoverColor() : Rgba(10U, 27U, 40U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
+                                             brush_.Get());
+        brush_->SetColor(vanilla ? AmberColor() : BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
+                                             vanilla ? 1.5F : 1.0F);
+
+        const std::wstring_view badge_text = vanilla ? L"DISC" : L"IPCA";
+        constexpr float kBadgeWidth = 46.0F;
+        const float badge_right = rectangle.right - 10.0F;
+        const float badge_left = std::max(rectangle.left + 12.0F, badge_right - kBadgeWidth);
+        const D2D1_RECT_F badge_rect =
+            D2D1::RectF(badge_left, rectangle.top + 7.0F, badge_right, rectangle.top + 25.0F);
+        brush_->SetColor(vanilla ? Rgba(68U, 52U, 20U) : TealColor());
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get());
+        brush_->SetColor(vanilla ? AmberColor() : CyanColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(badge_rect, 2.0F, 2.0F),
+                                             brush_.Get(), 1.0F);
+        DrawText(badge_text, label_format_.Get(), badge_rect, PrimaryTextColor(),
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const float card_width = rectangle.right - rectangle.left;
+        const std::wstring_view title = L"UI STYLE";
+        const std::wstring_view subtitle =
+            vanilla ? (card_width >= 245.0F ? L"VANILLA DISC: Original PS2 UI & FNT HUD"
+                                            : L"VANILLA DISC: PS2 UI")
+                    : (card_width >= 235.0F ? L"CUSTOM IPCA: Modern agency vector UI"
+                                            : L"CUSTOM IPCA: Vector UI");
+        const float title_right = std::max(rectangle.left + 12.0F, badge_rect.left - 8.0F);
+        DrawText(title, label_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 7.0F, title_right,
+                             rectangle.top + 26.0F),
+                 vanilla ? AmberColor() : CyanColor());
+        DrawText(subtitle, status_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 10.0F,
+                             rectangle.bottom - 4.0F),
+                 vanilla ? AmberColor() : SecondaryTextColor());
+
+        if (focused_target_ == FocusTarget::UiStyle && ::GetFocus() == window_)
+        {
+            const D2D1_RECT_F focus_rectangle =
+                D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
+                            rectangle.bottom - 2.0F);
+            brush_->SetColor(CyanColor());
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(focus_rectangle, 2.0F, 2.0F),
+                                                 brush_.Get(), 1.5F);
+        }
+    }
+
+    void DrawHudScaleControl(const D2D1_RECT_F& rectangle)
+    {
+        const bool hovered = hovered_target_ == FocusTarget::HudScale;
+        brush_->SetColor(hovered ? PanelHoverColor() : Rgba(10U, 27U, 40U));
+        render_target_->FillRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F),
+                                             brush_.Get());
+        brush_->SetColor(BorderColor());
+        render_target_->DrawRoundedRectangle(D2D1::RoundedRect(rectangle, 3.0F, 3.0F), brush_.Get(),
+                                             1.0F);
+
+        const std::uint32_t scale = preferences_.accessibility.ui_scale_percent;
+        const std::wstring value_label = std::to_wstring(scale) + L"%  (click to cycle)";
+        DrawText(L"HUD SCALE", label_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 8.0F, rectangle.right - 8.0F,
+                             rectangle.top + 27.0F),
+                 PrimaryTextColor());
+        DrawText(value_label, status_format_.Get(),
+                 D2D1::RectF(rectangle.left + 12.0F, rectangle.top + 28.0F, rectangle.right - 8.0F,
+                             rectangle.bottom - 4.0F),
+                 scale != runtime::kDefaultAccessibilityUiScalePercent ? AmberColor()
+                                                                       : SecondaryTextColor());
+
+        if (focused_target_ == FocusTarget::HudScale && ::GetFocus() == window_)
+        {
+            const D2D1_RECT_F focus_rectangle =
+                D2D1::RectF(rectangle.left + 2.0F, rectangle.top + 2.0F, rectangle.right - 2.0F,
+                            rectangle.bottom - 2.0F);
+            brush_->SetColor(CyanColor());
+            render_target_->DrawRoundedRectangle(D2D1::RoundedRect(focus_rectangle, 2.0F, 2.0F),
+                                                 brush_.Get(), 1.5F);
+        }
+    }
+
     void DrawStatus(const D2D1_POINT_2F center, const D2D1_RECT_F& text_rectangle)
     {
         D2D1_COLOR_F color = SecondaryTextColor();
         switch (status_tone_)
         {
         case StatusTone::Busy:
+        case StatusTone::Warning:
             color = AmberColor();
             break;
         case StatusTone::Valid:
@@ -1023,7 +1315,7 @@ class LauncherWindow final
         }
     }
 
-    void HandleDpiChanged(const WPARAM wparam, const LPARAM lparam)
+    void HandleDpiChanged(const WPARAM wparam, const LPARAM lparam) const
     {
         const auto* suggested = reinterpret_cast<const RECT*>(lparam);
         (void)::SetWindowPos(window_, nullptr, suggested->left, suggested->top,
@@ -1070,9 +1362,33 @@ class LauncherWindow final
         {
             return FocusTarget::OwnedIso;
         }
+        if (ContainsPoint(layout.graphics_mode, point))
+        {
+            return FocusTarget::GraphicsMode;
+        }
+        if (ContainsPoint(layout.ui_style, point))
+        {
+            return FocusTarget::UiStyle;
+        }
         if (ContainsPoint(layout.gamepad, point))
         {
             return FocusTarget::Gamepad;
+        }
+        if (ContainsPoint(layout.high_contrast_hud, point))
+        {
+            return FocusTarget::HighContrastHud;
+        }
+        if (ContainsPoint(layout.audio_captions, point))
+        {
+            return FocusTarget::AudioCaptions;
+        }
+        if (ContainsPoint(layout.toggle_aim, point))
+        {
+            return FocusTarget::ToggleAim;
+        }
+        if (ContainsPoint(layout.hud_scale, point))
+        {
+            return FocusTarget::HudScale;
         }
         if (ContainsPoint(layout.developer_diagnostics, point))
         {
@@ -1207,6 +1523,18 @@ class LauncherWindow final
         return true;
     }
 
+    void PersistPreferencesBestEffort()
+    {
+        if (!configuration_path_.has_value())
+            return;
+        auto saved = SaveLauncherPreferencesAtomically(*configuration_path_, preferences_);
+        if (!saved)
+        {
+            status_tone_ = StatusTone::Error;
+            status_text_ = L"Launcher settings could not be saved.";
+        }
+    }
+
     void Activate(const FocusTarget target)
     {
         switch (target)
@@ -1217,10 +1545,68 @@ class LauncherWindow final
         case FocusTarget::OwnedIso:
             ChooseDataSource(SourceKind::OwnedIso);
             break;
-        case FocusTarget::Gamepad:
-            preferences_.gamepad_enabled = !preferences_.gamepad_enabled;
+        case FocusTarget::GraphicsMode:
+        {
+            const bool keep_pc_text = preferences_.graphics.pc_adapted_text;
+            const runtime::UiThemeStyle keep_ui_style = preferences_.graphics.ui_style;
+            preferences_.graphics =
+                preferences_.graphics.preset == runtime::RenderingPreset::EnhancedPc
+                    ? runtime::GraphicsSettings::MakeRetailPs2()
+                    : runtime::GraphicsSettings::MakeEnhancedPc();
+            preferences_.graphics.pc_adapted_text = keep_pc_text;
+            preferences_.graphics.ui_style = keep_ui_style;
+            PersistPreferencesBestEffort();
             ::InvalidateRect(window_, nullptr, FALSE);
             break;
+        }
+        case FocusTarget::UiStyle:
+            preferences_.graphics.ui_style =
+                preferences_.graphics.ui_style == runtime::UiThemeStyle::VanillaDisc
+                    ? runtime::UiThemeStyle::CustomIpca
+                    : runtime::UiThemeStyle::VanillaDisc;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        case FocusTarget::Gamepad:
+            preferences_.gamepad_enabled = !preferences_.gamepad_enabled;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        case FocusTarget::HighContrastHud:
+            preferences_.accessibility.high_contrast_hud =
+                !preferences_.accessibility.high_contrast_hud;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        case FocusTarget::AudioCaptions:
+            preferences_.accessibility.audio_cue_captions =
+                !preferences_.accessibility.audio_cue_captions;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        case FocusTarget::ToggleAim:
+            preferences_.accessibility.toggle_aim = !preferences_.accessibility.toggle_aim;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        case FocusTarget::HudScale:
+        {
+            constexpr std::array<std::uint32_t, 5U> kScaleSteps{100U, 125U, 150U, 175U, 200U};
+            const std::uint32_t current = preferences_.accessibility.ui_scale_percent;
+            std::uint32_t next = kScaleSteps.front();
+            for (const std::uint32_t step : kScaleSteps)
+            {
+                if (step > current)
+                {
+                    next = step;
+                    break;
+                }
+            }
+            preferences_.accessibility.ui_scale_percent = next;
+            PersistPreferencesBestEffort();
+            ::InvalidateRect(window_, nullptr, FALSE);
+            break;
+        }
         case FocusTarget::DeveloperDiagnostics:
             SaveAndLaunch(true);
             break;
@@ -1374,6 +1760,7 @@ class LauncherWindow final
                     L"Ready / " +
                     Utf8ToVisibleWide(content::RetailBuildName(service->identity().build)) +
                     L" data verified.";
+                ApplyCrashRecoveryStatusBannerIfApplicable();
             }
         }
         catch (...)
@@ -1382,6 +1769,47 @@ class LauncherWindow final
             status_text_ = L"Validation could not be completed.";
         }
         ::InvalidateRect(window_, nullptr, FALSE);
+    }
+
+    void RefreshCrashRecoveryState()
+    {
+        prior_unclean_exit_detected_ = false;
+        prior_unclean_starts_ = 0U;
+        if (!configuration_path_)
+        {
+            return;
+        }
+
+        const LauncherCrashRecoveryReport report =
+            InspectLauncherCrashRecoveryStatus(*configuration_path_);
+        if (report.NeedsSafeModeNotice())
+        {
+            prior_unclean_exit_detected_ = true;
+            prior_unclean_starts_ = report.consecutive_unclean_starts > 0U
+                                        ? report.consecutive_unclean_starts
+                                        : std::uint8_t{1U};
+        }
+    }
+
+    void ApplyCrashRecoveryStatusBannerIfApplicable()
+    {
+        if (!prior_unclean_exit_detected_ || status_tone_ == StatusTone::Error)
+        {
+            return;
+        }
+        status_tone_ = StatusTone::Warning;
+        if (prior_unclean_starts_ > 1U)
+        {
+            status_text_ =
+                L"Previous sessions ended unexpectedly (" +
+                std::to_wstring(static_cast<unsigned int>(prior_unclean_starts_)) +
+                L"x). Safe defaults will apply on next launch.";
+        }
+        else
+        {
+            status_text_ = L"Previous session ended unexpectedly. "
+                           L"Safe defaults will be applied automatically on the next launch.";
+        }
     }
 
     void LoadRememberedPreferences()
@@ -1393,6 +1821,8 @@ class LauncherWindow final
             return;
         }
 
+        RefreshCrashRecoveryState();
+
         auto loaded = LoadLauncherPreferences(*configuration_path_);
         if (!loaded)
         {
@@ -1401,13 +1831,14 @@ class LauncherWindow final
             return;
         }
         preferences_ = std::move(*loaded);
-        if (!preferences_.data_source)
+        if (preferences_.data_source)
         {
-            return;
+            const SourceKind kind = IsIsoPath(*preferences_.data_source)
+                                        ? SourceKind::OwnedIso
+                                        : SourceKind::ExtractedFolder;
+            ValidateDataSource(*preferences_.data_source, kind);
         }
-        const SourceKind kind = IsIsoPath(*preferences_.data_source) ? SourceKind::OwnedIso
-                                                                     : SourceKind::ExtractedFolder;
-        ValidateDataSource(*preferences_.data_source, kind);
+        ApplyCrashRecoveryStatusBannerIfApplicable();
     }
 
     void SaveAndLaunch(const bool developer_diagnostics)
@@ -1559,10 +1990,12 @@ class LauncherWindow final
 
         if (exit_code == 0U)
         {
+            RefreshCrashRecoveryState();
             ::DestroyWindow(window_);
             return;
         }
 
+        RefreshCrashRecoveryState();
         std::wstring summary;
         if (run_log_path_)
         {
@@ -1602,6 +2035,8 @@ class LauncherWindow final
     LauncherPreferences preferences_{};
     SourceKind source_kind_ = SourceKind::None;
     bool valid_source_ = false;
+    bool prior_unclean_exit_detected_ = false;
+    std::uint8_t prior_unclean_starts_ = 0U;
     bool mouse_tracking_ = false;
     FocusTarget focused_target_ = FocusTarget::ExtractedFolder;
     FocusTarget hovered_target_ = FocusTarget::None;

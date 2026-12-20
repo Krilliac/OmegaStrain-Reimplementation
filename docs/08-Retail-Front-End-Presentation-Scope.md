@@ -226,8 +226,8 @@ not prove that opening the root was the failing stage.
 The command attempts exactly the three roles in the current owned API, in this
 order: `Title`, `CreateAgent`, and `LoadAgent`. It does not search for or infer
 other retail screen names. For Title only, it also surveys the app's visible
-button preorder, including inherited visibility, and reports whether the two
-repository-published routes (`newagent` and `loadagent`) are present.
+button preorder, including inherited visibility, and reports whether the three
+repository-published routes (`newagent`, `loadagent`, and `options`) are present.
 
 It emits one JSON line on stdout with schema
 `omega-front-end-screen-survey-v1`:
@@ -242,7 +242,8 @@ It emits one JSON line on stdout with schema
                   "duplicate_known_identifier_count":0,"nodes_visited":4,
                   "truncated":false,
                   "known":[{"identifier":"newagent","present":true,"ordinal":0},
-                           {"identifier":"loadagent","present":true,"ordinal":1}]}}
+                           {"identifier":"loadagent","present":true,"ordinal":1},
+                           {"identifier":"options","present":false,"ordinal":null}]}}
 ```
 
 The `screens` array always contains all three rows. A successful row has

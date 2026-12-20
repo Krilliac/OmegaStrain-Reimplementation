@@ -551,6 +551,10 @@ function(validate_dependencies executable)
         # platform APIs. MFPLAT is an operating-system component, not a
         # redistributable runtime that belongs in the portable package.
         MFPLAT
+        # Live M7 co-op sandbox multiplayer (omega_multiplayer_net) uses the
+        # inbox Windows Sockets 2 system library (WS2_32.dll), an OS component
+        # rather than a redistributable runtime.
+        WS2_32
         ${allowed_api_set_imports}
     )
     set(normalized_imports "")
@@ -1213,12 +1217,12 @@ require_same_manifest("packaged second zero-frame native-save reopen"
     "${profile_after_first_native_startup}" "${profile_after_native_reopen}")
 string(CONCAT launch_usage
     "usage: openomega [-h|--help]\n"
-    "       openomega [--config=PATH] [--set=KEY=VALUE ...] "
+    "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
     "[--frames=N [--capture-run [--replay-capture]]] "
-    "[--screenshot-frame=N] "
+    "[--screenshot-frame=N] [--fixed-capture-step] [--headless] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--diagnostic-summary] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
 )
 string(CONCAT sentinel_stderr
     "unknown option: --openomega-package-contract-sentinel\n"
@@ -1226,6 +1230,44 @@ string(CONCAT sentinel_stderr
 )
 run_launcher_case(package_launcher_argument_forwarding 1 "" "${sentinel_stderr}"
     --openomega-package-contract-sentinel)
+
+run_launcher_case(package_launcher_accessibility_overrides 0 "${zero_frame_stdout}" ""
+    --set=accessibility.high_contrast_hud=true
+    --set=accessibility.ui_scale_percent=125
+    --set=accessibility.toggle_aim=true
+    --set=accessibility.audio_cue_captions=true
+    --frames=0)
+directory_manifest("${OPENOMEGA_PACKAGE_PROFILE_DIRECTORY}"
+    profile_after_accessibility_overrides)
+require_same_manifest("packaged accessibility overrides native-save non-mutation"
+    "${profile_after_first_native_startup}" "${profile_after_accessibility_overrides}")
+
+string(CONCAT invalid_accessibility_stderr
+    "runtime configuration: accessibility.ui_scale_percent must be in [100, 200]\n"
+)
+run_launcher_case(package_launcher_accessibility_invalid 1 "" "${invalid_accessibility_stderr}"
+    --set=accessibility.ui_scale_percent=999
+    --frames=0)
+directory_manifest("${OPENOMEGA_PACKAGE_PROFILE_DIRECTORY}"
+    profile_after_invalid_accessibility)
+require_same_manifest("packaged invalid accessibility native-save non-mutation"
+    "${profile_after_first_native_startup}" "${profile_after_invalid_accessibility}")
+
+set(isolated_input_profile_directory "${OPENOMEGA_PACKAGE_PROFILE_DIRECTORY}-input-profile")
+file(REMOVE_RECURSE "${isolated_input_profile_directory}")
+file(MAKE_DIRECTORY "${isolated_input_profile_directory}")
+set(isolated_input_profile_path "${isolated_input_profile_directory}/input_bindings.cfg")
+file(WRITE "${isolated_input_profile_path}"
+    "move_forward.primary=key:W\ngamepad.deadzone_percent=15\n")
+file(TO_NATIVE_PATH "${isolated_input_profile_path}" native_isolated_input_profile_path)
+run_launcher_case(package_launcher_isolated_input_profile 0 "${zero_frame_stdout}" ""
+    "--input-profile=${native_isolated_input_profile_path}"
+    --frames=0)
+directory_manifest("${OPENOMEGA_PACKAGE_PROFILE_DIRECTORY}"
+    profile_after_isolated_input_profile)
+require_same_manifest("packaged isolated input profile native-save non-mutation"
+    "${profile_after_first_native_startup}" "${profile_after_isolated_input_profile}")
+file(REMOVE_RECURSE "${isolated_input_profile_directory}")
 
 if(had_localappdata)
     set(ENV{LOCALAPPDATA} "${saved_localappdata}")

@@ -109,6 +109,7 @@ struct GuiNodeSpec {
   std::vector<GuiActionSpec> actions;
   std::vector<GuiNodeSpec> children;
   GuiNodeOffsets *offsets = nullptr;
+  std::uint32_t text_edit_max_length = 64U;
 };
 
 void AppendGuiNode(std::vector<std::byte> &bytes, const GuiNodeSpec &node) {
@@ -140,6 +141,8 @@ void AppendGuiNode(std::vector<std::byte> &bytes, const GuiNodeSpec &node) {
     if (node.offsets)
       node.offsets->text_style = bytes.size();
     AppendU32(bytes, static_cast<std::uint32_t>(node.text_alignment));
+    if (node.factory == "GuiTextEditWidget")
+      AppendU32(bytes, node.text_edit_max_length);
   }
   if (node.decorated) {
     AppendString(bytes, node.scope_reference);
@@ -448,6 +451,30 @@ int main() {
         "GUI decodes a generated recursive frontend document");
   if (gui_measured) {
     const auto &root = gui_measured->document.root;
+    const std::vector<omega::asset::FrontendWidgetActionIR> expected_root_actions{
+        {.identifier = "wake",
+         .mode = omega::asset::FrontendTimelineActionMode::Immediate,
+         .start_tick = 2,
+         .end_tick = 9},
+    };
+    const std::vector<omega::asset::FrontendWidgetActionIR>
+        expected_child0_actions{
+            {.identifier = "gain_focus",
+             .mode = omega::asset::FrontendTimelineActionMode::TransitionFlag1,
+             .start_tick = 10,
+             .end_tick = 20},
+            {.identifier = "activate",
+             .mode = omega::asset::FrontendTimelineActionMode::TransitionFlag0,
+             .start_tick = 0,
+             .end_tick = 42},
+        };
+    const std::vector<omega::asset::FrontendWidgetActionIR>
+        expected_child1_actions{
+            {.identifier = "refresh",
+             .mode = omega::asset::FrontendTimelineActionMode::Immediate,
+             .start_tick = 7,
+             .end_tick = 11},
+        };
     Check(
         root.kind == omega::asset::FrontendWidgetKind::Container &&
             root.identifier == "title_root" &&
@@ -464,14 +491,7 @@ int main() {
             root.binding->resource_reference == "root_visual" &&
             root.binding->transform_values[0] == 10.0F &&
             root.binding->transform_values[11] == 21.0F &&
-            root.binding->actions ==
-                std::vector<omega::asset::FrontendWidgetActionIR>{{
-                    .identifier = "wake",
-                    .mode =
-                        omega::asset::FrontendTimelineActionMode::Immediate,
-                    .start_tick = 2,
-                    .end_tick = 9,
-                }},
+            root.binding->actions == expected_root_actions,
         "GUI retains named rectangle, state, binding, finite transform, and "
         "source-order action fields");
     Check(
@@ -498,19 +518,7 @@ int main() {
             root.children[0].text_alignment ==
                 omega::asset::FrontendTextAlignment::Center &&
             root.children[0].binding &&
-            root.children[0].binding->actions ==
-                std::vector<omega::asset::FrontendWidgetActionIR>{
-                    {.identifier = "gain_focus",
-                     .mode =
-                         omega::asset::FrontendTimelineActionMode::
-                             TransitionFlag1,
-                     .start_tick = 10,
-                     .end_tick = 20},
-                    {.identifier = "activate",
-                     .mode = omega::asset::FrontendTimelineActionMode::
-                         TransitionFlag0,
-                     .start_tick = 0,
-                     .end_tick = 42}} &&
+            root.children[0].binding->actions == expected_child0_actions &&
             root.children[1].kind == omega::asset::FrontendWidgetKind::Text &&
             root.children[1].identifier == "agent_status" &&
             !root.children[1].visible && root.children[1].enabled &&
@@ -527,14 +535,7 @@ int main() {
                 omega::asset::FrontendTextAlignment::Right &&
             root.children[1].binding &&
             root.children[1].binding->resource_reference == "status_visual" &&
-            root.children[1].binding->actions ==
-                std::vector<omega::asset::FrontendWidgetActionIR>{{
-                    .identifier = "refresh",
-                    .mode =
-                        omega::asset::FrontendTimelineActionMode::Immediate,
-                    .start_tick = 7,
-                    .end_tick = 11,
-                }} &&
+            root.children[1].binding->actions == expected_child1_actions &&
             root.children[2].kind ==
                 omega::asset::FrontendWidgetKind::CharacterDisplay &&
             root.children[2].visible && !root.children[2].enabled &&
@@ -1212,6 +1213,180 @@ int main() {
   CheckError(omega::retail::DecodeIeFrontend(oversized, permissive_limits),
              omega::asset::DecodeErrorCode::LimitExceeded,
              "IE caller limits cannot raise the fixed decoder byte ceiling");
+
+  {
+    const GuiFixture extended_gui = EncodeGuiFixture(GuiNodeSpec{
+        .factory = "GuiWidget",
+        .identifier = "ext_root",
+        .decorated = false,
+        .children = {
+            GuiNodeSpec{.factory = "GuiTextListWidget",
+                        .identifier = "obj_list",
+                        .decorated = false},
+            GuiNodeSpec{.factory = "GuiMissionStatList",
+                        .identifier = "stat_list",
+                        .decorated = false},
+            GuiNodeSpec{.factory = "GuiSliderWidget",
+                        .identifier = "vol_slider",
+                        .decorated = false},
+            GuiNodeSpec{.factory = "GuiTextEditWidget",
+                        .identifier = "agent_edit",
+                        .has_text_record = true,
+                        .text_reference = "$AgentName",
+                        .font_reference = "Default",
+                        .decorated = false,
+                        .text_edit_max_length = 16U},
+        },
+    });
+    CheckError(omega::retail::DecodeGuiFrontend(extended_gui.bytes),
+               omega::asset::DecodeErrorCode::UnsupportedVariant,
+               "GUI rejects extended UI factories unless explicitly enabled");
+    const auto ext_decoded = omega::retail::DecodeGuiFrontend(
+        extended_gui.bytes, omega::asset::DecodeLimits{}, true);
+    Check(ext_decoded.has_value() && ext_decoded->root.children.size() == 4U &&
+              ext_decoded->root.children[0].kind ==
+                  omega::asset::FrontendWidgetKind::Container &&
+              ext_decoded->root.children[1].kind ==
+                  omega::asset::FrontendWidgetKind::Container &&
+              ext_decoded->root.children[2].kind ==
+                  omega::asset::FrontendWidgetKind::Container &&
+              ext_decoded->root.children[3].kind ==
+                  omega::asset::FrontendWidgetKind::Text &&
+              ext_decoded->root.children[3].text_reference == "$AgentName",
+          "GUI extended mode decodes list, stat-list, slider, and text-edit "
+          "widgets cleanly");
+  }
+
+  {
+    std::vector<std::byte> ie_ext = {std::byte{0x11}, std::byte{0x22},
+                                     std::byte{0x33}, std::byte{0x44}};
+    AppendString(ie_ext, "ext_visual");
+    AppendString(ie_ext, "");
+    Align4(ie_ext);
+    for (unsigned i = 0; i < 12U; ++i)
+      AppendF32(ie_ext, i == 0 || i == 4 || i == 8 ? 1.0F : 0.0F);
+    for (unsigned i = 0; i < 4U; ++i)
+      AppendU32(ie_ext, 0U);
+    AppendU32(ie_ext, 4U);
+    for (const std::string_view kind : {"ROT_X", "ROT_Y", "ROT_Z"}) {
+      AppendString(ie_ext, kind);
+      Align4(ie_ext);
+      AppendU32(ie_ext, 2U);
+      AppendF32(ie_ext, 0.0F);
+      AppendF32(ie_ext, 0.0F);
+      AppendF32(ie_ext, 10.0F);
+      AppendF32(ie_ext, 1.5F);
+    }
+    AppendString(ie_ext, "DIFFUSE");
+    Align4(ie_ext);
+    const std::size_t diffuse_key0 = ie_ext.size() + 4U;
+    AppendU32(ie_ext, 2U);
+    AppendF32(ie_ext, 0.0F);
+    AppendF32(ie_ext, 0.25F);
+    AppendF32(ie_ext, 0.5F);
+    AppendF32(ie_ext, 1.0F);
+    const std::size_t diffuse_key1_time = ie_ext.size();
+    AppendF32(ie_ext, 20.0F);
+    AppendF32(ie_ext, 1.0F);
+    AppendF32(ie_ext, 0.5F);
+    AppendF32(ie_ext, 0.25F);
+    AppendU32(ie_ext, 2U);
+    const std::size_t sec0_tag = ie_ext.size();
+    AppendString(ie_ext, "TEXT");
+    Align4(ie_ext);
+    AppendU32(ie_ext, 1U);
+    AppendF32(ie_ext, 10.0F);
+    AppendF32(ie_ext, 20.0F);
+    AppendF32(ie_ext, 0.0F);
+    AppendString(ie_ext, "NEXT");
+    Align4(ie_ext);
+    AppendF32(ie_ext, 1.0F);
+    AppendF32(ie_ext, 2.0F);
+    AppendF32(ie_ext, 3.0F);
+    AppendU32(ie_ext, 0U);
+    (void)Align16(ie_ext);
+
+    CheckError(omega::retail::DecodeIeFrontend(ie_ext),
+               omega::asset::DecodeErrorCode::UnsupportedVariant,
+               "IE rejects extended ROT/DIFFUSE tracks and TEXT/NEXT entries "
+               "by default");
+    Check(omega::retail::DecodeIeFrontend(ie_ext, omega::asset::DecodeLimits{},
+                                          true)
+              .has_value(),
+          "IE extended mode decodes ROT_X/Y/Z, DIFFUSE, TEXT, and NEXT cleanly");
+
+    auto bad_diffuse_time = ie_ext;
+    WriteF32(bad_diffuse_time, diffuse_key1_time, 0.0F);
+    CheckError(omega::retail::DecodeIeFrontend(bad_diffuse_time,
+                                               omega::asset::DecodeLimits{}, true),
+               omega::asset::DecodeErrorCode::Malformed,
+               "IE extended mode rejects non-increasing DIFFUSE key times");
+
+    auto overbright_diffuse = ie_ext;
+    WriteF32(overbright_diffuse, diffuse_key0 + 4U, 1.412F);
+    Check(omega::retail::DecodeIeFrontend(overbright_diffuse,
+                                          omega::asset::DecodeLimits{}, true)
+              .has_value(),
+          "IE extended mode allows GS overbright DIFFUSE channels");
+
+    auto bad_diffuse_color = ie_ext;
+    WriteF32(bad_diffuse_color, diffuse_key0 + 4U, -0.25F);
+    CheckError(omega::retail::DecodeIeFrontend(bad_diffuse_color,
+                                               omega::asset::DecodeLimits{}, true),
+               omega::asset::DecodeErrorCode::Malformed,
+               "IE extended mode rejects negative DIFFUSE channels");
+
+    std::vector<std::byte> bad_sec = {std::byte{0x11}, std::byte{0x22},
+                                      std::byte{0x33}, std::byte{0x44}};
+    AppendString(bad_sec, "ext_sec_bad");
+    AppendString(bad_sec, "");
+    Align4(bad_sec);
+    for (unsigned i = 0; i < 12U; ++i)
+      AppendF32(bad_sec, 0.0F);
+    for (unsigned i = 0; i < 4U; ++i)
+      AppendU32(bad_sec, 0U);
+    AppendU32(bad_sec, 0U);
+    AppendU32(bad_sec, 1U);
+    AppendString(bad_sec, "PREV");
+    Align4(bad_sec);
+    AppendU32(bad_sec, 0U);
+    (void)Align16(bad_sec);
+    (void)sec0_tag;
+    CheckError(omega::retail::DecodeIeFrontend(bad_sec,
+                                               omega::asset::DecodeLimits{}, true),
+               omega::asset::DecodeErrorCode::UnsupportedVariant,
+               "IE extended mode rejects unknown secondary entry tags");
+
+    std::vector<std::byte> empty_subtrack_ie = {
+        std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+    AppendString(empty_subtrack_ie, "ext_empty_vtx");
+    AppendString(empty_subtrack_ie, "");
+    Align4(empty_subtrack_ie);
+    for (unsigned i = 0; i < 12U; ++i)
+      AppendF32(empty_subtrack_ie, 0.0F);
+    AppendU32(empty_subtrack_ie, 1U);
+    AppendF32(empty_subtrack_ie, 0.0F);
+    AppendF32(empty_subtrack_ie, 0.0F);
+    AppendF32(empty_subtrack_ie, 0.0F);
+    AppendU32(empty_subtrack_ie, 0U);
+    AppendU32(empty_subtrack_ie, 0U);
+    AppendU32(empty_subtrack_ie, 0U);
+    AppendU32(empty_subtrack_ie, 1U);
+    AppendString(empty_subtrack_ie, "VERTEX");
+    Align4(empty_subtrack_ie);
+    AppendU32(empty_subtrack_ie, 1U);
+    AppendU32(empty_subtrack_ie, 0U);
+    AppendU32(empty_subtrack_ie, 0U);
+    AppendU32(empty_subtrack_ie, 0U);
+    (void)Align16(empty_subtrack_ie);
+    CheckError(omega::retail::DecodeIeFrontend(empty_subtrack_ie),
+               omega::asset::DecodeErrorCode::Malformed,
+               "IE rejects zero-key VERTEX subtracks by default");
+    Check(omega::retail::DecodeIeFrontend(empty_subtrack_ie,
+                                          omega::asset::DecodeLimits{}, true)
+              .has_value(),
+          "IE extended mode accepts zero-key VERTEX subtracks cleanly");
+  }
 
   if (failures != 0)
     std::cerr << failures << " frontend document decoder test(s) failed\n";

@@ -1,0 +1,239 @@
+#pragma once
+
+#include "omega/asset/decode.h"
+#include "omega/asset/geometry_ir.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace omega::retail
+{
+// PROVISIONAL / EXPERIMENTAL. This header exposes a candidate decoder for the post-terrain game
+// object sections of a level container. The record layouts below are project hypotheses read from
+// the byte stream; they are not proven retail behavior, and the result carries no gameplay
+// semantics. It is deliberately outside the canonical omega::asset IR.
+
+// One decoded spawn candidate from the NPC: section: the source handle id, the model/type name,
+// and the world position. Carries no behavior -- only placement + type.
+struct PopNpcSpawn
+{
+    std::uint32_t id = 0U;
+    std::string model;
+    asset::Float3IR position;
+
+    bool operator==(const PopNpcSpawn&) const = default;
+};
+
+// One adjacency edge of a nav node: the neighbor node index and its edge weight.
+struct PopNavLink
+{
+    std::uint32_t neighbor = 0U;
+    std::uint32_t weight = 0U;
+
+    bool operator==(const PopNavLink&) const = default;
+};
+
+// One decoded NOD: nav-graph node candidate: the source handle id, world position, and its
+// adjacency list. Every neighbor index is strictly below the section's declared node count, but
+// nodes this walk skipped may be referenced; consumers must still treat indices as untrusted.
+struct PopNavNode
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR position;
+    std::vector<PopNavLink> links;
+
+    bool operator==(const PopNavNode&) const = default;
+};
+
+// One decoded player spawn candidate from the PLR: section: handle id, printable ASCII name,
+// world position, and 3x3 orientation basis matrix (9 floats).
+struct PopPlayerSpawn
+{
+    std::uint32_t id = 0U;
+    std::string name;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+
+    bool operator==(const PopPlayerSpawn&) const = default;
+};
+
+// One decoded environment record from the ENV: section (76 bytes / 19 words).
+struct PopEnvironmentParams
+{
+    std::uint32_t id = 0U;
+    std::uint32_t flags = 0U;
+    asset::Float3IR ambient_rgb{};
+    float fog_near = 0.0F;
+    float fog_far = 0.0F;
+    asset::Float3IR fog_rgb{};
+
+    bool operator==(const PopEnvironmentParams&) const = default;
+};
+
+// One decoded directional light candidate from the DIR: section (44 bytes / 11 words).
+struct PopDirectionalLight
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR direction{};
+    asset::Float3IR color_rgb{};
+    float intensity = 0.0F;
+
+    bool operator==(const PopDirectionalLight&) const = default;
+};
+
+// One decoded point light candidate from the PNT: section (88 bytes / 22 words).
+struct PopPointLight
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR position{};
+    asset::Float3IR color_rgb{};
+    float inner_radius = 0.0F;
+    float outer_radius = 0.0F;
+
+    bool operator==(const PopPointLight&) const = default;
+};
+
+// One decoded inventory/item placement candidate from the INV: section (84 bytes / 21 words).
+struct PopInventoryPlacement
+{
+    std::uint32_t id = 0U;
+    asset::Float3IR position{};
+    std::uint32_t category_word = 0U;
+    std::uint32_t subtype_word = 0U;
+
+    bool operator==(const PopInventoryPlacement&) const = default;
+};
+
+// One decoded weapon/loadout array record from the WPN: section.
+struct PopWeaponLoadoutEntry
+{
+    std::vector<std::uint32_t> item_ids;
+
+    bool operator==(const PopWeaponLoadoutEntry&) const = default;
+};
+
+// One decoded camera placement record from the CAM: fixed 56-byte header table.
+struct PopCameraPlacement
+{
+    std::uint32_t id = 0U;
+    std::array<float, 12U> params{};
+
+    [[nodiscard]] constexpr asset::Float3IR position() const noexcept
+    {
+        return asset::Float3IR{.x = params[0], .y = params[1], .z = params[2]};
+    }
+
+    [[nodiscard]] constexpr asset::Float3IR axis_right() const noexcept
+    {
+        return asset::Float3IR{.x = params[3], .y = params[4], .z = params[5]};
+    }
+
+    [[nodiscard]] constexpr asset::Float3IR axis_up() const noexcept
+    {
+        return asset::Float3IR{.x = params[6], .y = params[7], .z = params[8]};
+    }
+
+    [[nodiscard]] constexpr asset::Float3IR axis_forward() const noexcept
+    {
+        return asset::Float3IR{.x = params[9], .y = params[10], .z = params[11]};
+    }
+
+    bool operator==(const PopCameraPlacement&) const = default;
+};
+
+// One cross-reference link attached to a POP SND: sound emitter record.
+struct PopSoundEmitterLink
+{
+    std::uint32_t level_id = 0U;
+    std::uint32_t ref_id = 0U;
+
+    bool operator==(const PopSoundEmitterLink&) const = default;
+};
+
+// One decoded sound emitter candidate from the SND: section.
+struct PopSoundEmitter
+{
+    std::uint32_t id = 0U;
+    std::uint32_t level_id = 0U;
+    std::string name;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    std::vector<PopSoundEmitterLink> links;
+
+    bool operator==(const PopSoundEmitter&) const = default;
+};
+
+// One decoded sky descriptor candidate from the SKY: section.
+struct PopSkyDescriptor
+{
+    std::uint32_t id = 0U;
+    std::string name;
+    float param0 = 0.0F;
+    float param1 = 0.0F;
+    std::uint32_t flags = 0U;
+
+    bool operator==(const PopSkyDescriptor&) const = default;
+};
+
+// One decoded instance link record from the INL: section (36 bytes / 9 words).
+struct PopInstanceLink
+{
+    std::uint32_t id = 0U;
+    std::uint32_t param1 = 0U;
+    std::uint32_t param2 = 0U;
+    asset::Float3IR aabb_min{};
+    asset::Float3IR aabb_max{};
+    asset::Float3IR position{};
+
+    bool operator==(const PopInstanceLink&) const = default;
+};
+
+// Decoded POP game objects across NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, and INL:,
+// plus declared section counts (BOX: remains a count only). Variant/malformed records are skipped
+// fail-soft so decoded vector sizes never exceed declared section counts where bounded.
+struct PopGameObjectsIR
+{
+    std::vector<PopNpcSpawn> npc_spawns;
+    std::vector<PopNavNode> nav_nodes;
+    std::vector<PopPlayerSpawn> player_spawns;
+    std::vector<PopEnvironmentParams> environments;
+    std::vector<PopDirectionalLight> directional_lights;
+    std::vector<PopPointLight> point_lights;
+    std::vector<PopInventoryPlacement> inventory_placements;
+    std::vector<PopWeaponLoadoutEntry> weapon_loadouts;
+    std::vector<PopCameraPlacement> cameras;
+    std::vector<PopInstanceLink> instance_links;
+    std::vector<PopSoundEmitter> sound_emitters;
+    std::vector<PopSkyDescriptor> skies;
+    std::uint32_t npc_section_count = 0U;
+    std::uint32_t nav_node_count = 0U;
+    std::uint32_t hotbox_count = 0U;
+    std::uint32_t plr_section_count = 0U;
+    std::uint32_t wpn_section_count = 0U;
+    std::uint32_t dir_section_count = 0U;
+    std::uint32_t pnt_section_count = 0U;
+    std::uint32_t env_section_count = 0U;
+    std::uint32_t inv_section_count = 0U;
+    std::uint32_t inl_section_count = 0U;
+    std::uint32_t cam_section_count = 0U;
+    std::uint32_t snd_section_count = 0U;
+    std::uint32_t sky_section_count = 0U;
+
+    bool operator==(const PopGameObjectsIR&) const = default;
+};
+
+// [any worker thread; reentrant] Decodes the POP file's post-TER GOB game-object sections.
+// Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts NPC: spawns,
+// NOD: nav-graph nodes, PLR: player spawns, ENV: environment/fog params, DIR: directional lights,
+// PNT: point lights, INV: inventory placements, WPN: weapon loadout entries, CAM: camera records,
+// and INL: instance links, plus declared section counts (including BOX:). Missing or variant
+// sections fail soft without aborting already-valid sections; caller DecodeLimits can only tighten
+// the fixed decoder ceilings (the asset::DecodeLimits defaults) and fail closed on LimitExceeded
+// or Overflow. Errors never include input-derived text.
+[[nodiscard]] asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
+    std::span<const std::byte> pop_bytes, asset::DecodeLimits limits = {});
+} // namespace omega::retail

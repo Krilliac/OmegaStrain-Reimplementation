@@ -1,21 +1,32 @@
 #include "omega/content/game_data_service.h"
 
 #include "omega/archive/hog_archive.h"
+#include "omega/asset/pop_terrain_index.h"
 #include "omega/asset/source_locator.h"
+#include "omega/content/retail_level_table.h"
 #include "omega/debug/subsystem_entry_break.h"
+#include "omega/retail/bnk_sound_bank_decoder.h"
 #include "omega/retail/col_spatial_mesh_decoder.h"
 #include "omega/retail/fnt_v3_decoder.h"
 #include "omega/retail/frontend_document_decoder.h"
 #include "omega/retail/frontend_tdx_decoder.h"
+#include "omega/retail/gun_rig_decoder.h"
 #include "omega/retail/pop_level_manifest_decoder.h"
 #include "omega/retail/retail_string_table_decoder.h"
+#include "omega/retail/skas_text_envelope_decoder.h"
+#include "omega/retail/skel_animation_decoder.h"
+#include "omega/retail/skm_visual_mesh_decoder.h"
+#include "omega/retail/tdx_texture_storage_decoder.h"
+#include "omega/retail/vag_adpcm_decoder.h"
 #include "omega/retail/vum_material_catalog_decoder.h"
 #include "omega/vfs/virtual_file_system.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -37,6 +48,7 @@ constexpr std::string_view kOpeningMovieArchiveMountRoot = "OPENING_MOVIE_ARCHIV
 constexpr std::size_t kMaximumLevelCodeBytes = 32;
 constexpr std::string_view kFrontEndArchiveGamePath = "GAMEDATA/FRONTEND/NTSC.HOG";
 constexpr std::string_view kFontArchiveGamePath = "GAMEDATA/COMMON/FONTS.HOG";
+constexpr std::string_view kArcadeHudArchiveGamePath = "GAMEDATA/COMMON/IARCADEN.HOG";
 constexpr std::string_view kDefaultFrontEndFontMember = "DEFAULT.FNT";
 constexpr std::string_view kStringTableGamePath = "GAMEDATA/COMMON/STRINGS.DAT";
 constexpr std::uint64_t kFrontEndMaximumAggregateInputBytes = 64ULL * 1024ULL * 1024ULL;
@@ -45,6 +57,9 @@ constexpr std::uint64_t kFrontEndMaximumAggregateScratchBytes = 128ULL * 1024ULL
 constexpr std::uint64_t kFrontEndMaximumAggregateItems = 64ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kFrontEndMaximumNestingDepth = 16U;
 constexpr std::size_t kFrontEndMaximumVisualScopes = 20U;
+// Matches vag_adpcm_decoder.cpp fixed ceiling: header (48) + max data (4 MiB) + max tail (2032).
+constexpr std::uint64_t kMaximumVagPreflightBytes =
+    48U + 4ULL * 1024ULL * 1024ULL + 2032U;
 
 struct FrontEndRoute final
 {
@@ -78,6 +93,127 @@ struct FrontEndRoute final
             .archive_member = "AGENTOPN.HOG",
             .gui_member = "AGENTOPN.GUI",
             .visual_member = "AGENTOPN.IE",
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<FrontEndRoute> RouteForUi(
+    const RetailUiScreenKey key) noexcept
+{
+    switch (key)
+    {
+    case RetailUiScreenKey::CommandCenter:
+        return FrontEndRoute{
+            .scope = "CMDCENTR",
+            .archive_member = "CMDCENTR.HOG",
+            .gui_member = "CMDCENTR.GUI",
+            .visual_member = "CMDCENTR.IE",
+        };
+    case RetailUiScreenKey::InGameBaseShell:
+        return FrontEndRoute{
+            .scope = "GAME",
+            .archive_member = "GAME.HOG",
+            .gui_member = "GAME.GUI",
+            .visual_member = "GAME.IE",
+        };
+    case RetailUiScreenKey::InGamePauseMenu:
+        return FrontEndRoute{
+            .scope = "INGAMENU",
+            .archive_member = "INGAMENU.HOG",
+            .gui_member = "INGAMENU.GUI",
+            .visual_member = "INGAMENU.IE",
+        };
+    case RetailUiScreenKey::MissionSummary:
+        return FrontEndRoute{
+            .scope = "SUMMARY",
+            .archive_member = "SUMMARY.HOG",
+            .gui_member = "SUMMARY.GUI",
+            .visual_member = "SUMMARY.IE",
+        };
+    case RetailUiScreenKey::OptionsMenu:
+        return FrontEndRoute{
+            .scope = "GAMEOPT",
+            .archive_member = "GAMEOPT.HOG",
+            .gui_member = "GAMEOPT.GUI",
+            .visual_member = "GAMEOPT.IE",
+        };
+    case RetailUiScreenKey::AgentMenu:
+        return FrontEndRoute{
+            .scope = "AGENTOPN",
+            .archive_member = "AGENTOPN.HOG",
+            .gui_member = "AGENTOPN.GUI",
+            .visual_member = "AGENTOPN.IE",
+        };
+    case RetailUiScreenKey::ShellModal:
+        return FrontEndRoute{
+            .scope = "SHELL",
+            .archive_member = "SHELL.HOG",
+            .gui_member = "SHELL.GUI",
+            .visual_member = "SHELL.IE",
+        };
+    case RetailUiScreenKey::MpJoinLobby:
+        return FrontEndRoute{
+            .scope = "JOINMIS",
+            .archive_member = "JOINMIS.HOG",
+            .gui_member = "JOINMIS.GUI",
+            .visual_member = "JOINMIS.IE",
+        };
+    case RetailUiScreenKey::Briefing:
+        return FrontEndRoute{
+            .scope = "BRIEFING",
+            .archive_member = "BRIEFING.HOG",
+            .gui_member = "BRIEFING.GUI",
+            .visual_member = "BRIEFING.IE",
+        };
+    case RetailUiScreenKey::Dossiers:
+        return FrontEndRoute{
+            .scope = "DOSSIERS",
+            .archive_member = "DOSSIERS.HOG",
+            .gui_member = "DOSSIERS.GUI",
+            .visual_member = "DOSSIERS.IE",
+        };
+    case RetailUiScreenKey::EquipSetup:
+        return FrontEndRoute{
+            .scope = "EQSETUP",
+            .archive_member = "EQSETUP.HOG",
+            .gui_member = "EQSETUP.GUI",
+            .visual_member = "EQSETUP.IE",
+        };
+    case RetailUiScreenKey::EquipModify:
+        return FrontEndRoute{
+            .scope = "EQMODIFY",
+            .archive_member = "EQMODIFY.HOG",
+            .gui_member = "EQMODIFY.GUI",
+            .visual_member = "EQMODIFY.IE",
+        };
+    case RetailUiScreenKey::OptionsAdvanced:
+        return FrontEndRoute{
+            .scope = "GAMEOPT2",
+            .archive_member = "GAMEOPT2.HOG",
+            .gui_member = "GAMEOPT2.GUI",
+            .visual_member = "GAMEOPT2.IE",
+        };
+    case RetailUiScreenKey::Medals:
+        return FrontEndRoute{
+            .scope = "MEDALS",
+            .archive_member = "MEDALS.HOG",
+            .gui_member = "MEDALS.GUI",
+            .visual_member = "MEDALS.IE",
+        };
+    case RetailUiScreenKey::Ranks:
+        return FrontEndRoute{
+            .scope = "RANKS",
+            .archive_member = "RANKS.HOG",
+            .gui_member = "RANKS.GUI",
+            .visual_member = "RANKS.IE",
+        };
+    case RetailUiScreenKey::Stats:
+        return FrontEndRoute{
+            .scope = "STATS",
+            .archive_member = "STATS.HOG",
+            .gui_member = "STATS.GUI",
+            .visual_member = "STATS.IE",
         };
     }
     return std::nullopt;
@@ -277,6 +413,38 @@ public:
         return LevelDecodeBudget(limits, initial_items, sizeof(asset::LevelContentIR));
     }
 
+    [[nodiscard]] static asset::DecodeResult<LevelDecodeBudget> CreateVisualGeometry(
+        const asset::LevelManifestIR& manifest, const asset::DecodeLimits limits)
+    {
+        std::uint64_t initial_items = 0;
+        if (!Add(manifest.terrain_cells.size(), manifest.data_hog_source.hog_entries.size(),
+                initial_items) ||
+            initial_items > limits.maximum_items)
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "level cells and source chain exceed the shared item limit"));
+
+        std::uint64_t cell_storage = 0;
+        std::uint64_t minimum_output = 0;
+        if (!Multiply(manifest.terrain_cells.size(), sizeof(retail::VumVisualGeometryIR),
+                cell_storage) ||
+            !Add(sizeof(LevelVisualGeometryIR), cell_storage, minimum_output))
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Overflow,
+                "level visual-geometry result size overflows"));
+        if (minimum_output > limits.maximum_output_bytes)
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "level visual-geometry result exceeds the shared output limit"));
+
+        const std::uint64_t cell_depth = manifest.terrain_cells.empty() ? 0U : 1U;
+        std::uint64_t required_archive_depth = 0;
+        if (!Add(manifest.data_hog_source.hog_entries.size(), cell_depth,
+                required_archive_depth) ||
+            required_archive_depth > limits.maximum_nesting_depth)
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "level archive chain exceeds the shared nesting-depth limit"));
+
+        return LevelDecodeBudget(limits, initial_items, sizeof(LevelVisualGeometryIR));
+    }
+
     [[nodiscard]] asset::DecodeResult<void> ConsumeInput(
         const std::uint64_t bytes, const std::string_view description)
     {
@@ -294,6 +462,47 @@ public:
             return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
                 std::string(description) + " exceeds the shared item limit"));
         remaining_items_ -= items;
+        return {};
+    }
+
+    // Atomically checks nested-HOG byte cap, shared input budget, and valid HOG directory item
+    // count before debiting the shared budget. On failure, no budget counters are mutated.
+    [[nodiscard]] asset::DecodeResult<void> ConsumeArchivePreflight(
+        const std::span<const std::byte> bytes, const std::uint64_t maximum_nested_bytes,
+        const std::string_view description)
+    {
+        if (bytes.size() > maximum_nested_bytes)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                std::string(description) + " exceeds the configured nested-HOG byte limit"));
+        }
+        if (bytes.size() > remaining_input_bytes_)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                std::string(description) + " exceeds the shared input limit"));
+        }
+        std::uint64_t directory_items = 0U;
+        if (bytes.size() >= 0x14U + sizeof(std::uint32_t))
+        {
+            const std::uint32_t count = ReadU32(bytes, 4U);
+            const std::uint32_t offsets_offset = ReadU32(bytes, 0x08U);
+            const std::uint32_t names_offset = ReadU32(bytes, 0x0CU);
+            const std::uint32_t data_offset = ReadU32(bytes, 0x10U);
+            const std::uint64_t expected_names =
+                0x14ULL + (static_cast<std::uint64_t>(count) + 1ULL) * sizeof(std::uint32_t);
+            if (offsets_offset == 0x14U && names_offset == expected_names &&
+                names_offset <= data_offset && data_offset <= bytes.size())
+            {
+                directory_items = count;
+            }
+        }
+        if (directory_items > remaining_items_)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                std::string(description) + " directory exceeds the shared item limit"));
+        }
+        remaining_input_bytes_ -= bytes.size();
+        remaining_items_ -= directory_items;
         return {};
     }
 
@@ -344,6 +553,50 @@ public:
     {
         return CommitDecoded(input_bytes, decoded.decoded_items,
             decoded.logical_output_bytes, "decoded material catalog");
+    }
+
+    [[nodiscard]] asset::DecodeResult<void> CommitVisualGeometry(
+        const retail::VumVisualGeometryIR& geometry, const std::uint64_t input_bytes)
+    {
+        std::uint64_t item_count = 0U;
+        std::uint64_t output_bytes = sizeof(retail::VumVisualGeometryIR);
+        constexpr std::array<std::uint64_t, 4> element_bytes{
+            sizeof(asset::Float3IR),
+            sizeof(std::array<float, 2>),
+            sizeof(asset::Float3IR),
+            sizeof(std::uint32_t),
+        };
+        for (const auto& mesh : geometry.meshes)
+        {
+            if (!Add(item_count, 1U, item_count) ||
+                !Add(item_count, mesh.positions.size(), item_count) ||
+                !Add(item_count, mesh.uvs.size(), item_count) ||
+                !Add(item_count, mesh.colors.size(), item_count) ||
+                !Add(item_count, mesh.triangle_indices.size(), item_count))
+                return std::unexpected(AssetError(asset::DecodeErrorCode::Overflow,
+                    "decoded level visual geometry item count overflows"));
+
+            if (!Add(output_bytes, sizeof(retail::VumVisualMeshIR), output_bytes))
+                return std::unexpected(AssetError(asset::DecodeErrorCode::Overflow,
+                    "decoded level visual geometry output size overflows"));
+
+            const std::array<std::uint64_t, 4> counts{
+                mesh.positions.size(),
+                mesh.uvs.size(),
+                mesh.colors.size(),
+                mesh.triangle_indices.size(),
+            };
+            for (std::size_t index = 0U; index < counts.size(); ++index)
+            {
+                std::uint64_t bytes = 0U;
+                if (!Multiply(counts[index], element_bytes[index], bytes) ||
+                    !Add(output_bytes, bytes, output_bytes))
+                    return std::unexpected(AssetError(asset::DecodeErrorCode::Overflow,
+                        "decoded level visual geometry output size overflows"));
+            }
+        }
+        return CommitDecoded(
+            input_bytes, item_count, output_bytes, "decoded visual geometry");
     }
 
 private:
@@ -441,6 +694,145 @@ private:
     std::uint64_t directory_items_ = 0;
     std::uint64_t peak_scratch_bytes_ = 0;
 };
+
+struct ExtendedFrontEndTdxResult final
+{
+    std::optional<asset::IndexedImageIR> image;
+    FrontEndTextureAlphaMode alpha_mode = FrontEndTextureAlphaMode::IgnoresTextureAlpha;
+    std::uint64_t decoded_items = 0U;
+    std::uint64_t logical_output_bytes = 0U;
+    std::uint64_t peak_scratch_bytes = 0U;
+};
+
+[[nodiscard]] asset::DecodeResult<ExtendedFrontEndTdxResult>
+DecodeExtendedFrontEndTdxViaStorage(
+    const std::span<const std::byte> bytes, const asset::DecodeLimits limits)
+{
+    if (bytes.size() < 4U)
+    {
+        return std::unexpected(AssetError(
+            asset::DecodeErrorCode::Truncated, "extended front-end texture header is truncated"));
+    }
+    const std::uint16_t header_flags = static_cast<std::uint16_t>(
+        std::to_integer<std::uint8_t>(bytes[2U]) |
+        (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[3U])) << 8U));
+
+    auto measured = retail::DecodeTdxTextureStorageMeasured(bytes, limits);
+    if (!measured)
+        return std::unexpected(measured.error());
+
+    DiagnosticProjectionPolicy policy{};
+    policy.block_index = 0U;
+    policy.plane_index = 0U;
+    policy.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+    policy.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+    policy.indexed_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+    policy.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+    policy.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+    policy.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+    policy.packed32_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+    policy.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+
+    const auto expanded = ExpandTextureStorageToRgba8(measured->storage, policy);
+    if (!expanded)
+    {
+        return std::unexpected(AssetError(asset::DecodeErrorCode::UnsupportedVariant,
+            "extended front-end texture storage could not be expanded"));
+    }
+    if (expanded->width == 0U || expanded->height == 0U)
+    {
+        return std::unexpected(AssetError(
+            asset::DecodeErrorCode::Malformed, "extended front-end texture has zero dimension"));
+    }
+    std::uint64_t pixel_count = 0U;
+    std::uint64_t expected_rgba_bytes = 0U;
+    if (!Multiply(expanded->width, expanded->height, pixel_count) ||
+        !Multiply(pixel_count, 4ULL, expected_rgba_bytes) ||
+        expanded->rgba8_pixels.size() != expected_rgba_bytes)
+    {
+        return std::unexpected(AssetError(asset::DecodeErrorCode::Malformed,
+            "extended front-end texture pixel count is inconsistent"));
+    }
+
+    asset::IndexedImageIR image{};
+    image.width = expanded->width;
+    image.height = expanded->height;
+    image.source_encoding = asset::IndexedImageEncoding::Indexed8;
+    image.indices.resize(static_cast<std::size_t>(pixel_count));
+    std::unordered_map<std::uint32_t, std::uint8_t> palette_lookup;
+    palette_lookup.reserve(256U);
+
+    bool too_many_colors = false;
+    for (std::size_t i = 0U; i < static_cast<std::size_t>(pixel_count); ++i)
+    {
+        const std::size_t p = i * 4U;
+        const std::uint8_t r = expanded->rgba8_pixels[p + 0U];
+        const std::uint8_t g = expanded->rgba8_pixels[p + 1U];
+        const std::uint8_t b = expanded->rgba8_pixels[p + 2U];
+        const std::uint8_t a = expanded->rgba8_pixels[p + 3U];
+        const std::uint8_t gs_a =
+            static_cast<std::uint8_t>((static_cast<std::uint32_t>(a) * 128U + 127U) / 255U);
+        const std::uint32_t packed =
+            static_cast<std::uint32_t>(r) |
+            (static_cast<std::uint32_t>(g) << 8U) |
+            (static_cast<std::uint32_t>(b) << 16U) |
+            (static_cast<std::uint32_t>(gs_a) << 24U);
+        const auto found = palette_lookup.find(packed);
+        if (found != palette_lookup.end())
+        {
+            image.indices[i] = found->second;
+        }
+        else if (image.palette.size() >= 256U)
+        {
+            too_many_colors = true;
+            break;
+        }
+        else
+        {
+            const auto idx = static_cast<std::uint8_t>(image.palette.size());
+            palette_lookup.emplace(packed, idx);
+            image.palette.push_back(asset::RawGsRgba8{
+                .red = r,
+                .green = g,
+                .blue = b,
+                .alpha = gs_a,
+            });
+            image.indices[i] = idx;
+        }
+    }
+
+    const FrontEndTextureAlphaMode alpha_mode = ((header_flags & 4U) != 0U)
+        ? FrontEndTextureAlphaMode::UsesPaletteAlpha
+        : FrontEndTextureAlphaMode::IgnoresTextureAlpha;
+    if (too_many_colors)
+    {
+        return ExtendedFrontEndTdxResult{
+            .image = std::nullopt,
+            .alpha_mode = alpha_mode,
+            .decoded_items = measured->decoded_items,
+            .logical_output_bytes = measured->logical_output_bytes,
+            .peak_scratch_bytes = expanded->rgba8_pixels.size(),
+        };
+    }
+
+    std::uint64_t palette_bytes = 0U;
+    std::uint64_t retained_output = 0U;
+    if (!Multiply(image.palette.size(), sizeof(asset::RawGsRgba8), palette_bytes) ||
+        !Add(sizeof(asset::IndexedImageIR), image.indices.size(), retained_output) ||
+        !Add(retained_output, palette_bytes, retained_output))
+    {
+        return std::unexpected(AssetError(
+            asset::DecodeErrorCode::Overflow, "extended front-end texture output size overflows"));
+    }
+
+    return ExtendedFrontEndTdxResult{
+        .image = std::move(image),
+        .alpha_mode = alpha_mode,
+        .decoded_items = measured->decoded_items,
+        .logical_output_bytes = retained_output,
+        .peak_scratch_bytes = expanded->rgba8_pixels.size(),
+    };
+}
 
 class FrontEndLoadBudget final
 {
@@ -614,6 +1006,7 @@ private:
 }
 
 using ArchiveDirectory = std::unordered_map<std::string, const archive::HogEntry*>;
+using SortedArchiveEntries = std::vector<std::pair<std::string, const archive::HogEntry*>>;
 
 [[nodiscard]] asset::DecodeResult<std::uint64_t> LocatorWorkspaceUpperBound(
     const asset::SourceLocator& locator, const asset::DecodeLimits limits)
@@ -698,6 +1091,33 @@ using ArchiveDirectory = std::unordered_map<std::string, const archive::HogEntry
                 "archive contains duplicate normalized names"));
     }
     return directory;
+}
+
+[[nodiscard]] asset::DecodeResult<SortedArchiveEntries> BuildSortedHogEntries(
+    const std::span<const archive::HogEntry> archive_entries,
+    const asset::DecodeLimits limits)
+{
+    SortedArchiveEntries entries;
+    entries.reserve(archive_entries.size());
+    for (const auto& entry : archive_entries)
+    {
+        auto normalized = NormalizeArchiveName(entry.name, limits);
+        if (!normalized)
+            return std::unexpected(normalized.error());
+        entries.emplace_back(std::move(*normalized), &entry);
+    }
+    std::ranges::sort(entries, [](const auto& left, const auto& right) {
+        return left.first < right.first;
+    });
+    for (std::size_t index = 1U; index < entries.size(); ++index)
+    {
+        if (entries[index - 1U].first == entries[index].first)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::DuplicateReference,
+                "archive contains duplicate normalized names"));
+        }
+    }
+    return entries;
 }
 
 [[nodiscard]] asset::DecodeResult<ArchiveDirectory> BuildMeasuredArchiveDirectory(
@@ -1390,6 +1810,123 @@ const GameDataIdentity& GameDataService::identity() const noexcept
     return impl_->identity;
 }
 
+std::expected<std::vector<AvailableLevelInfo>, GameDataError>
+GameDataService::ListAvailableLevels() const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    auto files = impl_->files.ListFiles("GAMEDATA");
+    if (!files)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to enumerate game-data levels"));
+    }
+
+    constexpr std::string_view kGameDataPrefix = "GAMEDATA/";
+    std::map<std::string, AvailableLevelInfo> levels;
+    for (const std::string& path : *files)
+    {
+        if (!path.starts_with(kGameDataPrefix))
+            continue;
+        const std::string_view rest = std::string_view(path).substr(kGameDataPrefix.size());
+        const std::size_t slash = rest.find('/');
+        if (slash == std::string_view::npos)
+            continue;
+        const std::string_view segment = rest.substr(0U, slash);
+        const std::string_view relative = rest.substr(slash + 1U);
+
+        const bool is_pop = relative == "DATA.POP";
+        const bool is_data_hog = relative == "DATA.HOG";
+        const bool is_tex_hog = relative == "TEX.HOG";
+        const bool is_maptex_hog = relative == "MAPTEX.HOG";
+        if (!is_pop && !is_data_hog && !is_tex_hog && !is_maptex_hog)
+            continue;
+
+        auto normalized_code = NormalizeLevelCode(segment);
+        if (!normalized_code)
+            continue;
+
+        auto [iterator, inserted] = levels.try_emplace(*normalized_code);
+        if (inserted)
+        {
+            iterator->second.level_code = *normalized_code;
+            iterator->second.is_known_retail_level =
+                IsRetailLevelCode(iterator->second.level_code);
+        }
+        if (is_pop)
+            iterator->second.has_pop = true;
+        else if (is_data_hog)
+            iterator->second.has_data_hog = true;
+        else if (is_tex_hog)
+            iterator->second.has_tex_hog = true;
+        else if (is_maptex_hog)
+            iterator->second.has_maptex_hog = true;
+    }
+
+    std::vector<AvailableLevelInfo> result;
+    result.reserve(levels.size());
+    for (auto& [code, info] : levels)
+    {
+        (void)code;
+        result.push_back(std::move(info));
+    }
+    return result;
+}
+
+std::expected<std::vector<OpeningMovieMemberInfo>, GameDataError>
+GameDataService::ListOpeningMovieMembers() const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+    if (impl_->opening_movie_archive_state == OpeningMovieArchiveState::Missing)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "opening movie archive is unavailable"));
+    }
+    if (impl_->opening_movie_archive_state != OpeningMovieArchiveState::Ready)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+            "opening movie archive is unavailable"));
+    }
+
+    auto entries = impl_->files.ListFileEntries(kOpeningMovieArchiveMountRoot);
+    if (!entries)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to enumerate opening movie archive"));
+    }
+
+    std::string expected_prefix(kOpeningMovieArchiveMountRoot);
+    expected_prefix.push_back('/');
+    std::vector<OpeningMovieMemberInfo> members;
+    members.reserve(entries->size());
+    for (const auto& entry : *entries)
+    {
+        if (!entry.game_path.starts_with(expected_prefix) ||
+            entry.game_path.size() <= expected_prefix.size())
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "opening movie archive contains an unexpected entry path"));
+        }
+        members.push_back(OpeningMovieMemberInfo{
+            .member_name = entry.game_path.substr(expected_prefix.size()),
+            .byte_size = entry.byte_size,
+        });
+    }
+    std::ranges::sort(members,
+        [](const OpeningMovieMemberInfo& left, const OpeningMovieMemberInfo& right) {
+            return left.member_name < right.member_name;
+        });
+    return members;
+}
+
 std::expected<asset::OpeningMovieSource, GameDataError>
 GameDataService::LoadOpeningMovieSource(const std::string_view member_name) const
 {
@@ -1425,6 +1962,30 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         return std::unexpected(Error(GameDataErrorCode::InvalidConfiguration,
             "unknown front-end screen key"));
     }
+    return LoadFrontEndScreenRoute(key, route->scope, route->archive_member,
+        route->gui_member, route->visual_member, false, false);
+}
+
+std::expected<FrontEndScreenBundle, GameDataError>
+GameDataService::LoadRetailUiScreen(const RetailUiScreenKey key) const
+{
+    const auto route = RouteForUi(key);
+    if (!route)
+    {
+        return std::unexpected(Error(GameDataErrorCode::InvalidConfiguration,
+            "unknown retail UI screen key"));
+    }
+    return LoadFrontEndScreenRoute(FrontEndScreenKey::Title, route->scope,
+        route->archive_member, route->gui_member, route->visual_member,
+        true, true);
+}
+
+std::expected<FrontEndScreenBundle, GameDataError>
+GameDataService::LoadFrontEndScreenRoute(const FrontEndScreenKey nominal_key,
+    const std::string_view route_scope, const std::string_view route_archive_member,
+    const std::string_view route_gui_member, const std::string_view route_visual_member,
+    const bool allow_extended_ui_records, const bool retain_all_primary_tdx) const
+{
     if (!impl_)
     {
         return std::unexpected(Error(GameDataErrorCode::ForeignService,
@@ -1542,7 +2103,7 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
     }
 
     auto screen_entry = FindArchiveEntry(
-        *front_end_directory, route->archive_member, *archive_limits);
+        *front_end_directory, route_archive_member, *archive_limits);
     if (!screen_entry)
     {
         return std::unexpected(DecodeFailure(
@@ -1597,9 +2158,9 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
             "unable to decode canonical front-end GUI", screen_limits.error()));
     }
 
-    auto gui_entry = FindArchiveEntry(*screen_directory, route->gui_member, *screen_limits);
+    auto gui_entry = FindArchiveEntry(*screen_directory, route_gui_member, *screen_limits);
     auto visual_entry = FindArchiveEntry(
-        *screen_directory, route->visual_member, *screen_limits);
+        *screen_directory, route_visual_member, *screen_limits);
     if (!gui_entry || !visual_entry)
     {
         const asset::DecodeError error = !gui_entry ? gui_entry.error() : visual_entry.error();
@@ -1608,7 +2169,8 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
     }
 
     const auto gui_bytes = screen_archive->payload(**gui_entry);
-    auto gui = retail::DecodeGuiFrontendMeasured(gui_bytes, *screen_limits);
+    auto gui = retail::DecodeGuiFrontendMeasured(
+        gui_bytes, *screen_limits, allow_extended_ui_records);
     if (!gui)
     {
         return std::unexpected(DecodeFailure(
@@ -1629,7 +2191,8 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
             "unable to decode canonical front-end visual document", screen_limits.error()));
     }
     const auto visual_bytes = screen_archive->payload(**visual_entry);
-    auto visual = retail::DecodeIeFrontendMeasured(visual_bytes, *screen_limits);
+    auto visual = retail::DecodeIeFrontendMeasured(
+        visual_bytes, *screen_limits, allow_extended_ui_records);
     if (!visual)
     {
         return std::unexpected(DecodeFailure(
@@ -1653,7 +2216,7 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         return std::unexpected(DecodeFailure(
             "unable to collect front-end dependencies", reference_limits.error()));
     }
-    auto primary_scope = NormalizeFrontEndScope(route->scope, *reference_limits);
+    auto primary_scope = NormalizeFrontEndScope(route_scope, *reference_limits);
     if (!primary_scope)
     {
         return std::unexpected(DecodeFailure(
@@ -1664,8 +2227,23 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         visual->document.root, texture_references, *reference_limits);
     auto fonts_collected = CollectFrontEndFontReferences(
         gui->document.root, font_references, *reference_limits);
+    if (allow_extended_ui_records && font_references.empty())
+        font_references.emplace(kDefaultFrontEndFontMember);
     auto scopes_collected = CollectFrontEndScopedResources(
         gui->document.root, *primary_scope, true, scoped_resources, *reference_limits);
+    if (retain_all_primary_tdx)
+    {
+        std::vector<std::string> sorted_primary_tdx;
+        for (const auto& [member_name, entry_ptr] : *screen_directory)
+        {
+            (void)entry_ptr;
+            if (std::string_view(member_name).ends_with(".TDX"))
+                sorted_primary_tdx.push_back(member_name);
+        }
+        std::ranges::sort(sorted_primary_tdx);
+        for (auto& tdx_name : sorted_primary_tdx)
+            texture_references.insert(std::move(tdx_name));
+    }
     if (!textures_collected || !fonts_collected || !scopes_collected)
     {
         const asset::DecodeError error = !textures_collected
@@ -1720,8 +2298,54 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         }
         const auto bytes = screen_archive->payload(**entry);
         auto decoded = retail::DecodeTdxFrontEnd(bytes, *texture_limits);
+        if (!decoded && allow_extended_ui_records &&
+            decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+        {
+            decoded = retail::DecodeTdxScopedFrontEnd(bytes, *texture_limits);
+        }
         if (!decoded)
         {
+            if (allow_extended_ui_records &&
+                decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+            {
+                auto ext = DecodeExtendedFrontEndTdxViaStorage(bytes, *texture_limits);
+                if (!ext)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to decode front-end texture", ext.error()));
+                }
+                std::uint64_t combined_output = ext->logical_output_bytes;
+                if (ext->image.has_value())
+                {
+                    auto entry_output = FrontEndMapEntryOutputBytes<
+                        FrontEndScreenBundle::TextureMap>(reference);
+                    if (!entry_output)
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to retain front-end texture", entry_output.error()));
+                    }
+                    if (!Add(ext->logical_output_bytes, *entry_output, combined_output))
+                    {
+                        return std::unexpected(DecodeFailure("unable to retain front-end texture",
+                            AssetError(asset::DecodeErrorCode::Overflow,
+                                "front-end texture output size overflows")));
+                    }
+                }
+                auto texture_commit = budget.Commit(bytes.size(), ext->decoded_items,
+                    combined_output, ext->peak_scratch_bytes, "front-end texture");
+                if (!texture_commit)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to retain front-end texture", texture_commit.error()));
+                }
+                if (ext->image.has_value())
+                {
+                    screen_textures.emplace(reference,
+                        FrontEndTextureBinding(std::move(*ext->image),
+                            asset::IndexedImageEncoding::Indexed8, ext->alpha_mode));
+                }
+                continue;
+            }
             return std::unexpected(DecodeFailure(
                 "unable to decode front-end texture", decoded.error()));
         }
@@ -1867,7 +2491,7 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
         }
         const auto scope_visual_bytes = scope_archive->payload(**scope_visual_entry);
         auto scope_visual = retail::DecodeIeFrontendMeasured(
-            scope_visual_bytes, *scope_limits);
+            scope_visual_bytes, *scope_limits, allow_extended_ui_records);
         if (!scope_visual)
         {
             return std::unexpected(DecodeFailure(
@@ -1922,6 +2546,51 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
             auto decoded = retail::DecodeTdxScopedFrontEnd(bytes, *texture_limits);
             if (!decoded)
             {
+                if (allow_extended_ui_records &&
+                    decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+                {
+                    auto ext = DecodeExtendedFrontEndTdxViaStorage(bytes, *texture_limits);
+                    if (!ext)
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to decode front-end scoped texture", ext.error()));
+                    }
+                    std::uint64_t combined_output = ext->logical_output_bytes;
+                    if (ext->image.has_value())
+                    {
+                        auto entry_output = FrontEndMapEntryOutputBytes<
+                            FrontEndVisualScope::TextureMap>(reference);
+                        if (!entry_output)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to retain front-end scoped texture",
+                                entry_output.error()));
+                        }
+                        if (!Add(ext->logical_output_bytes, *entry_output, combined_output))
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to retain front-end scoped texture",
+                                AssetError(asset::DecodeErrorCode::Overflow,
+                                    "front-end scoped texture output size overflows")));
+                        }
+                    }
+                    auto texture_commit = budget.Commit(bytes.size(), ext->decoded_items,
+                        combined_output, ext->peak_scratch_bytes,
+                        "front-end scoped texture");
+                    if (!texture_commit)
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to retain front-end scoped texture",
+                            texture_commit.error()));
+                    }
+                    if (ext->image.has_value())
+                    {
+                        scoped_textures.emplace(reference,
+                            FrontEndTextureBinding(std::move(*ext->image),
+                                asset::IndexedImageEncoding::Indexed8, ext->alpha_mode));
+                    }
+                    continue;
+                }
                 return std::unexpected(DecodeFailure(
                     "unable to decode front-end scoped texture", decoded.error()));
             }
@@ -2187,9 +2856,220 @@ GameDataService::LoadFrontEndScreen(const FrontEndScreenKey key) const
 
     RetailFrontEndPresentationCapability capability{
         RetailFrontEndPresentationCapability::ConstructionKey{}};
-    return FrontEndScreenBundle(key, std::move(gui->document),
+    return FrontEndScreenBundle(nominal_key, std::move(gui->document),
         std::move(*primary_scope), std::move(visual_scopes), std::move(fonts),
         std::move(font_atlases), std::move(*strings), std::move(capability));
+}
+
+std::expected<RetailArcadeHudBundle, GameDataError>
+GameDataService::LoadRetailArcadeHudBundle() const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    auto created_budget = FrontEndLoadBudget::Create(impl_->config.front_end_decode_limits);
+    if (!created_budget)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to create arcade HUD operation", created_budget.error()));
+    }
+    FrontEndLoadBudget budget = std::move(*created_budget);
+
+    auto limits = budget.ChildLimits(0U);
+    if (!limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to read canonical arcade HUD data", limits.error()));
+    }
+    if (!impl_->files.Contains(kArcadeHudArchiveGamePath))
+    {
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "canonical arcade HUD archive is unavailable"));
+    }
+    auto file_size = impl_->files.FileSize(kArcadeHudArchiveGamePath);
+    if (!file_size)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to read canonical arcade HUD archive"));
+    }
+    const std::uint64_t maximum_bytes = std::min({
+        kFrontEndMaximumAggregateInputBytes,
+        impl_->config.maximum_data_hog_bytes,
+        limits->maximum_input_bytes,
+    });
+    if (*file_size > maximum_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to read canonical arcade HUD archive",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "canonical arcade HUD archive exceeds the operation input limit")));
+    }
+
+    auto resolved = ResolveSourceLocator(source_binding(), asset::SourceLocator{
+        .game_path = std::string(kArcadeHudArchiveGamePath),
+    }, *limits);
+    if (!resolved)
+        return std::unexpected(resolved.error());
+
+    auto archive_input = CommitFrontEndArchiveInput(
+        resolved->terminal_bytes, budget, "arcade HUD archive");
+    if (!archive_input)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to load arcade HUD archive", archive_input.error()));
+    }
+    auto hud_archive = archive::HogArchive::FromBytes(std::move(resolved->terminal_bytes));
+    if (!hud_archive)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+            "canonical arcade HUD archive is malformed"));
+    }
+    auto hud_limits = budget.ChildLimits(0U);
+    if (!hud_limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index arcade HUD archive", hud_limits.error()));
+    }
+    auto hud_entries = BuildSortedHogEntries(hud_archive->entries(), *hud_limits);
+    if (!hud_entries)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index arcade HUD archive", hud_entries.error()));
+    }
+
+    const archive::HogEntry* gui_entry = nullptr;
+    const archive::HogEntry* visual_entry = nullptr;
+    for (const auto& [name, entry] : *hud_entries)
+    {
+        if (name == "IARCADEN.GUI")
+            gui_entry = entry;
+        else if (name == "IARCADEN.IE")
+            visual_entry = entry;
+    }
+    if (gui_entry == nullptr || visual_entry == nullptr)
+    {
+        return std::unexpected(DecodeFailure("arcade HUD document is unavailable",
+            AssetError(asset::DecodeErrorCode::InvalidReference,
+                "arcade HUD archive is missing GUI or IE document")));
+    }
+
+    hud_limits = budget.ChildLimits(0U);
+    if (!hud_limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD GUI", hud_limits.error()));
+    }
+    const auto gui_bytes = hud_archive->payload(*gui_entry);
+    auto gui = retail::DecodeGuiFrontendMeasured(gui_bytes, *hud_limits, true);
+    if (!gui)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD GUI", gui.error()));
+    }
+    auto gui_commit = budget.Commit(gui_bytes.size(), gui->decoded_items,
+        gui->logical_output_bytes, gui->peak_scratch_bytes, "arcade HUD GUI");
+    if (!gui_commit)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD GUI", gui_commit.error()));
+    }
+
+    hud_limits = budget.ChildLimits(0U);
+    if (!hud_limits)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD IE", hud_limits.error()));
+    }
+    const auto visual_bytes = hud_archive->payload(*visual_entry);
+    auto visual = retail::DecodeIeFrontendMeasured(visual_bytes, *hud_limits, true);
+    if (!visual)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD IE", visual.error()));
+    }
+    auto visual_commit = budget.Commit(visual_bytes.size(), visual->decoded_items,
+        visual->logical_output_bytes, visual->peak_scratch_bytes, "arcade HUD IE");
+    if (!visual_commit)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode canonical arcade HUD IE", visual_commit.error()));
+    }
+
+    RetailArcadeHudBundle result{
+        .widgets = std::move(gui->document),
+        .visuals = std::move(visual->document),
+        .textures = {},
+    };
+    for (const auto& [name, entry] : *hud_entries)
+    {
+        if (!std::string_view(name).ends_with(".TDX"))
+            continue;
+        auto tex_limits = budget.ChildLimits(0U);
+        if (!tex_limits)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to decode arcade HUD texture", tex_limits.error()));
+        }
+        const auto bytes = hud_archive->payload(*entry);
+        auto decoded = retail::DecodeTdxFrontEnd(bytes, *tex_limits);
+        if (!decoded)
+        {
+            if (decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+                continue;
+            return std::unexpected(DecodeFailure(
+                "unable to decode arcade HUD texture", decoded.error()));
+        }
+        asset::IndexedImageEncoding sampling_encoding{};
+        switch (decoded->upload_plan.sampling_format)
+        {
+        case retail::TdxGsPixelStorageFormat::Psmt4:
+            sampling_encoding = asset::IndexedImageEncoding::Indexed4;
+            break;
+        case retail::TdxGsPixelStorageFormat::Psmt8:
+            sampling_encoding = asset::IndexedImageEncoding::Indexed8;
+            break;
+        case retail::TdxGsPixelStorageFormat::Psmct32:
+        default:
+            continue;
+        }
+        if (decoded->image.source_encoding != sampling_encoding)
+        {
+            return std::unexpected(DecodeFailure("unable to retain arcade HUD texture",
+                AssetError(asset::DecodeErrorCode::Malformed,
+                    "arcade HUD texture sampling metadata is inconsistent")));
+        }
+        auto entry_output = FrontEndMapEntryOutputBytes<
+            FrontEndScreenBundle::TextureMap>(name);
+        if (!entry_output)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to retain arcade HUD texture", entry_output.error()));
+        }
+        std::uint64_t combined_output = 0U;
+        if (!Add(decoded->logical_output_bytes, *entry_output, combined_output))
+        {
+            return std::unexpected(DecodeFailure("unable to retain arcade HUD texture",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    "arcade HUD texture output size overflows")));
+        }
+        auto tex_commit = budget.Commit(bytes.size(), decoded->decoded_items,
+            combined_output, decoded->peak_scratch_bytes, "arcade HUD texture");
+        if (!tex_commit)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to retain arcade HUD texture", tex_commit.error()));
+        }
+        const FrontEndTextureAlphaMode alpha_mode =
+            decoded->upload_plan.texture_alpha_enabled
+                ? FrontEndTextureAlphaMode::UsesPaletteAlpha
+                : FrontEndTextureAlphaMode::IgnoresTextureAlpha;
+        result.textures.emplace(name,
+            FrontEndTextureBinding(std::move(decoded->image),
+                sampling_encoding, alpha_mode));
+    }
+    return result;
 }
 
 GameDataService::SourceBinding GameDataService::source_binding() const noexcept
@@ -2903,5 +3783,5263 @@ std::expected<asset::LevelContentIR, GameDataError> GameDataService::LoadLevelCo
         result.material_catalogs.terrain_cells.push_back(std::move(catalog->catalog));
     }
     return result;
+}
+
+std::expected<retail::PopGameObjectsIR, GameDataError>
+GameDataService::LoadLevelGameObjects(const std::string_view level_code) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    const std::string pop_path = "GAMEDATA/" + *normalized_level + "/DATA.POP";
+    if (!impl_->files.Contains(pop_path))
+    {
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "level is missing DATA.POP: " + *normalized_level));
+    }
+    auto pop_bytes = impl_->files.Read(pop_path, impl_->config.maximum_pop_bytes);
+    if (!pop_bytes)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to read level DATA.POP"));
+    }
+
+    const asset::DecodeLimits limits = impl_->config.decode_limits;
+    if (pop_bytes->size() > limits.maximum_input_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "POP input exceeds decoder byte limit")));
+    }
+
+    asset::PopTerrainParseLimits pop_limits{};
+    pop_limits.maximum_records = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(limits.maximum_items, pop_limits.maximum_records));
+    pop_limits.maximum_name_bytes = std::min<std::size_t>(
+        limits.maximum_string_bytes, pop_limits.maximum_name_bytes);
+    pop_limits.maximum_owned_name_bytes = static_cast<std::size_t>(
+        std::min<std::uint64_t>({limits.maximum_scratch_bytes,
+            pop_limits.maximum_owned_name_bytes,
+            std::numeric_limits<std::size_t>::max()}));
+    auto terrain = asset::PopTerrainIndex::Parse(*pop_bytes, pop_limits);
+    if (!terrain)
+    {
+        asset::DecodeErrorCode code = asset::DecodeErrorCode::Malformed;
+        switch (terrain.error().code)
+        {
+        case asset::PopTerrainParseErrorCode::Truncated:
+            code = asset::DecodeErrorCode::Truncated;
+            break;
+        case asset::PopTerrainParseErrorCode::Malformed:
+            code = asset::DecodeErrorCode::Malformed;
+            break;
+        case asset::PopTerrainParseErrorCode::Overflow:
+            code = asset::DecodeErrorCode::Overflow;
+            break;
+        case asset::PopTerrainParseErrorCode::LimitExceeded:
+            code = asset::DecodeErrorCode::LimitExceeded;
+            break;
+        }
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            asset::DecodeError{
+                .code = code,
+                .byte_offset = terrain.error().byte_offset,
+                .message = std::move(terrain.error().message),
+            }));
+    }
+
+    const std::size_t next_offset = terrain->next_section_offset();
+    if (next_offset > pop_bytes->size() || next_offset > limits.maximum_input_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            AssetError(asset::DecodeErrorCode::Malformed,
+                "POP terrain section offset extends past input")));
+    }
+
+    asset::DecodeLimits remaining_limits = limits;
+    remaining_limits.maximum_input_bytes = limits.maximum_input_bytes - next_offset;
+    if (terrain->records().size() > remaining_limits.maximum_items)
+    {
+        return std::unexpected(DecodeFailure("unable to decode level game objects",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "POP terrain records exceed the shared item limit")));
+    }
+    remaining_limits.maximum_items -= terrain->records().size();
+
+    auto objects = retail::DecodePopGameObjects(
+        std::span<const std::byte>(*pop_bytes).subspan(next_offset), remaining_limits);
+    if (!objects)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to decode level game objects", std::move(objects.error())));
+    }
+    return std::move(*objects);
+}
+
+std::expected<LevelVisualGeometryIR, GameDataError>
+GameDataService::LoadLevelVisualGeometry(const asset::LevelManifestIR& manifest) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    const asset::DecodeLimits limits = impl_->config.decode_limits;
+    auto budget_result = LevelDecodeBudget::CreateVisualGeometry(manifest, limits);
+    if (!budget_result)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to initialize level visual-geometry decode", budget_result.error()));
+    }
+    LevelDecodeBudget budget = std::move(*budget_result);
+
+    auto source_path = NormalizeArchiveName(manifest.data_hog_source.game_path, limits);
+    if (!source_path)
+    {
+        return std::unexpected(DecodeFailure(
+            "invalid level archive source", source_path.error()));
+    }
+    auto source_bytes = impl_->files.Read(*source_path, impl_->config.maximum_data_hog_bytes);
+    if (!source_bytes)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to read level archive source"));
+    }
+    auto source_input = budget.ConsumeInput(source_bytes->size(), "level archive source");
+    if (!source_input)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to load level visual geometry", source_input.error()));
+    }
+    auto source_items = PreflightArchiveDirectory(
+        *source_bytes, budget, "level archive directory");
+    if (!source_items)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index level archive source", source_items.error()));
+    }
+
+    auto source_archive = archive::HogArchive::FromBytes(std::move(*source_bytes));
+    if (!source_archive)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+            "invalid level archive source: " + source_archive.error()));
+    }
+    auto source_directory = BuildArchiveDirectory(*source_archive, limits);
+    if (!source_directory)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index level archive source", source_directory.error()));
+    }
+
+    for (const auto& component : manifest.data_hog_source.hog_entries)
+    {
+        auto entry = FindArchiveEntry(*source_directory, component, limits);
+        if (!entry)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to resolve nested level archive", entry.error()));
+        }
+        const auto nested_bytes = source_archive->payload(**entry);
+        auto nested_input = budget.ConsumeInput(nested_bytes.size(), "nested level archive");
+        if (!nested_input)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level archive", nested_input.error()));
+        }
+        auto nested_size = ValidateNestedArchiveSize(nested_bytes,
+            impl_->config.maximum_nested_hog_bytes, "nested level archive");
+        if (!nested_size)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level archive", nested_size.error()));
+        }
+        auto nested_items = PreflightArchiveDirectory(
+            nested_bytes, budget, "nested level archive directory");
+        if (!nested_items)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index nested level archive", nested_items.error()));
+        }
+        auto nested = archive::HogArchive::FromSpan(
+            nested_bytes, impl_->config.maximum_nested_hog_bytes);
+        if (!nested)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid nested level archive: " + nested.error()));
+        }
+        *source_archive = std::move(*nested);
+        source_directory = BuildArchiveDirectory(*source_archive, limits);
+        if (!source_directory)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index nested level archive", source_directory.error()));
+        }
+    }
+
+    LevelVisualGeometryIR result;
+    result.terrain_cells.reserve(manifest.terrain_cells.size());
+    const std::uint32_t archive_depth = static_cast<std::uint32_t>(
+        manifest.data_hog_source.hog_entries.size() + 1U);
+    for (std::size_t cell_index = 0; cell_index < manifest.terrain_cells.size(); ++cell_index)
+    {
+        const auto& cell = manifest.terrain_cells[cell_index];
+        const std::string cell_context = "level cell " + std::to_string(cell_index);
+        auto cell_entry = FindArchiveEntry(*source_directory, cell.data_hog_entry, limits);
+        if (!cell_entry)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to resolve " + cell_context, cell_entry.error()));
+        }
+        const auto cell_bytes = source_archive->payload(**cell_entry);
+        auto cell_input = budget.ConsumeInput(cell_bytes.size(), "cell archive");
+        if (!cell_input)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load " + cell_context, cell_input.error()));
+        }
+        auto cell_size = ValidateNestedArchiveSize(
+            cell_bytes, impl_->config.maximum_nested_hog_bytes, "cell archive");
+        if (!cell_size)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load " + cell_context, cell_size.error()));
+        }
+        auto cell_items = PreflightArchiveDirectory(
+            cell_bytes, budget, "cell archive directory");
+        if (!cell_items)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index " + cell_context, cell_items.error()));
+        }
+        auto cell_archive = archive::HogArchive::FromSpan(
+            cell_bytes, impl_->config.maximum_nested_hog_bytes);
+        if (!cell_archive)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid " + cell_context + " archive: " + cell_archive.error()));
+        }
+        auto cell_directory = BuildArchiveDirectory(*cell_archive, limits);
+        if (!cell_directory)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index " + cell_context, cell_directory.error()));
+        }
+        auto vum_entry = FindUniqueVum(*cell_directory);
+        if (!vum_entry)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to resolve " + cell_context + " visual geometry member",
+                vum_entry.error()));
+        }
+        const auto vum_bytes = cell_archive->payload(**vum_entry);
+        auto decoded = retail::DecodeVumVisualGeometry(
+            vum_bytes, budget.ChildLimits(archive_depth));
+        if (!decoded)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to decode " + cell_context + " visual geometry", decoded.error()));
+        }
+        auto committed = budget.CommitVisualGeometry(*decoded, vum_bytes.size());
+        if (!committed)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to commit " + cell_context + " visual geometry", committed.error()));
+        }
+        result.terrain_cells.push_back(std::move(*decoded));
+    }
+    return result;
+}
+
+std::expected<LevelVisualGeometryDiagnosticReport, GameDataError>
+GameDataService::LoadLevelVisualGeometryDiagnostic(
+    const asset::LevelManifestIR& manifest, const std::size_t max_cells) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+    if (static_cast<std::uint64_t>(manifest.terrain_cells.size()) >
+        std::numeric_limits<std::uint32_t>::max())
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to initialize level visual-geometry diagnostic decode",
+            AssetError(asset::DecodeErrorCode::Overflow,
+                "level terrain cell count exceeds diagnostic counter range")));
+    }
+
+    asset::DecodeLimits limits = impl_->config.decode_limits;
+    // Whole-level diagnostic visual-geometry scans aggregate hundreds of independently bounded
+    // cells. When the caller did not explicitly tighten maximum_items below the standalone
+    // DecodeLimits default, widen only the cumulative diagnostic item budget while keeping all
+    // byte/scratch/caller-tightened limits intact; per-cell DecodeVumVisualGeometry still clamps
+    // each individual cell to the standalone 1M ceiling.
+    constexpr std::uint64_t kDiagnosticVisualMaximumItems = 8ULL * 1024ULL * 1024ULL;
+    if (limits.maximum_items == asset::DecodeLimits{}.maximum_items)
+        limits.maximum_items = kDiagnosticVisualMaximumItems;
+    auto budget_result = LevelDecodeBudget::CreateVisualGeometry(manifest, limits);
+    if (!budget_result)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to initialize level visual-geometry diagnostic decode",
+            budget_result.error()));
+    }
+    LevelDecodeBudget budget = std::move(*budget_result);
+
+    auto source_path = NormalizeArchiveName(manifest.data_hog_source.game_path, limits);
+    if (!source_path)
+    {
+        return std::unexpected(DecodeFailure(
+            "invalid level archive source", source_path.error()));
+    }
+    auto source_bytes = impl_->files.Read(*source_path, impl_->config.maximum_data_hog_bytes);
+    if (!source_bytes)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to read level archive source"));
+    }
+    auto source_input = budget.ConsumeInput(source_bytes->size(), "level archive source");
+    if (!source_input)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to load level visual geometry", source_input.error()));
+    }
+    auto source_items = PreflightArchiveDirectory(
+        *source_bytes, budget, "level archive directory");
+    if (!source_items)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index level archive source", source_items.error()));
+    }
+
+    auto source_archive = archive::HogArchive::FromBytes(std::move(*source_bytes));
+    if (!source_archive)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+            "invalid level archive source: " + source_archive.error()));
+    }
+    auto source_directory = BuildArchiveDirectory(*source_archive, limits);
+    if (!source_directory)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to index level archive source", source_directory.error()));
+    }
+
+    for (const auto& component : manifest.data_hog_source.hog_entries)
+    {
+        auto entry = FindArchiveEntry(*source_directory, component, limits);
+        if (!entry)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to resolve nested level archive", entry.error()));
+        }
+        const auto nested_bytes = source_archive->payload(**entry);
+        auto nested_input = budget.ConsumeInput(nested_bytes.size(), "nested level archive");
+        if (!nested_input)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level archive", nested_input.error()));
+        }
+        auto nested_size = ValidateNestedArchiveSize(nested_bytes,
+            impl_->config.maximum_nested_hog_bytes, "nested level archive");
+        if (!nested_size)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level archive", nested_size.error()));
+        }
+        auto nested_items = PreflightArchiveDirectory(
+            nested_bytes, budget, "nested level archive directory");
+        if (!nested_items)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index nested level archive", nested_items.error()));
+        }
+        auto nested = archive::HogArchive::FromSpan(
+            nested_bytes, impl_->config.maximum_nested_hog_bytes);
+        if (!nested)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid nested level archive: " + nested.error()));
+        }
+        *source_archive = std::move(*nested);
+        source_directory = BuildArchiveDirectory(*source_archive, limits);
+        if (!source_directory)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index nested level archive", source_directory.error()));
+        }
+    }
+
+    LevelVisualGeometryDiagnosticReport report;
+    report.total_manifest_cells = static_cast<std::uint32_t>(manifest.terrain_cells.size());
+    const std::size_t cell_cap =
+        (max_cells == 0U || max_cells > manifest.terrain_cells.size())
+            ? manifest.terrain_cells.size()
+            : max_cells;
+    report.geometry.terrain_cells.reserve(cell_cap);
+    report.decoded_cell_indices.reserve(cell_cap);
+
+    const std::uint32_t archive_depth = static_cast<std::uint32_t>(
+        manifest.data_hog_source.hog_entries.size() +
+        (manifest.terrain_cells.empty() ? 0U : 1U));
+    for (std::size_t cell_index = 0U; cell_index < cell_cap; ++cell_index)
+    {
+        ++report.cells_attempted;
+        const auto& cell = manifest.terrain_cells[cell_index];
+        const std::string cell_context = "level cell " + std::to_string(cell_index);
+        auto cell_entry = FindArchiveEntry(*source_directory, cell.data_hog_entry, limits);
+        if (!cell_entry)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to resolve " + cell_context, cell_entry.error()));
+        }
+
+        const auto cell_bytes = source_archive->payload(**cell_entry);
+        auto cell_preflight = budget.ConsumeArchivePreflight(
+            cell_bytes, impl_->config.maximum_nested_hog_bytes, "cell archive");
+        if (!cell_preflight)
+        {
+            ++report.limit_skipped_cells;
+            report.truncated_by_budget = true;
+            continue;
+        }
+
+        auto cell_archive = archive::HogArchive::FromSpan(
+            cell_bytes, impl_->config.maximum_nested_hog_bytes);
+        if (!cell_archive)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid " + cell_context + " archive: " + cell_archive.error()));
+        }
+        auto cell_directory = BuildArchiveDirectory(*cell_archive, limits);
+        if (!cell_directory)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index " + cell_context, cell_directory.error()));
+        }
+        auto vum_entry = FindUniqueVum(*cell_directory);
+        if (!vum_entry)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to resolve " + cell_context + " visual geometry member",
+                vum_entry.error()));
+        }
+
+        const auto vum_bytes = cell_archive->payload(**vum_entry);
+        auto decoded = retail::DecodeVumVisualGeometry(
+            vum_bytes, budget.ChildLimits(archive_depth));
+        if (!decoded)
+        {
+            if (decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+            {
+                ++report.unsupported_variant_cells;
+            }
+            else if (decoded.error().code == asset::DecodeErrorCode::LimitExceeded)
+            {
+                ++report.limit_skipped_cells;
+                report.truncated_by_budget = true;
+            }
+            else
+            {
+                ++report.malformed_cells;
+            }
+            continue;
+        }
+
+        auto committed = budget.CommitVisualGeometry(*decoded, vum_bytes.size());
+        if (!committed)
+        {
+            if (committed.error().code == asset::DecodeErrorCode::LimitExceeded)
+            {
+                ++report.limit_skipped_cells;
+                report.truncated_by_budget = true;
+            }
+            else
+            {
+                ++report.malformed_cells;
+            }
+            continue;
+        }
+
+        report.geometry.terrain_cells.push_back(std::move(*decoded));
+        report.decoded_cell_indices.push_back(static_cast<std::uint32_t>(cell_index));
+        ++report.decoded_cells;
+    }
+
+    if (cell_cap < manifest.terrain_cells.size())
+    {
+        report.limit_skipped_cells +=
+            static_cast<std::uint32_t>(manifest.terrain_cells.size() - cell_cap);
+        report.truncated_by_budget = true;
+    }
+
+    return report;
+}
+
+namespace
+{
+[[nodiscard]] ModelMemberDiscoveryLimits ModelInspectionLimits(
+    const GameDataServiceConfig& config) noexcept
+{
+    ModelMemberDiscoveryLimits limits;
+    const auto& decode = config.decode_limits;
+    limits.maximum_total_read_bytes = std::min(limits.maximum_total_read_bytes, decode.maximum_input_bytes);
+    limits.maximum_total_output_bytes = std::min(limits.maximum_total_output_bytes, decode.maximum_output_bytes);
+    limits.maximum_total_items = std::min(limits.maximum_total_items, decode.maximum_items);
+    limits.maximum_read_bytes_per_candidate =
+        std::min(limits.maximum_read_bytes_per_candidate, decode.maximum_input_bytes);
+    limits.maximum_hog_directory_bytes = config.maximum_data_hog_bytes;
+    limits.maximum_nested_hog_bytes = config.maximum_nested_hog_bytes;
+    limits.decoder_limits = decode;
+    // Match the existing asset inventory policy. At the generic string
+    // default use each format's ordinary ceiling. SKAS alone needs a larger
+    // envelope, and TightenedDecoderLimits still clamps all other formats.
+    // Non-default caller limits remain explicit, including smaller ones.
+    if (decode.maximum_string_bytes == asset::DecodeLimits{}.maximum_string_bytes)
+    {
+        limits.decoder_limits->maximum_string_bytes =
+            retail::DefaultSkasDecodeLimits().maximum_string_bytes;
+    }
+    return limits;
+}
+} // namespace
+
+std::expected<MountedModelInventory, GameDataError> GameDataService::InspectLevelModels(
+    const std::string_view level_code) const
+{
+    if (!impl_)
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    auto normalized = NormalizeLevelCode(level_code);
+    if (!normalized)
+        return std::unexpected(normalized.error());
+    const std::string root = "GAMEDATA/" + *normalized;
+    if (!impl_->files.Contains(root + "/DATA.POP") && !impl_->files.Contains(root + "/DATA.HOG") &&
+        !impl_->files.Contains(root + "/TEX.HOG") && !impl_->files.Contains(root + "/MAPTEX.HOG"))
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "level is unavailable for model inspection"));
+    auto inventory = InspectMountedModels(impl_->files, root, ModelInspectionLimits(impl_->config));
+    if (!inventory)
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to inspect mounted level model containers"));
+    return *inventory;
+}
+
+ModelNameResult GameDataService::InspectModelNameCoverage() const
+{
+    if (!impl_)
+        return std::unexpected(ModelNameError::Unavailable);
+    return InspectMountedModelNames(impl_->files, ModelInspectionLimits(impl_->config));
+}
+
+ModelStreamResult GameDataService::InspectModelStreamCoverage() const
+{
+    if (!impl_)
+        return std::unexpected(ModelCoverageError::Unavailable);
+    return InspectMountedModelStreams(impl_->files, ModelInspectionLimits(impl_->config));
+}
+
+ModelArrayResult GameDataService::InspectModelArrayCoverage() const
+{
+    if (!impl_)
+        return std::unexpected(ModelCoverageError::Unavailable);
+    return InspectMountedModelArrays(impl_->files, ModelInspectionLimits(impl_->config));
+}
+
+std::expected<MountedModelInventory, GameDataError> GameDataService::InspectCommonModels() const
+{
+    if (!impl_)
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    constexpr std::string_view prefix = "GAMEDATA/COMMON/";
+    {
+        const auto entries = impl_->files.ListFileEntries("GAMEDATA/COMMON", 4096U);
+        if (!entries)
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "unable to enumerate common model scope"));
+        if (!std::ranges::any_of(*entries, [prefix](const vfs::VfsFileEntry& entry) {
+                return entry.game_path.starts_with(prefix) && entry.game_path.size() > prefix.size();
+            }))
+            return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                "common model scope is unavailable"));
+    }
+    const auto inventory = InspectMountedModels(
+        impl_->files, "GAMEDATA/COMMON", ModelInspectionLimits(impl_->config));
+    if (!inventory)
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to inspect mounted common model containers"));
+    return *inventory;
+}
+
+bool IsShortLevelAudioCue(const asset::MonoPcm16IR& clip) noexcept
+{
+    // At most 0.45 seconds. The sample-rate product fits in 64 bits.
+    const auto rate = static_cast<std::uint64_t>(clip.sample_rate_hz);
+    return !clip.samples.empty() && clip.samples.size() <= rate * 9U / 20U;
+}
+
+// One request owns the decoder results and the state of the last successfully
+// completed window. No persistent cache or borrowed archive storage.
+struct GameDataService::CueSearch
+{
+    static constexpr std::size_t kRetain = 8U;
+    static constexpr std::size_t kLast = 128U;
+    static_assert(kRetain < kDefaultMaximumLevelAudioClips &&
+        kDefaultMaximumLevelAudioClips < kLast && kLast <= kHardMaximumLevelAudioClips);
+    LevelAudioCues value;
+    bool previews = false;
+    std::uint32_t prior_examined = 0;
+    std::uint32_t prior_eligible = 0;
+
+    void Accept(asset::MonoPcm16IR&& pcm)
+    {
+        ++value.examined;
+        const bool short_clip = IsShortLevelAudioCue(pcm);
+        value.eligible += short_clip;
+        if (previews)
+        {
+            if (short_clip && value.clips.size() < kDefaultMaximumLevelAudioClips)
+                value.clips.push_back(std::move(pcm));
+            return;
+        }
+        // Preserve the first eight clips in a small or all-long catalog.
+        // Once a wider window has a candidate, only short clips can survive.
+        if (value.examined > kRetain && value.eligible != 0U)
+        {
+            if (value.examined == kRetain + 1U || (short_clip && value.eligible == 1U))
+                std::erase_if(value.clips, [](const auto& clip) { return !IsShortLevelAudioCue(clip); });
+            if (!short_clip)
+                return;
+        }
+        if (value.clips.size() < kRetain)
+            value.clips.push_back(std::move(pcm));
+    }
+
+    [[nodiscard]] bool Widen(std::size_t& limit) noexcept
+    {
+        if (value.eligible >= 2U || limit == kLast)
+            return false;
+        prior_examined = value.examined;
+        prior_eligible = value.eligible;
+        limit = limit == kRetain ? kDefaultMaximumLevelAudioClips : kLast;
+        return true;
+    }
+
+    void Rollback()
+    {
+        // Widening was permitted only with zero or one eligible predecessor.
+        // Stable order means that prefix is still available even after a
+        // successful extra decode followed by a malformed member.
+        std::erase_if(value.clips, [](const auto& clip) { return !IsShortLevelAudioCue(clip); });
+        value.clips.resize(prior_eligible);
+        value.examined = prior_examined;
+        value.eligible = prior_eligible;
+        value.truncated = true;
+        value.read_failed = true;
+    }
+};
+
+std::expected<LevelAudioCues, GameDataError> GameDataService::LoadLevelAudioCues(
+    const std::string_view level_code) const
+{
+    return DiscoverLevelAudio(level_code, false);
+}
+
+std::expected<LevelAudioCues, GameDataError> GameDataService::LoadLevelAudioPreviews(
+    const std::string_view level_code) const
+{
+    return DiscoverLevelAudio(level_code, true);
+}
+
+std::expected<LevelAudioCues, GameDataError> GameDataService::DiscoverLevelAudio(
+    const std::string_view level_code, const bool previews) const
+{
+    CueSearch search;
+    search.previews = previews;
+    const auto catalog = ScanLevelAudio(level_code, CueSearch::kRetain, &search);
+    if (!catalog)
+    {
+        if (search.prior_examined == 0U)
+            return std::unexpected(catalog.error());
+        search.Rollback();
+    }
+    else
+        search.value.truncated = catalog->truncated_by_max_clips;
+    return std::move(search.value);
+}
+
+std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::LoadLevelAudioClips(
+    const std::string_view level_code, const std::size_t max_clips) const
+{
+    return ScanLevelAudio(level_code, max_clips, nullptr);
+}
+
+std::expected<LevelAudioIndex, GameDataError> GameDataService::IndexLevelAudio(
+    const std::string_view level_code, const std::size_t max_clips) const
+{
+    LevelAudioIndex index;
+    auto scan = ScanLevelAudio(level_code, max_clips, nullptr, &index);
+    if (!scan)
+        return std::unexpected(scan.error());
+    index.source_ = impl_->source_identity;
+    return index;
+}
+
+std::expected<asset::MonoPcm16IR, GameDataError> GameDataService::LoadIndexedLevelAudio(
+    const LevelAudioIndex& index, const std::size_t ordinal) const
+{
+    if (!impl_ || index.source_.lock() != impl_->source_identity)
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "audio index belongs to a different source"));
+    if (ordinal >= index.clips_.size())
+        return std::unexpected(Error(GameDataErrorCode::InvalidConfiguration,
+            "audio selection is outside the index"));
+    const auto& clip = index.clips_[ordinal];
+    auto limits = impl_->config.decode_limits;
+    if (clip.bytes > kMaximumVagPreflightBytes || clip.bytes > limits.maximum_input_bytes ||
+        clip.bytes > limits.maximum_scratch_bytes || clip.depth > limits.maximum_nesting_depth ||
+        (clip.depth == 0U && clip.bytes > impl_->config.maximum_data_hog_bytes))
+        return std::unexpected(DecodeFailure("unable to read indexed level audio",
+            AssetError(asset::DecodeErrorCode::LimitExceeded, "selected clip exceeds the read limit")));
+    limits.maximum_nesting_depth -= clip.depth;
+    limits.maximum_scratch_bytes -= clip.bytes;
+    std::vector<std::byte> bytes(static_cast<std::size_t>(clip.bytes));
+    if (!impl_->files.ReadRange(clip.path, clip.offset, bytes))
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed, "unable to read selected audio"));
+    auto pcm = retail::DecodeVagAdpcm(bytes, limits);
+    if (!pcm)
+        return std::unexpected(DecodeFailure("unable to decode selected audio", std::move(pcm.error())));
+    return std::move(*pcm);
+}
+
+std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::ScanLevelAudio(
+    const std::string_view level_code, std::size_t max_clips, CueSearch* const search,
+    LevelAudioIndex* const index) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+    if (max_clips == 0U || max_clips > kHardMaximumLevelAudioClips)
+    {
+        return std::unexpected(Error(GameDataErrorCode::InvalidConfiguration,
+            "level audio clip limit must be between 1 and 512"));
+    }
+
+    auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    const std::string level_root = "GAMEDATA/" + *normalized_level;
+    const std::string level_prefix = level_root + "/";
+    // Index and eager scans share one listing limit so a level that the eager
+    // catalog can open never fails to index on listing size alone. Index mode
+    // still charges each listed entry to the scratch budget below.
+    auto entries = impl_->files.ListFileEntries(level_root, vfs::kDefaultMaximumListEntries);
+    if (!entries)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "unable to enumerate level audio files"));
+    }
+    const bool has_level_files = std::ranges::any_of(*entries,
+        [&level_prefix](const vfs::VfsFileEntry& entry) {
+            return entry.game_path.starts_with(level_prefix) &&
+                   entry.game_path.size() > level_prefix.size();
+        });
+    if (!has_level_files)
+    {
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "level directory is unavailable: " + *normalized_level));
+    }
+
+    const asset::DecodeLimits limits = impl_->config.decode_limits;
+    std::uint64_t total_input_bytes = 0U;
+    std::uint64_t total_output_bytes = index ? sizeof(LevelAudioIndex) : sizeof(LevelAudioCatalogIR);
+    std::uint64_t total_items = 0U;
+    if (total_output_bytes > limits.maximum_output_bytes)
+    {
+        return std::unexpected(DecodeFailure("unable to initialize level audio load",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "level audio catalog exceeds the shared output limit")));
+    }
+
+    const auto consume_input = [&](const std::uint64_t bytes,
+                                   const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        std::uint64_t next_input = 0U;
+        if (!Add(total_input_bytes, bytes, next_input))
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clips",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    std::string(description) + " input size overflows")));
+        }
+        if (next_input > limits.maximum_input_bytes)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clips",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    std::string(description) + " exceeds the shared input limit")));
+        }
+        total_input_bytes = next_input;
+        return {};
+    };
+
+    const auto consume_items = [&](const std::uint64_t items,
+                                   const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        std::uint64_t next_items = 0U;
+        if (!Add(total_items, items, next_items))
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clips",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    std::string(description) + " item count overflows")));
+        }
+        if (next_items > limits.maximum_items)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clips",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    std::string(description) + " exceeds the shared item limit")));
+        }
+        total_items = next_items;
+        return {};
+    };
+
+    // Existing lookahead stops on its first candidate. Indexing walks the
+    // same sorted sequence, stopping on the first candidate beyond capacity.
+    const auto found_clip = [&](const vfs::VfsFileEntry& file, const std::uint64_t offset,
+                                const std::uint64_t bytes, const std::uint32_t depth,
+                                const std::size_t name_size) -> std::expected<bool, GameDataError> {
+        if (!index)
+            return true;
+        if (index->clips_.size() == max_clips)
+        {
+            index->truncated_ = true;
+            return true;
+        }
+        if (offset > file.byte_size || bytes > file.byte_size - offset)
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "indexed audio range is outside its source"));
+        const auto cost = sizeof(LevelAudioIndex::Clip) + file.game_path.size();
+        if (name_size > limits.maximum_string_bytes || file.game_path.size() > limits.maximum_string_bytes ||
+            cost > limits.maximum_output_bytes - total_output_bytes)
+            return std::unexpected(DecodeFailure("unable to index level audio",
+                AssetError(asset::DecodeErrorCode::LimitExceeded, "audio index exceeds the output limit")));
+        total_output_bytes += cost;
+        index->clips_.push_back({file.game_path, offset, bytes, depth});
+        return false;
+    };
+
+    const auto preflight_span_hog_items = [&](const std::span<const std::byte> bytes,
+                                              const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        if (bytes.size() < 0x14U + sizeof(std::uint32_t))
+            return {};
+        return consume_items(ReadU32(bytes, 4U), description);
+    };
+
+    std::uint64_t directory_budget = limits.maximum_scratch_bytes;
+    if (index)
+    {
+        for (const auto& entry : *entries)
+        {
+            const auto bytes = sizeof(vfs::VfsFileEntry) + entry.game_path.size();
+            if (bytes > directory_budget)
+                return std::unexpected(DecodeFailure("unable to index level audio",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded, "audio listing exceeds scratch limit")));
+            directory_budget -= bytes;
+        }
+    }
+    const auto preflight_vfs_hog_header = [&](const std::string_view game_path,
+                                              const std::uint64_t offset,
+                                              const std::uint64_t size,
+                                              const std::uint64_t max_directory_bytes,
+                                              const std::string_view description)
+        -> std::expected<void, GameDataError> {
+        if (size < 0x14U + sizeof(std::uint32_t))
+            return {};
+        std::array<std::byte, 0x14U> header{};
+        if (index)
+        {
+            if (auto paid = consume_input(header.size(), description); !paid)
+                return paid;
+        }
+        if (!impl_->files.ReadRange(game_path, offset, header))
+        {
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "unable to read level audio archive"));
+        }
+        const std::uint32_t data_offset = ReadU32(header, 0x10U);
+        if (index && data_offset <= size)
+        {
+            // Conservative bound for the input directory, normalized names,
+            // sorted entries and parser tables. Charge all visited directories.
+            const auto count = static_cast<std::uint64_t>(ReadU32(header, 4U));
+            const auto scratch = 4ULL * data_offset + count *
+                (sizeof(archive::HogEntry) + sizeof(SortedArchiveEntries::value_type) + 64U);
+            if (scratch > directory_budget || data_offset > limits.maximum_input_bytes - total_input_bytes)
+                return std::unexpected(DecodeFailure("unable to index level audio",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded, "audio directory exceeds the read budget")));
+            directory_budget -= scratch;
+        }
+        if (data_offset <= size && data_offset > max_directory_bytes)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    std::string(description) + " exceeds the configured byte limit")));
+        }
+        return consume_items(ReadU32(header, 4U), description);
+    };
+
+    const auto probe_top_level_hog_for_vag = [&](const vfs::VfsFileEntry& entry)
+        -> std::expected<bool, GameDataError> {
+        if (index && entry.byte_size > impl_->config.maximum_data_hog_bytes)
+            return std::unexpected(DecodeFailure("unable to index level audio",
+                AssetError(asset::DecodeErrorCode::LimitExceeded, "audio archive exceeds size limit")));
+        if (limits.maximum_nesting_depth < 1U)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio archive exceeds the nesting-depth limit")));
+        }
+        auto header_ok = preflight_vfs_hog_header(entry.game_path, 0U, entry.byte_size,
+            impl_->config.maximum_data_hog_bytes, "level audio archive directory");
+        if (!header_ok)
+            return std::unexpected(header_ok.error());
+
+        struct VfsReadContext
+        {
+            const vfs::VirtualFileSystem* files = nullptr;
+            std::string_view game_path;
+            bool read_failed = false;
+            std::uint64_t* consumed = nullptr;
+            std::uint64_t ceiling = 0U;
+            bool limited = false;
+        };
+        VfsReadContext context{
+            .files = &impl_->files,
+            .game_path = entry.game_path,
+            .read_failed = false,
+            .consumed = index ? &total_input_bytes : nullptr,
+            .ceiling = limits.maximum_input_bytes,
+        };
+        const archive::HogReadSource read_source{
+            .size = entry.byte_size,
+            .context = &context,
+            .read_exact = [](void* raw_context, const std::uint64_t offset,
+                             const std::span<std::byte> output)
+                -> std::expected<void, std::string> {
+                auto* ctx = static_cast<VfsReadContext*>(raw_context);
+                if (ctx == nullptr || ctx->files == nullptr)
+                    return std::unexpected("audio archive read context is unavailable");
+                if (ctx->consumed)
+                {
+                    if (output.size() > ctx->ceiling - *ctx->consumed)
+                    {
+                        ctx->limited = true;
+                        return std::unexpected("audio index input limit");
+                    }
+                    *ctx->consumed += output.size();
+                }
+                auto read = ctx->files->ReadRange(ctx->game_path, offset, output);
+                if (!read)
+                    ctx->read_failed = true;
+                return read;
+            },
+        };
+
+        auto hog_index = archive::HogIndex::Open(read_source);
+        if (!hog_index)
+        {
+            if (context.limited)
+                return std::unexpected(DecodeFailure("unable to index level audio",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded, "audio directory input limit")));
+            if (context.read_failed)
+            {
+                return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                    "unable to read level audio archive"));
+            }
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid level audio archive: " + hog_index.error()));
+        }
+        auto sorted_entries = BuildSortedHogEntries(hog_index->entries(), limits);
+        if (!sorted_entries)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index level audio archive", sorted_entries.error()));
+        }
+
+        for (const auto& [entry_name, hog_entry] : *sorted_entries)
+        {
+            if (entry_name.ends_with(".VAG"))
+            {
+                const auto found = found_clip(entry, hog_entry->offset, hog_entry->size, 1U,
+                    entry.game_path.size() - level_prefix.size() + 1U + entry_name.size());
+                if (!found || *found)
+                    return found;
+                continue;
+            }
+            if (!entry_name.ends_with(".HOG"))
+                continue;
+
+            if (limits.maximum_nesting_depth < 2U)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "nested level audio archive exceeds the nesting-depth limit")));
+            }
+            if (hog_entry->size > impl_->config.maximum_nested_hog_bytes)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "nested level audio archive exceeds the configured nested-HOG byte limit")));
+            }
+            auto nested_header_ok = preflight_vfs_hog_header(entry.game_path, hog_entry->offset,
+                hog_entry->size, impl_->config.maximum_nested_hog_bytes,
+                "nested level audio archive directory");
+            if (!nested_header_ok)
+                return std::unexpected(nested_header_ok.error());
+
+            context.read_failed = false;
+            auto nested_index = archive::HogIndex::OpenRange(read_source,
+                archive::HogFileRange{.offset = hog_entry->offset, .size = hog_entry->size},
+                impl_->config.maximum_nested_hog_bytes);
+            if (!nested_index)
+            {
+                if (context.limited)
+                    return std::unexpected(DecodeFailure("unable to index nested level audio",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded, "audio directory input limit")));
+                if (context.read_failed)
+                {
+                    return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                        "unable to read nested level audio archive"));
+                }
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                    "invalid nested level audio archive: " + nested_index.error()));
+            }
+            auto nested_entries = BuildSortedHogEntries(nested_index->entries(), limits);
+            if (!nested_entries)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to index nested level audio archive", nested_entries.error()));
+            }
+            for (const auto& [nested_name, nested_entry] : *nested_entries)
+            {
+                if (nested_name.ends_with(".VAG"))
+                {
+                    std::uint64_t offset = 0U;
+                    if (!Add(hog_entry->offset, nested_entry->offset, offset))
+                        return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                            "nested audio offset overflow"));
+                    const auto found = found_clip(entry, offset, nested_entry->size, 2U,
+                        entry.game_path.size() - level_prefix.size() + 2U +
+                        entry_name.size() + nested_name.size());
+                    if (!found || *found)
+                        return found;
+                }
+            }
+        }
+        return false;
+    };
+
+    const auto probe_span_nested_hog_for_vag = [&](const std::span<const std::byte> nested_bytes)
+        -> std::expected<bool, GameDataError> {
+        if (limits.maximum_nesting_depth < 2U)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "nested level audio archive exceeds the nesting-depth limit")));
+        }
+        auto nested_size = ValidateNestedArchiveSize(nested_bytes,
+            impl_->config.maximum_nested_hog_bytes, "nested level audio archive");
+        if (!nested_size)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load nested level audio archive", nested_size.error()));
+        }
+        auto nested_items = preflight_span_hog_items(
+            nested_bytes, "nested level audio archive directory");
+        if (!nested_items)
+            return std::unexpected(nested_items.error());
+
+        struct SpanReadContext
+        {
+            std::span<const std::byte> bytes;
+        };
+        SpanReadContext context{.bytes = nested_bytes};
+        const archive::HogReadSource read_source{
+            .size = nested_bytes.size(),
+            .context = &context,
+            .read_exact = [](void* raw_context, const std::uint64_t offset,
+                             const std::span<std::byte> output)
+                -> std::expected<void, std::string> {
+                const auto* ctx = static_cast<const SpanReadContext*>(raw_context);
+                if (ctx == nullptr || offset > ctx->bytes.size() ||
+                    output.size() > ctx->bytes.size() - offset)
+                    return std::unexpected("nested archive range extends past span");
+                std::ranges::copy(
+                    ctx->bytes.subspan(static_cast<std::size_t>(offset), output.size()),
+                    output.begin());
+                return {};
+            },
+        };
+        auto nested_index = archive::HogIndex::OpenRange(read_source,
+            archive::HogFileRange{.offset = 0U, .size = nested_bytes.size()},
+            impl_->config.maximum_nested_hog_bytes);
+        if (!nested_index)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid nested level audio archive: " + nested_index.error()));
+        }
+        auto nested_entries = BuildSortedHogEntries(nested_index->entries(), limits);
+        if (!nested_entries)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index nested level audio archive", nested_entries.error()));
+        }
+        for (const auto& [nested_name, nested_entry] : *nested_entries)
+        {
+            (void)nested_entry;
+            if (nested_name.ends_with(".VAG"))
+                return true;
+        }
+        return false;
+    };
+
+    LevelAudioCatalogIR result;
+    const auto decode_vag_clip = [&](const std::span<const std::byte> vag_bytes,
+                                     std::string member_name,
+                                     const std::uint32_t container_depth)
+        -> std::expected<void, GameDataError> {
+        if (member_name.size() > limits.maximum_string_bytes)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio clip",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio clip name exceeds the decoder string limit")));
+        }
+        const std::uint64_t remaining_input = limits.maximum_input_bytes - total_input_bytes;
+        const std::uint64_t remaining_output = limits.maximum_output_bytes - total_output_bytes;
+        const std::uint64_t remaining_items = limits.maximum_items - total_items;
+
+        asset::DecodeLimits child_limits = limits;
+        child_limits.maximum_input_bytes = remaining_input;
+        child_limits.maximum_output_bytes = remaining_output;
+        child_limits.maximum_items = remaining_items;
+        child_limits.maximum_nesting_depth = container_depth > limits.maximum_nesting_depth
+            ? 0U
+            : limits.maximum_nesting_depth - container_depth;
+
+        auto pcm = retail::DecodeVagAdpcm(vag_bytes, child_limits);
+        if (!pcm)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to decode level audio clip", std::move(pcm.error())));
+        }
+        if (search)
+            ++search->value.decoded;
+
+        auto input_ok = consume_input(vag_bytes.size(), "level audio clip");
+        if (!input_ok)
+            return std::unexpected(input_ok.error());
+
+        std::uint64_t clip_items = 0U;
+        if (!Add(1U, pcm->source_frames.size(), clip_items))
+        {
+            return std::unexpected(DecodeFailure("unable to commit level audio clip",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    "level audio clip item count overflows")));
+        }
+        auto items_ok = consume_items(clip_items, "level audio clip");
+        if (!items_ok)
+            return std::unexpected(items_ok.error());
+
+        std::uint64_t sample_bytes = 0U;
+        std::uint64_t frame_bytes = 0U;
+        std::uint64_t clip_output_bytes = sizeof(LevelAudioClipEntry);
+        std::uint64_t next_output = 0U;
+        if (!Multiply(pcm->samples.size(), sizeof(std::int16_t), sample_bytes) ||
+            !Multiply(pcm->source_frames.size(), sizeof(asset::AudioSourceFrameIR),
+                frame_bytes) ||
+            !Add(clip_output_bytes, member_name.size(), clip_output_bytes) ||
+            !Add(clip_output_bytes, sample_bytes, clip_output_bytes) ||
+            !Add(clip_output_bytes, frame_bytes, clip_output_bytes) ||
+            !Add(total_output_bytes, clip_output_bytes, next_output))
+        {
+            return std::unexpected(DecodeFailure("unable to commit level audio clip",
+                AssetError(asset::DecodeErrorCode::Overflow,
+                    "level audio clip output size overflows")));
+        }
+        if (next_output > limits.maximum_output_bytes)
+        {
+            return std::unexpected(DecodeFailure("unable to commit level audio clip",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio clips exceed the shared output limit")));
+        }
+
+        total_output_bytes = next_output;
+        if (search)
+        {
+            search->Accept(std::move(*pcm));
+            return {};
+        }
+        result.clips.push_back(LevelAudioClipEntry{
+            .normalized_member_name = std::move(member_name),
+            .pcm = std::move(*pcm),
+        });
+        return {};
+    };
+
+    const auto at_limit = [&]() noexcept {
+        return (search ? search->value.examined : result.clips.size()) == max_clips;
+    };
+    const auto audio_archive = [](const std::string_view path) noexcept {
+        return path.ends_with(".HOG") && path != "TEX.HOG" &&
+            path != "MAPTEX.HOG" && path != "NPCTEX.HOG";
+    };
+    using Tail = std::span<const SortedArchiveEntries::value_type>;
+    // Probe only the unvisited suffix. A capped catalog has to establish
+    // truncation (or a probe error) even when the caller needs no more PCM.
+    const auto more_clips = [&](const std::size_t first_file,
+                                const archive::HogArchive* parent, const Tail members)
+        -> std::expected<bool, GameDataError> {
+        if (parent)
+        {
+            for (const auto& [name, member] : members)
+            {
+                if (name.ends_with(".VAG"))
+                    return true;
+                if (!name.ends_with(".HOG"))
+                    continue;
+                const auto more = probe_span_nested_hog_for_vag(parent->payload(*member));
+                if (!more || *more)
+                    return more;
+            }
+        }
+        for (std::size_t i = first_file; i < entries->size(); ++i)
+        {
+            const auto& entry = (*entries)[i];
+            if (!entry.game_path.starts_with(level_prefix) ||
+                entry.game_path.size() <= level_prefix.size())
+                continue;
+            if (auto item = consume_items(1U, "level audio directory entry"); !item)
+                return std::unexpected(item.error());
+            const auto path = std::string_view{entry.game_path}.substr(level_prefix.size());
+            if (path.ends_with(".VAG"))
+            {
+                const auto found = found_clip(entry, 0U, entry.byte_size, 0U, path.size());
+                if (!found || *found)
+                    return found;
+                continue;
+            }
+            if (!audio_archive(path))
+                continue;
+            const auto more = probe_top_level_hog_for_vag(entry);
+            if (!more || *more)
+                return more;
+        }
+        return false;
+    };
+    if (index)
+    {
+        const auto indexed = more_clips(0U, nullptr, {});
+        if (!indexed)
+            return std::unexpected(indexed.error());
+        return result;
+    }
+
+    const auto finish_window = [&](const std::size_t first_file,
+                                   const archive::HogArchive* parent, const Tail members)
+        -> std::expected<bool, GameDataError> {
+        // Lookahead has its own item charges. On expansion the main walk
+        // now visits and charges those exact directory entries in order.
+        // Never refund any actual decode, archive or path work in the prefix.
+        const auto before_probe = total_items;
+        const auto more = more_clips(first_file, parent, members);
+        if (!more)
+            return std::unexpected(more.error());
+        if (*more && search && search->Widen(max_clips))
+        {
+            total_items = before_probe;
+            return false;
+        }
+        result.truncated_by_max_clips = *more;
+        return true;
+    };
+
+    for (std::size_t file = 0; file < entries->size(); ++file)
+    {
+        if (at_limit())
+        {
+            const auto done = finish_window(file, nullptr, {});
+            if (!done)
+                return std::unexpected(done.error());
+            if (*done)
+                return result;
+        }
+        const auto& entry = (*entries)[file];
+        if (!entry.game_path.starts_with(level_prefix) ||
+            entry.game_path.size() <= level_prefix.size())
+            continue;
+        auto entry_item_ok = consume_items(1U, "level audio directory entry");
+        if (!entry_item_ok)
+            return std::unexpected(entry_item_ok.error());
+        const std::string relative_path = entry.game_path.substr(level_prefix.size());
+
+        if (relative_path.ends_with(".VAG"))
+        {
+            const std::uint64_t remaining_input =
+                limits.maximum_input_bytes - total_input_bytes;
+            const std::uint64_t vag_read_cap = std::min({
+                impl_->config.maximum_data_hog_bytes,
+                remaining_input,
+                kMaximumVagPreflightBytes,
+            });
+            if (entry.byte_size > vag_read_cap)
+            {
+                return std::unexpected(DecodeFailure("unable to load level audio clip",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "level audio clip exceeds the input limit")));
+            }
+            auto vag_bytes = impl_->files.Read(entry.game_path, vag_read_cap);
+            if (!vag_bytes)
+            {
+                return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                    "unable to read level audio clip"));
+            }
+            auto decoded = decode_vag_clip(*vag_bytes, relative_path, 0U);
+            if (!decoded)
+                return std::unexpected(decoded.error());
+            continue;
+        }
+
+        if (!audio_archive(relative_path))
+            continue;
+
+        if (limits.maximum_nesting_depth < 1U)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio archive exceeds the nesting-depth limit")));
+        }
+
+        if (entry.byte_size > impl_->config.maximum_data_hog_bytes)
+        {
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "unable to read level audio archive"));
+        }
+        const std::uint64_t remaining_input = limits.maximum_input_bytes - total_input_bytes;
+        if (entry.byte_size > remaining_input)
+        {
+            return std::unexpected(DecodeFailure("unable to load level audio archive",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                    "level audio archive exceeds the shared input limit")));
+        }
+        auto hog_bytes = impl_->files.Read(
+            entry.game_path, std::min(impl_->config.maximum_data_hog_bytes, remaining_input));
+        if (!hog_bytes)
+        {
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "unable to read level audio archive"));
+        }
+        auto hog_input = consume_input(hog_bytes->size(), "level audio archive");
+        if (!hog_input)
+            return std::unexpected(hog_input.error());
+        auto hog_items = preflight_span_hog_items(*hog_bytes, "level audio archive directory");
+        if (!hog_items)
+            return std::unexpected(hog_items.error());
+
+        auto hog = archive::HogArchive::FromBytes(std::move(*hog_bytes));
+        if (!hog)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "invalid level audio archive: " + hog.error()));
+        }
+        auto sorted_entries = BuildSortedHogEntries(hog->entries(), limits);
+        if (!sorted_entries)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to index level audio archive", sorted_entries.error()));
+        }
+
+        for (std::size_t i = 0; i < sorted_entries->size(); ++i)
+        {
+            if (at_limit())
+            {
+                const auto done = finish_window(file + 1U, &*hog, Tail{*sorted_entries}.subspan(i));
+                if (!done)
+                    return std::unexpected(done.error());
+                if (*done)
+                    return result;
+            }
+            const auto& [entry_name, hog_entry] = (*sorted_entries)[i];
+            if (entry_name.ends_with(".VAG"))
+            {
+                auto decoded = decode_vag_clip(
+                    hog->payload(*hog_entry), relative_path + "/" + entry_name, 1U);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                continue;
+            }
+            if (!entry_name.ends_with(".HOG"))
+                continue;
+
+            const auto nested_bytes = hog->payload(*hog_entry);
+
+            if (limits.maximum_nesting_depth < 2U)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                        "nested level audio archive exceeds the nesting-depth limit")));
+            }
+            auto nested_size = ValidateNestedArchiveSize(nested_bytes,
+                impl_->config.maximum_nested_hog_bytes, "nested level audio archive");
+            if (!nested_size)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to load nested level audio archive", nested_size.error()));
+            }
+            auto nested_input = consume_input(
+                nested_bytes.size(), "nested level audio archive");
+            if (!nested_input)
+                return std::unexpected(nested_input.error());
+            auto nested_items = preflight_span_hog_items(
+                nested_bytes, "nested level audio archive directory");
+            if (!nested_items)
+                return std::unexpected(nested_items.error());
+
+            auto nested_hog = archive::HogArchive::FromSpan(
+                nested_bytes, impl_->config.maximum_nested_hog_bytes);
+            if (!nested_hog)
+            {
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                    "invalid nested level audio archive: " + nested_hog.error()));
+            }
+            auto nested_entries = BuildSortedHogEntries(nested_hog->entries(), limits);
+            if (!nested_entries)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to index nested level audio archive", nested_entries.error()));
+            }
+
+            for (const auto& [nested_name, nested_entry] : *nested_entries)
+            {
+                if (!nested_name.ends_with(".VAG"))
+                    continue;
+                // The next VAG itself proves the previous window truncated.
+                if (at_limit() && (!search || !search->Widen(max_clips)))
+                {
+                    result.truncated_by_max_clips = true;
+                    return result;
+                }
+                auto decoded = decode_vag_clip(nested_hog->payload(*nested_entry),
+                    relative_path + "/" + entry_name + "/" + nested_name, 2U);
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+            }
+        }
+    }
+
+    return result;
+}
+
+std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkinnedActorBundle(
+    const std::string_view level_code, const std::string_view model_stem,
+    const std::uint32_t agent_variant_index) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 8192U;
+    constexpr std::size_t kMaxIndexedMembers = 32768U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMaxActorParts = 32U;
+    constexpr std::size_t kMaxActorVertices = 65536U;
+    constexpr std::size_t kMaxActorTriangles = 131072U;
+    constexpr std::size_t kMaxActorClips = 8U;
+    constexpr std::size_t kMaxActorPartTextures = 24U;
+
+    auto to_upper_ascii = [](const std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (const char ch : s)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+    auto extract_stem_and_ext = [&](const std::string_view raw_path,
+                                    std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string upper = to_upper_ascii(raw_path);
+        const std::size_t slash = upper.find_last_of("/\\");
+        if (slash != std::string::npos)
+            upper.erase(0U, slash + 1U);
+        const std::size_t dot = upper.rfind('.');
+        if (dot == std::string::npos || dot == 0U)
+        {
+            out_stem = std::move(upper);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = upper.substr(0U, dot);
+            out_ext = upper.substr(dot);
+        }
+    };
+
+    struct MemberRef final
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        std::string ext;
+        bool from_shared_scope = false;
+    };
+
+    struct VfsReadContext final
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+    auto read_exact_cb = [](void* ctx, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& c = *static_cast<const VfsReadContext*>(ctx);
+        return c.files->ReadRange(c.path, off, out);
+    };
+
+    std::vector<MemberRef> skl_refs;
+    std::vector<MemberRef> skm_refs;
+    std::vector<MemberRef> skel_refs;
+    std::vector<MemberRef> bon_refs;
+    std::vector<MemberRef> tdx_refs;
+    std::vector<MemberRef> ska_refs;
+    std::unordered_map<std::string, std::size_t> skm_by_stem;
+    std::unordered_map<std::string, std::size_t> skel_by_stem;
+    std::unordered_map<std::string, std::size_t> bon_by_stem;
+    std::unordered_map<std::string, std::size_t> tdx_by_stem;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view member_name,
+                             const bool from_shared_scope) {
+        if (total_indexed >= kMaxIndexedMembers || sz == 0U || sz > kMaxMemberReadBytes)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(member_name, stem, ext);
+        if (stem.empty())
+            return;
+        if (ext == ".SKL")
+        {
+            skl_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".SKM")
+        {
+            const std::size_t idx = skm_refs.size();
+            skm_by_stem.try_emplace(stem, idx);
+            skm_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".SKEL")
+        {
+            const std::size_t idx = skel_refs.size();
+            skel_by_stem.try_emplace(stem, idx);
+            skel_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".BON")
+        {
+            const std::size_t idx = bon_refs.size();
+            bon_by_stem.try_emplace(stem, idx);
+            bon_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".TDX")
+        {
+            const std::size_t idx = tdx_refs.size();
+            tdx_by_stem.try_emplace(stem, idx);
+            tdx_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".SKA")
+        {
+            ska_refs.push_back(MemberRef{
+                vfs_path, off, sz, std::move(stem), std::move(ext), from_shared_scope});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+            {
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
+            }
+            else
+            {
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
+            }
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
+            }
+            else
+            {
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
+            }
+        }
+    };
+
+    try
+    {
+        // Level scope first (highest precedence for explicit model_stem overrides), then shared
+        // scopes (COMMON on retail disc, SHARED for synthetic fixtures).
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/SHARED", true);
+
+        auto read_ref = [&](const MemberRef& ref) -> std::optional<std::vector<std::byte>> {
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                return std::nullopt;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                return std::nullopt;
+            return buf;
+        };
+
+        std::string target_stem;
+        if (!model_stem.empty())
+        {
+            std::string ignored_ext;
+            extract_stem_and_ext(model_stem, target_stem, ignored_ext);
+        }
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+
+        auto try_decode_tdx = [&](const std::string_view raw_tdx_name)
+            -> std::optional<OwnedRgba8Texture> {
+            std::string tstem;
+            std::string text;
+            extract_stem_and_ext(raw_tdx_name, tstem, text);
+            const auto it = tdx_by_stem.find(tstem);
+            if (it == tdx_by_stem.end())
+                return std::nullopt;
+            const auto bytes = read_ref(tdx_refs[it->second]);
+            if (!bytes)
+                return std::nullopt;
+            const auto storage = retail::DecodeTdxTextureStorage(*bytes, decode_limits);
+            if (!storage)
+                return std::nullopt;
+            DiagnosticProjectionPolicy policy{};
+            policy.block_index = 0U;
+            policy.plane_index = 0U;
+            policy.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+            policy.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+            policy.indexed_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+            policy.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+            policy.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+            policy.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+            policy.packed32_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+            policy.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+            const auto expanded = ExpandTextureStorageToRgba8(*storage, policy);
+            if (!expanded)
+                return std::nullopt;
+            return *expanded;
+        };
+
+        auto load_skeleton_by_name = [&](const std::string_view skel_name)
+            -> std::optional<asset::SkeletonIR> {
+            std::string sstem;
+            std::string sext;
+            extract_stem_and_ext(skel_name, sstem, sext);
+            if (const auto it = skel_by_stem.find(sstem); it != skel_by_stem.end())
+            {
+                if (const auto bytes = read_ref(skel_refs[it->second]))
+                {
+                    if (const auto dec = retail::DecodeSkelSkeleton(*bytes, decode_limits))
+                        return dec->skeleton;
+                }
+            }
+            for (const MemberRef& sref : skel_refs)
+            {
+                if (const auto bytes = read_ref(sref))
+                {
+                    if (const auto dec = retail::DecodeSkelSkeleton(*bytes, decode_limits))
+                        return dec->skeleton;
+                }
+            }
+            return std::nullopt;
+        };
+
+        auto assemble_from_skm_list = [&](const std::vector<std::string>& skm_names,
+                                          const std::vector<std::string>& tdx_names,
+                                          const std::optional<asset::SkeletonIR>& skeleton,
+                                          const std::string_view bon_stem)
+            -> std::optional<LoadedSkinnedActorBundle> {
+            std::optional<retail::BonScaleTable> bon_scales;
+            if (!bon_stem.empty())
+            {
+                std::string bstem;
+                std::string bext;
+                extract_stem_and_ext(bon_stem, bstem, bext);
+                if (const auto it = bon_by_stem.find(bstem); it != bon_by_stem.end())
+                {
+                    if (const auto bbytes = read_ref(bon_refs[it->second]))
+                    {
+                        if (auto decoded_bon = retail::DecodeBonScales(*bbytes, decode_limits))
+                            bon_scales = std::move(*decoded_bon);
+                    }
+                }
+            }
+
+            LoadedSkinnedActorBundle bundle{};
+            if (skeleton.has_value() && !skeleton->joints.empty())
+            {
+                bundle.model.skeleton = *skeleton;
+                if (bon_scales.has_value())
+                {
+                    const std::size_t scale_count = std::min(
+                        bundle.model.skeleton->joints.size(), bon_scales->bone_scales.size());
+                    for (std::size_t j = 0U; j < scale_count; ++j)
+                    {
+                        const auto& s = bon_scales->bone_scales[j];
+                        auto& m = bundle.model.skeleton->joints[j].local_bind_transform.row_major;
+                        if (std::isfinite(s[0]) && s[0] > 0.0F)
+                            m[3] *= std::clamp(s[0], 0.25F, 4.0F);
+                        if (std::isfinite(s[1]) && s[1] > 0.0F)
+                            m[7] *= std::clamp(s[1], 0.25F, 4.0F);
+                        if (std::isfinite(s[2]) && s[2] > 0.0F)
+                            m[11] *= std::clamp(s[2], 0.25F, 4.0F);
+                    }
+                }
+                bundle.model.skin_influences.emplace();
+                bundle.has_skeleton = true;
+            }
+
+            constexpr std::size_t kNoTextureIndex = static_cast<std::size_t>(-1);
+            std::unordered_map<std::string, std::size_t> part_tex_by_stem;
+            auto resolve_part_texture = [&](const std::string_view raw_tdx_name) -> std::size_t {
+                if (raw_tdx_name.empty())
+                    return kNoTextureIndex;
+                std::string tstem;
+                std::string text;
+                extract_stem_and_ext(raw_tdx_name, tstem, text);
+                if (tstem.empty())
+                    return kNoTextureIndex;
+                if (const auto cached = part_tex_by_stem.find(tstem);
+                    cached != part_tex_by_stem.end())
+                {
+                    return cached->second;
+                }
+                if (bundle.part_textures.size() >= kMaxActorPartTextures)
+                    return kNoTextureIndex;
+                auto decoded_tex = try_decode_tdx(raw_tdx_name);
+                if (!decoded_tex)
+                {
+                    part_tex_by_stem.emplace(std::move(tstem), kNoTextureIndex);
+                    return kNoTextureIndex;
+                }
+                const std::size_t tex_idx = bundle.part_textures.size();
+                bundle.part_textures.push_back(std::move(*decoded_tex));
+                part_tex_by_stem.emplace(std::move(tstem), tex_idx);
+                return tex_idx;
+            };
+
+            bool any_part_has_normals = false;
+            auto sanitize_part_normal = [](const asset::Float3IR& n) noexcept -> asset::Float3IR {
+                if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z))
+                    return asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F};
+                return n;
+            };
+
+            for (std::size_t pi = 0U; pi < skm_names.size() && bundle.decoded_part_count < kMaxActorParts;
+                 ++pi)
+            {
+                std::string mstem;
+                std::string mext;
+                extract_stem_and_ext(skm_names[pi], mstem, mext);
+                const auto it = skm_by_stem.find(mstem);
+                if (it == skm_by_stem.end())
+                    continue;
+                const auto bytes = read_ref(skm_refs[it->second]);
+                if (!bytes)
+                    continue;
+                const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
+                if (!skm || skm->vertex_count == 0U || skm->triangle_count == 0U)
+                    continue;
+                if (bundle.model.mesh.positions.size() + skm->positions.size() > kMaxActorVertices ||
+                    bundle.total_triangles + skm->triangle_count > kMaxActorTriangles)
+                {
+                    break;
+                }
+
+                const asset::ModelIR part_model = retail::BuildModelIrFromSkm(*skm, skeleton);
+                const auto base_vertex =
+                    static_cast<std::uint32_t>(bundle.model.mesh.positions.size());
+                const std::size_t first_index = bundle.model.mesh.triangle_indices.size();
+                bundle.model.mesh.positions.insert(bundle.model.mesh.positions.end(),
+                    part_model.mesh.positions.begin(), part_model.mesh.positions.end());
+                if (skm->uvs.size() == part_model.mesh.positions.size())
+                {
+                    bundle.part_uvs.insert(
+                        bundle.part_uvs.end(), skm->uvs.begin(), skm->uvs.end());
+                }
+                else
+                {
+                    bundle.part_uvs.insert(bundle.part_uvs.end(),
+                        part_model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
+                }
+                if (skm->normals.size() == part_model.mesh.positions.size())
+                {
+                    for (const asset::Float3IR& n : skm->normals)
+                        bundle.part_normals.push_back(sanitize_part_normal(n));
+                    if (!skm->normals.empty())
+                        any_part_has_normals = true;
+                }
+                else
+                {
+                    bundle.part_normals.insert(bundle.part_normals.end(),
+                        part_model.mesh.positions.size(),
+                        asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F});
+                }
+                for (const std::uint32_t idx : part_model.mesh.triangle_indices)
+                    bundle.model.mesh.triangle_indices.push_back(base_vertex + idx);
+                if (bundle.has_skeleton && part_model.skin_influences.has_value())
+                {
+                    bundle.model.skin_influences->insert(bundle.model.skin_influences->end(),
+                        part_model.skin_influences->begin(), part_model.skin_influences->end());
+                }
+                std::size_t part_tex_index = kNoTextureIndex;
+                if (pi < tdx_names.size() && !tdx_names[pi].empty())
+                    part_tex_index = resolve_part_texture(tdx_names[pi]);
+                bundle.part_ranges.push_back(LoadedActorPartRange{
+                    .first_index = first_index,
+                    .index_count = part_model.mesh.triangle_indices.size(),
+                    .texture_index = part_tex_index,
+                });
+                ++bundle.decoded_part_count;
+                bundle.total_triangles += skm->triangle_count;
+            }
+
+            if (bundle.decoded_part_count == 0U || bundle.model.mesh.positions.empty() ||
+                bundle.model.mesh.triangle_indices.empty())
+            {
+                return std::nullopt;
+            }
+            if (!any_part_has_normals)
+                bundle.part_normals.clear();
+
+            if (bundle.part_textures.empty())
+            {
+                for (const std::string& tname : tdx_names)
+                {
+                    if (tname.empty())
+                        continue;
+                    if (resolve_part_texture(tname) != kNoTextureIndex)
+                        break;
+                }
+            }
+            if (!bundle.part_textures.empty())
+                bundle.texture = bundle.part_textures.front();
+
+            const std::uint32_t clip_joint_count =
+                bundle.has_skeleton
+                    ? static_cast<std::uint32_t>(bundle.model.skeleton->joints.size())
+                    : retail::kBonExpectedBoneCount;
+
+            auto to_lower_ascii = [](const std::string_view s) {
+                std::string out;
+                out.reserve(s.size());
+                for (const char ch : s)
+                {
+                    if (ch >= 'A' && ch <= 'Z')
+                        out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                    else
+                        out.push_back(ch);
+                }
+                return out;
+            };
+            auto has_any_substr = [](const std::string_view hay,
+                                     const std::initializer_list<std::string_view> needles) {
+                for (const std::string_view n : needles)
+                {
+                    if (hay.find(n) != std::string_view::npos)
+                        return true;
+                }
+                return false;
+            };
+            // Pure kinematic frame-0 FK posture check (zero filename dependence): ensures
+            // standing locomotion clips (idle/walk/aim) have an upright head-to-foot span
+            // and standing pelvis height rather than kneeling/crouched poses.
+            auto is_upright_standing_pose = [](const retail::SkaAnimationIR& ska,
+                                               const asset::SkeletonIR& skel) -> bool {
+                const std::size_t jc = skel.joints.size();
+                if (jc < 4U || ska.frames.empty())
+                    return true;
+                const retail::SkaFrameIR& f0 = ska.frames.front();
+                std::vector<std::array<float, 4>> local_q(jc, std::array<float, 4>{0.0F, 0.0F, 0.0F, 1.0F});
+                for (std::size_t ch = 0U;
+                     ch < ska.active_bone_indices.size() && ch < f0.bone_rotations_xyzw.size();
+                     ++ch)
+                {
+                    const std::uint32_t j = ska.active_bone_indices[ch];
+                    if (j < jc)
+                        local_q[j] = f0.bone_rotations_xyzw[ch];
+                }
+
+                std::vector<std::array<float, 16>> world(jc);
+                float min_z = std::numeric_limits<float>::infinity();
+                float max_z = -std::numeric_limits<float>::infinity();
+                for (std::size_t j = 0U; j < jc; ++j)
+                {
+                    const auto& q = local_q[j];
+                    const float xx = q[0] * q[0];
+                    const float yy = q[1] * q[1];
+                    const float zz = q[2] * q[2];
+                    const float xy = q[0] * q[1];
+                    const float xz = q[0] * q[2];
+                    const float yz = q[1] * q[2];
+                    const float wx = q[3] * q[0];
+                    const float wy = q[3] * q[1];
+                    const float wz = q[3] * q[2];
+
+                    const auto& bind = skel.joints[j].local_bind_transform.row_major;
+                    const float tx = (j == 0U) ? f0.root_translation.x : bind[3];
+                    const float ty = (j == 0U) ? f0.root_translation.y : bind[7];
+                    const float tz = (j == 0U) ? f0.root_translation.z : bind[11];
+
+                    const std::array<float, 16> local{
+                        1.0F - 2.0F * (yy + zz), 2.0F * (xy - wz), 2.0F * (xz + wy), tx,
+                        2.0F * (xy + wz), 1.0F - 2.0F * (xx + zz), 2.0F * (yz - wx), ty,
+                        2.0F * (xz - wy), 2.0F * (yz + wx), 1.0F - 2.0F * (xx + yy), tz,
+                        0.0F, 0.0F, 0.0F, 1.0F,
+                    };
+
+                    const std::optional<std::uint32_t> parent = skel.joints[j].parent_index;
+                    if (parent.has_value() && static_cast<std::size_t>(*parent) < j)
+                    {
+                        const auto& p = world[static_cast<std::size_t>(*parent)];
+                        auto& w = world[j];
+                        for (std::size_t r = 0U; r < 4U; ++r)
+                        {
+                            for (std::size_t c = 0U; c < 4U; ++c)
+                            {
+                                w[r * 4U + c] =
+                                    p[r * 4U + 0U] * local[0U * 4U + c] +
+                                    p[r * 4U + 1U] * local[1U * 4U + c] +
+                                    p[r * 4U + 2U] * local[2U * 4U + c] +
+                                    p[r * 4U + 3U] * local[3U * 4U + c];
+                            }
+                        }
+                    }
+                    else
+                    {
+                        world[j] = local;
+                    }
+
+                    const float jz = world[j][11];
+                    if (!std::isfinite(jz))
+                        return false;
+                    min_z = std::min(min_z, jz);
+                    max_z = std::max(max_z, jz);
+                }
+
+                const float pelvis_z = world[0][11];
+                return std::isfinite(min_z) && std::isfinite(max_z) && std::isfinite(pelvis_z) &&
+                       (max_z - min_z) >= 4.4F && pelvis_z >= 2.5F && min_z >= -1.0F;
+            };
+
+            auto classify_locomotion_role = [&](const std::string_view raw_stem) -> std::size_t {
+                const std::string lower = to_lower_ascii(raw_stem);
+                if (has_any_substr(lower, {"dead", "death", "die", "fall"}))
+                    return 4U;
+                const bool avoid_prone = has_any_substr(lower, {"prone", "crawl", "hurt", "hit"});
+                if (!avoid_prone &&
+                    has_any_substr(lower, {"crouch", "duck", "kneel"}))
+                    return 2U;
+                const bool avoid_non_standing = avoid_prone ||
+                    has_any_substr(lower, {"low", "sneak", "cover", "sit", "hang", "ledge",
+                                           "climb", "swim", "roll", "dive", "stair", "ladder"});
+                if (!avoid_non_standing &&
+                    has_any_substr(lower, {"aim", "fire", "shoot", "combat", "gun", "rifle",
+                                           "pistol", "weapon", "ready"}))
+                    return 3U;
+                if (!avoid_non_standing && has_any_substr(lower, {"walk", "run", "jog", "move"}))
+                    return 1U;
+                if (!avoid_non_standing && has_any_substr(lower, {"stand", "idle", "wait"}))
+                    return 0U;
+                return 5U;
+            };
+
+            std::array<std::vector<std::size_t>, 6U> role_buckets;
+            std::vector<std::size_t> idle_secondary;
+            for (std::size_t si = 0U; si < ska_refs.size(); ++si)
+            {
+                const std::size_t role = classify_locomotion_role(ska_refs[si].stem);
+                if (role == 0U)
+                {
+                    // Prefer explicit "stand" clips ahead of generic "idle"/"wait" clips.
+                    const std::string lower = to_lower_ascii(ska_refs[si].stem);
+                    if (lower.find("stand") != std::string::npos)
+                        role_buckets[0U].push_back(si);
+                    else
+                        idle_secondary.push_back(si);
+                }
+                else
+                {
+                    role_buckets[role].push_back(si);
+                }
+            }
+            role_buckets[0U].insert(
+                role_buckets[0U].end(), idle_secondary.begin(), idle_secondary.end());
+
+            std::vector<std::uint8_t> ska_selected(ska_refs.size(), std::uint8_t{0U});
+            std::vector<std::uint8_t> ska_invalid(ska_refs.size(), std::uint8_t{0U});
+            auto try_load_ska_index = [&](const std::size_t si,
+                                          const bool require_upright) -> bool {
+                if (bundle.clips.size() >= kMaxActorClips || si >= ska_refs.size() ||
+                    ska_selected[si] != 0U || ska_invalid[si] != 0U)
+                {
+                    return false;
+                }
+                const MemberRef& sref = ska_refs[si];
+                const auto sbytes = read_ref(sref);
+                if (!sbytes)
+                {
+                    ska_invalid[si] = 1U;
+                    return false;
+                }
+                const auto ska = retail::DecodeSkaAnimation(*sbytes, decode_limits);
+                if (!ska || ska->frames.empty())
+                {
+                    ska_invalid[si] = 1U;
+                    return false;
+                }
+                for (const std::uint32_t bone : ska->active_bone_indices)
+                {
+                    if (bone >= clip_joint_count)
+                    {
+                        ska_invalid[si] = 1U;
+                        return false;
+                    }
+                }
+                if (require_upright && bundle.has_skeleton && bundle.model.skeleton.has_value() &&
+                    !is_upright_standing_pose(*ska, *bundle.model.skeleton))
+                {
+                    return false;
+                }
+                ska_selected[si] = 1U;
+                const std::string clip_name =
+                    sref.stem.empty() ? ("actor_clip_" + std::to_string(bundle.clips.size()))
+                                      : sref.stem;
+                bundle.clips.push_back(
+                    ska->ToCookedAnimationClipIR(clip_name, clip_joint_count, true));
+                return true;
+            };
+
+            // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim, downed).
+            // Standing roles (0, 1, 3) require upright frame-0 FK posture first, falling back
+            // to non-filtered role matches only if zero upright clips exist (e.g. tiny rigs).
+            for (std::size_t role = 0U; role < 5U && bundle.clips.size() < kMaxActorClips; ++role)
+            {
+                const bool standing_role = (role == 0U || role == 1U || role == 3U);
+                bool picked = false;
+                for (const std::size_t si : role_buckets[role])
+                {
+                    if (try_load_ska_index(si, standing_role))
+                    {
+                        picked = true;
+                        break;
+                    }
+                }
+                if (!picked && standing_role)
+                {
+                    for (const std::size_t si : role_buckets[role])
+                    {
+                        if (try_load_ska_index(si, false))
+                            break;
+                    }
+                }
+            }
+            // Pass 2: fill remaining slots with additional upright locomotion clips, then fallback.
+            for (std::size_t role = 0U; role < 6U && bundle.clips.size() < kMaxActorClips; ++role)
+            {
+                const bool standing_role = (role == 0U || role == 1U || role == 3U);
+                for (const std::size_t si : role_buckets[role])
+                {
+                    if (bundle.clips.size() >= kMaxActorClips)
+                        break;
+                    (void)try_load_ska_index(si, standing_role);
+                }
+            }
+            if (bundle.clips.size() < kMaxActorClips)
+            {
+                for (std::size_t role = 0U; role < 6U && bundle.clips.size() < kMaxActorClips;
+                     ++role)
+                {
+                    for (const std::size_t si : role_buckets[role])
+                    {
+                        if (bundle.clips.size() >= kMaxActorClips)
+                            break;
+                        (void)try_load_ska_index(si, false);
+                    }
+                }
+            }
+
+            return bundle;
+        };
+
+        // 1. Try .SKL manifests:
+        //    - When target_stem is explicit, search level scope first then shared scope.
+        //    - When target_stem is empty (default player load), prefer shared-scope (COMMON)
+        //      full multi-part character manifests (>= 9 parts, >= 4 textures) while
+        //      deprioritizing generic NPC role tokens, falling back to any decodable .SKL.
+        auto to_lower_stem = [](const std::string_view s) {
+            std::string out;
+            out.reserve(s.size());
+            for (const char ch : s)
+            {
+                if (ch >= 'A' && ch <= 'Z')
+                    out.push_back(static_cast<char>(ch - 'A' + 'a'));
+                else
+                    out.push_back(ch);
+            }
+            return out;
+        };
+        auto is_generic_npc_stem = [&](const std::string_view raw_stem) {
+            const std::string lower = to_lower_stem(raw_stem);
+            for (const std::string_view tok :
+                 {"civ", "guard", "sol", "ter", "cop", "worker", "sec", "enemy", "boss", "vip",
+                  "hostage", "doc", "sci", "tech"})
+            {
+                if (lower.find(tok) != std::string::npos)
+                    return true;
+            }
+            return false;
+        };
+
+        std::vector<std::size_t> skl_order(skl_refs.size());
+        for (std::size_t i = 0U; i < skl_refs.size(); ++i)
+            skl_order[i] = i;
+
+        if (target_stem.empty() && skl_refs.size() > 1U)
+        {
+            auto skl_tier = [&](const std::size_t idx) -> int {
+                const MemberRef& ref = skl_refs[idx];
+                const bool npc = is_generic_npc_stem(ref.stem);
+                if (ref.from_shared_scope && !npc)
+                    return 0;
+                if (ref.from_shared_scope && npc)
+                    return 1;
+                if (!ref.from_shared_scope && !npc)
+                    return 2;
+                return 3;
+            };
+            std::stable_sort(skl_order.begin(), skl_order.end(),
+                [&](const std::size_t a, const std::size_t b) {
+                    return skl_tier(a) < skl_tier(b);
+                });
+        }
+
+        auto is_headed_full_body = [](const LoadedSkinnedActorBundle& bundle) noexcept -> bool {
+            if (!bundle.model.skeleton.has_value() || bundle.model.skeleton->joints.size() < 21U)
+                return true;
+            if (!bundle.model.skin_influences.has_value() ||
+                bundle.model.mesh.positions.empty())
+            {
+                return false;
+            }
+            float bind_min_z = std::numeric_limits<float>::infinity();
+            float bind_max_z = -std::numeric_limits<float>::infinity();
+            for (const asset::Float3IR& pt : bundle.model.mesh.positions)
+            {
+                if (!std::isfinite(pt.z))
+                    continue;
+                bind_min_z = std::min(bind_min_z, pt.z);
+                bind_max_z = std::max(bind_max_z, pt.z);
+            }
+            if (!std::isfinite(bind_min_z) || !std::isfinite(bind_max_z))
+                return false;
+
+            bool has_head_joint = false;
+            bool has_torso = false;
+            bool has_arms = false;
+            bool has_feet_joint = false;
+            for (const asset::SkinInfluenceIR& inf : *bundle.model.skin_influences)
+            {
+                const std::size_t count = std::min<std::size_t>(
+                    inf.used_influences, asset::kMaximumSkinInfluencesPerVertex);
+                for (std::size_t k = 0U; k < count; ++k)
+                {
+                    if (!std::isfinite(inf.weights[k]) || !(inf.weights[k] > 0.0F))
+                        continue;
+                    const std::uint32_t j = inf.joint_indices[k];
+                    if (j == 14U)
+                        has_head_joint = true;
+                    else if (j == 2U || j == 5U || j == 8U || j == 9U || j == 10U)
+                        has_torso = true;
+                    else if (j >= 17U && j <= 20U)
+                        has_arms = true;
+                    else if (j == 12U || j == 16U)
+                        has_feet_joint = true;
+                }
+            }
+            const bool has_head = has_head_joint && bind_max_z >= 1.75F;
+            const bool has_feet = has_feet_joint || bind_min_z <= -2.8F;
+            return has_head && has_torso && has_arms && has_feet;
+        };
+
+        auto try_assemble_skl = [&](const MemberRef& skl_ref,
+                                    const bool require_full_multipart)
+            -> std::optional<LoadedSkinnedActorBundle> {
+            const auto skl_bytes = read_ref(skl_ref);
+            if (!skl_bytes)
+                return std::nullopt;
+            const auto manifest = retail::DecodeSklManifest(*skl_bytes, decode_limits);
+            if (!manifest)
+                return std::nullopt;
+
+            if (require_full_multipart)
+            {
+                std::size_t resolvable_parts = 0U;
+                std::set<std::string> unique_tdx;
+                for (const retail::SklPartBinding& part : manifest->parts)
+                {
+                    std::string mstem;
+                    std::string mext;
+                    extract_stem_and_ext(part.skm_name, mstem, mext);
+                    if (skm_by_stem.find(mstem) == skm_by_stem.end())
+                        continue;
+                    ++resolvable_parts;
+                    if (!part.tdx_name.empty())
+                    {
+                        std::string tstem;
+                        std::string text;
+                        extract_stem_and_ext(part.tdx_name, tstem, text);
+                        if (tdx_by_stem.find(tstem) != tdx_by_stem.end())
+                            unique_tdx.insert(std::move(tstem));
+                    }
+                }
+                if (resolvable_parts < 9U || unique_tdx.size() < 4U)
+                    return std::nullopt;
+            }
+
+            const auto skeleton = load_skeleton_by_name(manifest->skel_filename);
+            std::vector<std::string> skm_names;
+            std::vector<std::string> tdx_names;
+            for (const retail::SklPartBinding& part : manifest->parts)
+            {
+                skm_names.push_back(part.skm_name);
+                tdx_names.push_back(part.tdx_name);
+            }
+
+            if (auto assembled =
+                    assemble_from_skm_list(skm_names, tdx_names, skeleton, manifest->bon_stem))
+            {
+                if (!require_full_multipart ||
+                    (assembled->decoded_part_count >= 9U && assembled->part_textures.size() >= 4U &&
+                     is_headed_full_body(*assembled)))
+                {
+                    return assembled;
+                }
+            }
+            if (!require_full_multipart && !manifest->shadow_skm.empty())
+            {
+                if (auto assembled = assemble_from_skm_list(
+                        {manifest->shadow_skm}, {}, skeleton, manifest->bon_stem))
+                {
+                    return assembled;
+                }
+            }
+            return std::nullopt;
+        };
+
+        if (target_stem.empty())
+        {
+            const std::uint32_t body_idx = UnpackAgentBodyVariant(agent_variant_index);
+            const std::uint32_t head_idx = UnpackAgentHeadVariant(agent_variant_index);
+
+            auto try_pass_a = [&]() -> std::optional<LoadedSkinnedActorBundle> {
+                constexpr std::size_t kMaxCheckedHeadedVariants = 16U;
+                const std::size_t target_variant =
+                    static_cast<std::size_t>(body_idx) % kMaxCheckedHeadedVariants;
+                std::vector<std::size_t> matched_headed_indices;
+                matched_headed_indices.reserve(target_variant + 1U);
+                for (const std::size_t idx : skl_order)
+                {
+                    const MemberRef& skl_ref = skl_refs[idx];
+                    if (!skl_ref.from_shared_scope || is_generic_npc_stem(skl_ref.stem))
+                        continue;
+                    if (auto assembled = try_assemble_skl(skl_ref, true))
+                    {
+                        if (matched_headed_indices.size() == target_variant)
+                            return assembled;
+                        matched_headed_indices.push_back(idx);
+                        if (matched_headed_indices.size() >= kMaxCheckedHeadedVariants)
+                            break;
+                    }
+                }
+                if (!matched_headed_indices.empty())
+                {
+                    const std::size_t wrapped_idx =
+                        matched_headed_indices[static_cast<std::size_t>(body_idx) %
+                                               matched_headed_indices.size()];
+                    if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true))
+                        return assembled;
+                }
+                return std::nullopt;
+            };
+
+            // When head_idx == 0U, preserve existing Pass A headed .SKL selection for body_idx
+            // (keeping body_idx == 0U bit-exact with Wave 29).
+            if (head_idx == 0U)
+            {
+                if (auto assembled = try_pass_a())
+                    return std::move(*assembled);
+            }
+
+            // Modular (body, head) composition when head_idx > 0U (or when Pass A found no
+            // pre-assembled headed .SKL, e.g. an archive with headless base suits + separate head
+            // clusters). Groups compatible body and head pools by normalized skel_filename so neck
+            // 9->14 bind seams align cleanly.
+            struct SkmPartSummary
+            {
+                bool valid = false;
+                bool uses_joint_14 = false;
+                bool has_torso = false;
+                bool has_arms = false;
+                bool has_feet_joint = false;
+                float min_z = std::numeric_limits<float>::infinity();
+                float max_z = -std::numeric_limits<float>::infinity();
+            };
+            std::unordered_map<std::string, SkmPartSummary> skm_part_cache;
+
+            auto inspect_skm_part = [&](const std::string& mstem) -> const SkmPartSummary& {
+                if (const auto cached = skm_part_cache.find(mstem); cached != skm_part_cache.end())
+                    return cached->second;
+
+                SkmPartSummary summary{};
+                const auto it = skm_by_stem.find(mstem);
+                if (it != skm_by_stem.end())
+                {
+                    if (const auto bytes = read_ref(skm_refs[it->second]))
+                    {
+                        if (const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
+                            skm && skm->vertex_count > 0U && skm->triangle_count > 0U &&
+                            !skm->positions.empty())
+                        {
+                            for (const asset::Float3IR& pt : skm->positions)
+                            {
+                                if (!std::isfinite(pt.z))
+                                    continue;
+                                summary.min_z = std::min(summary.min_z, pt.z);
+                                summary.max_z = std::max(summary.max_z, pt.z);
+                            }
+                            if (std::isfinite(summary.min_z) && std::isfinite(summary.max_z))
+                            {
+                                summary.valid = true;
+                                for (const asset::SkinInfluenceIR& inf : skm->skin_influences)
+                                {
+                                    const std::size_t count = std::min<std::size_t>(
+                                        inf.used_influences,
+                                        asset::kMaximumSkinInfluencesPerVertex);
+                                    for (std::size_t k = 0U; k < count; ++k)
+                                    {
+                                        if (!std::isfinite(inf.weights[k]) ||
+                                            !(inf.weights[k] > 0.0F))
+                                        {
+                                            continue;
+                                        }
+                                        const std::uint32_t j = inf.joint_indices[k];
+                                        if (j == 14U)
+                                            summary.uses_joint_14 = true;
+                                        else if (j == 2U || j == 5U || j == 8U || j == 9U ||
+                                                 j == 10U)
+                                        {
+                                            summary.has_torso = true;
+                                        }
+                                        else if (j >= 17U && j <= 20U)
+                                            summary.has_arms = true;
+                                        else if (j == 12U || j == 16U)
+                                            summary.has_feet_joint = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                const auto [inserted_it, _] = skm_part_cache.emplace(mstem, summary);
+                return inserted_it->second;
+            };
+
+            struct ModularBodyEntry
+            {
+                std::string skel_key;
+                std::string skel_filename;
+                std::string bon_stem;
+                std::vector<retail::SklPartBinding> parts;
+                std::string origin_head_sig;
+            };
+            struct ModularHeadCluster
+            {
+                std::string head_sig;
+                std::vector<retail::SklPartBinding> parts;
+            };
+
+            auto try_compose_modular = [&](const bool require_full_multipart,
+                                           const bool shared_scope_only)
+                -> std::optional<LoadedSkinnedActorBundle> {
+                const std::size_t min_parts = require_full_multipart ? 9U : 2U;
+                const std::size_t min_tdx = require_full_multipart ? 4U : 0U;
+                constexpr std::size_t kMaxInspectedFullManifests = 80U;
+                constexpr std::size_t kMaxBodyPoolCap = 16U;
+                constexpr std::size_t kMaxHeadPoolCapPerSkel = 24U;
+
+                std::vector<ModularBodyEntry> headed_derived_bodies;
+                std::vector<ModularBodyEntry> headless_bodies;
+                std::set<std::string> seen_body_sigs;
+                std::unordered_map<std::string, std::vector<ModularHeadCluster>>
+                    head_pools_by_skel;
+                std::unordered_map<std::string, std::set<std::string>> seen_head_sigs_by_skel;
+
+                std::size_t inspected_manifests = 0U;
+                for (const std::size_t idx : skl_order)
+                {
+                    if (inspected_manifests >= kMaxInspectedFullManifests)
+                        break;
+                    const MemberRef& skl_ref = skl_refs[idx];
+                    if (shared_scope_only && !skl_ref.from_shared_scope)
+                        continue;
+                    if (is_generic_npc_stem(skl_ref.stem))
+                        continue;
+
+                    const auto skl_bytes = read_ref(skl_ref);
+                    if (!skl_bytes)
+                        continue;
+                    const auto manifest = retail::DecodeSklManifest(*skl_bytes, decode_limits);
+                    if (!manifest || manifest->parts.size() < min_parts)
+                        continue;
+
+                    std::string skel_stem;
+                    std::string skel_ext;
+                    extract_stem_and_ext(manifest->skel_filename, skel_stem, skel_ext);
+                    if (skel_stem.empty() && !skel_refs.empty())
+                        skel_stem = skel_refs.front().stem;
+                    const std::string skel_key =
+                        skel_stem.empty() ? std::string{"DEFAULT_SKEL"} : skel_stem;
+
+                    std::vector<retail::SklPartBinding> body_parts;
+                    std::vector<retail::SklPartBinding> head_parts;
+                    std::vector<std::string> body_sig_tokens;
+                    std::vector<std::string> head_sig_stems;
+                    std::set<std::string> unique_tdx;
+                    bool body_has_torso = false;
+                    bool body_has_arms = false;
+                    bool body_has_feet_joint = false;
+                    float body_min_z = std::numeric_limits<float>::infinity();
+                    float head_max_z = -std::numeric_limits<float>::infinity();
+
+                    for (const retail::SklPartBinding& part : manifest->parts)
+                    {
+                        std::string mstem;
+                        std::string mext;
+                        extract_stem_and_ext(part.skm_name, mstem, mext);
+                        if (mstem.empty())
+                            continue;
+                        const SkmPartSummary& sum = inspect_skm_part(mstem);
+                        if (!sum.valid)
+                            continue;
+
+                        std::string tstem;
+                        if (!part.tdx_name.empty())
+                        {
+                            std::string text;
+                            extract_stem_and_ext(part.tdx_name, tstem, text);
+                            if (tdx_by_stem.find(tstem) != tdx_by_stem.end())
+                                unique_tdx.insert(tstem);
+                        }
+
+                        if (sum.uses_joint_14)
+                        {
+                            head_parts.push_back(part);
+                            head_sig_stems.push_back(std::move(mstem));
+                            head_max_z = std::max(head_max_z, sum.max_z);
+                        }
+                        else
+                        {
+                            body_parts.push_back(part);
+                            body_sig_tokens.push_back(mstem + ":" + tstem);
+                            body_has_torso = body_has_torso || sum.has_torso;
+                            body_has_arms = body_has_arms || sum.has_arms;
+                            body_has_feet_joint = body_has_feet_joint || sum.has_feet_joint;
+                            body_min_z = std::min(body_min_z, sum.min_z);
+                        }
+                    }
+
+                    const std::size_t resolvable_parts = body_parts.size() + head_parts.size();
+                    if (resolvable_parts < min_parts || unique_tdx.size() < min_tdx)
+                        continue;
+
+                    ++inspected_manifests;
+
+                    const bool body_complete =
+                        !body_parts.empty() && body_has_torso && body_has_arms &&
+                        (body_has_feet_joint || body_min_z <= -2.8F);
+                    if (!body_complete)
+                        continue;
+
+                    std::sort(body_sig_tokens.begin(), body_sig_tokens.end());
+                    body_sig_tokens.erase(
+                        std::unique(body_sig_tokens.begin(), body_sig_tokens.end()),
+                        body_sig_tokens.end());
+                    std::string body_sig = skel_key + "|";
+                    for (const std::string& tok : body_sig_tokens)
+                    {
+                        body_sig += tok;
+                        body_sig.push_back('+');
+                    }
+
+                    if (head_parts.empty())
+                    {
+                        if (headless_bodies.size() < kMaxBodyPoolCap &&
+                            seen_body_sigs.insert(body_sig).second)
+                        {
+                            headless_bodies.push_back(ModularBodyEntry{
+                                .skel_key = skel_key,
+                                .skel_filename = manifest->skel_filename,
+                                .bon_stem = manifest->bon_stem,
+                                .parts = std::move(body_parts),
+                                .origin_head_sig = {},
+                            });
+                        }
+                    }
+                    else if (head_max_z >= 1.75F)
+                    {
+                        std::sort(head_sig_stems.begin(), head_sig_stems.end());
+                        head_sig_stems.erase(
+                            std::unique(head_sig_stems.begin(), head_sig_stems.end()),
+                            head_sig_stems.end());
+                        std::string head_sig;
+                        for (const std::string& hstem : head_sig_stems)
+                        {
+                            if (!head_sig.empty())
+                                head_sig.push_back('+');
+                            head_sig += hstem;
+                        }
+
+                        auto& skel_heads = head_pools_by_skel[skel_key];
+                        if (skel_heads.size() < kMaxHeadPoolCapPerSkel &&
+                            seen_head_sigs_by_skel[skel_key].insert(head_sig).second)
+                        {
+                            skel_heads.push_back(ModularHeadCluster{
+                                .head_sig = head_sig,
+                                .parts = std::move(head_parts),
+                            });
+                        }
+
+                        if (headed_derived_bodies.size() < kMaxBodyPoolCap &&
+                            seen_body_sigs.insert(body_sig).second)
+                        {
+                            headed_derived_bodies.push_back(ModularBodyEntry{
+                                .skel_key = skel_key,
+                                .skel_filename = manifest->skel_filename,
+                                .bon_stem = manifest->bon_stem,
+                                .parts = std::move(body_parts),
+                                .origin_head_sig = std::move(head_sig),
+                            });
+                        }
+                    }
+                }
+
+                // Retain only bodies whose skeleton has at least one compatible head cluster.
+                // Keep headed_derived_bodies[0] at slot 0 so PackAgentVariant(0, 1) swaps ONLY
+                // the head relative to PackAgentVariant(0, 0), while including distinct headless
+                // base-suit bodies and additional distinct headed-derived bodies within the pool.
+                std::vector<ModularBodyEntry> body_pool;
+                body_pool.reserve(kMaxBodyPoolCap);
+                auto has_compatible_heads = [&](const ModularBodyEntry& entry) -> bool {
+                    const auto it = head_pools_by_skel.find(entry.skel_key);
+                    return it != head_pools_by_skel.end() && !it->second.empty();
+                };
+
+                constexpr std::size_t kPrimaryHeadedBodySlice = 8U;
+                std::size_t added_headed = 0U;
+                std::size_t next_headed_idx = 0U;
+                for (; next_headed_idx < headed_derived_bodies.size(); ++next_headed_idx)
+                {
+                    if (added_headed >= kPrimaryHeadedBodySlice ||
+                        body_pool.size() >= kMaxBodyPoolCap)
+                    {
+                        break;
+                    }
+                    if (has_compatible_heads(headed_derived_bodies[next_headed_idx]))
+                    {
+                        body_pool.push_back(std::move(headed_derived_bodies[next_headed_idx]));
+                        ++added_headed;
+                    }
+                }
+                for (ModularBodyEntry& entry : headless_bodies)
+                {
+                    if (body_pool.size() >= kMaxBodyPoolCap)
+                        break;
+                    if (has_compatible_heads(entry))
+                        body_pool.push_back(std::move(entry));
+                }
+                for (std::size_t i = next_headed_idx;
+                     i < headed_derived_bodies.size() && body_pool.size() < kMaxBodyPoolCap; ++i)
+                {
+                    if (has_compatible_heads(headed_derived_bodies[i]))
+                        body_pool.push_back(std::move(headed_derived_bodies[i]));
+                }
+
+                if (body_pool.empty())
+                    return std::nullopt;
+
+                const ModularBodyEntry& chosen_body =
+                    body_pool[static_cast<std::size_t>(body_idx) % body_pool.size()];
+                const auto head_it = head_pools_by_skel.find(chosen_body.skel_key);
+                if (head_it == head_pools_by_skel.end() || head_it->second.empty())
+                    return std::nullopt;
+                const std::vector<ModularHeadCluster>& head_pool = head_it->second;
+
+                std::optional<std::size_t> orig_head_pos;
+                if (!chosen_body.origin_head_sig.empty())
+                {
+                    for (std::size_t hi = 0U; hi < head_pool.size(); ++hi)
+                    {
+                        if (head_pool[hi].head_sig == chosen_body.origin_head_sig)
+                        {
+                            orig_head_pos = hi;
+                            break;
+                        }
+                    }
+                }
+
+                const std::uint32_t effective_head_idx = head_idx > 0U ? head_idx : 1U;
+                std::size_t base_head_slot = 0U;
+                if (head_pool.size() > 1U)
+                {
+                    if (orig_head_pos.has_value() && head_idx > 0U)
+                    {
+                        const std::size_t alt_count = head_pool.size() - 1U;
+                        base_head_slot =
+                            (*orig_head_pos + 1U +
+                                (static_cast<std::size_t>(effective_head_idx - 1U) % alt_count)) %
+                            head_pool.size();
+                    }
+                    else
+                    {
+                        base_head_slot =
+                            static_cast<std::size_t>(effective_head_idx - 1U) % head_pool.size();
+                    }
+                }
+
+                const auto skeleton = load_skeleton_by_name(chosen_body.skel_filename);
+                for (std::size_t attempt = 0U; attempt < head_pool.size(); ++attempt)
+                {
+                    const ModularHeadCluster& chosen_head =
+                        head_pool[(base_head_slot + attempt) % head_pool.size()];
+                    const std::size_t head_count =
+                        std::min<std::size_t>(chosen_head.parts.size(), kMaxActorParts / 2U);
+                    const std::size_t body_cap = kMaxActorParts - head_count;
+                    const std::size_t body_count =
+                        std::min<std::size_t>(chosen_body.parts.size(), body_cap);
+
+                    std::vector<std::string> skm_names;
+                    std::vector<std::string> tdx_names;
+                    skm_names.reserve(body_count + head_count);
+                    tdx_names.reserve(body_count + head_count);
+                    for (std::size_t bi = 0U; bi < body_count; ++bi)
+                    {
+                        skm_names.push_back(chosen_body.parts[bi].skm_name);
+                        tdx_names.push_back(chosen_body.parts[bi].tdx_name);
+                    }
+                    for (std::size_t hi = 0U; hi < head_count; ++hi)
+                    {
+                        skm_names.push_back(chosen_head.parts[hi].skm_name);
+                        tdx_names.push_back(chosen_head.parts[hi].tdx_name);
+                    }
+
+                    if (auto assembled = assemble_from_skm_list(
+                            skm_names, tdx_names, skeleton, chosen_body.bon_stem))
+                    {
+                        if (is_headed_full_body(*assembled))
+                            return assembled;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            if (auto composed = try_compose_modular(true, true))
+                return std::move(*composed);
+            if (auto composed = try_compose_modular(true, false))
+                return std::move(*composed);
+            if (auto composed = try_compose_modular(false, false))
+                return std::move(*composed);
+
+            if (head_idx > 0U)
+            {
+                if (auto fallback_a = try_pass_a())
+                    return std::move(*fallback_a);
+            }
+        }
+        // Pass B: explicit target_stem lookup or general fallback across ranked .SKL manifests.
+        for (const std::size_t idx : skl_order)
+        {
+            const MemberRef& skl_ref = skl_refs[idx];
+            if (!target_stem.empty() && skl_ref.stem != target_stem)
+                continue;
+            if (auto assembled = try_assemble_skl(skl_ref, false))
+                return std::move(*assembled);
+        }
+
+        // 2. Fallback: standalone .SKM (matching target_stem when requested, else first valid).
+        const auto fallback_skel = load_skeleton_by_name({});
+        for (const MemberRef& mref : skm_refs)
+        {
+            if (!target_stem.empty() && mref.stem != target_stem)
+                continue;
+            if (auto assembled = assemble_from_skm_list({mref.stem}, {}, fallback_skel, {}))
+                return std::move(*assembled);
+        }
+
+        return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+            "no decodable skinned actor bundle found in mounted level or shared archives"));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "allocation failed while loading skinned actor bundle"));
+    }
+}
+
+std::expected<std::vector<LoadedWeaponMesh>, GameDataError>
+GameDataService::LoadWeaponPreviewMeshes(
+    const std::string_view level_code, const std::size_t max_weapons) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_weapons == 0U)
+        return std::vector<LoadedWeaponMesh>{};
+
+    static constexpr std::uint32_t kMaxHogDepth = 3U;
+    static constexpr std::size_t kMaxScopeFiles = 8192U;
+    static constexpr std::size_t kMaxIndexedMembers = 32'768U;
+    static constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    static constexpr std::uint64_t kMaxGunReadBytes = 1ULL * 1024ULL * 1024ULL;
+    static constexpr std::size_t kHardMaxWeapons = 16U;
+    static constexpr std::size_t kMaxCandidatePool = 24U;
+    static constexpr std::size_t kMaxDecodedGunEntries = 128U;
+    static constexpr std::size_t kMaxTdxCandidatesPerStem = 8U;
+    static constexpr std::size_t kMaxWeaponVertices = 4096U;
+    const std::size_t target_max = std::min<std::size_t>(max_weapons, kHardMaxWeapons);
+
+    struct MemberRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        bool from_shared_scope = false;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos || dot == 0U)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<MemberRef> skl_refs;
+    std::vector<MemberRef> skm_refs;
+    std::unordered_map<std::string, std::size_t> skm_by_stem;
+    std::vector<MemberRef> tdx_refs;
+    std::unordered_map<std::string, std::vector<std::size_t>> tdx_indices_by_stem;
+    std::vector<MemberRef> gun_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const bool from_shared_scope) {
+        if (total_indexed >= kMaxIndexedMembers || sz == 0U || sz > kMaxMemberReadBytes)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (stem.empty())
+            return;
+        if (ext == ".SKL")
+        {
+            skl_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".SKM")
+        {
+            const std::size_t idx = skm_refs.size();
+            skm_by_stem.try_emplace(stem, idx);
+            skm_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".TDX")
+        {
+            const std::size_t idx = tdx_refs.size();
+            auto& bucket = tdx_indices_by_stem[stem];
+            if (bucket.size() < kMaxTdxCandidatesPerStem)
+                bucket.push_back(idx);
+            tdx_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+        else if (ext == ".GUN")
+        {
+            gun_refs.push_back(MemberRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
+            }
+            else
+            {
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/SHARED", true);
+
+        auto read_ref = [&](const MemberRef& ref,
+                            const std::optional<std::uint64_t> cap = std::nullopt)
+            -> std::optional<std::vector<std::byte>> {
+            const std::uint64_t effective_cap = cap.value_or(kMaxMemberReadBytes);
+            if (ref.size == 0U || ref.size > effective_cap)
+                return std::nullopt;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                return std::nullopt;
+            return buf;
+        };
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+
+        // Strict weapon stem-key expander (zero retail asset strings): requires >= 4-char
+        // stripped stems and strips ONLY explicit weapon prefixes ("WEAPON_", "WEAP_", "WPN_",
+        // "GUN_", "W_"), LOD/quality suffixes ("_LOD*", "_HI", "_LO"), and trailing digits/'_'
+        // so generic world-prop prefixes ("OBJ_", "ITEM_", "MODEL_", "MESH_", "G_") and short
+        // 2..3-char tokens never fuzzy-collide with .GUN rigs.
+        static constexpr std::size_t kMinStrippedWeaponKeyLength = 4U;
+        auto expand_gun_stem_keys = [](const std::string& raw_stem) {
+            std::vector<std::string> keys;
+            if (raw_stem.empty())
+                return keys;
+            auto push_stripped = [&](const std::string& candidate) {
+                if (candidate.size() < kMinStrippedWeaponKeyLength)
+                    return;
+                if (std::find(keys.begin(), keys.end(), candidate) == keys.end())
+                    keys.push_back(candidate);
+            };
+            push_stripped(raw_stem);
+
+            std::string cur = raw_stem;
+            for (int pass = 0; pass < 4 && cur.size() >= kMinStrippedWeaponKeyLength; ++pass)
+            {
+                const std::string before = cur;
+
+                for (const std::string_view prefix :
+                     {"WEAPON_", "WEAP_", "WPN_", "GUN_", "W_"})
+                {
+                    if (cur.size() >= prefix.size() + kMinStrippedWeaponKeyLength &&
+                        std::string_view(cur).starts_with(prefix))
+                    {
+                        cur.erase(0U, prefix.size());
+                        push_stripped(cur);
+                        break;
+                    }
+                }
+
+                for (const std::string_view suffix :
+                     {"_LOD0", "_LOD1", "_LOD2", "_LOD", "_HI", "_LO"})
+                {
+                    if (cur.size() >= suffix.size() + kMinStrippedWeaponKeyLength &&
+                        std::string_view(cur).ends_with(suffix))
+                    {
+                        cur.resize(cur.size() - suffix.size());
+                        push_stripped(cur);
+                        break;
+                    }
+                }
+
+                {
+                    std::size_t trim = cur.size();
+                    while (trim > 0U && cur[trim - 1U] >= '0' && cur[trim - 1U] <= '9')
+                        --trim;
+                    if (trim < cur.size() && trim >= kMinStrippedWeaponKeyLength + 1U &&
+                        cur[trim - 1U] == '_')
+                    {
+                        cur.resize(trim - 1U);
+                        push_stripped(cur);
+                    }
+                    else if (trim < cur.size() && trim >= kMinStrippedWeaponKeyLength)
+                    {
+                        cur.resize(trim);
+                        push_stripped(cur);
+                    }
+                }
+                while (cur.size() > kMinStrippedWeaponKeyLength && cur.back() == '_')
+                {
+                    cur.pop_back();
+                    push_stripped(cur);
+                }
+
+                if (cur == before)
+                    break;
+            }
+            return keys;
+        };
+
+        struct GunInfo
+        {
+            std::string stem;
+            std::optional<float> barrel_span;
+            WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+            bool from_shared_scope = false;
+        };
+
+        std::sort(gun_refs.begin(), gun_refs.end(), [](const MemberRef& a, const MemberRef& b) {
+            if (a.from_shared_scope != b.from_shared_scope)
+                return !a.from_shared_scope;
+            if (a.stem != b.stem)
+                return a.stem < b.stem;
+            if (a.vfs_path != b.vfs_path)
+                return a.vfs_path < b.vfs_path;
+            return a.offset < b.offset;
+        });
+
+        std::vector<GunInfo> gun_infos;
+        std::unordered_map<std::string, std::size_t> gun_exact_by_stem;
+        std::unordered_map<std::string, std::size_t> gun_fuzzy_by_key;
+        for (const MemberRef& gref : gun_refs)
+        {
+            if (gun_infos.size() >= kMaxDecodedGunEntries)
+                break;
+            if (gun_exact_by_stem.contains(gref.stem))
+                continue;
+            GunInfo info{};
+            info.stem = gref.stem;
+            info.from_shared_scope = gref.from_shared_scope;
+            if (const auto gbytes = read_ref(gref, kMaxGunReadBytes))
+            {
+                if (const auto rig = retail::DecodeGunRig(*gbytes, decode_limits))
+                {
+                    const float span = retail::ComputeGunRigBarrelSpan(*rig);
+                    if (std::isfinite(span) && span >= 0.0F)
+                    {
+                        info.barrel_span = span;
+                        info.archetype = ClassifyWeaponArchetypeFromBarrelSpan(span);
+                    }
+                }
+            }
+            const std::size_t gidx = gun_infos.size();
+            gun_exact_by_stem.emplace(info.stem, gidx);
+            for (const std::string& key : expand_gun_stem_keys(info.stem))
+                gun_fuzzy_by_key.try_emplace(key, gidx);
+            gun_infos.push_back(std::move(info));
+        }
+
+        auto match_gun_info = [&](const std::string& raw_stem) -> const GunInfo* {
+            if (raw_stem.empty() || gun_infos.empty())
+                return nullptr;
+            if (const auto exact = gun_exact_by_stem.find(raw_stem);
+                exact != gun_exact_by_stem.end())
+            {
+                return &gun_infos[exact->second];
+            }
+            const std::vector<std::string> keys = expand_gun_stem_keys(raw_stem);
+            for (const std::string& key : keys)
+            {
+                if (const auto it = gun_exact_by_stem.find(key); it != gun_exact_by_stem.end())
+                    return &gun_infos[it->second];
+            }
+            for (const std::string& key : keys)
+            {
+                if (const auto it = gun_fuzzy_by_key.find(key); it != gun_fuzzy_by_key.end())
+                    return &gun_infos[it->second];
+            }
+            return nullptr;
+        };
+
+        // Collect all .SKM part stems referenced by non-.GUN multi-part .SKL manifests (>= 3
+        // parts) so character body parts and multi-pouch belt/harness subparts are excluded,
+        // while keeping strictly .GUN-matched .SKL manifests for Pass 0a weapon assembly.
+        struct GunSklCandidate
+        {
+            std::size_t skl_index = 0U;
+            const GunInfo* gun = nullptr;
+        };
+
+        std::set<std::string> humanoid_skm_stems;
+        std::vector<GunSklCandidate> gun_skl_candidates;
+        std::unordered_map<std::string, std::vector<std::string>> skm_bound_tdx_stems;
+        auto record_skm_tdx_binding = [&](const std::string& pstem, const std::string& tstem) {
+            if (pstem.empty() || tstem.empty())
+                return;
+            auto& list = skm_bound_tdx_stems[pstem];
+            if (list.size() < 4U && std::find(list.begin(), list.end(), tstem) == list.end())
+                list.push_back(tstem);
+        };
+
+        for (std::size_t si = 0U; si < skl_refs.size(); ++si)
+        {
+            const MemberRef& skl_ref = skl_refs[si];
+            if (const GunInfo* matched_gun = match_gun_info(skl_ref.stem))
+            {
+                if (const auto bytes = read_ref(skl_ref))
+                {
+                    if (const auto manifest = retail::DecodeSklManifest(*bytes, decode_limits))
+                    {
+                        for (const retail::SklPartBinding& part : manifest->parts)
+                        {
+                            std::string pstem;
+                            std::string pext;
+                            extract_stem_and_ext(part.skm_name, pstem, pext);
+                            std::string tstem;
+                            std::string text;
+                            extract_stem_and_ext(part.tdx_name, tstem, text);
+                            record_skm_tdx_binding(pstem, tstem);
+                        }
+                    }
+                }
+                gun_skl_candidates.push_back(
+                    GunSklCandidate{.skl_index = si, .gun = matched_gun});
+                continue;
+            }
+
+            const auto bytes = read_ref(skl_ref);
+            if (!bytes)
+                continue;
+            const auto manifest = retail::DecodeSklManifest(*bytes, decode_limits);
+            if (!manifest || manifest->parts.size() < 3U)
+                continue;
+
+            for (const retail::SklPartBinding& part : manifest->parts)
+            {
+                std::string pstem;
+                std::string pext;
+                extract_stem_and_ext(part.skm_name, pstem, pext);
+                if (!pstem.empty())
+                    humanoid_skm_stems.insert(std::move(pstem));
+            }
+            if (!manifest->shadow_skm.empty())
+            {
+                std::string sstem;
+                std::string sext;
+                extract_stem_and_ext(manifest->shadow_skm, sstem, sext);
+                if (!sstem.empty())
+                    humanoid_skm_stems.insert(std::move(sstem));
+            }
+        }
+
+        auto collect_matching_tdx_indices = [&](const std::string& raw_stem) {
+            std::vector<std::size_t> out;
+            if (raw_stem.empty())
+                return out;
+            auto try_append_exact = [&](const std::string& lookup_stem) {
+                const auto exact = tdx_indices_by_stem.find(lookup_stem);
+                if (exact == tdx_indices_by_stem.end())
+                    return;
+                for (const std::size_t tidx : exact->second)
+                {
+                    if (out.size() >= kMaxTdxCandidatesPerStem)
+                        return;
+                    if (std::find(out.begin(), out.end(), tidx) == out.end())
+                        out.push_back(tidx);
+                }
+            };
+            try_append_exact(raw_stem);
+            if (raw_stem.size() >= kMinStrippedWeaponKeyLength)
+                try_append_exact(raw_stem + "_TEX");
+            for (const std::string& key : expand_gun_stem_keys(raw_stem))
+            {
+                try_append_exact(key);
+                try_append_exact(key + "_TEX");
+            }
+            return out;
+        };
+
+        auto has_any_tdx_candidate_for_skm = [&](const std::string& skm_stem,
+                                                 const GunInfo* const gun) -> bool {
+            if (const auto bound = skm_bound_tdx_stems.find(skm_stem);
+                bound != skm_bound_tdx_stems.end())
+            {
+                for (const std::string& tstem : bound->second)
+                {
+                    if (!collect_matching_tdx_indices(tstem).empty())
+                        return true;
+                }
+            }
+            if (!collect_matching_tdx_indices(skm_stem).empty())
+                return true;
+            if (gun != nullptr && !collect_matching_tdx_indices(gun->stem).empty())
+                return true;
+            return false;
+        };
+
+        auto decode_tdx_at_index =
+            [&](const std::size_t tdx_idx) -> std::optional<OwnedRgba8Texture> {
+            const auto bytes = read_ref(tdx_refs[tdx_idx]);
+            if (!bytes)
+                return std::nullopt;
+            const auto storage = retail::DecodeTdxTextureStorage(*bytes, decode_limits);
+            if (!storage)
+                return std::nullopt;
+            DiagnosticProjectionPolicy policy{};
+            policy.block_index = 0U;
+            policy.plane_index = 0U;
+            policy.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+            policy.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+            policy.indexed_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+            policy.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+            policy.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+            policy.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+            policy.packed32_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+            policy.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+            const auto expanded = ExpandTextureStorageToRgba8(*storage, policy);
+            if (!expanded)
+                return std::nullopt;
+            return *expanded;
+        };
+
+        // Validates weapon texture opacity across full sheet and actual vertex UV samples, and
+        // normalizes PS2 TCC=0 RGB-only textures (where unused alpha is 0 while RGB carries detail)
+        // to opaque 255 so OpaqueCutout fragment clipping never discards solid weapon surfaces.
+        auto validate_weapon_texture =
+            [](OwnedRgba8Texture& tex,
+               const std::span<const std::array<float, 2>> mesh_uvs,
+               const bool is_gun_backed) noexcept -> bool {
+            const std::size_t total_pixels = tex.rgba8_pixels.size() / 4U;
+            if (total_pixels == 0U || tex.width == 0U || tex.height == 0U)
+                return false;
+
+            std::size_t opaque_count = 0U;
+            std::size_t rgb_lit_count = 0U;
+            std::uint8_t max_alpha = 0U;
+            for (std::size_t p = 0U; p < total_pixels; ++p)
+            {
+                const std::uint8_t r = tex.rgba8_pixels[p * 4U + 0U];
+                const std::uint8_t g = tex.rgba8_pixels[p * 4U + 1U];
+                const std::uint8_t b = tex.rgba8_pixels[p * 4U + 2U];
+                const std::uint8_t a = tex.rgba8_pixels[p * 4U + 3U];
+                if (a > max_alpha)
+                    max_alpha = a;
+                if (a >= 128U)
+                    ++opaque_count;
+                if (r > 8U || g > 8U || b > 8U)
+                    ++rgb_lit_count;
+            }
+
+            if (max_alpha < 16U && rgb_lit_count * 10U >= total_pixels)
+            {
+                for (std::size_t p = 0U; p < total_pixels; ++p)
+                    tex.rgba8_pixels[p * 4U + 3U] = 255U;
+                return true;
+            }
+            if (opaque_count >= (total_pixels + 1U) / 2U)
+                return true;
+
+            if (!mesh_uvs.empty())
+            {
+                const std::size_t step = std::max<std::size_t>(1U, mesh_uvs.size() / 256U);
+                std::size_t uv_valid = 0U;
+                std::size_t uv_opaque = 0U;
+                std::size_t uv_rgb_lit = 0U;
+                for (std::size_t i = 0U; i < mesh_uvs.size(); i += step)
+                {
+                    const float u = mesh_uvs[i][0];
+                    const float v = mesh_uvs[i][1];
+                    if (!std::isfinite(u) || !std::isfinite(v))
+                        continue;
+                    const float uw = u - std::floor(u);
+                    const float vw = v - std::floor(v);
+                    const auto tx = std::min<std::uint32_t>(
+                        tex.width - 1U, static_cast<std::uint32_t>(uw * static_cast<float>(tex.width)));
+                    const auto ty = std::min<std::uint32_t>(
+                        tex.height - 1U, static_cast<std::uint32_t>(vw * static_cast<float>(tex.height)));
+                    const std::size_t pidx =
+                        (static_cast<std::size_t>(ty) * static_cast<std::size_t>(tex.width) +
+                         static_cast<std::size_t>(tx)) *
+                        4U;
+                    ++uv_valid;
+                    if (tex.rgba8_pixels[pidx + 3U] >= 128U)
+                        ++uv_opaque;
+                    if (tex.rgba8_pixels[pidx + 0U] > 8U || tex.rgba8_pixels[pidx + 1U] > 8U ||
+                        tex.rgba8_pixels[pidx + 2U] > 8U)
+                    {
+                        ++uv_rgb_lit;
+                    }
+                }
+                const std::size_t min_pct = is_gun_backed ? 30U : 55U;
+                if (uv_valid > 0U && uv_opaque * 100U >= uv_valid * min_pct)
+                    return true;
+                if (is_gun_backed && uv_valid > 0U && uv_rgb_lit * 100U >= uv_valid * 40U &&
+                    opaque_count * 10U < total_pixels)
+                {
+                    for (std::size_t p = 0U; p < total_pixels; ++p)
+                        tex.rgba8_pixels[p * 4U + 3U] = 255U;
+                    return true;
+                }
+            }
+
+            return is_gun_backed && (opaque_count * 5U >= total_pixels);
+        };
+
+        struct ResolvedWeaponTexture
+        {
+            std::optional<OwnedRgba8Texture> texture;
+            bool had_rejected_candidate = false;
+        };
+
+        auto resolve_texture_from_stems =
+            [&](const std::span<const std::string> candidate_stems,
+                const std::span<const std::array<float, 2>> mesh_uvs,
+                const bool is_gun_backed) -> ResolvedWeaponTexture {
+            ResolvedWeaponTexture res{};
+            std::set<std::size_t> tried_indices;
+            for (const std::string& cstem : candidate_stems)
+            {
+                if (cstem.empty())
+                    continue;
+                for (const std::size_t tidx : collect_matching_tdx_indices(cstem))
+                {
+                    if (!tried_indices.insert(tidx).second)
+                        continue;
+                    auto tex = decode_tdx_at_index(tidx);
+                    if (!tex.has_value())
+                        continue;
+                    if (validate_weapon_texture(*tex, mesh_uvs, is_gun_backed))
+                    {
+                        res.texture = std::move(tex);
+                        res.had_rejected_candidate = false;
+                        return res;
+                    }
+                    res.had_rejected_candidate = true;
+                }
+            }
+            return res;
+        };
+
+        struct StandaloneSkmCandidate
+        {
+            std::size_t skm_index = 0U;
+            const GunInfo* gun = nullptr;
+            bool has_tdx = false;
+        };
+
+        std::vector<StandaloneSkmCandidate> gun_skm_candidates;
+        std::vector<StandaloneSkmCandidate> fallback_skm_candidates;
+        std::set<std::string> seen_stems;
+        for (std::size_t i = 0U; i < skm_refs.size(); ++i)
+        {
+            const std::string& stem = skm_refs[i].stem;
+            if (stem.empty() || !seen_stems.insert(stem).second)
+                continue;
+            const GunInfo* matched_gun = match_gun_info(stem);
+            if (matched_gun == nullptr && humanoid_skm_stems.contains(stem))
+                continue;
+            const bool has_tdx = has_any_tdx_candidate_for_skm(stem, matched_gun);
+            if (matched_gun != nullptr)
+            {
+                gun_skm_candidates.push_back(StandaloneSkmCandidate{
+                    .skm_index = i,
+                    .gun = matched_gun,
+                    .has_tdx = has_tdx,
+                });
+            }
+            else
+            {
+                fallback_skm_candidates.push_back(StandaloneSkmCandidate{
+                    .skm_index = i,
+                    .gun = nullptr,
+                    .has_tdx = has_tdx,
+                });
+            }
+        }
+
+        std::stable_sort(gun_skm_candidates.begin(), gun_skm_candidates.end(),
+            [](const StandaloneSkmCandidate& a, const StandaloneSkmCandidate& b) noexcept {
+                if (a.has_tdx != b.has_tdx)
+                    return a.has_tdx;
+                return a.skm_index < b.skm_index;
+            });
+        std::stable_sort(fallback_skm_candidates.begin(), fallback_skm_candidates.end(),
+            [&](const StandaloneSkmCandidate& a, const StandaloneSkmCandidate& b) noexcept {
+                const bool a_shared = skm_refs[a.skm_index].from_shared_scope;
+                const bool b_shared = skm_refs[b.skm_index].from_shared_scope;
+                if (a_shared != b_shared)
+                    return a_shared;
+                if (a.has_tdx != b.has_tdx)
+                    return a.has_tdx;
+                return a.skm_index < b.skm_index;
+            });
+
+        // Checks that at least 65% of triangles belong to a single connected component after
+        // welding coincident vertices onto a 1e-3 grid (rejects floating 3-pouch/debris clusters).
+        auto has_contiguous_primary_component =
+            [](const std::vector<asset::Float3IR>& positions,
+               const std::vector<std::uint32_t>& triangle_indices) -> bool {
+            const std::size_t vert_count = positions.size();
+            const std::size_t tri_count = triangle_indices.size() / 3U;
+            if (vert_count == 0U || vert_count > kMaxWeaponVertices || tri_count == 0U)
+                return false;
+
+            struct QuantizedVert
+            {
+                std::int64_t qx = 0;
+                std::int64_t qy = 0;
+                std::int64_t qz = 0;
+                std::uint32_t orig_index = 0U;
+            };
+            std::vector<QuantizedVert> sorted_verts;
+            sorted_verts.reserve(vert_count);
+            for (std::size_t i = 0U; i < vert_count; ++i)
+            {
+                const asset::Float3IR& p = positions[i];
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                    std::abs(p.x) > 1.0e5F || std::abs(p.y) > 1.0e5F || std::abs(p.z) > 1.0e5F)
+                {
+                    return false;
+                }
+                sorted_verts.push_back(QuantizedVert{
+                    .qx = static_cast<std::int64_t>(std::llround(static_cast<double>(p.x) * 1000.0)),
+                    .qy = static_cast<std::int64_t>(std::llround(static_cast<double>(p.y) * 1000.0)),
+                    .qz = static_cast<std::int64_t>(std::llround(static_cast<double>(p.z) * 1000.0)),
+                    .orig_index = static_cast<std::uint32_t>(i),
+                });
+            }
+            std::sort(sorted_verts.begin(), sorted_verts.end(),
+                [](const QuantizedVert& a, const QuantizedVert& b) noexcept {
+                    if (a.qx != b.qx)
+                        return a.qx < b.qx;
+                    if (a.qy != b.qy)
+                        return a.qy < b.qy;
+                    return a.qz < b.qz;
+                });
+
+            std::vector<std::uint32_t> welded(vert_count, 0U);
+            std::uint32_t unique_count = 0U;
+            for (std::size_t i = 0U; i < sorted_verts.size(); ++i)
+            {
+                if (i == 0U || sorted_verts[i].qx != sorted_verts[i - 1U].qx ||
+                    sorted_verts[i].qy != sorted_verts[i - 1U].qy ||
+                    sorted_verts[i].qz != sorted_verts[i - 1U].qz)
+                {
+                    ++unique_count;
+                }
+                welded[sorted_verts[i].orig_index] = unique_count - 1U;
+            }
+
+            std::vector<std::uint32_t> parent(unique_count);
+            for (std::uint32_t i = 0U; i < unique_count; ++i)
+                parent[i] = i;
+
+            auto dsu_find = [&](std::uint32_t x) noexcept -> std::uint32_t {
+                std::uint32_t root = x;
+                while (parent[root] != root)
+                    root = parent[root];
+                while (parent[x] != root)
+                {
+                    const std::uint32_t next = parent[x];
+                    parent[x] = root;
+                    x = next;
+                }
+                return root;
+            };
+            auto dsu_unite = [&](const std::uint32_t a, const std::uint32_t b) noexcept {
+                const std::uint32_t ra = dsu_find(a);
+                const std::uint32_t rb = dsu_find(b);
+                if (ra != rb)
+                    parent[rb] = ra;
+            };
+
+            std::size_t valid_tris = 0U;
+            for (std::size_t t = 0U; t < tri_count; ++t)
+            {
+                const std::uint32_t i0 = triangle_indices[t * 3U + 0U];
+                const std::uint32_t i1 = triangle_indices[t * 3U + 1U];
+                const std::uint32_t i2 = triangle_indices[t * 3U + 2U];
+                if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count)
+                    continue;
+                dsu_unite(welded[i0], welded[i1]);
+                dsu_unite(welded[i1], welded[i2]);
+                ++valid_tris;
+            }
+            if (valid_tris == 0U)
+                return false;
+
+            std::vector<std::uint32_t> comp_tris(unique_count, 0U);
+            std::uint32_t max_comp_tris = 0U;
+            for (std::size_t t = 0U; t < tri_count; ++t)
+            {
+                const std::uint32_t i0 = triangle_indices[t * 3U + 0U];
+                const std::uint32_t i1 = triangle_indices[t * 3U + 1U];
+                const std::uint32_t i2 = triangle_indices[t * 3U + 2U];
+                if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count)
+                    continue;
+                const std::uint32_t r = dsu_find(welded[i0]);
+                const std::uint32_t count = ++comp_tris[r];
+                if (count > max_comp_tris)
+                    max_comp_tris = count;
+            }
+            return static_cast<std::uint64_t>(max_comp_tris) * 100ULL >=
+                   static_cast<std::uint64_t>(valid_tris) * 65ULL;
+        };
+
+        enum class WeaponGeometryTier : std::uint8_t
+        {
+            GunBacked = 0U,
+            FallbackElongated = 1U,
+            FallbackCompact = 2U,
+        };
+
+        struct WeaponGeometryMetrics
+        {
+            bool valid = false;
+            float smallest_extent = 0.0F;
+            float mid_extent = 0.0F;
+            float max_extent = 0.0F;
+            float aspect = 0.0F;
+        };
+
+        auto evaluate_weapon_geometry =
+            [&](const std::vector<asset::Float3IR>& positions,
+                const std::vector<std::uint32_t>& triangle_indices,
+                const WeaponGeometryTier tier) -> WeaponGeometryMetrics {
+            WeaponGeometryMetrics metrics{};
+            const std::size_t vert_count = positions.size();
+            const std::size_t tri_count = triangle_indices.size() / 3U;
+            const std::size_t min_verts =
+                (tier == WeaponGeometryTier::FallbackElongated)
+                    ? 32U
+                    : ((tier == WeaponGeometryTier::GunBacked) ? 24U : 8U);
+            const std::size_t min_tris =
+                (tier == WeaponGeometryTier::FallbackElongated)
+                    ? 48U
+                    : ((tier == WeaponGeometryTier::GunBacked) ? 24U : 4U);
+            if (vert_count < min_verts || vert_count > kMaxWeaponVertices || tri_count < min_tris)
+                return metrics;
+
+            float min_x = std::numeric_limits<float>::infinity();
+            float min_y = std::numeric_limits<float>::infinity();
+            float min_z = std::numeric_limits<float>::infinity();
+            float max_x = -std::numeric_limits<float>::infinity();
+            float max_y = -std::numeric_limits<float>::infinity();
+            float max_z = -std::numeric_limits<float>::infinity();
+            for (const asset::Float3IR& p : positions)
+            {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                    return metrics;
+                min_x = std::min(min_x, p.x);
+                min_y = std::min(min_y, p.y);
+                min_z = std::min(min_z, p.z);
+                max_x = std::max(max_x, p.x);
+                max_y = std::max(max_y, p.y);
+                max_z = std::max(max_z, p.z);
+            }
+
+            std::array<float, 3U> extents{max_x - min_x, max_y - min_y, max_z - min_z};
+            std::sort(extents.begin(), extents.end());
+            metrics.smallest_extent = extents[0U];
+            metrics.mid_extent = extents[1U];
+            metrics.max_extent = extents[2U];
+            if (!std::isfinite(metrics.smallest_extent) || !std::isfinite(metrics.mid_extent) ||
+                !std::isfinite(metrics.max_extent) || metrics.max_extent <= 0.10F)
+            {
+                return metrics;
+            }
+
+            if (tier == WeaponGeometryTier::GunBacked)
+            {
+                metrics.aspect = metrics.max_extent / std::max(metrics.mid_extent, 0.05F);
+                if (!std::isfinite(metrics.aspect) || metrics.max_extent < 0.30F ||
+                    metrics.max_extent > 8.00F || metrics.aspect < 1.80F ||
+                    metrics.smallest_extent < metrics.max_extent * 0.05F ||
+                    metrics.smallest_extent > metrics.max_extent * 0.36F ||
+                    (metrics.smallest_extent > metrics.mid_extent * 0.82F &&
+                     metrics.aspect < 3.20F))
+                {
+                    return metrics;
+                }
+                if (!has_contiguous_primary_component(positions, triangle_indices))
+                    return metrics;
+                metrics.valid = true;
+                return metrics;
+            }
+
+            if (tier == WeaponGeometryTier::FallbackElongated)
+            {
+                metrics.aspect = metrics.max_extent / std::max(metrics.mid_extent, 0.05F);
+                if (!std::isfinite(metrics.aspect) || metrics.max_extent < 0.40F ||
+                    metrics.max_extent > 8.00F || metrics.aspect < 1.80F ||
+                    metrics.smallest_extent < metrics.max_extent * 0.08F ||
+                    metrics.smallest_extent > metrics.max_extent * 0.30F ||
+                    (metrics.smallest_extent > metrics.mid_extent * 0.82F &&
+                     metrics.aspect < 3.20F))
+                {
+                    return metrics;
+                }
+                if (!has_contiguous_primary_component(positions, triangle_indices))
+                    return metrics;
+                metrics.valid = true;
+                return metrics;
+            }
+
+            // FallbackCompact: rejects bulky squat/radial props (boulders, crates, valves, spools,
+            // pinwheels, dishes, drums) while admitting slender compact handheld sidearms/gadgets.
+            metrics.aspect = metrics.max_extent / std::max(metrics.mid_extent, 0.03F);
+            if (!std::isfinite(metrics.aspect) || metrics.max_extent < 0.15F ||
+                metrics.max_extent > 2.20F || metrics.aspect < 1.80F ||
+                metrics.smallest_extent < metrics.max_extent * 0.04F ||
+                metrics.smallest_extent > metrics.max_extent * 0.36F ||
+                (metrics.smallest_extent > metrics.mid_extent * 0.82F && metrics.aspect < 3.20F))
+            {
+                return metrics;
+            }
+            if (!has_contiguous_primary_component(positions, triangle_indices))
+                return metrics;
+            metrics.valid = true;
+            return metrics;
+        };
+
+        auto classify_archetype_from_geometry =
+            [](const WeaponGeometryMetrics& m,
+               const bool is_compact_fallback) noexcept -> WeaponMeshArchetype {
+            if (m.max_extent < 0.60F ||
+                (is_compact_fallback && m.smallest_extent > m.mid_extent * 0.65F &&
+                 m.max_extent < 0.75F))
+            {
+                return WeaponMeshArchetype::Gadget;
+            }
+            if (m.max_extent < 1.00F || m.aspect < 2.25F)
+                return WeaponMeshArchetype::Sidearm;
+            if (m.max_extent < 1.45F || m.aspect < 3.00F)
+                return WeaponMeshArchetype::Smg;
+            if (m.max_extent <= 2.35F && m.aspect <= 5.50F)
+                return WeaponMeshArchetype::Carbine;
+            return WeaponMeshArchetype::Marksman;
+        };
+
+        struct CandidateWeapon
+        {
+            LoadedWeaponMesh mesh;
+            bool is_gun_backed = false;
+            bool from_level_scope = false;
+            bool has_texture = false;
+            float effective_span = 0.0F;
+            std::size_t discovery_order = 0U;
+        };
+
+        std::vector<CandidateWeapon> candidates;
+        candidates.reserve(kMaxCandidatePool);
+        std::set<std::string> selected_stems;
+
+        auto sanitize_weapon_normal = [](const asset::Float3IR& n) noexcept -> asset::Float3IR {
+            if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z))
+                return asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F};
+            return n;
+        };
+
+        // Pass 0a: assemble .SKL manifests whose stem (or part stem) matches a .GUN rig table.
+        for (const GunSklCandidate& cand : gun_skl_candidates)
+        {
+            if (candidates.size() >= kMaxCandidatePool)
+                break;
+            const MemberRef& skl_ref = skl_refs[cand.skl_index];
+            if (skl_ref.stem.empty() || selected_stems.contains(skl_ref.stem))
+                continue;
+            const auto skl_bytes = read_ref(skl_ref);
+            if (!skl_bytes)
+                continue;
+            const auto manifest = retail::DecodeSklManifest(*skl_bytes, decode_limits);
+            if (!manifest || manifest->parts.empty())
+                continue;
+
+            LoadedWeaponMesh combined{};
+            combined.stem = skl_ref.stem;
+            std::vector<std::string> merged_part_stems;
+            std::vector<std::string> texture_candidate_stems;
+            auto add_tex_stem = [&](const std::string& tstem) {
+                if (!tstem.empty() &&
+                    std::find(texture_candidate_stems.begin(), texture_candidate_stems.end(),
+                        tstem) == texture_candidate_stems.end())
+                {
+                    texture_candidate_stems.push_back(tstem);
+                }
+            };
+            bool overflowed = false;
+            bool any_part_has_normals = false;
+
+            for (const retail::SklPartBinding& part : manifest->parts)
+            {
+                std::string pstem;
+                std::string pext;
+                extract_stem_and_ext(part.skm_name, pstem, pext);
+                const auto it = skm_by_stem.find(pstem);
+                if (it == skm_by_stem.end())
+                    continue;
+                const auto bytes = read_ref(skm_refs[it->second]);
+                if (!bytes)
+                    continue;
+                const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
+                if (!skm || skm->vertex_count == 0U || skm->triangle_count == 0U ||
+                    skm->positions.empty())
+                {
+                    continue;
+                }
+                const asset::ModelIR part_model = retail::BuildModelIrFromSkm(*skm, std::nullopt);
+                if (combined.model.mesh.positions.size() + part_model.mesh.positions.size() >
+                    kMaxWeaponVertices)
+                {
+                    overflowed = true;
+                    break;
+                }
+                const auto base_vertex =
+                    static_cast<std::uint32_t>(combined.model.mesh.positions.size());
+                combined.model.mesh.positions.insert(combined.model.mesh.positions.end(),
+                    part_model.mesh.positions.begin(), part_model.mesh.positions.end());
+                for (const std::uint32_t idx : part_model.mesh.triangle_indices)
+                    combined.model.mesh.triangle_indices.push_back(base_vertex + idx);
+                if (skm->uvs.size() == part_model.mesh.positions.size())
+                {
+                    combined.uvs.insert(combined.uvs.end(), skm->uvs.begin(), skm->uvs.end());
+                }
+                else
+                {
+                    combined.uvs.insert(combined.uvs.end(), part_model.mesh.positions.size(),
+                        std::array<float, 2>{0.0F, 0.0F});
+                }
+                if (skm->normals.size() == part_model.mesh.positions.size())
+                {
+                    for (const asset::Float3IR& n : skm->normals)
+                        combined.normals.push_back(sanitize_weapon_normal(n));
+                    if (!skm->normals.empty())
+                        any_part_has_normals = true;
+                }
+                else
+                {
+                    combined.normals.insert(combined.normals.end(),
+                        part_model.mesh.positions.size(),
+                        asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F});
+                }
+
+                if (!part.tdx_name.empty())
+                {
+                    std::string tstem;
+                    std::string text;
+                    extract_stem_and_ext(part.tdx_name, tstem, text);
+                    add_tex_stem(tstem);
+                }
+                merged_part_stems.push_back(std::move(pstem));
+            }
+            const WeaponGeometryMetrics geom = evaluate_weapon_geometry(
+                combined.model.mesh.positions, combined.model.mesh.triangle_indices,
+                WeaponGeometryTier::GunBacked);
+            if (overflowed || !geom.valid)
+                continue;
+
+            add_tex_stem(skl_ref.stem);
+            if (cand.gun != nullptr)
+                add_tex_stem(cand.gun->stem);
+            for (const std::string& pstem : merged_part_stems)
+            {
+                if (const auto bound = skm_bound_tdx_stems.find(pstem);
+                    bound != skm_bound_tdx_stems.end())
+                {
+                    for (const std::string& bstem : bound->second)
+                        add_tex_stem(bstem);
+                }
+                add_tex_stem(pstem);
+            }
+
+            ResolvedWeaponTexture resolved_tex =
+                resolve_texture_from_stems(texture_candidate_stems, combined.uvs, true);
+
+            if (!any_part_has_normals)
+                combined.normals.clear();
+            combined.texture = std::move(resolved_tex.texture);
+            combined.archetype =
+                (cand.gun != nullptr && cand.gun->archetype != WeaponMeshArchetype::Unknown)
+                    ? cand.gun->archetype
+                    : classify_archetype_from_geometry(geom, false);
+
+            selected_stems.insert(skl_ref.stem);
+            if (cand.gun != nullptr)
+                selected_stems.insert(cand.gun->stem);
+            for (const std::string& pstem : merged_part_stems)
+                selected_stems.insert(pstem);
+
+            const bool has_tex = combined.texture.has_value();
+            const float eff_span = (cand.gun != nullptr && cand.gun->barrel_span.has_value())
+                                       ? *cand.gun->barrel_span
+                                       : geom.max_extent;
+            const std::size_t order = candidates.size();
+            candidates.push_back(CandidateWeapon{
+                .mesh = std::move(combined),
+                .is_gun_backed = true,
+                .from_level_scope = !skl_ref.from_shared_scope,
+                .has_texture = has_tex,
+                .effective_span = eff_span,
+                .discovery_order = order,
+            });
+        }
+
+        auto try_collect_standalone =
+            [&](const std::span<const StandaloneSkmCandidate> skm_list,
+                const WeaponGeometryTier tier,
+                const std::size_t pool_cap) {
+            const bool is_gun_tier = (tier == WeaponGeometryTier::GunBacked);
+            const bool is_compact_tier = (tier == WeaponGeometryTier::FallbackCompact);
+
+            for (const StandaloneSkmCandidate& cand : skm_list)
+            {
+                if (candidates.size() >= pool_cap)
+                    break;
+                const MemberRef& ref = skm_refs[cand.skm_index];
+                if (selected_stems.contains(ref.stem))
+                    continue;
+                if (cand.gun != nullptr && selected_stems.contains(cand.gun->stem))
+                    continue;
+
+                const auto bytes = read_ref(ref);
+                if (!bytes)
+                    continue;
+                const auto skm = retail::DecodeSkmVisualMesh(*bytes, decode_limits);
+                if (!skm || skm->vertex_count == 0U || skm->vertex_count > kMaxWeaponVertices ||
+                    skm->triangle_count == 0U || skm->positions.empty())
+                {
+                    continue;
+                }
+
+                const WeaponGeometryMetrics geom =
+                    evaluate_weapon_geometry(skm->positions, skm->triangle_indices, tier);
+                if (!geom.valid)
+                    continue;
+
+                std::vector<std::array<float, 2>> item_uvs;
+                if (skm->uvs.size() == skm->positions.size())
+                    item_uvs = skm->uvs;
+                else
+                    item_uvs.assign(skm->positions.size(), std::array<float, 2>{0.0F, 0.0F});
+
+                std::vector<std::string> texture_candidate_stems;
+                if (const auto bound = skm_bound_tdx_stems.find(ref.stem);
+                    bound != skm_bound_tdx_stems.end())
+                {
+                    for (const std::string& bstem : bound->second)
+                        texture_candidate_stems.push_back(bstem);
+                }
+                texture_candidate_stems.push_back(ref.stem);
+                if (cand.gun != nullptr && cand.gun->stem != ref.stem)
+                    texture_candidate_stems.push_back(cand.gun->stem);
+
+                ResolvedWeaponTexture resolved_tex =
+                    resolve_texture_from_stems(texture_candidate_stems, item_uvs, is_gun_tier);
+                if (!is_gun_tier && !resolved_tex.texture.has_value() &&
+                    resolved_tex.had_rejected_candidate)
+                {
+                    continue;
+                }
+
+                LoadedWeaponMesh item{};
+                item.model = retail::BuildModelIrFromSkm(*skm, std::nullopt);
+                if (item_uvs.size() == item.model.mesh.positions.size())
+                    item.uvs = std::move(item_uvs);
+                else
+                    item.uvs.assign(
+                        item.model.mesh.positions.size(), std::array<float, 2>{0.0F, 0.0F});
+                if (skm->normals.size() == item.model.mesh.positions.size() &&
+                    !skm->normals.empty())
+                {
+                    item.normals.reserve(skm->normals.size());
+                    for (const asset::Float3IR& n : skm->normals)
+                        item.normals.push_back(sanitize_weapon_normal(n));
+                }
+                item.texture = std::move(resolved_tex.texture);
+                item.stem = ref.stem;
+                item.archetype =
+                    (cand.gun != nullptr && cand.gun->archetype != WeaponMeshArchetype::Unknown)
+                        ? cand.gun->archetype
+                        : classify_archetype_from_geometry(geom, is_compact_tier);
+
+                selected_stems.insert(ref.stem);
+                if (cand.gun != nullptr)
+                    selected_stems.insert(cand.gun->stem);
+
+                const bool has_tex = item.texture.has_value();
+                const float eff_span = (cand.gun != nullptr && cand.gun->barrel_span.has_value())
+                                           ? *cand.gun->barrel_span
+                                           : geom.max_extent;
+                const std::size_t order = candidates.size();
+                candidates.push_back(CandidateWeapon{
+                    .mesh = std::move(item),
+                    .is_gun_backed = is_gun_tier,
+                    .from_level_scope = !ref.from_shared_scope,
+                    .has_texture = has_tex,
+                    .effective_span = eff_span,
+                    .discovery_order = order,
+                });
+            }
+        };
+
+        // Pass 0b: standalone .SKM meshes matching a .GUN rig across level and shared scopes.
+        if (candidates.size() < kMaxCandidatePool)
+            try_collect_standalone(gun_skm_candidates, WeaponGeometryTier::GunBacked, kMaxCandidatePool);
+
+        // Pass 1: non-.GUN elongated firearms only when .GUN-backed weapons yielded < target_max.
+        if (candidates.size() < target_max)
+            try_collect_standalone(
+                fallback_skm_candidates, WeaponGeometryTier::FallbackElongated, target_max);
+
+        // Pass 2: non-.GUN compact sidearm/gadget fallback only when Pass 0+1 yielded < target_max.
+        if (candidates.size() < target_max)
+            try_collect_standalone(
+                fallback_skm_candidates, WeaponGeometryTier::FallbackCompact, target_max);
+
+        if (candidates.empty())
+            return std::vector<LoadedWeaponMesh>{};
+
+        // Deterministic slot-class assignment:
+        //   Slot 0 = best Primary (Carbine / Marksman / Smg, prioritizing Carbine/Marksman)
+        //   Slot 1 = best distinct Sidearm (Sidearm, compact handgun)
+        //   Slot 2 = best distinct Gadget/utility (Gadget or compact secondary distinct from 0 & 1)
+        auto primary_role_rank = [](const WeaponMeshArchetype a) noexcept -> int {
+            switch (a)
+            {
+            case WeaponMeshArchetype::Carbine:
+            case WeaponMeshArchetype::Marksman:
+                return 4;
+            case WeaponMeshArchetype::Smg:
+                return 3;
+            case WeaponMeshArchetype::Sidearm:
+                return 1;
+            case WeaponMeshArchetype::Gadget:
+            case WeaponMeshArchetype::Unknown:
+                return 0;
+            }
+            return 0;
+        };
+        auto sidearm_role_rank = [](const WeaponMeshArchetype a) noexcept -> int {
+            switch (a)
+            {
+            case WeaponMeshArchetype::Sidearm:
+                return 4;
+            case WeaponMeshArchetype::Gadget:
+                return 3;
+            case WeaponMeshArchetype::Smg:
+                return 2;
+            case WeaponMeshArchetype::Carbine:
+            case WeaponMeshArchetype::Marksman:
+            case WeaponMeshArchetype::Unknown:
+                return 1;
+            }
+            return 0;
+        };
+        auto gadget_role_rank = [](const WeaponMeshArchetype a) noexcept -> int {
+            switch (a)
+            {
+            case WeaponMeshArchetype::Gadget:
+                return 4;
+            case WeaponMeshArchetype::Sidearm:
+                return 3;
+            case WeaponMeshArchetype::Smg:
+                return 2;
+            case WeaponMeshArchetype::Carbine:
+            case WeaponMeshArchetype::Marksman:
+            case WeaponMeshArchetype::Unknown:
+                return 1;
+            }
+            return 0;
+        };
+
+        std::vector<std::uint8_t> used(candidates.size(), std::uint8_t{0U});
+        std::vector<LoadedWeaponMesh> weapons;
+        weapons.reserve(std::min<std::size_t>(candidates.size(), target_max));
+
+        auto pick_best_unused = [&](auto&& better) -> bool {
+            std::optional<std::size_t> best_idx;
+            for (std::size_t i = 0U; i < candidates.size(); ++i)
+            {
+                if (used[i] != 0U)
+                    continue;
+                if (!best_idx.has_value() || better(candidates[i], candidates[*best_idx]))
+                    best_idx = i;
+            }
+            if (!best_idx.has_value())
+                return false;
+            used[*best_idx] = 1U;
+            weapons.push_back(std::move(candidates[*best_idx].mesh));
+            return true;
+        };
+
+        // Slot 0: Primary (.GUN-backed firearms strictly beat non-.GUN fallback meshes; never
+        // bias level-HOG props ahead of COMMON/SHARED firearms).
+        if (weapons.size() < target_max)
+        {
+            pick_best_unused([&](const CandidateWeapon& a, const CandidateWeapon& b) noexcept {
+                if (a.is_gun_backed != b.is_gun_backed)
+                    return a.is_gun_backed;
+                const int ar = primary_role_rank(a.mesh.archetype);
+                const int br = primary_role_rank(b.mesh.archetype);
+                if (ar != br)
+                    return ar > br;
+                if (a.has_texture != b.has_texture)
+                    return a.has_texture;
+                if (!a.is_gun_backed && a.from_level_scope != b.from_level_scope)
+                    return !a.from_level_scope;
+                return a.discovery_order < b.discovery_order;
+            });
+        }
+
+        // Slot 1: Sidearm (.GUN-backed firearms strictly beat non-.GUN fallback meshes)
+        if (weapons.size() < target_max)
+        {
+            pick_best_unused([&](const CandidateWeapon& a, const CandidateWeapon& b) noexcept {
+                if (a.is_gun_backed != b.is_gun_backed)
+                    return a.is_gun_backed;
+                const int ar = sidearm_role_rank(a.mesh.archetype);
+                const int br = sidearm_role_rank(b.mesh.archetype);
+                if (ar != br)
+                    return ar > br;
+                if (a.has_texture != b.has_texture)
+                    return a.has_texture;
+                if (!a.is_gun_backed && a.from_level_scope != b.from_level_scope)
+                    return !a.from_level_scope;
+                if (std::fabs(a.effective_span - b.effective_span) > 0.05F)
+                    return a.effective_span < b.effective_span;
+                return a.discovery_order < b.discovery_order;
+            });
+        }
+
+        // Slot 2: Gadget / compact secondary
+        if (weapons.size() < target_max)
+        {
+            pick_best_unused([&](const CandidateWeapon& a, const CandidateWeapon& b) noexcept {
+                const bool a_gad = (a.mesh.archetype == WeaponMeshArchetype::Gadget);
+                const bool b_gad = (b.mesh.archetype == WeaponMeshArchetype::Gadget);
+                if (a.is_gun_backed != b.is_gun_backed && !a_gad && !b_gad)
+                    return a.is_gun_backed;
+                if (a_gad != b_gad)
+                    return a_gad;
+                if (a.is_gun_backed != b.is_gun_backed)
+                    return a.is_gun_backed;
+                const int ar = gadget_role_rank(a.mesh.archetype);
+                const int br = gadget_role_rank(b.mesh.archetype);
+                if (ar != br)
+                    return ar > br;
+                if (a.has_texture != b.has_texture)
+                    return a.has_texture;
+                if (!a.is_gun_backed && a.from_level_scope != b.from_level_scope)
+                    return !a.from_level_scope;
+                if (std::fabs(a.effective_span - b.effective_span) > 0.05F)
+                    return a.effective_span < b.effective_span;
+                return a.discovery_order < b.discovery_order;
+            });
+        }
+
+        // Slots 3+: remaining distinct candidates in priority order
+        while (weapons.size() < target_max)
+        {
+            const bool picked =
+                pick_best_unused([](const CandidateWeapon& a, const CandidateWeapon& b) noexcept {
+                    if (a.is_gun_backed != b.is_gun_backed)
+                        return a.is_gun_backed;
+                    if (a.has_texture != b.has_texture)
+                        return a.has_texture;
+                    if (!a.is_gun_backed && a.from_level_scope != b.from_level_scope)
+                        return !a.from_level_scope;
+                    return a.discovery_order < b.discovery_order;
+                });
+            if (!picked)
+                break;
+        }
+
+        return weapons;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading weapon preview meshes"));
+    }
+}
+
+std::expected<std::vector<retail::SubCueIR>, GameDataError>
+GameDataService::LoadLevelSubtitles(
+    const std::string_view level_code, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_cues == 0U)
+        return std::vector<retail::SubCueIR>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 4096U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
+    struct SubRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        bool from_shared_scope = false;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<SubRef> sub_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const bool from_shared_scope) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".SUB")
+        {
+            sub_refs.push_back(SubRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
+            }
+            else
+            {
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/FRONTEND", true);
+        scan_scope("ZMEDIA", true);
+        scan_scope("GAMEDATA/SHARED", true);
+
+        if (sub_refs.empty())
+            return std::vector<retail::SubCueIR>{};
+
+        auto sub_tier = [&](const SubRef& ref) -> int {
+            const bool matches_level =
+                ref.stem == *normalized_level ||
+                ref.stem.find(*normalized_level) != std::string::npos;
+            if (!ref.from_shared_scope && matches_level)
+                return 0;
+            if (!ref.from_shared_scope)
+                return 1;
+            if (matches_level)
+                return 2;
+            return 3;
+        };
+        std::stable_sort(sub_refs.begin(), sub_refs.end(),
+            [&](const SubRef& a, const SubRef& b) { return sub_tier(a) < sub_tier(b); });
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        for (const SubRef& ref : sub_refs)
+        {
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                continue;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            const auto decoded = retail::DecodeSubScript(buf, decode_limits);
+            if (!decoded || decoded->cues.empty())
+                continue;
+            std::vector<retail::SubCueIR> cues;
+            const std::size_t count = std::min<std::size_t>(decoded->cues.size(), target_max);
+            cues.reserve(count);
+            for (std::size_t i = 0U; i < count; ++i)
+                cues.push_back(decoded->cues[i]);
+            return cues;
+        }
+
+        return std::vector<retail::SubCueIR>{};
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ReadFailed, "allocation failed while loading level subtitles"));
+    }
+}
+
+std::expected<std::vector<retail::SubCueIR>, GameDataError>
+GameDataService::LoadMovieSubtitles(
+    const std::string_view movie_stem, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto normalize_movie_stem = [&to_upper_ascii](const std::string_view raw) -> std::string {
+        if (raw.empty() ||
+            raw.find('/') != std::string_view::npos ||
+            raw.find('\\') != std::string_view::npos ||
+            raw.find("..") != std::string_view::npos ||
+            raw.find('\0') != std::string_view::npos)
+        {
+            return {};
+        }
+        for (const char ch : raw)
+        {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (uch < 0x20U || uch >= 0x7FU)
+                return {};
+        }
+        std::string out = to_upper_ascii(raw);
+        if (out.ends_with(".PSS") || out.ends_with(".SUB"))
+            out.resize(out.size() - 4U);
+        if (out.empty() || out == ".")
+            return {};
+        return out;
+    };
+
+    const std::string target_stem = normalize_movie_stem(movie_stem);
+    if (target_stem.empty() || max_cues == 0U)
+        return std::vector<retail::SubCueIR>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 4096U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
+    struct SubRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<SubRef> sub_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".SUB" && stem == target_stem)
+        {
+            sub_refs.push_back(SubRef{vfs_path, off, sz});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool skip_opening_movie_hog) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            if (skip_opening_movie_hog && entry.game_path == kOpeningMovieArchiveGamePath)
+                continue;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U);
+            }
+            else
+            {
+                record_member(entry.game_path, 0U, entry.byte_size, entry.game_path);
+            }
+        }
+    };
+
+    try
+    {
+        if (impl_->opening_movie_archive_state == OpeningMovieArchiveState::Ready)
+        {
+            const auto mounted_entries =
+                impl_->files.ListFileEntries(kOpeningMovieArchiveMountRoot, kMaxScopeFiles);
+            if (mounted_entries)
+            {
+                for (const vfs::VfsFileEntry& entry : *mounted_entries)
+                {
+                    if (total_indexed >= kMaxIndexedMembers)
+                        break;
+                    record_member(entry.game_path, 0U, entry.byte_size, entry.game_path);
+                }
+            }
+        }
+
+        scan_scope("ZMEDIA", impl_->opening_movie_archive_state == OpeningMovieArchiveState::Ready);
+        scan_scope("GAMEDATA/FRONTEND", false);
+
+        if (sub_refs.empty())
+            return std::vector<retail::SubCueIR>{};
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        for (const SubRef& ref : sub_refs)
+        {
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                continue;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            const auto decoded = retail::DecodeSubScript(buf, decode_limits);
+            if (!decoded || decoded->cues.empty())
+                continue;
+            std::vector<retail::SubCueIR> cues;
+            const std::size_t count = std::min<std::size_t>(decoded->cues.size(), target_max);
+            cues.reserve(count);
+            for (std::size_t i = 0U; i < count; ++i)
+                cues.push_back(decoded->cues[i]);
+            return cues;
+        }
+
+        return std::vector<retail::SubCueIR>{};
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ReadFailed, "allocation failed while loading movie subtitles"));
+    }
+}
+
+std::expected<std::vector<LoadedWeaponCurve>, GameDataError>
+GameDataService::LoadLevelWeaponCurves(
+    const std::string_view level_code, const std::size_t max_weapons) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_weapons == 0U)
+        return std::vector<LoadedWeaponCurve>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 1ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxWeapons = 64U;
+    constexpr std::size_t kMaxDecodedGunCandidates = 128U;
+    const std::size_t target_max = std::min<std::size_t>(max_weapons, kHardMaxWeapons);
+
+    struct GunRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        bool from_shared_scope = false;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<GunRef> gun_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const bool from_shared_scope) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".GUN" && !stem.empty())
+        {
+            gun_refs.push_back(GunRef{vfs_path, off, sz, std::move(stem), from_shared_scope});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const bool from_shared_scope) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, from_shared_scope);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, from_shared_scope);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, from_shared_scope);
+            }
+            else
+            {
+                record_member(
+                    entry.game_path, 0U, entry.byte_size, entry.game_path, from_shared_scope);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/COMMON", true);
+        scan_scope("GAMEDATA/SHARED", true);
+
+        if (gun_refs.empty())
+            return std::vector<LoadedWeaponCurve>{};
+
+        std::sort(gun_refs.begin(), gun_refs.end(), [](const GunRef& a, const GunRef& b) {
+            if (a.from_shared_scope != b.from_shared_scope)
+                return !a.from_shared_scope;
+            if (a.stem != b.stem)
+                return a.stem < b.stem;
+            if (a.vfs_path != b.vfs_path)
+                return a.vfs_path < b.vfs_path;
+            return a.offset < b.offset;
+        });
+
+        struct CandidateCurve
+        {
+            LoadedWeaponCurve curve;
+            std::uint8_t band = 0U;
+        };
+
+        auto map_span_to_curve = [](std::string stem, const float span,
+                                    const std::size_t joint_count) -> CandidateCurve {
+            LoadedWeaponCurve curve{};
+            curve.stem = std::move(stem);
+            curve.barrel_span = span;
+            curve.archetype = ClassifyWeaponArchetypeFromBarrelSpan(span);
+            const float rig_factor =
+                std::clamp(static_cast<float>(joint_count) / 16.0F, 0.0F, 1.0F);
+            std::uint8_t band = 2U;
+            if (span < 1.85F)
+            {
+                curve.magazine_capacity = 15U;
+                curve.max_reserve_ammo = 120U;
+                curve.base_damage = 18.0F;
+                curve.fire_interval_seconds = 0.24F;
+                curve.spread_radians = 0.012F;
+                curve.effective_range = 240.0F;
+                curve.is_sidearm = true;
+                curve.recoil_kick_radians =
+                    std::clamp(0.022F + rig_factor * 0.006F, 0.008F, 0.065F);
+                band = 0U;
+            }
+            else if (span < 2.28F)
+            {
+                curve.magazine_capacity = 32U;
+                curve.max_reserve_ammo = 256U;
+                curve.base_damage = 17.0F;
+                curve.fire_interval_seconds = 0.095F;
+                curve.spread_radians = 0.026F;
+                curve.effective_range = 230.0F;
+                curve.is_sidearm = false;
+                curve.recoil_kick_radians =
+                    std::clamp(0.014F + rig_factor * 0.004F, 0.008F, 0.065F);
+                band = 1U;
+            }
+            else if (span <= 2.65F)
+            {
+                curve.magazine_capacity = 30U;
+                curve.max_reserve_ammo = 240U;
+                curve.base_damage = 23.0F;
+                curve.fire_interval_seconds = 0.13F;
+                curve.spread_radians = 0.016F;
+                curve.effective_range = 360.0F;
+                curve.is_sidearm = false;
+                curve.recoil_kick_radians =
+                    std::clamp(0.020F + rig_factor * 0.006F, 0.008F, 0.065F);
+                band = 2U;
+            }
+            else
+            {
+                curve.magazine_capacity = 12U;
+                curve.max_reserve_ammo = 96U;
+                curve.base_damage = 36.0F;
+                curve.fire_interval_seconds = 0.32F;
+                curve.spread_radians = 0.005F;
+                curve.effective_range = 480.0F;
+                curve.is_sidearm = false;
+                curve.recoil_kick_radians =
+                    std::clamp(0.036F + rig_factor * 0.008F, 0.008F, 0.065F);
+                band = 3U;
+            }
+            const float clamped_span =
+                std::isfinite(span) ? std::clamp(span, 0.0F, 4.0F) : 0.0F;
+            const float mag_factor =
+                std::clamp(static_cast<float>(curve.magazine_capacity) / 32.0F, 0.0F, 1.0F);
+            float base_reload = 1.60F;
+            switch (curve.archetype)
+            {
+            case WeaponMeshArchetype::Sidearm:
+                base_reload = 1.05F + (clamped_span / 1.85F) * 0.18F + mag_factor * 0.10F;
+                break;
+            case WeaponMeshArchetype::Gadget:
+                base_reload = 1.10F;
+                break;
+            case WeaponMeshArchetype::Smg:
+                base_reload =
+                    1.30F + ((clamped_span - 1.85F) / (2.28F - 1.85F)) * 0.15F + mag_factor * 0.10F;
+                break;
+            case WeaponMeshArchetype::Carbine:
+                base_reload =
+                    1.55F + ((clamped_span - 2.28F) / (2.65F - 2.28F)) * 0.20F + mag_factor * 0.10F;
+                break;
+            case WeaponMeshArchetype::Marksman:
+                base_reload =
+                    1.85F + std::clamp((clamped_span - 2.65F) / 1.35F, 0.0F, 1.0F) * 0.32F +
+                    mag_factor * 0.08F;
+                break;
+            case WeaponMeshArchetype::Unknown:
+            default:
+                base_reload = 1.60F;
+                break;
+            }
+            curve.reload_duration_seconds = std::clamp(base_reload, 0.90F, 2.40F);
+            return CandidateCurve{.curve = std::move(curve), .band = band};
+        };
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        std::vector<CandidateCurve> candidates;
+        std::set<std::string> seen_stems;
+        for (const GunRef& ref : gun_refs)
+        {
+            if (candidates.size() >= kMaxDecodedGunCandidates)
+                break;
+            if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
+                continue;
+            if (!seen_stems.insert(ref.stem).second)
+                continue;
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            const auto rig = retail::DecodeGunRig(buf, decode_limits);
+            if (!rig)
+                continue;
+            const float span = retail::ComputeGunRigBarrelSpan(*rig);
+            if (!std::isfinite(span) || span < 0.0F)
+                continue;
+            candidates.push_back(map_span_to_curve(ref.stem, span, rig->joints.size()));
+        }
+
+        if (candidates.empty())
+            return std::vector<LoadedWeaponCurve>{};
+
+        std::vector<LoadedWeaponCurve> out;
+        out.reserve(std::min<std::size_t>(candidates.size(), target_max));
+        if (candidates.size() <= target_max)
+        {
+            for (CandidateCurve& c : candidates)
+                out.push_back(std::move(c.curve));
+            return out;
+        }
+
+        // When more .GUN candidates exist than target_max, seed one representative from each
+        // available geometry band (carbine, sidearm, SMG, marksman) before filling remaining
+        // slots in deterministic sorted order, preserving sorted candidate order in output.
+        std::vector<std::uint8_t> selected(candidates.size(), std::uint8_t{0U});
+        std::size_t selected_count = 0U;
+        for (const std::uint8_t preferred_band :
+             {std::uint8_t{2U}, std::uint8_t{0U}, std::uint8_t{1U}, std::uint8_t{3U}})
+        {
+            if (selected_count >= target_max)
+                break;
+            for (std::size_t i = 0U; i < candidates.size(); ++i)
+            {
+                if (selected[i] == 0U && candidates[i].band == preferred_band)
+                {
+                    selected[i] = 1U;
+                    ++selected_count;
+                    break;
+                }
+            }
+        }
+        for (std::size_t i = 0U; i < candidates.size() && selected_count < target_max; ++i)
+        {
+            if (selected[i] == 0U)
+            {
+                selected[i] = 1U;
+                ++selected_count;
+            }
+        }
+        for (std::size_t i = 0U; i < candidates.size(); ++i)
+        {
+            if (selected[i] != 0U)
+                out.push_back(std::move(candidates[i].curve));
+        }
+        return out;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading level weapon curves"));
+    }
+}
+
+std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
+GameDataService::LoadLevelSoundBankCues(
+    const std::string_view level_code, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_cues == 0U)
+        return std::vector<asset::MonoPcm16IR>{};
+
+    constexpr std::uint32_t kMaxHogDepth = 3U;
+    constexpr std::size_t kMaxScopeFiles = 1024U;
+    constexpr std::size_t kMaxIndexedMembers = 16'384U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 64U;
+    constexpr std::size_t kMaxScannedBanks = 24U;
+    constexpr std::size_t kMaxClipsPerBank = 48U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
+    struct BnkRef
+    {
+        std::string vfs_path;
+        std::uint64_t offset = 0U;
+        std::uint64_t size = 0U;
+        std::string stem;
+        std::uint8_t scope_rank = 0U;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_upper_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                out.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
+                                    std::string& out_ext) {
+        std::string_view base = raw_name;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string_view::npos)
+            base.remove_prefix(slash + 1U);
+        const std::size_t dot = base.find_last_of('.');
+        if (dot == std::string_view::npos)
+        {
+            out_stem = to_upper_ascii(base);
+            out_ext.clear();
+        }
+        else
+        {
+            out_stem = to_upper_ascii(base.substr(0U, dot));
+            out_ext = to_upper_ascii(base.substr(dot));
+        }
+    };
+
+    std::vector<BnkRef> bnk_refs;
+    std::size_t total_indexed = 0U;
+
+    auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
+                             const std::uint64_t sz, const std::string_view name,
+                             const std::uint8_t scope_rank) {
+        if (total_indexed >= kMaxIndexedMembers)
+            return;
+        std::string stem;
+        std::string ext;
+        extract_stem_and_ext(name, stem, ext);
+        if (ext == ".BNK")
+        {
+            bnk_refs.push_back(BnkRef{vfs_path, off, sz, std::move(stem), scope_rank});
+            ++total_indexed;
+        }
+    };
+
+    auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
+                                  const std::uint64_t base_off, const std::uint64_t span_size,
+                                  const std::uint32_t depth,
+                                  const std::uint8_t scope_rank) -> void {
+        if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
+            return;
+        const archive::HogReadSource read_src{
+            .size = root_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto idx = (depth == 0U)
+                       ? archive::HogIndex::Open(read_src)
+                       : archive::HogIndex::OpenRange(
+                             read_src, archive::HogFileRange{.offset = base_off, .size = span_size});
+        if (!idx)
+            return;
+        for (const archive::HogEntry& entry : idx->entries())
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.offset > span_size || entry.size > span_size - entry.offset)
+                continue;
+            const std::uint64_t child_off = base_off + entry.offset;
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.name, estem, eext);
+            if (eext == ".HOG")
+                self(self, ctx, root_size, child_off, entry.size, depth + 1U, scope_rank);
+            else
+                record_member(ctx.path, child_off, entry.size, entry.name, scope_rank);
+        }
+    };
+
+    auto scan_scope = [&](const std::string& scope_prefix, const std::uint8_t scope_rank) {
+        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        if (!listed)
+            return;
+        for (const vfs::VfsFileEntry& entry : *listed)
+        {
+            if (total_indexed >= kMaxIndexedMembers)
+                break;
+            if (entry.game_path.size() <= scope_prefix.size() ||
+                entry.game_path[scope_prefix.size()] != '/')
+            {
+                continue;
+            }
+            std::string estem;
+            std::string eext;
+            extract_stem_and_ext(entry.game_path, estem, eext);
+            if (eext == ".HOG")
+            {
+                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                scan_hog_recursive(
+                    scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size, 0U, scope_rank);
+            }
+            else
+            {
+                record_member(entry.game_path, 0U, entry.byte_size, entry.game_path, scope_rank);
+            }
+        }
+    };
+
+    try
+    {
+        scan_scope("GAMEDATA/" + *normalized_level, 0U);
+        scan_scope("GAMEDATA/COMMON", 1U);
+        scan_scope("GAMEDATA/SHARED", 1U);
+        scan_scope("GAMEDATA/FRONTEND", 2U);
+
+        if (bnk_refs.empty())
+            return std::vector<asset::MonoPcm16IR>{};
+
+        auto bnk_tier = [&](const BnkRef& ref) -> int {
+            const bool matches_level =
+                ref.stem == *normalized_level ||
+                ref.stem.find(*normalized_level) != std::string::npos;
+            if (ref.scope_rank == 0U && matches_level)
+                return 0;
+            if (ref.scope_rank == 0U)
+                return 1;
+            if (ref.scope_rank == 1U && matches_level)
+                return 2;
+            if (ref.scope_rank == 1U)
+                return 3;
+            return 4;
+        };
+
+        std::sort(bnk_refs.begin(), bnk_refs.end(), [&](const BnkRef& a, const BnkRef& b) {
+            const int ta = bnk_tier(a);
+            const int tb = bnk_tier(b);
+            if (ta != tb)
+                return ta < tb;
+            if (a.stem != b.stem)
+                return a.stem < b.stem;
+            if (a.vfs_path != b.vfs_path)
+                return a.vfs_path < b.vfs_path;
+            return a.offset < b.offset;
+        });
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        std::vector<asset::MonoPcm16IR> varied_cues;
+        varied_cues.reserve(target_max);
+        std::vector<asset::MonoPcm16IR> secondary_cues;
+        std::set<std::uint64_t> seen_fine_signatures;
+        std::set<std::uint64_t> seen_variety_buckets;
+
+        std::size_t scanned_banks = 0U;
+        for (const BnkRef& ref : bnk_refs)
+        {
+            if (varied_cues.size() >= target_max || scanned_banks >= kMaxScannedBanks)
+                break;
+            if (ref.size < retail::kBnkMinimumBytes || ref.size > kMaxMemberReadBytes)
+                continue;
+
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            ++scanned_banks;
+
+            auto extracted =
+                retail::ExtractBnkSoundBankClips(buf, kMaxClipsPerBank, 22050U, decode_limits);
+            if (!extracted || extracted->empty())
+                continue;
+
+            for (asset::MonoPcm16IR& clip : *extracted)
+            {
+                if (varied_cues.size() >= target_max)
+                    break;
+                if (clip.sample_rate_hz == 0U || clip.samples.empty())
+                    continue;
+                // Strict <= 0.75s ceiling for short combat/UI cues (excludes truncated 600-block
+                // ambient streams at 22050 Hz, which are 0.7619s).
+                if (static_cast<std::uint64_t>(clip.samples.size()) * 4ULL >
+                    static_cast<std::uint64_t>(clip.sample_rate_hz) * 3ULL)
+                {
+                    continue;
+                }
+
+                std::int32_t peak_abs = 0;
+                std::uint64_t sum_abs = 0U;
+                std::uint32_t zero_crossings = 0U;
+                bool prev_neg = clip.samples.front() < 0;
+                for (const std::int16_t s : clip.samples)
+                {
+                    const std::int32_t v = static_cast<std::int32_t>(s);
+                    const std::int32_t abs_v = v < 0 ? -v : v;
+                    if (abs_v > peak_abs)
+                        peak_abs = abs_v;
+                    sum_abs += static_cast<std::uint64_t>(abs_v);
+                    const bool neg = s < 0;
+                    if (neg != prev_neg)
+                    {
+                        ++zero_crossings;
+                        prev_neg = neg;
+                    }
+                }
+                if (peak_abs < retail::kBnkMinimumClipPeakSample)
+                    continue;
+
+                const std::uint64_t frame_blocks =
+                    static_cast<std::uint64_t>(clip.samples.size() / 28U);
+                const std::uint64_t mean_abs =
+                    sum_abs / static_cast<std::uint64_t>(clip.samples.size());
+                const std::uint64_t fine_sig =
+                    ((frame_blocks & 0xFFFFULL) << 48U) |
+                    ((static_cast<std::uint64_t>(peak_abs >> 4) & 0xFFFFULL) << 32U) |
+                    (((mean_abs >> 3U) & 0xFFFFULL) << 16U) |
+                    (static_cast<std::uint64_t>(zero_crossings >> 1U) & 0xFFFFULL);
+                if (!seen_fine_signatures.insert(fine_sig).second)
+                    continue;
+
+                const std::uint64_t dur_bucket = frame_blocks / 4ULL;
+                const std::uint64_t energy_bucket = static_cast<std::uint64_t>(peak_abs / 2048);
+                const std::uint64_t zcr_bucket =
+                    (static_cast<std::uint64_t>(zero_crossings) * 8ULL) /
+                    static_cast<std::uint64_t>(clip.samples.size());
+                const std::uint64_t variety_sig =
+                    (dur_bucket << 16U) | ((energy_bucket & 0xFFULL) << 8U) | (zcr_bucket & 0xFFULL);
+
+                if (seen_variety_buckets.insert(variety_sig).second)
+                {
+                    varied_cues.push_back(std::move(clip));
+                }
+                else if (secondary_cues.size() < target_max)
+                {
+                    secondary_cues.push_back(std::move(clip));
+                }
+            }
+        }
+
+        for (asset::MonoPcm16IR& fallback_clip : secondary_cues)
+        {
+            if (varied_cues.size() >= target_max)
+                break;
+            varied_cues.push_back(std::move(fallback_clip));
+        }
+        return varied_cues;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading sound bank cues"));
+    }
 }
 } // namespace omega::content

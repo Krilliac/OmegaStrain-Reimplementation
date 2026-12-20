@@ -132,6 +132,245 @@ Remove `--probe-only` and add `--frames=<count>` to exercise bounded rendering.
 Do not put the real path in CMake, a checked-in `.vcxproj.user` file, screenshots,
 issue text, or logs intended for publication.
 
+## Capture mounted native levels
+
+For interactive input setup, see [PC controls](PC-Controls.md). F2 opens the
+binding editor during offline play in the diagnostic viewer. F11 cycles through
+level information, clean scenery and normal diagnostics on a mounted level.
+
+Build the Release executable with the `msvc` preset before capturing. From the
+repository root, set `OPENOMEGA_DATA_ROOT` locally to your owned ISO file for an
+ISO run, or to the extracted disc directory containing `GAMEDATA` for a directory
+run. The same command accepts either source. Choose an output folder outside the
+checkout and keep its contents private.
+
+```powershell
+$captureRoot = Join-Path $env:LOCALAPPDATA 'OpenOmega/private-captures'
+$captureDir = Join-Path $captureRoot ([guid]::NewGuid().ToString())
+python -B tools/launch_openomega_smoke.py `
+  --exe build/msvc/products/game/Release/openomega.exe `
+  --out-dir $captureDir --mode native-level `
+  --data-root $env:OPENOMEGA_DATA_ROOT --level MINSK --level TORONTO1 `
+  --frames 48 --screenshot-frame 40 --min-distinct-colors 128
+if ($LASTEXITCODE -ne 0) { throw 'Native level capture failed' }
+```
+
+Each level runs in isolated temporary application data with dummy audio. The
+harness checks the requested level identity, positive matching terrain/spatial
+counts, loaded geometry and textures, 48 rendered frames, and pixel variation
+below the HUD. Successful captures produce `native-level-MINSK.png` and
+`native-level-TORONTO1.png` alongside a JSON summary on stdout. Existing capture
+files are preserved, so use a new output folder for every run.
+
+The 128-color threshold in this example catches a specific obstructed
+`TORONTO1` view at frame 40. A less colorful scene can legitimately fail it.
+The default threshold is two colors. The metric saturates at 256.
+
+For repeatable comparisons of a moving scene, add `--fixed-capture-step`
+to the capture command. Use the same frame count, screenshot index and
+simulation settings for both sources. The flag is opt-in. Normal interactive
+play and captures without it continue to use elapsed wall time.
+
+The native executable accepts the flag for finite, offline
+`--developer-diagnostics --3d-sandbox --start-diagnostic-play` launches
+with `--frames=N` and `--screenshot-frame=M` where 1 ≤ M ≤ N.
+The Python harness accepts it only with `--mode native-level`. Each rendered
+frame advances the configured simulation clock once. The harness validates
+rendered, planned, executed and input counts against N before publishing a PNG.
+Successful runs include `scene.timing`. Audio callback counts and the number
+of samples supplied still depend on the audio device. Do not compare those
+fields as simulation state. Fixed captures drain live input and use neutral
+controls. Closing the window or pressing Quit still stops the run. Other
+actions, including F12, cannot change the scene or add screenshots. The
+requested screenshot frame remains the sole source of the image.
+
+Each successful native capture records `world_distinct_colors` and
+`world_luma_stddev` below the strip. Its `scene` object includes the terrain,
+collision, texture and NPC counters. With the current executable, `renderer`
+identifies the active geometry path. `displayed_cells` counts distinct source
+positions contributing meshes to the published scene. `spatial_cells` counts
+nonempty collision cells. `shared_cells` counts the intersection by source
+position. The ready line prints shared/spatial, while the coverage line gives
+the renderer and raw published count. A partial intersection is common when
+the visual and collision layers occupy different source positions. These
+counts say nothing about visibility from one camera or missing textures.
+
+The optional `scene.visual` counters describe decoding and preparation before
+GPU publication. Older logs without a coverage line yield only a capped
+`legacy_cell_numerator`. The published count and overlap remain unknown.
+
+The optional `scene.materials` section records distinct requested texture
+indices, GPU-resident textures, total visual mesh count and the number using
+neutral fallback shading.
+
+For a mounted visual scene, `scene.mips` reports residency of optional lower
+texture images. `textures` counts slots with at least one lower image.
+`levels` excludes the bases. `bytes` counts only the extra RGBA8 texels in
+those resident images. Staging alignment and GPU allocator overhead are
+outside that measurement. `omitted` counts valid candidates left unused by
+the upload budget or a failed upload. Older logs may omit the whole section.
+
+For each matched material, the diagnostic viewer first expands plane zero.
+It then considers consecutive planes in the same block, stopping at the first
+invalid size, unsupported plane or expansion limit. The decoded width and
+height must both halve exactly. Indexed images can switch transfer encoding
+at a smaller size, so comparing raw transfer rectangles alone is insufficient.
+This is an interpretation of the supplied images for PC display. No levels
+are synthesized. A visible base keeps the original alpha cutouts and stops
+before a wholly invisible lower plane. For an entirely sub-threshold base,
+the existing opaque fallback extends to its lower levels.
+
+The base images take priority within each mounted level's upload budget.
+Each full or partial chain uses one texture handle. Dynamic in-place updates
+are restricted to single-level textures. Direct3D 12 requests 4× anisotropic
+filtering for textures with lower levels and falls back to linear mip
+filtering if the optional sampler is unavailable. Run
+`omega_sdl_gpu_mesh_smoke` on Direct3D 12 to exercise color readback at
+several scales. Check its printed driver and skip messages.
+
+The optional `scene.audio` section records examined,
+eligible and bound clips, truncation and read failure status. A truncated
+audio search can still supply usable cues. See [level details](PC-Controls.md#read-level-details).
+
+### Inspect decoded menu geometry
+
+Use the [menu preview](PC-Controls.md#navigate-the-decoded-menu-preview) with
+`OPENOMEGA_FRONTEND_TRACE=1` in the launch environment. Remove the variable
+afterward to stop per-frame logging. The `frontend-trace` line separates
+text, geometry and rejected triangles. The `alt_plane` count is included in
+`ie_tris`. It measures triangles from nodes that would otherwise collapse
+to a single horizontal line under the default projection.
+
+The renderer decides once per visual node after applying the current
+animation and parent transforms. Only when every transformed Z is identical
+and Y varies does it project with Y as the vertical axis. Mixed geometry
+keeps its original projection. The ordinary index, finite value, triangle
+area and sample budget checks still apply. Compare actual frames as well as
+the counts because submitted triangles may be transparent or covered.
+
+The `backdrop` value counts triangles moved behind the primary screen.
+The preview considers just the first group of separate geometry after the
+root. It must come from a direct child container in another scope and have
+no child widgets. To distinguish a canvas from an empty frame, triangles
+with vertex alpha of at least 0.99 at every corner must cover the centers of
+all 25 cells in a five-by-five grid. The test measures projected geometry.
+Texture transparency and gaps between samples can still affect the result.
+Later controls keep their order. This heuristic is specific to the preview.
+
+On Load Agent, `pc_labels` counts substitutions from the projected startup
+profile list. These are distinct from `str_ok` and `str_miss`. The trace
+reports counts only. Empty names, invalid bytes, disabled controls and
+unresolved nonempty references cannot supply a PC label. Compare the glyph
+count and the image as well, since a missing font can prevent display.
+
+Use `ctest -R "^omega_app_(retail_presentation|preview_options)_smoke$"`
+with the active build directory and configuration to check both the
+presentation boundary and the PC controls route. The Options check uses
+synthetic menus and native SDL events. It does not write a bindings file.
+
+### Compare serial and parallel menu rendering
+
+The interactive preview advances its animation according to elapsed time.
+One animation tick uses the configured simulation step duration. The preview
+keeps its own fractional remainder, independent of simulation progress.
+It limits a single elapsed interval to the configured maximum frame delta.
+It can skip drawing a duplicate texture between ticks or draw the latest
+tick after a slow frame. Navigation can still change the image immediately.
+
+An explicit `--screenshot-frame` run samples one tick per rendered preview
+frame for repeatable comparisons. Recorded runs also keep frame-indexed
+sampling. Taking an F12 screenshot during ordinary play leaves the live
+clock alone. Neither timing policy establishes the original console rate.
+
+Capture the same menu frame twice, once with `--set=jobs.worker_count=1`
+and once at the default worker count. For the constrained queue check, pass
+`--set=jobs.worker_count=2 --set=jobs.max_pending_jobs=1`. Use a new private
+output directory for each launch. Compare the BMPs and the elapsed time
+between the native loop's entering and ending messages. Keep frame counts,
+screen, animation ticks and trace options identical across launches.
+
+The decoded preview can split an eligible frame into 28 bands of 16 rows.
+Each band draws in the original order. The renderer joins submitted work
+before handing the texture to the GPU. Small frames, tight sample budgets
+and large triangle lists keep single-threaded rasterization. The planner
+reserves enough capacity to clear and retry the frame serially if a band
+fails. Run `omega_frontend_cpu_raster_tests` to check pixel equality, dispatch
+order, row ownership, error handling and the serial limits.
+
+### Count model containers without exporting data
+
+Use the same data root as the capture command. The two commands below read
+the selected level and the shared library independently.
+
+```powershell
+$tool = '.\build\msvc\products\sdk\Release\omega_tool.exe'
+& $tool level-model-inventory $env:OPENOMEGA_DATA_ROOT MINSK
+& $tool common-model-inventory $env:OPENOMEGA_DATA_ROOT
+```
+
+Both commands accept a local ISO or extracted directory and return aggregate
+JSON. Each candidate contributes to one format count or to `failed`. The
+archive count includes successful indexes, `archive_failures` and
+`archive_skipped`. Check `truncated` before treating a count as complete.
+An unavailable level or shared subtree returns an error. A subtree containing
+indexed files and no candidate models returns zero counts. Empty directories
+have no entries in the virtual filesystem.
+
+These commands inspect the existing structural descriptors. They neither
+identify character roles nor validate animation playback. Keep owner-derived
+reports with the local captures.
+
+To check names across the shared library and every supported level together,
+run the following in the same shell.
+
+```powershell
+& $tool model-name-coverage $env:OPENOMEGA_DATA_ROOT
+```
+
+The [name lookup contract](Model-Name-Coverage.md) specifies the two JSON
+results. A complete result counts eligible occurrences, including repeated
+names. A unique match means exactly one candidate filename stem was found in
+the allowed scopes. A match in both scopes is ambiguous. No other level can
+supply a candidate. Only the entire source is inspected. Small cohorts return
+`suppressed` with no counts. Failure returns a fixed category on stderr.
+These comparisons cannot establish model roles or skeletal relationships.
+
+To check the fixed stream command subset across those same mounted scopes,
+run the following in the same shell.
+
+```powershell
+& $tool model-stream-coverage $env:OPENOMEGA_DATA_ROOT
+```
+
+The [stream check contract](Model-Stream-Coverage.md) specifies the exact JSON
+forms. Complete results count members, chunks and successful walks starting
+at the first byte, after one word and after one block, plus first-byte walks
+with count agreement. Small matching, nonmatching or direct-only cohorts
+suppress the entire result. Failure returns a fixed category on stderr.
+These bounded length checks establish no geometry or runtime behavior.
+
+To check equal-length inline arrays within complete first-byte stream walks,
+run the following in the same shell.
+
+```powershell
+& $tool model-array-coverage $env:OPENOMEGA_DATA_ROOT
+```
+
+The [array check contract](Model-Array-Coverage.md) specifies the exact JSON
+forms and predicates. Complete results count members, chunks and chunks with
+equal-length pairs, their plus-two relation, unique level-reader shape pairs,
+those pairs' plus-two relation and simultaneous nonzero area. Small observed
+combinations of predicate outcomes suppress the entire report, including denominators.
+The command accepts only one source argument, writes no files and returns
+fixed failure categories on stderr. These raw-array checks establish no
+coordinate roles, topology, skinning, pose, transform or character identity.
+
+The viewer captures above verify mounted diagnostic rendering. The earlier
+`--probe-only` command verifies headless loading. Original mission behavior, camera
+framing, character presentation and HUD fidelity require separate reference
+comparison. Inspect every capture for obstruction and placement errors. Keep
+owner-derived captures local and exclude them from commits, issues and CI uploads.
+
 ## Debug a library project
 
 Build the complete Debug solution once before pressing F5 on a library project.

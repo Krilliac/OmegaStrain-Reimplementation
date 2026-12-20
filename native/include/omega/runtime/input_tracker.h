@@ -181,6 +181,12 @@ public:
     // [main thread] Makes the pointer unavailable without changing digital event counters.
     void ClearPointerPosition() noexcept;
 
+    // [main thread] Reconciles one physical control to up, bypassing event budgets.
+    // Preserves pointer state, event counters, earlier press edges and other controls.
+    // Invalid, unregistered and already-up controls are ignored. A release edge is
+    // emitted only when this was the action's final down control.
+    void ResetControl(InputDevice device, std::uint16_t code) noexcept;
+
     // [main thread] Reconciles only controls in one physical-device class to up. This is the
     // disconnect path for a host-owned device and preserves held controls from every other class.
     // Invalid device enumerators are ignored. Like ResetAllControls, this bypasses event budgets,

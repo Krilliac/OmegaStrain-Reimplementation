@@ -1,5 +1,6 @@
 #include "omega/retail/ska_container_descriptor.h"
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <string>
@@ -173,12 +174,19 @@ asset::DecodeResult<SkaContainerDescriptor> InspectSkaContainer(
             "SKA physical span is not 16-byte aligned"));
     }
 
+    const ObservedExtent extent = ClassifyExtent(bytes, logical_bytes);
+    const std::uint64_t tail_offset = std::min<std::uint64_t>(logical_bytes, bytes.size());
     return SkaContainerDescriptor{
         .format_version = format_version,
         .observed_word_0x04 = word_0x04,
         .observed_word_0x08 = word_0x08,
         .observed_word_0x10 = word_0x10,
-        .logical_extent = ClassifyExtent(bytes, logical_bytes),
+        .header_region = {.offset = 0, .size = kHeaderBytes},
+        .counted_group_count = counted_groups,
+        .counted_words_per_group = word_0x08,
+        .counted_region = {.offset = kHeaderBytes, .size = counted_word_bytes},
+        .tail_region = {.offset = tail_offset, .size = bytes.size() - tail_offset},
+        .logical_extent = extent,
     };
 }
 } // namespace omega::retail

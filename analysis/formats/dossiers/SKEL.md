@@ -2,9 +2,10 @@
 
 ## 1. Identity
 
-The suffix `.skel` is observed as a HOG member but has no dedicated structural aggregate,
-falsifiable grammar, or native decoder. The authoritative coverage matrix therefore classifies it
-`aggregate_scanner_only`. Suffix spelling and population size establish no asset role.
+The suffix `.skel` is observed as a HOG member and now has a provisional bounded structural decoder
+(`DecodeSkelSkeleton`) in `native/include/omega/retail/skel_animation_decoder.h`. The authoritative
+coverage matrix therefore classifies it `structural_envelope_only` without claiming verified retail
+playback parity. Suffix spelling and population size alone do not establish retail behavior.
 
 ## 2. Occurrence evidence
 
@@ -21,7 +22,9 @@ falsifiable grammar, or native decoder. The authoritative coverage matrix theref
 - Subtracting the direct count from the recursive count establishes 0 occurrences reached
   through nested HOG descent. This is a count relation only; it assigns no role.
 - `analysis/formats/DECODER-COVERAGE.md` classifies `.skel` as
-  `aggregate_scanner_only`: no dedicated native boundary is claimed.
+  `structural_envelope_only`: provisional bounded `DecodeSkelSkeleton` (`native/include/omega/retail/skel_animation_decoder.h`,
+  `native/src/retail/skel_animation_decoder.cpp`, tested by `native/tests/skm_ska_skel_decoder_tests.cpp`)
+  validates bounded acyclic bone-hierarchy records without claiming verified retail playback parity.
 ## 4. Aggregate-only facts
 
 The available public evidence carries occurrence totals and the derived nested count only. It does
@@ -43,10 +46,13 @@ this suffix. The current hardened size-only member collector does not allowlist 
 
 ## 7. Decoder/tooling status
 
-**Classification: `aggregate_scanner_only`.**
+**Classification: `structural_envelope_only`.**
 
-Generic occurrence counting is not a decoder. An offline or size-only measurement must not be
-promoted to a native descriptor without a falsifiable grammar and generated rejection cases.
+Provisional bounded decoder `DecodeSkelSkeleton` (`native/include/omega/retail/skel_animation_decoder.h`,
+`native/src/retail/skel_animation_decoder.cpp`, registered in `omega_retail_formats`, tested by
+`native/tests/skm_ska_skel_decoder_tests.cpp`) parses bounded acyclic bone hierarchies with finite
+offsets and rejects cyclic, out-of-range, or truncated payloads. No claim of verified retail playback
+parity is made.
 
 ## 8. Codex work order
 

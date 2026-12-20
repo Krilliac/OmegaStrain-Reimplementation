@@ -237,6 +237,21 @@ void InputTracker::ClearPointerPosition() noexcept
     pointer_position_.reset();
 }
 
+void InputTracker::ResetControl(const InputDevice device, const std::uint16_t code) noexcept
+{
+    if (!IsKnownDevice(device))
+        return;
+    const auto bindings = table_.bindings();
+    const std::size_t control = FindControl(bindings, device, code);
+    if (control == bindings.size() || control_down_[control] == 0U)
+        return;
+    control_down_[control] = 0U;
+    ActionState& state = action_states_[control_action_index_[control]];
+    --state.down_count;
+    if (state.down_count == 0U)
+        state.released_edge = true;
+}
+
 void InputTracker::ResetDevice(const InputDevice device) noexcept
 {
     if (!IsKnownDevice(device))

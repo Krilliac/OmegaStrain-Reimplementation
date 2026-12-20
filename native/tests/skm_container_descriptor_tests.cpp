@@ -30,7 +30,7 @@ struct ChunkSpec
     for (const auto& [qword_count, secondary_count] : chunks)
     {
         (void)secondary_count;
-        logical_bytes += 16U * qword_count;
+        logical_bytes += std::size_t{16U} * qword_count;
     }
 
     std::vector<std::byte> bytes(logical_bytes, std::byte{0});
@@ -63,6 +63,103 @@ void CheckError(
     const std::string_view message)
 {
     Check(!result && result.error().code == code, message);
+}
+
+using omega::retail::ObservedByteRange;
+
+// Structural-only arithmetic over the already validated chunk table. The derived payload and
+// tail regions and the totals assign no vertex, bone, weight or secondary-count meaning, and
+// no playback is verified.
+void CheckDerivedLayout()
+{
+    const std::vector<ChunkSpec> two_chunks{{4, 1}, {5, 2}};
+    const auto exact_bytes = MakeSkm(two_chunks);
+    const auto exact = omega::retail::InspectSkmContainer(exact_bytes);
+    Check(exact.has_value(), "SKM derived-layout baseline decodes");
+    if (exact)
+    {
+        Check(exact->payload_region == ObservedByteRange{16, 144},
+            "SKM payload region spans from the aligned header end to the last chunk end");
+        Check(exact->tail_region == ObservedByteRange{160, 0},
+            "SKM exact span has an empty tail region at the input end");
+        Check(exact->total_qword_count == 9 && exact->total_secondary_count == 3,
+            "SKM totals sum the per-chunk qword and secondary counts without interpreting them");
+    }
+
+    for (const std::size_t tail : {16U, 2032U})
+    {
+        auto bytes = exact_bytes;
+        bytes.resize(bytes.size() + tail, std::byte{0});
+        const auto padded = omega::retail::InspectSkmContainer(bytes);
+        Check(padded && padded->tail_region == ObservedByteRange{exact_bytes.size(), tail} &&
+                  padded->payload_region == ObservedByteRange{16, 144},
+            "SKM zero-padded tail region starts at the logical end and spans the padding");
+        Check(padded && padded->aligned_header_region.size + padded->payload_region.size +
+                              padded->tail_region.size == bytes.size(),
+            "SKM header, payload and tail regions tile the physical span");
+    }
+
+    // The maximum observed chunk count with varied counts: the regions tile exactly and the
+    // chunk payloads partition the payload region in source order.
+    std::vector<ChunkSpec> many;
+    std::uint64_t qwords = 0;
+    std::uint64_t secondaries = 0;
+    for (std::uint8_t index = 0; index < 61U; ++index)
+    {
+        const ChunkSpec spec{.qword_count = static_cast<std::uint8_t>(4U + index % 52U),
+            .secondary_count = static_cast<std::uint8_t>(1U + index % 30U)};
+        qwords += spec.qword_count;
+        secondaries += spec.secondary_count;
+        many.push_back(spec);
+    }
+    const auto many_bytes = MakeSkm(many);
+    const auto many_descriptor = omega::retail::InspectSkmContainer(many_bytes);
+    Check(many_descriptor.has_value(), "SKM 61-chunk fixture decodes");
+    if (many_descriptor)
+    {
+        Check(many_descriptor->total_qword_count == qwords &&
+                  many_descriptor->total_secondary_count == secondaries,
+            "SKM 61-chunk totals match the independently summed chunk counts");
+        Check(many_descriptor->payload_region.offset ==
+                      many_descriptor->aligned_header_region.size &&
+                  many_descriptor->payload_region.size == 16U * qwords &&
+                  many_descriptor->tail_region ==
+                      ObservedByteRange{many_bytes.size(), 0},
+            "SKM 61-chunk payload region is 16 bytes per qword after the aligned header");
+        std::uint64_t cursor = many_descriptor->payload_region.offset;
+        bool partition = many_descriptor->chunks.size() == many.size();
+        for (const auto& chunk : many_descriptor->chunks)
+        {
+            partition = partition && chunk.payload_region.offset == cursor;
+            cursor += chunk.payload_region.size;
+        }
+        Check(partition &&
+                  cursor == many_descriptor->payload_region.offset +
+                                many_descriptor->payload_region.size,
+            "SKM chunk payload regions partition the payload region in source order");
+    }
+
+    // Minimum shape: one chunk at the smallest observed counts.
+    const auto minimal = omega::retail::InspectSkmContainer(MakeSkm({{4, 1}}));
+    Check(minimal && minimal->payload_region == ObservedByteRange{16, 64} &&
+              minimal->total_qword_count == 4 && minimal->total_secondary_count == 1,
+        "SKM single-chunk minimum derives its payload region and totals");
+
+    if (exact)
+    {
+        auto changed = *exact;
+        changed.payload_region.size += 16U;
+        Check(!(changed == *exact), "SKM equality covers the payload region");
+        changed = *exact;
+        changed.tail_region.size += 16U;
+        Check(!(changed == *exact), "SKM equality covers the tail region");
+        changed = *exact;
+        changed.total_qword_count += 1U;
+        Check(!(changed == *exact), "SKM equality covers the total qword count");
+        changed = *exact;
+        changed.total_secondary_count += 1U;
+        Check(!(changed == *exact), "SKM equality covers the total secondary count");
+    }
 }
 } // namespace
 
@@ -274,6 +371,8 @@ int SkmContainerDescriptorFailureCount()
     limits.maximum_nesting_depth = 0;
     Check(omega::retail::InspectSkmContainer(exact_bytes, limits).has_value(),
         "SKM uses zero scratch and treats its descriptor root as nesting depth zero");
+
+    CheckDerivedLayout();
 
     return failures;
 }

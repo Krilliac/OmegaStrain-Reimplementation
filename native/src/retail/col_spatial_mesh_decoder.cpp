@@ -360,6 +360,10 @@ struct PendingRecord
         for (const std::uint32_t vertex_index : result.triangles[triangle_index].vertex_indices)
             include(result.vertices[vertex_index]);
     }
+    // Exact float equality is deliberate here: `observed` is built with std::min/std::max over the
+    // very floats the file stores, so extents that match the stored bounds reproduce them bit for
+    // bit. This is a project strictness choice; a tolerance would accept leaf bounds the decoder
+    // has not seen reproduced exactly.
     if (observed.minimum.x != leaf.bounds.minimum.x ||
         observed.minimum.y != leaf.bounds.minimum.y ||
         observed.minimum.z != leaf.bounds.minimum.z ||

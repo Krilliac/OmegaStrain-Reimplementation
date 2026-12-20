@@ -21,6 +21,14 @@ namespace detail
 struct SdlGpuHostTestAccess;
 }
 
+// Textured fills normally receive a diagnostic key light. A mesh whose
+// vertex stream already supplies lighting can request just that modulation.
+enum class TexturedMeshLighting : std::uint8_t
+{
+    Directional,
+    VertexOnly,
+};
+
 // Aggregate-only main/render-thread diagnostics. Counters saturate instead of wrapping and expose
 // no backend pointer, pool identity, texture identity, input identity, or source metadata.
 struct GpuHostSnapshot
@@ -58,6 +66,19 @@ enum class SdlGpuWindowIdentity : std::uint8_t
     DeveloperDiagnostics = 1U,
 };
 
+enum class SdlGpuPresentationMode : std::uint8_t
+{
+    Windowed = 0U,
+    HeadlessOffscreen = 1U,
+};
+
+inline constexpr char kHeadlessEnvironmentVariable[] = "OPENOMEGA_HEADLESS";
+
+// [any thread; pure] Exact "1" enables headless offscreen presentation; all other values disable.
+[[nodiscard]] bool ResolveHeadlessPolicy(const char* value) noexcept;
+// [any thread] Reads kHeadlessEnvironmentVariable via SDL_getenv and applies ResolveHeadlessPolicy.
+[[nodiscard]] bool ReadHeadlessPolicyFromEnvironment() noexcept;
+
 // Non-hot-reloadable main/render-thread owner for SDL window and GPU resources.
 class SdlGpuHost final
 {
@@ -68,7 +89,9 @@ public:
         runtime::RenderTexturePoolConfig texture_config = {},
         runtime::RenderMeshPoolConfig mesh_config = {},
         SdlGpuWindowIdentity window_identity =
-            SdlGpuWindowIdentity::NativeRuntime);
+            SdlGpuWindowIdentity::NativeRuntime,
+        SdlGpuPresentationMode presentation_mode =
+            SdlGpuPresentationMode::Windowed);
 
     // [main/render thread]
     ~SdlGpuHost();
@@ -77,12 +100,13 @@ public:
     SdlGpuHost(const SdlGpuHost&) = delete;
     SdlGpuHost& operator=(const SdlGpuHost&) = delete;
 
-    // [main/render thread] Synchronously uploads one exact tightly packed RGBA8 image. The caller's
-    // pixels are borrowed only through command submission and are never retained.
+    // [main/render thread] Upload one tightly packed RGBA8 base and its optional
+    // lower levels as a single resident texture. All descriptors and pixels are
+    // borrowed through synchronous submission. No input pointer is retained.
     [[nodiscard]] std::expected<runtime::RenderTextureHandle, std::string>
         UploadRgba8Texture(runtime::Rgba8TextureUploadView upload);
 
-    // [main/render thread] Replaces one exact resident texture in place. Width, height, handle
+    // [main/render thread] Updates single-level textures only. Width, height, handle
     // generation, and logical byte count remain unchanged; pixels are not retained after submit.
     [[nodiscard]] std::expected<void, std::string> UpdateRgba8Texture(
         const runtime::RenderTextureHandle& handle,
@@ -92,10 +116,12 @@ public:
     [[nodiscard]] std::expected<void, std::string> ReleaseTexture(
         const runtime::RenderTextureHandle& handle);
 
-    // [main/render thread] Synchronously uploads one renderer-neutral indexed triangle mesh. Both
-    // borrowed spans remain caller-owned and are retained only through command submission.
+    // [main/render thread] Synchronously uploads one renderer-neutral indexed triangle mesh. Every
+    // borrowed span remains caller-owned and is retained only through command submission. The UV
+    // span is optional (see RenderMeshUploadView) and must otherwise match the position count.
     [[nodiscard]] std::expected<runtime::RenderMeshHandle, std::string> UploadRenderMesh(
-        runtime::RenderMeshUploadView upload);
+        runtime::RenderMeshUploadView upload,
+        TexturedMeshLighting lighting = TexturedMeshLighting::Directional);
 
     // [main/render thread] Thin owned-IR convenience. No parsing or source metadata crosses the
     // backend boundary; the RenderMeshIR storage is borrowed only by the synchronous upload above.
@@ -124,8 +150,24 @@ public:
         std::vector<runtime::RenderClearColorRgba8>, std::string>
     CaptureFrameRgba8(const runtime::RenderFramePacket& packet);
 
+    // [main/render thread] Counter-neutral synchronous offscreen replay of one
+    // already-validated renderer-neutral packet into a caller-requested RGBA8
+    // extent within [64..2560] x [64..1792]. Referenced generations remain
+    // caller-retained and host-resident; all temporary GPU targets are released
+    // before return and only the bounded flat RGBA8 byte vector escapes.
+    [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
+    CaptureScaledFrameRgba8(const runtime::RenderFramePacket& packet,
+        std::uint32_t width, std::uint32_t height) const;
+
+    // [main/render thread] Enables or disables SDL relative mouse mode on the host window.
+    // Returns false cleanly when headless or moved-from (no window).
+    bool SetRelativeMouseMode(bool enabled) noexcept;
+    [[nodiscard]] bool RelativeMouseMode() const noexcept;
+    [[nodiscard]] bool headless() const noexcept;
+
     // [main/render thread] Aggregate-only snapshots; neither exposes a resource identity.
     [[nodiscard]] runtime::RenderTexturePoolSnapshot TextureSnapshot() const noexcept;
+    [[nodiscard]] std::uint64_t AvailableTextureBytes() const noexcept;
     [[nodiscard]] runtime::RenderMeshPoolSnapshot MeshSnapshot() const noexcept;
     [[nodiscard]] GpuHostSnapshot Snapshot() const noexcept;
     [[nodiscard]] std::string_view driver_name() const noexcept;

@@ -5,6 +5,7 @@
 #include "omega/asset/frontend_ir.h"
 #include "omega/asset/indexed_image_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
+#include "omega/content/game_data_service.h"
 #include "omega/content/retail_front_end_presentation_capability.h"
 #include "omega/frontend/compositor_math.h"
 #include "omega/retail/fnt_v3_decoder.h"
@@ -25,8 +26,13 @@
 namespace nav_test
 {
 using omega::content::FrontEndScreenKey;
+using omega::frontend::presentation::PlanRetailFrontEndNavCandidate;
+using omega::frontend::presentation::ResolveRetailFrontEndNavCommit;
+using omega::frontend::presentation::ResolveRetailStartScreenOverride;
 using omega::frontend::presentation::RetailFrontEndNavInput;
 using omega::frontend::presentation::RetailFrontEndNavState;
+using omega::frontend::presentation::RetailFrontEndPresentOutcome;
+using omega::frontend::presentation::ShouldProbeRetailAcceptTarget;
 using omega::frontend::presentation::StepRetailFrontEndNav;
 
 // next advances the selection; previous retreats it; both clamp to [0, count).
@@ -66,6 +72,137 @@ static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Cr
 static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
                   RetailFrontEndNavInput{.back = true}, 3U, std::nullopt)
                   .screen == FrontEndScreenKey::Title);
+
+// A stale selection at or past the current screen's button count clamps into range before
+// anything else acts on it, and a screen with no selectable button pins the selection at zero.
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 7U},
+                  RetailFrontEndNavInput{}, 3U, std::nullopt)
+                  .selected == 2U);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 7U},
+                  RetailFrontEndNavInput{.next = true}, 3U, std::nullopt)
+                  .selected == 2U);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 7U},
+                  RetailFrontEndNavInput{.previous = true}, 3U, std::nullopt)
+                  .selected == 1U);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::Title, 4U},
+                  RetailFrontEndNavInput{.next = true}, 0U, std::nullopt)
+                  .selected == 0U);
+// Back recovers the Title from a sub-screen that has no selectable button.
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::CreateAgent, 3U},
+                  RetailFrontEndNavInput{.back = true}, 0U, std::nullopt)
+                  .screen == FrontEndScreenKey::Title);
+static_assert(StepRetailFrontEndNav(RetailFrontEndNavState{FrontEndScreenKey::CreateAgent, 3U},
+                  RetailFrontEndNavInput{.back = true}, 0U, std::nullopt)
+                  .selected == 0U);
+
+// --- Probe admission --------------------------------------------------------
+// A bundle load is spent only on an explicit Accept that could actually route.
+constexpr RetailFrontEndNavState kTitle{FrontEndScreenKey::Title, 0U};
+constexpr RetailFrontEndNavState kSubScreen{FrontEndScreenKey::CreateAgent, 0U};
+constexpr std::optional<FrontEndScreenKey> kTargeted{FrontEndScreenKey::CreateAgent};
+
+static_assert(ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.accept = true}, kTargeted));
+// Back outranks Accept in the step, so an Accept beside it must cost nothing.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.accept = true, .back = true}, kTargeted));
+// Accept only switches screens from the Title, so an Accept elsewhere is inert.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kSubScreen, RetailFrontEndNavInput{.accept = true}, kTargeted));
+// A button with no declared target has nothing to load.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.accept = true}, std::nullopt));
+// Navigation without Accept never loads.
+static_assert(!ShouldProbeRetailAcceptTarget(
+    kTitle, RetailFrontEndNavInput{.next = true}, kTargeted));
+static_assert(!ShouldProbeRetailAcceptTarget(kTitle, RetailFrontEndNavInput{}, kTargeted));
+
+// --- Candidate planning -----------------------------------------------------
+// A loaded destination is admitted; an unloaded one leaves the player put. Admission never
+// substitutes a different screen, and a target-less button never gains one.
+static_assert(PlanRetailFrontEndNavCandidate(kTitle,
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, true)
+                  .screen == FrontEndScreenKey::CreateAgent);
+static_assert(PlanRetailFrontEndNavCandidate(kTitle,
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, false)
+                  .screen == FrontEndScreenKey::Title);
+static_assert(PlanRetailFrontEndNavCandidate(
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, false)
+                  .selected == 1U);
+static_assert(PlanRetailFrontEndNavCandidate(
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
+                  RetailFrontEndNavInput{.accept = true}, 3U, kTargeted, true)
+                  .selected == 0U);
+static_assert(PlanRetailFrontEndNavCandidate(kTitle,
+                  RetailFrontEndNavInput{.accept = true}, 3U, std::nullopt, true)
+                  .screen == FrontEndScreenKey::Title);
+static_assert(PlanRetailFrontEndNavCandidate(kTitle, RetailFrontEndNavInput{.accept = true}, 3U,
+                  FrontEndScreenKey::LoadAgent, true)
+                  .screen == FrontEndScreenKey::LoadAgent);
+// Back still wins over an admitted destination on the same frame.
+static_assert(PlanRetailFrontEndNavCandidate(kSubScreen,
+                  RetailFrontEndNavInput{.accept = true, .back = true}, 1U,
+                  kTargeted, true)
+                  .screen == FrontEndScreenKey::Title);
+
+// --- The commit invariant ---------------------------------------------------
+// Only Published moves navigation. Every other outcome keeps the current state.
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::Published, true)
+                  .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::Published, true)
+                  .nav.screen == FrontEndScreenKey::CreateAgent);
+// A published candidate never warns, even though the attempt was explicit.
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::Published, true)
+                   .warn);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::BundleUnavailable, true)
+                   .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::BundleUnavailable, true)
+                  .nav.screen == FrontEndScreenKey::Title);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::ComposeFailed, true)
+                   .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::ComposeFailed, true)
+                  .nav.screen == FrontEndScreenKey::Title);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::PublishFailed, true)
+                   .commit);
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::PublishFailed, true)
+                  .nav.screen == FrontEndScreenKey::Title);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::NotAttempted, true)
+                   .commit);
+// A warning is owed to an explicit attempt only, so an animated screen that keeps failing to
+// compose cannot emit a line per rendered frame.
+static_assert(ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                  RetailFrontEndPresentOutcome::ComposeFailed, true)
+                  .warn);
+static_assert(!ResolveRetailFrontEndNavCommit(kTitle, kSubScreen,
+                   RetailFrontEndPresentOutcome::ComposeFailed, false)
+                   .warn);
+// A failed same-screen recompose keeps the selection it already had.
+static_assert(ResolveRetailFrontEndNavCommit(
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 2U},
+                  RetailFrontEndNavState{FrontEndScreenKey::Title, 1U},
+                  RetailFrontEndPresentOutcome::ComposeFailed, false)
+                  .nav.selected == 2U);
+
+// --- Debug start-screen override --------------------------------------------
+// Exactly two spellings are supported; anything else is not guessed.
+static_assert(ResolveRetailStartScreenOverride("createagent") ==
+              FrontEndScreenKey::CreateAgent);
+static_assert(ResolveRetailStartScreenOverride("loadagent") == FrontEndScreenKey::LoadAgent);
+static_assert(!ResolveRetailStartScreenOverride("").has_value());
+static_assert(!ResolveRetailStartScreenOverride("title").has_value());
+static_assert(!ResolveRetailStartScreenOverride("CreateAgent").has_value());
+static_assert(!ResolveRetailStartScreenOverride("createagent ").has_value());
 } // namespace nav_test
 
 // Minimal test-only construction access, mirroring the pattern in
@@ -314,6 +451,40 @@ void Check(const bool condition, const std::string_view message)
     };
 }
 
+// Synthetic geometry for the project-owned alternate-plane rule; these are not
+// retail-format fixtures. The asymmetric Z interval distinguishes Y/Z selection
+// and the existing bridge's +1 from the alternate projection's 224-Z policy.
+[[nodiscard]] FrontendVisualNodeIR MakeAlternatePlaneQuad(
+    const FrontendColorRgba8IR color)
+{
+    auto node = MakeQuad("XZ_PANEL", 40.0F, 20.0F, color);
+    node.positions = {
+        Float3IR{.x = -40.0F, .y = 7.0F, .z = 20.0F},
+        Float3IR{.x = 40.0F, .y = 7.0F, .z = 20.0F},
+        Float3IR{.x = 40.0F, .y = 7.0F, .z = 60.0F},
+        Float3IR{.x = -40.0F, .y = 7.0F, .z = 60.0F},
+    };
+    return node;
+}
+
+[[nodiscard]] FrontEndScreenBundle MakePlaneRuleBundle(
+    std::vector<FrontendVisualNodeIR> children,
+    const FrontendColorRgba8IR root_color)
+{
+    auto root = MakeQuad("ROOT_root", 320.0F, 224.0F, root_color);
+    root.children = std::move(children);
+    auto scope = FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(root)},
+        FrontEndVisualScope::ResourceSet{"ROOT_root"},
+        FrontEndVisualScope::TextureMap{});
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", std::move(scope));
+    return FrontEndScreenBundleTestAccess::MakeBundle(FrontEndScreenKey::Title,
+        omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("ROOT")},
+        "TITLE", std::move(scopes),
+        RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+}
+
 struct PlacedChildOptions final
 {
     bool visible_child = true;
@@ -513,6 +684,131 @@ struct PlacedChildOptions final
         omega::asset::FrontendWidgetDocumentIR{.root = std::move(root_widget)},
         "TITLE", std::move(scopes),
         RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+}
+
+// Project preview-policy fixtures: these are synthetic decoded IR, not claims
+// about a retail format or a particular screen's authored render order.
+struct SharedBackdropOptions
+{
+    bool interior_primary = false;
+    bool late_full_overlay = false;
+    bool button_after = false;
+    bool button_candidate = false;
+    bool nested_candidate = false;
+    bool candidate_has_child = false;
+    bool same_scope = false;
+    bool partial = false;
+    bool border_only = false;
+    bool preceding_control = false;
+    std::uint8_t alpha = 255U;
+};
+
+[[nodiscard]] FrontEndScreenBundle MakeSharedBackdropBundle(
+    const SharedBackdropOptions options = {})
+{
+    constexpr FrontendColorRgba8IR primary_color{220U, 40U, 30U, 255U};
+    const FrontendColorRgba8IR backdrop_color{20U, 190U, 40U, options.alpha};
+    constexpr FrontendColorRgba8IR control_color{20U, 40U, 220U, 255U};
+    auto primary = MakeQuad("ROOT_root", options.interior_primary ? 160.0F : 320.0F,
+        options.interior_primary ? 112.0F : 224.0F, primary_color);
+    FrontendVisualNodeIR shared_root{
+        .identifier = "SHELL_root",
+        .transform_values = kIdentityAffineTransform12.column_vectors,
+    };
+    FrontendVisualNodeIR backdrop{
+        .identifier = "BACKDROP",
+        .transform_values = kIdentityAffineTransform12.column_vectors,
+    };
+    // Coverage is deliberately the union of several nodes/triangles. No
+    // individual strip can cover all 25 inset sample points.
+    const auto strip = [&](std::string name, const float half_width,
+                           const float half_height, const float x, const float y) {
+        auto node = MakeQuad(std::move(name), half_width, half_height, backdrop_color);
+        node.transform_values = TranslationTransform(x, y, 0.0F);
+        return node;
+    };
+    if (options.border_only)
+    {
+        backdrop.children.push_back(strip("TOP", 320.0F, 30.0F, 0.0F, 194.0F));
+        backdrop.children.push_back(strip("BOTTOM", 320.0F, 30.0F, 0.0F, -194.0F));
+        backdrop.children.push_back(strip("LEFT", 30.0F, 164.0F, -290.0F, 0.0F));
+        backdrop.children.push_back(strip("RIGHT", 30.0F, 164.0F, 290.0F, 0.0F));
+    }
+    else
+    {
+        backdrop.children.push_back(strip("LEFT", 160.0F, 224.0F, -160.0F, 0.0F));
+        if (!options.partial)
+        {
+            backdrop.children.push_back(strip("RIGHT", 160.0F, 224.0F, 160.0F, 0.0F));
+        }
+    }
+    if (options.same_scope)
+    {
+        primary.children.push_back(std::move(backdrop));
+    }
+    else
+    {
+        shared_root.children.push_back(std::move(backdrop));
+    }
+    shared_root.children.push_back(MakeQuad("CONTROL", 25.0F, 20.0F, control_color));
+    shared_root.children.push_back(MakeQuad("OVERLAY", 320.0F, 224.0F, control_color));
+    FrontEndScreenBundle::VisualScopeMap scopes;
+    scopes.emplace("TITLE", FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(primary)},
+        FrontEndVisualScope::ResourceSet{"ROOT_root", "BACKDROP"}, {}));
+    scopes.emplace("SHELL", FrontEndScreenBundleTestAccess::MakeScope(
+        omega::asset::FrontendVisualDocumentIR{.root = std::move(shared_root)},
+        FrontEndVisualScope::ResourceSet{"BACKDROP", "CONTROL", "OVERLAY"}, {}));
+    auto root = MakeWidget("ROOT");
+    const auto claim = [](std::string name, std::string resource) {
+        auto widget = MakeWidget(std::move(name));
+        widget.binding = FrontendWidgetBindingIR{
+            .scope_reference = "SHELL",
+            .resource_reference = std::move(resource),
+            .transform_values = kIdentityAffineTransform12.column_vectors,
+        };
+        return widget;
+    };
+    if (options.preceding_control)
+    {
+        root.children.push_back(claim("EARLY_CONTROL", "CONTROL"));
+    }
+    auto candidate = claim("BACKGROUND_INSTANCE", "BACKDROP");
+    if (options.same_scope)
+    {
+        candidate.binding->scope_reference = "TITLE";
+    }
+    if (options.button_candidate)
+    {
+        candidate.kind = FrontendWidgetKind::Button;
+    }
+    if (options.candidate_has_child)
+    {
+        candidate.children.push_back(claim("OWNED_CONTROL", "CONTROL"));
+    }
+    if (options.nested_candidate)
+    {
+        auto group = MakeWidget("GROUP_WITHOUT_ART");
+        group.children.push_back(std::move(candidate));
+        root.children.push_back(std::move(group));
+    }
+    else
+    {
+        root.children.push_back(std::move(candidate));
+    }
+    if (options.late_full_overlay)
+    {
+        root.children.push_back(claim("LATE_OVERLAY", "OVERLAY"));
+    }
+    if (options.button_after)
+    {
+        auto button = claim("SMALL_BUTTON", "CONTROL");
+        button.kind = FrontendWidgetKind::Button;
+        root.children.push_back(std::move(button));
+    }
+    return FrontEndScreenBundleTestAccess::MakeBundle(FrontEndScreenKey::Title,
+        omega::asset::FrontendWidgetDocumentIR{.root = std::move(root)}, "TITLE",
+        std::move(scopes), RetailFrontEndPresentationCapabilityTestAccess::Make(true));
 }
 
 // A moderately heavy source node instanced by many claims. The synthetic
@@ -804,11 +1100,11 @@ using omega::retail::RetailStringTableIR;
         FrontEndTextureAlphaMode::UsesPaletteAlpha);
 }
 
-// A valid IE root (so composition succeeds) plus a Text widget referencing a
-// string key. When provide_font is false the font/atlas are absent so the text
-// pass must be fail-soft.
-[[nodiscard]] FrontEndScreenBundle MakeTextBundle(
-    const bool provide_font, std::string text = "AB")
+// A valid IE root plus caller-authored synthetic GUI text widgets and strings.
+// Missing font/atlas exercises the text pass's existing fail-soft path.
+[[nodiscard]] FrontEndScreenBundle MakeGuiTextBundle(
+    const FrontEndScreenKey key, std::vector<FrontendWidgetIR> widgets,
+    RetailStringTableIR strings = {}, const bool provide_font = true)
 {
     FrontendVisualNodeIR root_visual = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{.red = 20U, .green = 40U, .blue = 60U,
@@ -822,14 +1118,7 @@ using omega::retail::RetailStringTableIR;
     scopes.emplace("TITLE", std::move(scope));
 
     FrontendWidgetIR root_widget = MakeWidget("ROOT");
-    FrontendWidgetIR label = MakeWidget("LABEL");
-    label.kind = FrontendWidgetKind::Text;
-    label.rectangle = {
-        .left = -60.0F, .top = 40.0F, .width = 120.0F, .height = 40.0F};
-    // "$key" localization reference; the table stores the '$'-stripped key
-    // pre-lowercased (as the decoder does), and Find lowercases the query.
-    label.text_reference = "$MENU_KEY";
-    root_widget.children.push_back(std::move(label));
+    root_widget.children = std::move(widgets);
 
     FrontEndScreenBundle::FontMap fonts;
     FrontEndScreenBundle::TextureMap atlases;
@@ -838,20 +1127,404 @@ using omega::retail::RetailStringTableIR;
         fonts.emplace("DEFAULT.FNT", MakeFont());
         atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
     }
-    RetailStringTableIR strings;
-    strings.entries.push_back(
-        RetailStringEntryIR{.key = "menu_key", .value = std::move(text)});
 
     return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
-        FrontEndScreenKey::Title,
+        key,
         omega::asset::FrontendWidgetDocumentIR{.root = std::move(root_widget)},
         "TITLE", std::move(scopes), std::move(fonts), std::move(atlases),
         std::move(strings),
         RetailFrontEndPresentationCapabilityTestAccess::Make(true));
 }
-} // namespace
 
-int main()
+[[nodiscard]] FrontendWidgetIR MakePcLabelRow(std::string identifier = "LABEL")
+{
+    auto row = MakeWidget(std::move(identifier));
+    row.kind = FrontendWidgetKind::Button;
+    row.rectangle = {
+        .left = -240.0F, .top = 40.0F, .width = 480.0F, .height = 40.0F};
+    row.text_reference = "";
+    return row;
+}
+
+[[nodiscard]] FrontEndScreenBundle MakeTextBundle(
+    const bool provide_font, std::string text = "AB")
+{
+    FrontendWidgetIR label = MakeWidget("LABEL");
+    label.kind = FrontendWidgetKind::Text;
+    label.rectangle = {
+        .left = -60.0F, .top = 40.0F, .width = 120.0F, .height = 40.0F};
+    // "$key" localization reference; the table stores the '$'-stripped key
+    // pre-lowercased (as the decoder does), and Find lowercases the query.
+    label.text_reference = "$MENU_KEY";
+    RetailStringTableIR strings;
+    strings.entries.push_back(
+        RetailStringEntryIR{.key = "menu_key", .value = std::move(text)});
+
+    return MakeGuiTextBundle(FrontEndScreenKey::Title, {std::move(label)},
+        std::move(strings), provide_font);
+}
+// Project-owned display labels use synthetic text, never claimed retail bytes.
+void CheckPcProfileLabels()
+{
+    const std::array<std::string_view, 1U> labels{"PC A"};
+    RetailStringTableIR expected_strings;
+    expected_strings.entries.push_back({.key = "expected", .value = "PC A"});
+    auto static_row = MakePcLabelRow();
+    static_row.text_reference = "$EXPECTED";
+    const auto expected = ComposeRetailFrontEndFrame(MakeGuiTextBundle(
+        FrontEndScreenKey::LoadAgent, {static_row}, expected_strings));
+    RetailFrontEndFrameDiagnostics diagnostics;
+    const auto labeled = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, &diagnostics, {}, 0U, {}, labels);
+    Check(labeled && expected && labeled->pixels == expected->pixels,
+        "PC label final display text renders exactly like the same static text");
+    Check(diagnostics.pc_labels_resolved == 1U &&
+              diagnostics.pc_labels_emitted == 1U &&
+              diagnostics.strings_resolved == 0U && diagnostics.strings_missing == 0U &&
+              diagnostics.glyph_quads_emitted == 3U,
+        "PC label resolution is counted separately and preserves display spaces");
+
+    for (const bool offscreen : {false, true})
+    {
+        auto hidden = MakePcLabelRow();
+        if (offscreen)
+            hidden.rectangle.left = 2000.0F;
+        const auto result = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {hidden}, {}, offscreen),
+            {}, &diagnostics, {}, 0U, {}, labels);
+        Check(result && diagnostics.pc_labels_resolved == 1U &&
+                  diagnostics.pc_labels_emitted == 0U,
+            "a resolved PC row without an on-canvas glyph cannot become an action");
+    }
+
+    const auto selected = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, nullptr, "LABEL", 0U, {}, labels);
+    const auto unmatched = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, nullptr, "ABSENT", 0U, {}, labels);
+    Check(selected && labeled && selected->pixels != labeled->pixels &&
+              unmatched && unmatched->pixels == labeled->pixels,
+        "PC labels retain selected-identifier highlighting");
+
+    // Every denial must retain the ordinary frame, including an explicitly
+    // supplied empty string-table key whose value is authoritative.
+    for (unsigned int case_index = 0U; case_index < 7U; ++case_index)
+    {
+        auto row = MakePcLabelRow();
+        auto key = FrontEndScreenKey::LoadAgent;
+        RetailStringTableIR strings;
+        switch (case_index)
+        {
+        case 0U:
+            row.text_reference = "$KNOWN";
+            strings.entries.push_back({.key = "known", .value = "AB"});
+            break;
+        case 1U: row.text_reference = "$UNRESOLVED"; break;
+        case 2U: row.text_reference.reset(); break;
+        case 3U: row.kind = FrontendWidgetKind::Text; break;
+        case 4U: key = FrontEndScreenKey::Title; break;
+        case 5U:
+            strings.entries.push_back({.key = "", .value = "STATIC"});
+            break;
+        case 6U:
+            strings.entries.push_back({.key = "", .value = ""});
+            break;
+        }
+        const auto baseline = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(key, {row}, strings));
+        const auto supplied = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(key, {row}, strings), {}, &diagnostics,
+            {}, 0U, {}, labels);
+        Check(baseline && supplied && baseline->pixels == supplied->pixels &&
+                  diagnostics.pc_labels_resolved == 0U,
+            "PC labels preserve static, unresolved, absent, non-Button and other-screen text");
+        if (case_index == 1U)
+            Check(diagnostics.strings_missing == 1U,
+                "unresolved nonempty reference remains a missing static string");
+        if (case_index == 0U || case_index >= 5U)
+            Check(diagnostics.strings_resolved == 1U,
+                "static lookup including an empty key retains its diagnostics");
+    }
+
+    const auto blank = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, &diagnostics);
+    Check(blank && diagnostics.pc_labels_resolved == 0U &&
+              diagnostics.strings_missing == 1U && diagnostics.glyph_quads_emitted == 0U,
+        "omitting PC labels preserves the default blank row");
+    const std::array<std::string_view, 7U> invalid{
+        "", std::string_view("A\0B", 3U), "A\nB", "A\tB",
+        std::string_view("\x1f", 1U), std::string_view("\x7f", 1U),
+        std::string_view("\x80", 1U)};
+    for (const auto invalid_label : invalid)
+    {
+        const std::array one{invalid_label};
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+            {}, &diagnostics, {}, 0U, {}, one);
+        Check(frame && blank && frame->pixels == blank->pixels &&
+                  diagnostics.pc_labels_resolved == 0U && diagnostics.strings_missing == 1U,
+            "empty, control, embedded-NUL and non-ASCII PC labels fail soft");
+    }
+    const std::string oversized(33U, 'A');
+    const std::array<std::string_view, 1U> too_long{oversized};
+    const auto rejected = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        {}, &diagnostics, {}, 0U, {}, too_long);
+    Check(rejected && blank && rejected->pixels == blank->pixels &&
+              diagnostics.pc_labels_resolved == 0U,
+        "33-byte PC labels are rejected rather than truncated into validity");
+    const std::string maximum(32U, '~');
+    for (const auto valid : {std::string_view("!"), std::string_view(" "),
+                               std::string_view(maximum)})
+    {
+        auto row = MakePcLabelRow();
+        row.rectangle.width = 1000.0F;
+        const std::array one{valid};
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {row}),
+            {}, &diagnostics, {}, 0U, {}, one);
+        Check(frame && diagnostics.pc_labels_resolved == 1U &&
+                  diagnostics.strings_missing == 0U,
+            "1 and 32 bytes and both printable ASCII boundaries are accepted");
+    }
+
+    // Visible/enabled Button ordinal includes authoritative/static and absent
+    // references, but excludes Text widgets, hidden subtrees and disabled rows.
+    auto hidden = MakeWidget("HIDDEN");
+    hidden.visible = false;
+    hidden.children.push_back(MakePcLabelRow("HIDDEN_CHILD"));
+    auto disabled = MakePcLabelRow("DISABLED");
+    disabled.enabled = false;
+    auto text = MakePcLabelRow("TEXT");
+    text.kind = FrontendWidgetKind::Text;
+    auto absent = MakePcLabelRow("NO_REFERENCE");
+    absent.text_reference.reset();
+    auto authoritative = MakePcLabelRow("STATIC");
+    authoritative.text_reference = "$STATIC";
+    authoritative.rectangle.top = 120.0F;
+    auto parent = MakeWidget("NESTED");
+    parent.children.push_back(MakePcLabelRow("NESTED_ROW"));
+    auto last = MakePcLabelRow("LAST");
+    last.rectangle.top = -80.0F;
+    std::vector<FrontendWidgetIR> rows{
+        hidden, disabled, text, absent, authoritative, parent, last};
+    RetailStringTableIR row_strings;
+    row_strings.entries.push_back({.key = "static", .value = "S"});
+    const std::array<std::string_view, 4U> ordered_labels{
+        "IGNORED_NO_REF", "IGNORED_STATIC", "PC A", "PC BBB"};
+    const auto ordered = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, rows, row_strings),
+        {}, &diagnostics, {}, 0U, {}, ordered_labels);
+    rows[5U].children[0U].text_reference = "$FIRST";
+    rows[6U].text_reference = "$SECOND";
+    row_strings.entries.push_back({.key = "first", .value = "PC A"});
+    row_strings.entries.push_back({.key = "second", .value = "PC BBB"});
+    const auto ordered_expected = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, rows, row_strings));
+    Check(ordered && ordered_expected && ordered->pixels == ordered_expected->pixels &&
+              diagnostics.pc_labels_resolved == 2U && diagnostics.strings_resolved == 1U,
+        "PC labels track enabled visible Button preorder through hidden and nested groups");
+
+    // An invalid first value cannot shift the following ordinal onto its row;
+    // surplus values also cannot manufacture another row.
+    auto second = MakePcLabelRow("SECOND");
+    second.rectangle.top = -80.0F;
+    const std::array<std::string_view, 3U> sparse_labels{"", "PC A", "EXTRA"};
+    const auto sparse = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow(), second}),
+        {}, &diagnostics, {}, 0U, {}, sparse_labels);
+    second.text_reference = "$EXPECTED";
+    const auto sparse_expected = ComposeRetailFrontEndFrame(MakeGuiTextBundle(
+        FrontEndScreenKey::LoadAgent, {MakePcLabelRow(), second}, expected_strings));
+    Check(sparse && sparse_expected && sparse->pixels == sparse_expected->pixels &&
+              diagnostics.pc_labels_resolved == 1U && diagnostics.strings_missing == 1U,
+        "invalid and surplus PC labels preserve ordinal positions");
+    const auto short_span = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent,
+            {MakePcLabelRow(), MakePcLabelRow("NO_VALUE")}),
+        {}, &diagnostics, {}, 0U, {}, labels);
+    Check(short_span && diagnostics.pc_labels_resolved == 1U &&
+              diagnostics.strings_missing == 1U,
+        "a shorter label span leaves the unmatched row blank");
+
+    auto narrow = MakePcLabelRow();
+    narrow.rectangle.width = 90.0F;
+    const std::array<std::string_view, 1U> long_label{"ABCDEFGH"};
+    const auto ellipsized = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {narrow}),
+        {}, &diagnostics, {}, 0U, {}, long_label);
+    narrow.text_reference = "$DOTS";
+    RetailStringTableIR dots;
+    dots.entries.push_back({.key = "dots", .value = "..."});
+    const auto literal_dots = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {narrow}, dots));
+    Check(ellipsized && literal_dots && ellipsized->pixels == literal_dots->pixels &&
+              diagnostics.glyph_quads_emitted == 3U && diagnostics.pc_labels_resolved == 1U,
+        "a narrow PC row lays out literal three-dot ellipsis within its rectangle");
+
+    // A centered PC caption leaves both ends of the row clear for the
+    // animated selector. Its shorter text keeps the original center point.
+    auto bracketed = MakePcLabelRow();
+    bracketed.rectangle.left = -120.0F;
+    bracketed.rectangle.width = 240.0F;
+    bracketed.text_alignment = omega::asset::FrontendTextAlignment::Center;
+    const auto inset = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {bracketed}),
+        {}, &diagnostics, {}, 0U, {}, long_label);
+    bracketed.text_reference = "$SHORTENED";
+    RetailStringTableIR shortened;
+    shortened.entries.push_back({.key = "shortened", .value = "AB..."});
+    const auto expected_inset = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {bracketed}, shortened));
+    Check(inset && expected_inset && inset->pixels == expected_inset->pixels &&
+              diagnostics.glyph_quads_emitted == 5U,
+        "centered PC text leaves room for the moving selector at both edges");
+
+    // Six 25.6-pixel cells fit inside the selector at native spacing.
+    // The extra two pixels per glyph push the final digit out of the row.
+    bracketed.text_reference = "";
+    const std::array<std::string_view, 1U> numbered{"ABCDE3"};
+    const auto complete = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {bracketed}),
+        {}, &diagnostics, {}, 0U, {}, numbered);
+    Check(complete && diagnostics.glyph_quads_emitted == 6U && diagnostics.pc_labels_emitted == 1U,
+        "PC labels retain the distinguishing last digit when native glyph widths fit");
+
+    const std::array<std::string_view, 1U> one_glyph{"A"};
+    const auto exact = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        RetailFrontEndRasterLimits{.maximum_triangles = 4U},
+        nullptr, {}, 0U, {}, one_glyph);
+    const auto limited = ComposeRetailFrontEndFrame(
+        MakeGuiTextBundle(FrontEndScreenKey::LoadAgent, {MakePcLabelRow()}),
+        RetailFrontEndRasterLimits{.maximum_triangles = 3U},
+        &diagnostics, {}, 0U, {}, one_glyph);
+    Check(exact && !limited && limited.error() == RetailFrontEndFrameError::LimitExceeded &&
+              diagnostics.glyph_quads_emitted == 0U,
+        "PC glyphs obey the same exact triangle boundary and fail closed below it");
+}
+
+void CheckSharedBackdrops()
+{
+    // Only the leading, stand-alone cross-scope Container may be treated as a
+    // backdrop. Its four triangles move together before the primary group.
+    for (const bool interior : {false, true})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.interior_primary = interior}), {}, &diagnostics);
+        Check(frame.has_value(), "shared backdrop with full/interior primary composes");
+        if (frame)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            Check(center_pixel[0U] > 180U && center_pixel[1U] < 80U,
+                "primary remains visible over the leading shared backdrop");
+            const auto edge = Pixel(*frame, 32U, 32U);
+            Check(interior ? (edge[1U] > 150U && edge[0U] < 80U)
+                           : (edge[0U] > 180U && edge[1U] < 80U),
+                "backdrop fills exposed canvas while full primary stays in front");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.ie_triangles_emitted == 6U && diagnostics.total_triangles == 6U,
+            "backdrop reordering neither duplicates nor drops IE triangles");
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.button_after = true}), {}, &diagnostics);
+        Check(frame.has_value(), "shared backdrop and later small button compose");
+        if (frame)
+        {
+            const auto button = Pixel(*frame, 320U, 223U);
+            const auto primary = Pixel(*frame, 400U, 223U);
+            Check(button[2U] > 180U && button[0U] < 80U &&
+                      primary[0U] > 180U && primary[1U] < 80U,
+                "later small button stays above primary after backdrop reordering");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.ie_triangles_emitted == 8U,
+            "only backdrop triangles count when a later button is present");
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.late_full_overlay = true}), {}, &diagnostics);
+        Check(frame.has_value(), "two full-canvas shared groups compose");
+        if (frame)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            const auto corner_pixel = Pixel(*frame, 32U, 32U);
+            Check(center_pixel[2U] > 180U && corner_pixel[2U] > 180U &&
+                      center_pixel[0U] < 80U && corner_pixel[0U] < 80U,
+                "second full-canvas group retains its foreground painter order");
+        }
+        Check(diagnostics.shared_backdrop_triangles == 4U,
+            "only the first leading full-canvas shared group is reordered");
+    }
+
+    // 253/255 is above .99; 252/255 is below it. These are synthetic
+    // modulation-alpha boundary values for this preview policy.
+    for (const std::uint8_t alpha : {std::uint8_t{253U}, std::uint8_t{252U}, std::uint8_t{64U}})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(
+            SharedBackdropOptions{.alpha = alpha}), {}, &diagnostics);
+        Check(frame.has_value(), "shared-container alpha boundary composes");
+        const bool opaque_enough = alpha == 253U;
+        Check(diagnostics.shared_backdrop_triangles == (opaque_enough ? 4U : 0U),
+            "only strong modulation alpha qualifies as a shared backdrop");
+        if (frame && alpha != 64U)
+        {
+            const auto center_pixel = Pixel(*frame, 320U, 223U);
+            Check(opaque_enough ? center_pixel[0U] > 180U : center_pixel[1U] > 150U,
+                "alpha threshold changes actual primary/backdrop paint order");
+        }
+    }
+
+    for (const auto options : {
+             SharedBackdropOptions{.button_candidate = true},
+             SharedBackdropOptions{.nested_candidate = true},
+             SharedBackdropOptions{.candidate_has_child = true},
+             SharedBackdropOptions{.same_scope = true},
+             SharedBackdropOptions{.partial = true},
+             SharedBackdropOptions{.border_only = true},
+             SharedBackdropOptions{.preceding_control = true}})
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakeSharedBackdropBundle(options), {}, &diagnostics);
+        Check(frame.has_value(), "ineligible shared-container fixture composes");
+        Check(diagnostics.shared_backdrop_triangles == 0U,
+            "partial/border coverage and ordinary claims retain authored order");
+        if (frame)
+        {
+            const auto foreground = Pixel(*frame, 100U, 223U);
+            Check(options.border_only ? foreground[0U] > 180U : foreground[1U] > 150U,
+                "ineligible art retains visible foreground or uncovered interior");
+        }
+    }
+
+    {
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto exact = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
+            RetailFrontEndRasterLimits{.maximum_triangles = 6U}, &diagnostics);
+        Check(exact.has_value() && diagnostics.shared_backdrop_triangles == 4U &&
+                  diagnostics.total_triangles == 6U,
+            "backdrop reordering succeeds at the exact triangle budget");
+        const auto limited = ComposeRetailFrontEndFrame(MakeSharedBackdropBundle(),
+            RetailFrontEndRasterLimits{.maximum_triangles = 5U}, &diagnostics);
+        Check(!limited && limited.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  diagnostics.ie_triangles_emitted == 5U && diagnostics.total_triangles == 0U,
+            "backdrop handling preserves fail-closed triangle-budget enforcement");
+    }
+}
+
+void CheckFrames()
 {
     const FrontendColorRgba8IR root_color{
         .red = 20U, .green = 40U, .blue = 60U, .alpha = 255U};
@@ -870,10 +1543,7 @@ int main()
         ComposeRetailFrontEndFrame(MakeRootPlusChildBundle(root_color, child_color));
     Check(composed.has_value(), "root plus child composition succeeds");
     if (!composed)
-    {
-        std::cerr << failures << " retail front-end frame test(s) failed\n";
-        return 1;
-    }
+        return;
 
     Check(composed->width == 640U && composed->height == 448U,
         "composed frame has canonical dimensions");
@@ -904,6 +1574,131 @@ int main()
         Check(degenerate_center[0U] > 150U && degenerate_center[1U] < 110U &&
                   degenerate_center[2U] < 110U,
             "valid geometry still renders when a degenerate triangle is present");
+    }
+
+    // Whole-node plane choice recovers an XZ quad without changing an XY sibling.
+    {
+        auto sibling = MakeQuad("XY_SIBLING", 20.0F, 15.0F, child_color);
+        sibling.transform_values = TranslationTransform(120.0F, 0.0F, 0.0F);
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({MakeAlternatePlaneQuad(child_color),
+                                    std::move(sibling)}, root_color),
+            {}, &diagnostics);
+        Check(frame.has_value(), "alternate-plane quad and XY sibling compose");
+        if (frame)
+        {
+            const std::array<std::uint8_t, 4U> foreground{220U, 60U, 55U, 255U};
+            const std::array<std::uint8_t, 4U> background{20U, 40U, 60U, 255U};
+            Check(Pixel(*frame, 320U, 180U) == foreground &&
+                      Pixel(*frame, 280U, 180U) == foreground &&
+                      Pixel(*frame, 360U, 180U) == background,
+                "XZ quad uses 320+X with half-open horizontal coverage");
+            Check(Pixel(*frame, 320U, 164U) == foreground &&
+                      Pixel(*frame, 320U, 163U) == background &&
+                      Pixel(*frame, 320U, 203U) == foreground &&
+                      Pixel(*frame, 320U, 204U) == background,
+                "XZ quad uses 224-Z without importing the bridge vertical offset");
+            Check(Pixel(*frame, 440U, 223U) == foreground &&
+                      Pixel(*frame, 440U, 180U) == background,
+                "ordinary XY sibling keeps its canonical projection");
+        }
+        Check(diagnostics.ie_triangles_emitted == 6U &&
+                  diagnostics.alternate_plane_triangles == 2U &&
+                  diagnostics.triangles_skipped_degenerate == 0U,
+            "only the two recovered node triangles count as alternate-plane emissions");
+    }
+
+    // Classification follows the accumulated transform, not local source axes.
+    {
+        FrontendVisualNodeIR parent{
+            .identifier = "ROTATED_PARENT",
+            // Exact +90-degree rotation about X and translation by -120 in X.
+            .transform_values = {1, 0, 0, 0, 0, 1, 0, -1, 0, -120, 0, 0},
+        };
+        auto child = MakeQuad("ROTATED_XY", 30.0F, 40.0F, child_color);
+        child.transform_values = TranslationTransform(20.0F, 0.0F, 0.0F);
+        parent.children.push_back(std::move(child));
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(parent)}, root_color), {}, &diagnostics);
+        Check(frame.has_value(), "XY child rotated into XZ through its parent composes");
+        if (frame)
+        {
+            Check(Pixel(*frame, 220U, 200U)[0U] == 220U &&
+                      Pixel(*frame, 220U, 250U)[0U] == 220U &&
+                      Pixel(*frame, 320U, 200U)[0U] == 20U,
+                "alternate projection retains parent rotation and child translation");
+        }
+        Check(diagnostics.alternate_plane_triangles == 2U &&
+                  diagnostics.ie_triangles_emitted == 4U,
+            "an empty parent does not count as alternate geometry");
+    }
+
+    // An edge-on subset cannot select a different plane for individual triangles
+    // when another part of the same node has varying transformed Z.
+    {
+        auto canonical = MakeQuad("MIXED", 25.0F, 20.0F, child_color);
+        canonical.transform_values = TranslationTransform(120.0F, 0.0F, 0.0F);
+        const auto reference = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({canonical}, root_color));
+        auto mixed = canonical;
+        const auto edge_on = MakeAlternatePlaneQuad(child_color);
+        mixed.positions.insert(mixed.positions.end(),
+            edge_on.positions.begin(), edge_on.positions.end());
+        for (auto triangle : edge_on.triangles)
+        {
+            for (auto& index : triangle.position_indices)
+                index = static_cast<std::uint16_t>(index + 4U);
+            mixed.triangles.push_back(triangle);
+        }
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(mixed)}, root_color), {}, &diagnostics);
+        Check(frame && reference && frame->pixels == reference->pixels,
+            "mixed-plane node preserves canonical triangles and does not salvage edge-on subset");
+        Check(diagnostics.alternate_plane_triangles == 0U &&
+                  diagnostics.ie_triangles_emitted == 4U &&
+                  diagnostics.triangles_skipped_degenerate == 2U,
+            "mixed-plane node skips exactly its two collapsed triangles");
+
+        // Nonflat depth is deliberately ignored by the existing painter policy.
+        canonical.positions[0U].z = -80.0F;
+        canonical.positions[1U].z = 90.0F;
+        canonical.positions[2U].z = 120.0F;
+        const auto nonflat = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(canonical)}, root_color), {}, &diagnostics);
+        Check(nonflat && reference && nonflat->pixels == reference->pixels &&
+                  diagnostics.alternate_plane_triangles == 0U,
+            "nonflat node keeps existing XY projection and painter depth behavior");
+    }
+
+    // Alternate selection cannot make a true line rasterizable, or turn invalid
+    // indices into emitted triangles. Diagnostics count only successful appends.
+    {
+        auto line = MakeAlternatePlaneQuad(child_color);
+        for (auto& position : line.positions)
+            position.x = position.z - 40.0F;
+        RetailFrontEndFrameDiagnostics diagnostics;
+        const auto line_frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(line)}, root_color), {}, &diagnostics);
+        const auto reference = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({}, root_color));
+        Check(line_frame && reference && line_frame->pixels == reference->pixels &&
+                  diagnostics.alternate_plane_triangles == 0U &&
+                  diagnostics.triangles_skipped_degenerate == 2U,
+            "a collinear XZ node remains skipped and emits no alternate triangles");
+
+        auto malformed = MakeAlternatePlaneQuad(child_color);
+        malformed.triangles[0U].position_indices[0U] = 99U;
+        malformed.triangles[1U].uv_indices[0U] = 99U;
+        const auto malformed_frame = ComposeRetailFrontEndFrame(
+            MakePlaneRuleBundle({std::move(malformed)}, root_color), {}, &diagnostics);
+        Check(malformed_frame && reference &&
+                  malformed_frame->pixels == reference->pixels &&
+                  diagnostics.alternate_plane_triangles == 0U &&
+                  diagnostics.triangles_skipped_out_of_range == 2U,
+            "alternate plane selection preserves position and UV index validation");
     }
 
     // Phase 2: the GUI text pass emits atlas-textured glyph quads for a Text
@@ -1283,6 +2078,27 @@ int main()
             "only the root quad remains after an invalid child transform");
     }
 
+    {
+        using omega::frontend::presentation::RetailWidgetContainsRasterPoint;
+        constexpr omega::asset::FrontendWidgetRectangleIR rect{
+            .left = -300.0F, .top = 204.0F, .width = 5.0F, .height = 10.0F};
+        Check(RetailWidgetContainsRasterPoint(rect, 20.0, 20.0) &&
+                RetailWidgetContainsRasterPoint(rect, 24.999, 29.999) &&
+                !RetailWidgetContainsRasterPoint(rect, 25.0, 22.0) &&
+                !RetailWidgetContainsRasterPoint(rect, 22.0, 30.0) &&
+                !RetailWidgetContainsRasterPoint(rect, 19.0, 22.0),
+            "decoded rectangles use half-open canonical raster bounds");
+        constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
+        constexpr auto inf = std::numeric_limits<float>::infinity();
+        Check(!RetailWidgetContainsRasterPoint({nan, 204, 5, 10}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint({-300, inf, 5, 10}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint({-300, 204, inf, 10}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint({-300, 204, 5, 0}, 22, 22) &&
+                !RetailWidgetContainsRasterPoint(rect, nan, 22) &&
+                !RetailWidgetContainsRasterPoint({-321, 224, 8, 8}, -1, 0),
+            "invalid rectangles and points outside the raster never take input");
+    }
+
     // The ownership walk is explicitly depth-bounded and fails closed instead
     // of emitting a partially inspected widget tree.
     {
@@ -1302,6 +2118,857 @@ int main()
                 excessive.error() == RetailFrontEndFrameError::LimitExceeded,
             "an excessive visual depth fails closed before rendering");
     }
+}
+void CheckExtendedDiscUiCompositors()
+{
+    using omega::content::RetailArcadeHudBundle;
+    using omega::frontend::presentation::ComposeRetailArcadeHudFrame;
+    using omega::frontend::presentation::RetailArcadeHudFrameParams;
+    using omega::frontend::presentation::RetailHudRadarBlip;
+
+    RetailArcadeHudBundle hud{};
+    hud.visuals.root.identifier = "iarcaden_root";
+
+    omega::asset::FrontendVisualNodeIR weapon_panel{};
+    weapon_panel.identifier = "weaponselectpanel";
+    weapon_panel.transform_values = {
+        1.0F, 0.0F, 0.0F,
+        0.0F, 0.0F, 1.0F,
+        0.0F, 1.0F, 0.0F,
+        240.0F, 0.0F, -150.0F,
+    };
+    weapon_panel.positions = {
+        {-20.0F, -20.0F, 0.0F},
+        {20.0F, -20.0F, 0.0F},
+        {20.0F, 20.0F, 0.0F},
+        {-20.0F, 20.0F, 0.0F},
+    };
+    weapon_panel.uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+    weapon_panel.colors = {{255U, 255U, 255U, 255U}};
+    weapon_panel.triangles = {
+        {{0U, 1U, 2U}, {0U, 1U, 2U}, {0U, 0U, 0U}},
+        {{0U, 2U, 3U}, {0U, 2U, 3U}, {0U, 0U, 0U}},
+    };
+
+    omega::asset::FrontendVisualNodeIR swoosh{};
+    swoosh.identifier = "pannel6";
+    swoosh.transform_values = {
+        1.0F, 0.0F, 0.0F,
+        0.0F, 1.0F, 0.0F,
+        0.0F, 0.0F, 1.0F,
+        0.0F, 0.0F, 0.0F,
+    };
+    swoosh.positions = weapon_panel.positions;
+    swoosh.uvs = weapon_panel.uvs;
+    swoosh.colors = {{30U, 140U, 255U, 64U}};
+    swoosh.triangles = weapon_panel.triangles;
+    weapon_panel.children.push_back(std::move(swoosh));
+    hud.visuals.root.children.push_back(std::move(weapon_panel));
+
+    omega::content::LoadedWeaponMesh weapon{};
+    weapon.stem = "M4_TEST";
+    weapon.model.mesh.positions = {
+        {-1.0F, -0.3F, -0.1F},
+        {1.0F, -0.3F, -0.1F},
+        {1.0F, 0.3F, 0.1F},
+        {-1.0F, 0.3F, 0.1F},
+    };
+    weapon.model.mesh.triangle_indices = {0U, 1U, 2U, 0U, 2U, 3U};
+
+    const std::array<RetailHudRadarBlip, 1U> blips{{
+        {.right_meters = 8.0F, .forward_meters = 12.0F, .kind = 2U},
+    }};
+    const auto composed = ComposeRetailArcadeHudFrame(hud, RetailArcadeHudFrameParams{
+        .health_percent = 80U,
+        .armor_percent = 50U,
+        .danger_level = 0.25F,
+        .ammo_in_mag = 12U,
+        .ammo_reserve = 120U,
+        .player_yaw_radians = 0.5F,
+        .flashlight_on = true,
+        .aiming = false,
+        .radar_blips = blips,
+        .has_objective = true,
+        .objective_bearing_radians = 0.3F,
+        .active_weapon_mesh = &weapon,
+    });
+    Check(composed.has_value() && composed->width == 640U && composed->height == 448U &&
+              composed->pixels.size() == 640U * 448U * 4U,
+          "ComposeRetailArcadeHudFrame produces a valid 640x448 transparent-exterior frame");
+    if (composed)
+    {
+        // Corner (0,0) remains transparent; Porter-Duff overlay on weaponselectpanel preserves opaque alpha=255.
+        Check(composed->pixels[3U] == 0U,
+              "HUD corner pixel stays transparent");
+        const std::size_t panel_off =
+            (static_cast<std::size_t>(364U) * 640U + 560U) * 4U;
+        Check(composed->pixels[panel_off + 3U] == 255U,
+              "Porter-Duff source-over preserves opaque underlying alpha under semi-transparent swoosh");
+        const std::size_t wpn_off =
+            (static_cast<std::size_t>(356U) * 640U + 568U) * 4U;
+        Check(composed->pixels[wpn_off + 3U] >= 240U,
+              "3D weapon software rasterizer draws solid silhouette into PCSX2 weapon slot");
+    }
+
+    // Wave 36: Arcade HUD dynamic flashlight (fl_on/fl_off), aiming reticle
+    // (target_lock/straight_reticle), dangermeter crimson arc, allied co-op radar
+    // blip draw-order priority + non-finite blip safety, and 3D weapon swap.
+    {
+        omega::asset::FrontendVisualNodeIR rg{};
+        rg.identifier = "radargroup";
+        rg.transform_values = {
+            1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F,
+            0.0F, 1.0F, 0.0F,
+            -250.0F, 0.0F, -150.0F,
+        };
+        omega::asset::FrontendVisualNodeIR dm{};
+        dm.identifier = "dangermeter";
+        dm.transform_values = kIdentityAffineTransform12.column_vectors;
+        // Mirror real IARCADEN.IE: base frame-0 vertices are collapsed (0% danger),
+        // and the VERTEX track sweeps out the danger arc as danger_level rises.
+        dm.positions = {{0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F},
+                        {0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F}};
+        dm.uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+        dm.colors = {{255U, 255U, 255U, 255U}};
+        dm.triangles = {{{0U, 1U, 2U}, {0U, 1U, 2U}, {0U, 0U, 0U}},
+                        {{0U, 2U, 3U}, {0U, 2U, 3U}, {0U, 0U, 0U}}};
+        {
+            omega::asset::FrontendVertexAnimationTrackIR dm_vt{};
+            const std::array<Float3IR, 4U> end_pts{{
+                {-10.0F, -10.0F, 0.0F}, {10.0F, -10.0F, 0.0F},
+                {10.0F, 10.0F, 0.0F}, {-10.0F, 10.0F, 0.0F},
+            }};
+            for (const auto& ep : end_pts)
+            {
+                omega::asset::FrontendVertexAnimationSubtrackIR sub{};
+                sub.keys.push_back({.timeline_tick = 0.0F, .position = {0.0F, 0.0F, 0.0F}});
+                sub.keys.push_back({.timeline_tick = 22.0F, .position = ep});
+                dm_vt.position_subtracks.push_back(std::move(sub));
+            }
+            dm.animation_tracks.push_back(std::move(dm_vt));
+        }
+        rg.children.push_back(std::move(dm));
+        hud.visuals.root.children.push_back(std::move(rg));
+
+        omega::asset::FrontendVisualNodeIR gi{};
+        gi.identifier = "gadgeticon";
+        gi.transform_values = {
+            1.0F, 0.0F, 0.0F,
+            0.0F, 0.0F, 1.0F,
+            0.0F, 1.0F, 0.0F,
+            180.0F, 0.0F, -150.0F,
+        };
+        auto make_quad_node = [](std::string id, const omega::asset::FrontendColorRgba8IR col,
+                                 const bool xy_plane) {
+            omega::asset::FrontendVisualNodeIR n{};
+            n.identifier = std::move(id);
+            n.transform_values = kIdentityAffineTransform12.column_vectors;
+            if (xy_plane)
+            {
+                n.positions = {{-8.0F, -8.0F, 0.0F}, {8.0F, -8.0F, 0.0F},
+                               {8.0F, 8.0F, 0.0F}, {-8.0F, 8.0F, 0.0F}};
+            }
+            else
+            {
+                n.positions = {{-8.0F, 0.0F, -8.0F}, {8.0F, 0.0F, -8.0F},
+                               {8.0F, 0.0F, 8.0F}, {-8.0F, 0.0F, 8.0F}};
+            }
+            n.uvs = {{0.0F, 0.0F}, {1.0F, 0.0F}, {1.0F, 1.0F}, {0.0F, 1.0F}};
+            n.colors = {col};
+            n.triangles = {{{0U, 1U, 2U}, {0U, 1U, 2U}, {0U, 0U, 0U}},
+                           {{0U, 2U, 3U}, {0U, 2U, 3U}, {0U, 0U, 0U}}};
+            return n;
+        };
+        gi.children.push_back(make_quad_node("fl_on", {255U, 240U, 120U, 255U}, true));
+        gi.children.push_back(make_quad_node("fl_off", {60U, 80U, 110U, 255U}, true));
+        hud.visuals.root.children.push_back(std::move(gi));
+
+        omega::asset::FrontendVisualNodeIR tl{};
+        tl.identifier = "target_lock";
+        tl.transform_values = kIdentityAffineTransform12.column_vectors;
+        tl.children.push_back(make_quad_node("straight_reticle", {60U, 240U, 90U, 255U}, false));
+        hud.visuals.root.children.push_back(std::move(tl));
+
+        omega::content::LoadedWeaponMesh gadget{};
+        gadget.stem = "GADGET_TEST";
+        gadget.model.mesh.positions = {
+            {-0.35F, -0.45F, -0.35F},
+            {0.35F, -0.45F, -0.35F},
+            {0.35F, 0.45F, 0.35F},
+            {-0.35F, 0.45F, 0.35F},
+        };
+        gadget.model.mesh.triangle_indices = {0U, 1U, 2U, 0U, 2U, 3U};
+
+        const std::array<RetailHudRadarBlip, 3U> overlap_blips{{
+            {.right_meters = 10.0F, .forward_meters = 10.0F, .kind = 4U},
+            {.right_meters = 10.0F, .forward_meters = 10.0F, .kind = 2U},
+            {.right_meters = std::numeric_limits<float>::quiet_NaN(),
+             .forward_meters = std::numeric_limits<float>::infinity(), .kind = 4U},
+        }};
+        const auto hud_calm = ComposeRetailArcadeHudFrame(hud, RetailArcadeHudFrameParams{
+            .danger_level = 0.0F,
+            .flashlight_on = false,
+            .aiming = false,
+            .radar_blips = overlap_blips,
+            .active_weapon_mesh = &weapon,
+        });
+        const auto hud_alert = ComposeRetailArcadeHudFrame(hud, RetailArcadeHudFrameParams{
+            .danger_level = 0.85F,
+            .flashlight_on = true,
+            .aiming = true,
+            .radar_blips = overlap_blips,
+            .active_weapon_mesh = &gadget,
+            .has_target_lock_screen_pos = true,
+            .target_lock_screen_x = 420.0F,
+            .target_lock_screen_y = 190.0F,
+        });
+        Check(hud_calm.has_value() && hud_alert.has_value() &&
+                  hud_calm->pixels != hud_alert->pixels,
+              "ComposeRetailArcadeHudFrame updates pixels across danger/flashlight/aiming/weapon swap");
+        if (hud_calm && hud_alert)
+        {
+            // Allied blip at (+10m, +10m) sits at (69.8 + 9.67, 378.5 - 9.67) ~= (79, 369)
+            // and draws cyan on top of the overlapping enemy blip.
+            const auto ally_px = Pixel(*hud_calm, 79U, 369U);
+            const auto aim_calm = Pixel(*hud_calm, 320U, 224U);
+            const auto aim_hot = Pixel(*hud_alert, 320U, 224U);
+            const auto lock_calm = Pixel(*hud_calm, 420U, 190U);
+            const auto lock_hot = Pixel(*hud_alert, 420U, 190U);
+            const auto dm_calm = Pixel(*hud_calm, 70U, 364U);
+            const auto dm_hot = Pixel(*hud_alert, 70U, 364U);
+            Check(ally_px[2U] > 200U && ally_px[1U] > 180U && ally_px[3U] > 220U &&
+                      aim_calm[3U] == 0U && aim_hot[1U] > 180U && aim_hot[3U] > 200U &&
+                      lock_calm[3U] == 0U && lock_hot[1U] > 180U && lock_hot[3U] > 200U &&
+                      dm_calm[3U] == 0U && dm_hot[0U] > 180U && dm_hot[3U] > 180U,
+                  "allied co-op radar blip, VERTEX-animated crimson dangermeter, center aiming reticle, and off-center world-space target lock render cleanly");
+        }
+    }
+
+    // Wave 36: Command Center dynamic mission-ring cursor halo/node & band-texture sync.
+    {
+        using omega::asset::IndexedImageEncoding;
+        using omega::asset::IndexedImageIR;
+        using omega::asset::RawGsRgba8;
+        using omega::content::FrontEndTextureAlphaMode;
+        using omega::frontend::presentation::ComposeRetailCommandCenterFrame;
+        using omega::frontend::presentation::RetailCommandCenterFrameParams;
+
+        const auto make_tex = [](const std::uint8_t r, const std::uint8_t g, const std::uint8_t b) {
+            IndexedImageIR img{
+                .width = 2U, .height = 2U,
+                .source_encoding = IndexedImageEncoding::Indexed8,
+                .indices = {0U, 0U, 0U, 0U},
+                .palette = std::vector<RawGsRgba8>(256U,
+                    RawGsRgba8{.red = r, .green = g, .blue = b, .alpha = 0x80U}),
+            };
+            return FrontEndScreenBundleTestAccess::MakeTextureBinding(
+                std::move(img), IndexedImageEncoding::Indexed8,
+                FrontEndTextureAlphaMode::UsesPaletteAlpha);
+        };
+
+        FrontEndVisualScope::TextureMap tex_map;
+        tex_map.emplace("TORONTO1.TDX", make_tex(30U, 120U, 210U));
+        tex_map.emplace("TOKYO.TDX", make_tex(210U, 60U, 90U));
+        tex_map.emplace("IPCACENTER1_UNLOCKED.TDX", make_tex(40U, 90U, 140U));
+        tex_map.emplace("BUTTON.TDX", make_tex(120U, 160U, 200U));
+        tex_map.emplace("BUTTON_HIGHLIGHT.TDX", make_tex(160U, 230U, 255U));
+        tex_map.emplace("IPCA_LOGO.TDX", make_tex(80U, 210U, 255U));
+        tex_map.emplace("MULTI_ICON.TDX", make_tex(255U, 230U, 120U));
+
+        FrontendVisualNodeIR cmd_root{
+            .identifier = "CMDCENTR_root",
+            .transform_values = kIdentityAffineTransform12.column_vectors,
+        };
+        FrontEndScreenBundle::VisualScopeMap scopes;
+        scopes.emplace("CMDCENTR", FrontEndScreenBundleTestAccess::MakeScope(
+            omega::asset::FrontendVisualDocumentIR{.root = std::move(cmd_root)},
+            FrontEndVisualScope::ResourceSet{}, std::move(tex_map)));
+        const auto cmd_bundle = FrontEndScreenBundleTestAccess::MakeBundle(
+            FrontEndScreenKey::Title,
+            omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("ROOT")},
+            "CMDCENTR", std::move(scopes),
+            RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+
+        const auto cc_m0 = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "4/18 CLEAR  BEST 14:22",
+            .agency_rank_label = "FIELD OFFICER",
+        });
+        const auto cc_m5 = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TOKYO",
+            .selected_mission_index = 5U,
+            .mission_count = 18U,
+            .campaign_stats_line = "4/18 CLEAR  BEST 14:22",
+            .agency_rank_label = "FIELD OFFICER",
+        });
+        const auto cc_m17 = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 17U,
+            .mission_count = 18U,
+        });
+        const auto cc_m0_cleared = ComposeRetailCommandCenterFrame(cmd_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "4/18 CLEAR  BEST 14:22",
+            .agency_rank_label = "FIELD OFFICER",
+            .completed_mission_mask = (1U << 0U) | (1U << 2U) | (1U << 7U),
+        });
+        Check(cc_m0.has_value() && cc_m5.has_value() && cc_m17.has_value() &&
+                  cc_m0_cleared.has_value() &&
+                  cc_m0->pixels != cc_m5->pixels && cc_m0->pixels != cc_m17->pixels &&
+                  cc_m0->pixels != cc_m0_cleared->pixels,
+              "ComposeRetailCommandCenterFrame updates ring cursor node, band texture, and cleared-node mask across 18 levels");
+
+        // Wave 56: Command Center agency_medals_line bit-exact empty baseline and gold left-column delta.
+        FrontEndVisualScope::TextureMap font_cc_tex;
+        font_cc_tex.emplace("TORONTO1.TDX", make_tex(30U, 120U, 210U));
+        font_cc_tex.emplace("IPCACENTER1_UNLOCKED.TDX", make_tex(40U, 90U, 140U));
+        font_cc_tex.emplace("BUTTON.TDX", make_tex(120U, 160U, 200U));
+        font_cc_tex.emplace("BUTTON_HIGHLIGHT.TDX", make_tex(160U, 230U, 255U));
+        font_cc_tex.emplace("IPCA_LOGO.TDX", make_tex(80U, 210U, 255U));
+        font_cc_tex.emplace("MULTI_ICON.TDX", make_tex(255U, 230U, 120U));
+        FrontendVisualNodeIR cmd_font_root{
+            .identifier = "CMDCENTR_root",
+            .transform_values = kIdentityAffineTransform12.column_vectors,
+        };
+        FrontEndScreenBundle::VisualScopeMap font_cc_scopes;
+        font_cc_scopes.emplace("CMDCENTR", FrontEndScreenBundleTestAccess::MakeScope(
+            omega::asset::FrontendVisualDocumentIR{.root = std::move(cmd_font_root)},
+            FrontEndVisualScope::ResourceSet{}, std::move(font_cc_tex)));
+        FrontEndScreenBundle::FontMap cc_fonts;
+        FntV3IR cc_fnt = MakeFont();
+        for (auto& g : cc_fnt.glyphs)
+        {
+            g.u_left = 0.10F;
+            g.u_right = 0.13125F; // 8px glyph width on 256x256 atlas
+            g.v_top = 0.10F;
+            g.v_bottom = 0.1625F; // 16px glyph height matching DEFAULT.FNT row scale
+        }
+        cc_fonts.emplace("DEFAULT.FNT", std::move(cc_fnt));
+        FrontEndScreenBundle::TextureMap cc_atlases;
+        cc_atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+        const auto cmd_font_bundle = FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+            FrontEndScreenKey::Title,
+            omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("ROOT")},
+            "CMDCENTR", std::move(font_cc_scopes), std::move(cc_fonts), std::move(cc_atlases),
+            RetailStringTableIR{},
+            RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+
+        const auto cc_med_base = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+        });
+        const auto cc_med_empty = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "",
+        });
+        const auto cc_med_1 = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "MEDALS: 1/6  [FIRST DEPLOY]",
+        });
+        const auto cc_med_set = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "MEDALS: 4/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, SHARPSHOOTER]",
+        });
+        const auto cc_med_6 = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
+        });
+        Check(cc_med_base.has_value() && cc_med_empty.has_value() && cc_med_1.has_value() &&
+                  cc_med_set.has_value() && cc_med_6.has_value() &&
+                  cc_med_base->pixels == cc_med_empty->pixels &&
+                  cc_med_1->pixels != cc_med_base->pixels &&
+                  cc_med_set->pixels != cc_med_base->pixels &&
+                  cc_med_6->pixels != cc_med_base->pixels &&
+                  cc_med_1->pixels != cc_med_set->pixels &&
+                  cc_med_6->pixels != cc_med_set->pixels,
+              "ComposeRetailCommandCenterFrame keeps empty agency_medals_line bit-exact and renders distinct 1-medal, partial, and 6/6 compact Hub summaries");
+        if (cc_med_base && cc_med_set && cc_med_6)
+        {
+            const auto check_cc_strip = [&](const omega::frontend::presentation::OwnedRgba8Frame& med_frame) {
+                std::size_t left_strip_diffs = 0U;
+                std::size_t outside_strip_diffs = 0U;
+                for (std::uint32_t y = 0U; y < 448U; ++y)
+                {
+                    for (std::uint32_t x = 0U; x < 640U; ++x)
+                    {
+                        if (Pixel(*cc_med_base, x, y) != Pixel(med_frame, x, y))
+                        {
+                            if (x >= 22U && x <= 204U && y >= 348U && y <= 398U)
+                                ++left_strip_diffs;
+                            else
+                                ++outside_strip_diffs;
+                        }
+                    }
+                }
+                return left_strip_diffs > 200U && outside_strip_diffs == 0U;
+            };
+            const auto gold_row1 = Pixel(*cc_med_6, 26U, 356U);
+            const auto gold_row2 = Pixel(*cc_med_6, 26U, 372U);
+            Check(check_cc_strip(*cc_med_set) && check_cc_strip(*cc_med_6) &&
+                      gold_row1[0U] > 110U && gold_row1[1U] > 95U &&
+                      gold_row1[2U] < 75U && gold_row1[0U] > gold_row1[1U] &&
+                      gold_row1[1U] > gold_row1[2U] && gold_row1[3U] == 255U &&
+                      gold_row2[0U] > 110U && gold_row2[1U] > 95U && gold_row2[3U] == 255U,
+                  "ComposeRetailCommandCenterFrame confines compact 4/6 and 6/6 gold medals strictly to open lower-left strip (x=22..204, y=348..398)");
+        }
+    }
+
+    // Wave 36: Mission Summary 01 COMPLETED vs 02 FAILED tab switching.
+    {
+        using omega::frontend::presentation::ComposeRetailMissionSummaryFrame;
+        using omega::frontend::presentation::RetailMissionSummaryFrameParams;
+
+        auto make_summary_bundle = []() {
+            FrontendVisualNodeIR root_v = MakeQuad("SUM_root", 320.0F, 224.0F,
+                FrontendColorRgba8IR{10U, 24U, 42U, 255U});
+            root_v.children.push_back(MakeQuad("TAB01", 60.0F, 14.0F,
+                FrontendColorRgba8IR{40U, 190U, 255U, 255U}));
+            root_v.children.push_back(MakeQuad("TAB02", 60.0F, 14.0F,
+                FrontendColorRgba8IR{255U, 120U, 60U, 255U}));
+            FrontEndScreenBundle::VisualScopeMap scopes;
+            scopes.emplace("SUMMARY", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(root_v)},
+                FrontEndVisualScope::ResourceSet{"SUM_root", "TAB01", "TAB02"}, {}));
+            FrontendWidgetIR w_root = MakeWidget("ROOT");
+            FrontendWidgetIR tab1 = MakeWidget("01");
+            tab1.binding = FrontendWidgetBindingIR{
+                .scope_reference = "SUMMARY", .resource_reference = "TAB01",
+                .transform_values = TranslationTransform(-100.0F, 120.0F, 0.0F)};
+            FrontendWidgetIR tab2 = MakeWidget("02");
+            tab2.binding = FrontendWidgetBindingIR{
+                .scope_reference = "SUMMARY", .resource_reference = "TAB02",
+                .transform_values = TranslationTransform(100.0F, 120.0F, 0.0F)};
+            FrontendWidgetIR list2 = MakeWidget("objective_list2");
+            list2.binding.reset();
+            list2.rectangle = {.left = -220.0F, .top = 60.0F, .width = 440.0F, .height = 120.0F};
+            FrontendWidgetIR list3 = MakeWidget("objective_list3");
+            list3.binding.reset();
+            list3.rectangle = {.left = -220.0F, .top = 60.0F, .width = 440.0F, .height = 120.0F};
+            w_root.children.push_back(std::move(tab1));
+            w_root.children.push_back(std::move(tab2));
+            w_root.children.push_back(std::move(list2));
+            w_root.children.push_back(std::move(list3));
+            FrontEndScreenBundle::FontMap fonts;
+            fonts.emplace("DEFAULT.FNT", MakeFont());
+            FrontEndScreenBundle::TextureMap atlases;
+            atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+            return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = std::move(w_root)},
+                "SUMMARY", std::move(scopes), std::move(fonts), std::move(atlases),
+                RetailStringTableIR{},
+                RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+        };
+        const auto sum_bundle = make_summary_bundle();
+        const std::array<std::string_view, 1U> comp_lines{"PRIMARY SECURED"};
+        const std::array<std::string_view, 1U> fail_lines{"BONUS INTEL MISSED"};
+        const auto f_comp = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+            });
+        const auto f_fail = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = true,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+            });
+        const auto f_fail_empty = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = true,
+                .summary_lines = comp_lines,
+                .failed_lines = {},
+            });
+        Check(f_comp.has_value() && f_fail.has_value() && f_fail_empty.has_value() &&
+                  f_comp->pixels != f_fail->pixels &&
+                  f_fail_empty->pixels != f_fail->pixels &&
+                  f_fail_empty->pixels != f_comp->pixels,
+              "ComposeRetailMissionSummaryFrame toggles 01 COMPLETED vs 02 FAILED and renders empty-failed notice without falling back to summary_lines");
+
+        // Wave 55: agency_medals_line empty bit-exact baseline vs non-empty distinct 640x448 render.
+        const auto f_medals_empty = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+                .agency_medals_line = {},
+            });
+        const auto f_medals_set = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+                .agency_rank_label = "SENIOR AGENT",
+                .campaign_progress_line = "CAMPAIGN 12/18",
+                .agency_medals_line = "MEDALS: 3/6  [FIRST DEPLOY]",
+            });
+        const auto f_medals_base_with_rank = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+                .agency_rank_label = "SENIOR AGENT",
+                .campaign_progress_line = "CAMPAIGN 12/18",
+            });
+        Check(f_medals_empty.has_value() && f_medals_set.has_value() &&
+                  f_medals_base_with_rank.has_value() &&
+                  f_medals_empty->pixels == f_comp->pixels &&
+                  f_medals_set->width == 640U && f_medals_set->height == 448U &&
+                  f_medals_set->pixels.size() == 640U * 448U * 4U &&
+                  f_medals_set->pixels != f_comp->pixels &&
+                  f_medals_set->pixels != f_medals_base_with_rank->pixels,
+              "ComposeRetailMissionSummaryFrame preserves bit-exact baseline when agency_medals_line is empty and renders distinct 640x448 pixels when set");
+
+        // Wave 57: Summary 2-row wrapped 6/6 agency_medals_line + widened "select" continue_prompt
+        // with strict bit-exactness when continue_prompt / agency_medals_line are empty.
+        {
+            FrontendVisualNodeIR root_v57 = MakeQuad("SUM_root", 320.0F, 224.0F,
+                FrontendColorRgba8IR{10U, 24U, 42U, 255U});
+            FrontEndScreenBundle::VisualScopeMap scopes57;
+            scopes57.emplace("SUMMARY", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(root_v57)},
+                FrontEndVisualScope::ResourceSet{"SUM_root"}, {}));
+            FrontendWidgetIR w_root57 = MakeWidget("ROOT");
+            FrontendWidgetIR sel_w = MakeWidget("select");
+            sel_w.kind = FrontendWidgetKind::Text;
+            sel_w.binding.reset();
+            sel_w.rectangle = {.left = -20.0F, .top = -188.0F, .width = 120.0F, .height = 20.0F};
+            sel_w.text_alignment = omega::asset::FrontendTextAlignment::Left;
+            sel_w.text_reference = "$SELECT_KEY";
+            w_root57.children.push_back(std::move(sel_w));
+
+            RetailStringTableIR strings57;
+            strings57.entries.push_back(RetailStringEntryIR{
+                .key = "select_key", .value = "ENTER: OK"});
+
+            FrontEndScreenBundle::FontMap fonts57;
+            FntV3IR fnt57 = MakeFont();
+            fnt57.space_advance = 5;
+            for (auto& g : fnt57.glyphs)
+            {
+                g.u_left = 0.10F;
+                g.u_right = 0.13515625F; // 9px glyph width (+2px tracking = 11px advance -> 325px prompt)
+                g.v_top = 0.10F;
+                g.v_bottom = 0.1625F; // 16px glyph height
+            }
+            fonts57.emplace("DEFAULT.FNT", std::move(fnt57));
+            FrontEndScreenBundle::TextureMap atlases57;
+            atlases57.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+            const auto sum_w57 = FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = std::move(w_root57)},
+                "SUMMARY", std::move(scopes57), std::move(fonts57), std::move(atlases57),
+                std::move(strings57),
+                RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+
+            const auto f57_base = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                });
+            const auto f57_explicit_empty = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .continue_prompt = "",
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                    .agency_medals_line = "",
+                });
+            const auto f57_wide_prompt = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .continue_prompt = "ENTER: CONTINUE   TAB: FAILED TAB",
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                });
+            const auto f57_med1 = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                    .agency_medals_line = "MEDALS: 1/6  [FIRST DEPLOY]",
+                });
+            const auto f57_med6 = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                    .agency_medals_line = "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
+                });
+            Check(f57_base.has_value() && f57_explicit_empty.has_value() &&
+                      f57_wide_prompt.has_value() && f57_med1.has_value() && f57_med6.has_value() &&
+                      f57_base->pixels == f57_explicit_empty->pixels,
+                  "ComposeRetailMissionSummaryFrame keeps empty continue_prompt and empty agency_medals_line bit-exact");
+            if (f57_base && f57_wide_prompt && f57_med1 && f57_med6)
+            {
+                // Widened "select" box (left=-20 -> screen x=300, width=332 -> screen x=632)
+                // renders trailing "TAB" glyphs past the old x=590 (290px) boundary.
+                std::size_t prompt_tail_diffs = 0U;
+                for (std::uint32_t y = 410U; y < 436U; ++y)
+                {
+                    for (std::uint32_t x = 592U; x < 632U; ++x)
+                    {
+                        if (Pixel(*f57_base, x, y) != Pixel(*f57_wide_prompt, x, y))
+                            ++prompt_tail_diffs;
+                    }
+                }
+                // Wave 58: 6-medal string wraps across 3 lifted rows inside y=304..356
+                // (gui top=-80, height=52), producing Row 2 (y=320..335) and Row 3 (y=336..356)
+                // glyph pixels while staying strictly above y=358 (0 diffs at y>=357).
+                std::size_t medals_row2_diffs = 0U;
+                std::size_t medals_row3_diffs = 0U;
+                std::size_t below_box_diffs = 0U;
+                for (std::uint32_t y = 320U; y < 448U; ++y)
+                {
+                    for (std::uint32_t x = 0U; x < 640U; ++x)
+                    {
+                        if (Pixel(*f57_med1, x, y) != Pixel(*f57_med6, x, y))
+                        {
+                            if (x >= 108U && x < 532U && y < 336U)
+                                ++medals_row2_diffs;
+                            else if (x >= 108U && x < 532U && y <= 356U)
+                                ++medals_row3_diffs;
+                            else if (y >= 357U)
+                                ++below_box_diffs;
+                        }
+                    }
+                }
+                Check(prompt_tail_diffs > 80U && medals_row2_diffs > 200U &&
+                          medals_row3_diffs > 200U && below_box_diffs == 0U,
+                      "ComposeRetailMissionSummaryFrame renders full widened continue_prompt past x=590 and wraps 6/6 medals inside y=304..356 strictly above y=358");
+            }
+        }
+    }
+
+    // Wave 53: ComposeRetailSubViewFrame (capabilities, limits, 640x448 compose,
+    // static GUI text suppression, dynamic heading/subheading/body_lines/footer
+    // with >12-line clamping, font fallback, and optional GAME base_shell_bundle layering).
+    {
+        using omega::frontend::presentation::ComposeRetailSubViewFrame;
+        using omega::frontend::presentation::RetailSubViewFrameParams;
+
+        auto make_sub_view_bundle = [](const bool valid_capability,
+                                       const bool include_font,
+                                       const bool include_static_text) {
+            FrontendVisualNodeIR root_v = MakeQuad("ROOT_root", 180.0F, 120.0F,
+                FrontendColorRgba8IR{18U, 30U, 54U, 255U});
+            FrontEndScreenBundle::VisualScopeMap scopes;
+            scopes.emplace("BRIEFING", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(root_v)},
+                FrontEndVisualScope::ResourceSet{"ROOT_root"}, {}));
+
+            FrontendWidgetIR w_root = MakeWidget("ROOT");
+            RetailStringTableIR strings;
+            if (include_static_text)
+            {
+                FrontendWidgetIR lbl = MakeWidget("static_lbl");
+                lbl.kind = FrontendWidgetKind::Text;
+                lbl.binding.reset();
+                lbl.rectangle = {.left = -120.0F, .top = 20.0F, .width = 240.0F, .height = 40.0F};
+                lbl.text_reference = "$STATIC_NOTE";
+                w_root.children.push_back(std::move(lbl));
+                strings.entries.push_back(RetailStringEntryIR{
+                    .key = "static_note", .value = "STATIC BRIEFING"});
+            }
+
+            FrontEndScreenBundle::FontMap fonts;
+            FrontEndScreenBundle::TextureMap atlases;
+            if (include_font)
+            {
+                fonts.emplace("DEFAULT.FNT", MakeFont());
+                atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+            }
+
+            return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = std::move(w_root)},
+                "BRIEFING", std::move(scopes), std::move(fonts), std::move(atlases),
+                std::move(strings),
+                RetailFrontEndPresentationCapabilityTestAccess::Make(valid_capability));
+        };
+
+        auto make_base_shell_bundle = [](const bool valid_capability) {
+            FrontendVisualNodeIR game_root{
+                .identifier = "GAME_root",
+                .transform_values = kIdentityAffineTransform12.column_vectors,
+            };
+            FrontendVisualNodeIR bg1{
+                .identifier = "background1",
+                .transform_values = kIdentityAffineTransform12.column_vectors,
+            };
+            FrontendVisualNodeIR bg_left = MakeQuad("backgroundleft", 160.0F, 224.0F,
+                FrontendColorRgba8IR{16U, 96U, 132U, 255U});
+            bg_left.transform_values = TranslationTransform(-160.0F, 0.0F, 0.0F);
+            FrontendVisualNodeIR topbar = MakeQuad("topbar", 320.0F, 14.0F,
+                FrontendColorRgba8IR{42U, 152U, 198U, 255U});
+            topbar.transform_values = TranslationTransform(0.0F, 210.0F, 0.0F);
+            bg1.children.push_back(std::move(bg_left));
+            bg1.children.push_back(std::move(topbar));
+            game_root.children.push_back(std::move(bg1));
+
+            FrontEndScreenBundle::VisualScopeMap scopes;
+            scopes.emplace("GAME", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(game_root)},
+                FrontEndVisualScope::ResourceSet{"GAME_root", "background1", "backgroundleft", "topbar"},
+                {}));
+
+            FrontEndScreenBundle::FontMap fonts;
+            fonts.emplace("DEFAULT.FNT", MakeFont());
+            FrontEndScreenBundle::TextureMap atlases;
+            atlases.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+
+            return FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = MakeWidget("GAME")},
+                "GAME", std::move(scopes), std::move(fonts), std::move(atlases),
+                RetailStringTableIR{},
+                RetailFrontEndPresentationCapabilityTestAccess::Make(valid_capability));
+        };
+
+        const auto valid_sub = make_sub_view_bundle(true, true, true);
+        const auto invalid_sub = make_sub_view_bundle(false, true, true);
+        const auto no_font_sub = make_sub_view_bundle(true, false, false);
+        const auto valid_shell = make_base_shell_bundle(true);
+        const auto invalid_shell = make_base_shell_bundle(false);
+
+        const auto bad_sub_cap = ComposeRetailSubViewFrame(invalid_sub);
+        const auto bad_shell_cap = ComposeRetailSubViewFrame(valid_sub, &invalid_shell);
+        Check(!bad_sub_cap.has_value() &&
+                  bad_sub_cap.error() == RetailFrontEndFrameError::InvalidRetailCapability &&
+                  !bad_shell_cap.has_value() &&
+                  bad_shell_cap.error() == RetailFrontEndFrameError::InvalidRetailCapability,
+              "ComposeRetailSubViewFrame rejects invalid sub_view_bundle and base_shell_bundle capabilities");
+
+        const auto zero_limit = ComposeRetailSubViewFrame(valid_sub, nullptr, {},
+            RetailFrontEndRasterLimits{.maximum_triangles = 0U});
+        const auto huge_limit = ComposeRetailSubViewFrame(valid_sub, nullptr, {},
+            RetailFrontEndRasterLimits{
+                .maximum_triangles =
+                    omega::frontend::presentation::kRetailFrontEndRasterMaximumTriangles + 1U});
+        const auto tight_limit = ComposeRetailSubViewFrame(valid_sub, nullptr, {},
+            RetailFrontEndRasterLimits{.maximum_triangles = 1U});
+        Check(!zero_limit.has_value() &&
+                  zero_limit.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  !huge_limit.has_value() &&
+                  huge_limit.error() == RetailFrontEndFrameError::LimitExceeded &&
+                  !tight_limit.has_value() &&
+                  tight_limit.error() == RetailFrontEndFrameError::LimitExceeded,
+              "ComposeRetailSubViewFrame enforces triangle limits fail-closed");
+
+        const auto f_with_static = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{.suppress_static_gui_text = false});
+        const auto f_suppressed = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{.suppress_static_gui_text = true});
+        Check(f_with_static.has_value() && f_suppressed.has_value() &&
+                  f_with_static->width == 640U && f_with_static->height == 448U &&
+                  f_with_static->pixels.size() == 640U * 448U * 4U &&
+                  f_suppressed->width == 640U && f_suppressed->height == 448U &&
+                  f_with_static->pixels != f_suppressed->pixels,
+              "ComposeRetailSubViewFrame renders 640x448 and suppresses static GUI text when requested");
+
+        const std::array<std::string_view, 14U> body_14{{
+            "> LINE 01", "LINE 02", "LINE 03", "LINE 04",
+            "LINE 05", "LINE 06", "LINE 07", "LINE 08",
+            "LINE 09", "LINE 10", "LINE 11", "LINE 12 TWELFTH!",
+            "LINE 13 CLAMPED!", "LINE 14 CLAMPED!",
+        }};
+        const auto f_dyn_11 = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{
+                .heading = "BRIEFING HEADER",
+                .subheading = "SECTOR ALPHA",
+                .body_lines = std::span<const std::string_view>(body_14.data(), 11U),
+                .footer_prompt = "ESC RETURN",
+                .suppress_static_gui_text = true,
+            });
+        const auto f_dyn_12 = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{
+                .heading = "BRIEFING HEADER",
+                .subheading = "SECTOR ALPHA",
+                .body_lines = std::span<const std::string_view>(body_14.data(), 12U),
+                .footer_prompt = "ESC RETURN",
+                .suppress_static_gui_text = true,
+            });
+        const auto f_dyn_14 = ComposeRetailSubViewFrame(valid_sub, nullptr,
+            RetailSubViewFrameParams{
+                .heading = "BRIEFING HEADER",
+                .subheading = "SECTOR ALPHA",
+                .body_lines = body_14,
+                .footer_prompt = "ESC RETURN",
+                .suppress_static_gui_text = true,
+            });
+        Check(f_dyn_11.has_value() && f_dyn_12.has_value() && f_dyn_14.has_value() &&
+                  f_dyn_12->pixels != f_suppressed->pixels &&
+                  f_dyn_12->pixels != f_dyn_11->pixels &&
+                  f_dyn_14->pixels == f_dyn_12->pixels,
+              "ComposeRetailSubViewFrame renders dynamic heading/body/footer and clamps body_lines at 12 rows");
+
+        const auto f_layered = ComposeRetailSubViewFrame(no_font_sub, &valid_shell,
+            RetailSubViewFrameParams{
+                .heading = "FALLBACK FONT HEADING",
+                .suppress_static_gui_text = true,
+            });
+        const auto f_layered_bare = ComposeRetailSubViewFrame(no_font_sub, &valid_shell,
+            RetailSubViewFrameParams{.suppress_static_gui_text = true});
+        const auto f_standalone_bare = ComposeRetailSubViewFrame(no_font_sub, nullptr,
+            RetailSubViewFrameParams{.suppress_static_gui_text = true});
+        Check(f_layered.has_value() && f_layered_bare.has_value() &&
+                  f_standalone_bare.has_value() &&
+                  f_layered_bare->pixels != f_standalone_bare->pixels &&
+                  f_layered->pixels != f_layered_bare->pixels,
+              "ComposeRetailSubViewFrame layers optional GAME base_shell_bundle behind sub-view and falls back to shell font");
+        if (f_layered_bare && f_standalone_bare)
+        {
+            const auto outer_layered = Pixel(*f_layered_bare, 20U, 200U);
+            const auto outer_standalone = Pixel(*f_standalone_bare, 20U, 200U);
+            const auto center_layered = Pixel(*f_layered_bare, 320U, 224U);
+            Check(outer_layered[1U] > outer_standalone[1U] + 50U &&
+                      center_layered[0U] == 18U && center_layered[1U] == 30U &&
+                      center_layered[2U] == 54U && center_layered[3U] == 255U,
+                  "ComposeRetailSubViewFrame keeps GAME backdrop visible at margins behind sub-view center chrome");
+        }
+    }
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    const std::string_view group = argc == 2 ? argv[1] : "";
+    if (argc > 2 || (argc == 2 && group != "--frames" &&
+                        group != "--backdrops" && group != "--pc-labels"))
+    {
+        std::cerr << "Expected --frames, --backdrops, --pc-labels or no argument\n";
+        return 2;
+    }
+    if (group.empty() || group == "--frames")
+    {
+        CheckFrames();
+        CheckExtendedDiscUiCompositors();
+    }
+    if (group.empty() || group == "--backdrops")
+        CheckSharedBackdrops();
+    if (group.empty() || group == "--pc-labels")
+        CheckPcProfileLabels();
 
     if (failures != 0)
     {

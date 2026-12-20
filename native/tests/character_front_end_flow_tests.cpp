@@ -1,10 +1,16 @@
 #include "front_end.h"
+#include "omega_app.h"
+#include "omega/content/game_data_service.h"
+#include "omega/persistence/pc_save_slot_store.h"
+#include "omega/persistence/save_database.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <span>
 #include <string>
@@ -412,6 +418,128 @@ void CheckCharacterImageContract()
               empty.rgba8_pixels != first.rgba8_pixels,
           "the empty creatable character card is opaque, deterministic, and distinct from a populated card");
 }
+
+void CheckModularAgentVariantCyclingAndSlotPersistence()
+{
+    using omega::app::OmegaApp;
+    using omega::content::kMaxAgentBodyVariants;
+    using omega::content::kMaxAgentHeadVariants;
+    using omega::content::PackAgentVariant;
+    using omega::content::UnpackAgentBodyVariant;
+    using omega::content::UnpackAgentHeadVariant;
+
+    static_assert(OmegaApp::NormalizePackedAgentVariant(PackAgentVariant(15U, 14U)) ==
+                  PackAgentVariant(15U % kMaxAgentBodyVariants, 14U % kMaxAgentHeadVariants));
+    static_assert(UnpackAgentBodyVariant(
+                      OmegaApp::StepPackedAgentBodyVariant(PackAgentVariant(0U, 5U), -1)) ==
+                  kMaxAgentBodyVariants - 1U);
+    static_assert(UnpackAgentHeadVariant(
+                      OmegaApp::StepPackedAgentBodyVariant(PackAgentVariant(0U, 5U), -1)) == 5U);
+    static_assert(UnpackAgentHeadVariant(
+                      OmegaApp::StepPackedAgentHeadVariant(PackAgentVariant(4U, 11U), 1)) == 0U);
+    static_assert(UnpackAgentBodyVariant(
+                      OmegaApp::StepPackedAgentHeadVariant(PackAgentVariant(4U, 11U), 1)) == 4U);
+
+    // Verify CreateAgent control identifiers separate head-only, body-only, and random cycling.
+    const std::uint32_t seed = PackAgentVariant(3U, 7U);
+    for (const std::string_view head_id :
+         {"head_next", "HairStyle", "FACE_BTN", "tactical_goggles", "headgear_select"})
+    {
+        const auto next = OmegaApp::CycleCreateAgentControlIdentifier(seed, head_id);
+        Check(next.has_value() && UnpackAgentBodyVariant(*next) == 3U &&
+                  UnpackAgentHeadVariant(*next) == 8U,
+              "CreateAgent head/hair/face/goggles controls advance ONLY head while preserving body");
+    }
+    for (const std::string_view body_id :
+         {"body_select", "SuitVariant", "ARMOR_TYPE", "tac_gear", "agent_style", "model_cycle"})
+    {
+        const auto next = OmegaApp::CycleCreateAgentControlIdentifier(seed, body_id);
+        Check(next.has_value() && UnpackAgentBodyVariant(*next) == 4U &&
+                  UnpackAgentHeadVariant(*next) == 7U,
+              "CreateAgent body/suit/armor/gear/style/model controls advance ONLY body while preserving head");
+    }
+    const auto rnd = OmegaApp::CycleCreateAgentControlIdentifier(seed, "RandomizeAgent");
+    Check(rnd.has_value() &&
+              UnpackAgentBodyVariant(*rnd) != UnpackAgentBodyVariant(seed) &&
+              UnpackAgentHeadVariant(*rnd) != UnpackAgentHeadVariant(seed) &&
+              OmegaApp::CycleCreateAgentControlIdentifier(seed, "RANDOM") == rnd,
+          "CreateAgent random control advances both body and head deterministically");
+    Check(!OmegaApp::CycleCreateAgentControlIdentifier(seed, "save_and_deploy").has_value() &&
+              !OmegaApp::CycleCreateAgentControlIdentifier(seed, "back").has_value(),
+          "non-appearance CreateAgent buttons leave packed variant untouched");
+
+    // Verify OPENOMEGA_AGENT_VARIANT parser accepts both packed ints and body:head pairs.
+    const auto parsed_pair = OmegaApp::ParsePackedAgentVariantSpec(" 4:9 ");
+    const auto parsed_csv = OmegaApp::ParsePackedAgentVariantSpec("11,10");
+    const auto parsed_raw = OmegaApp::ParsePackedAgentVariantSpec(
+        std::to_string(PackAgentVariant(2U, 6U)));
+    Check(parsed_pair == PackAgentVariant(4U, 9U) &&
+              parsed_csv == PackAgentVariant(11U, 10U) &&
+              parsed_raw == PackAgentVariant(2U, 6U) &&
+              !OmegaApp::ParsePackedAgentVariantSpec("").has_value() &&
+              !OmegaApp::ParsePackedAgentVariantSpec("-2").has_value() &&
+              !OmegaApp::ParsePackedAgentVariantSpec("3:bad").has_value() &&
+              !OmegaApp::ParsePackedAgentVariantSpec("999999").has_value(),
+          "ParsePackedAgentVariantSpec parses bounded packed ints and body:head specs cleanly");
+
+    // Verify OOSLOT02 PcSaveSlotStore round-trips packed (body, head) without upper-byte truncation.
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-char-fe-modular-slot-" + std::to_string(stamp));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    Check(!ec, "temporary OOSLOT02 modular variant test directory created");
+    if (!ec)
+    {
+        const std::uint32_t packed_modular = PackAgentVariant(7U, 9U);
+        {
+            auto db = omega::persistence::SaveDatabase::Open(
+                omega::persistence::SaveDatabaseConfig{.directory = dir});
+            Check(db.has_value(), "SaveDatabase opens for OOSLOT02 modular variant test");
+            if (db)
+            {
+                omega::persistence::PcSaveSlotStore store(*db);
+                omega::persistence::PcSaveSlotRecord rec{};
+                rec.summary.label = "AGENT B8 H10";
+                rec.summary.agent_name = "AGENT B8 H10";
+                rec.summary.level_code = "MINSK";
+                rec.summary.player_health = 100U;
+                rec.summary.player_ammo = 150U;
+                rec.summary.agent_variant_index = packed_modular;
+                rec.checkpoint_blob = {std::byte{0x42}};
+                const auto written = store.WriteSlot(3U, rec);
+                Check(written.has_value() &&
+                          written->agent_variant_index == packed_modular &&
+                          UnpackAgentBodyVariant(written->agent_variant_index) == 7U &&
+                          UnpackAgentHeadVariant(written->agent_variant_index) == 9U,
+                      "PcSaveSlotStore::WriteSlot returns packed (body=7, head=9) summary intact");
+            }
+        }
+        {
+            auto db = omega::persistence::SaveDatabase::Open(
+                omega::persistence::SaveDatabaseConfig{.directory = dir});
+            Check(db.has_value(), "SaveDatabase reopens for OOSLOT02 modular variant readback");
+            if (db)
+            {
+                const omega::persistence::PcSaveSlotStore store(*db);
+                const auto read_back = store.ReadSlot(3U);
+                const auto listed = store.ListSlots();
+                Check(read_back.has_value() && read_back->has_value() &&
+                          (*read_back)->summary.agent_variant_index == packed_modular &&
+                          OmegaApp::NormalizePackedAgentVariant(
+                              (*read_back)->summary.agent_variant_index) == packed_modular &&
+                          UnpackAgentBodyVariant((*read_back)->summary.agent_variant_index) == 7U &&
+                          UnpackAgentHeadVariant((*read_back)->summary.agent_variant_index) == 9U &&
+                          listed.has_value() &&
+                          (*listed)[3U].agent_variant_index == packed_modular,
+                      "OOSLOT02 persists and reloads full packed (body, head) variant across restart");
+            }
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+}
 } // namespace
 
 int main()
@@ -422,6 +550,7 @@ int main()
     CheckBriefingAndGameplayRoute();
     CheckCancelAndInvalidStateContainment();
     CheckCharacterImageContract();
+    CheckModularAgentVariantCyclingAndSlotPersistence();
 
     if (failures != 0)
     {

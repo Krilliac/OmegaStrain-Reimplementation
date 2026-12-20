@@ -121,7 +121,8 @@ std::vector<std::byte> MakeVag(const std::uint32_t version, const std::span<cons
     WriteBe32(bytes, 0x0C, static_cast<std::uint32_t>(frames.size() * 16U));
     WriteBe32(bytes, 0x10, sample_rate);
     for (std::size_t index = 0; index < frames.size(); ++index)
-        std::ranges::copy(frames[index], bytes.begin() + 48U + index * 16U);
+        std::ranges::copy(frames[index],
+                          bytes.begin() + static_cast<std::ptrdiff_t>(48U + index * 16U));
     return bytes;
 }
 
@@ -408,6 +409,71 @@ int main()
                  omega::asset::DecodeErrorCode::LimitExceeded, 0x0C,
                  "a huge aligned declared extent is rejected without arithmetic "
                  "wrap or allocation");
+
+    // Shared raw 16-byte block decoder (DecodeVagAdpcmBlocks) parity and edge checks.
+    for (std::uint8_t predictor = 0; predictor < kPredictorGolden.size(); ++predictor)
+    {
+        const Frame single_frame = MakeFrame(predictor, 4, predictor, kGoldenPayload);
+        const auto raw_decoded = omega::retail::DecodeVagAdpcmBlocks(single_frame, 22050U);
+        CheckSamples(raw_decoded, kPredictorGolden[predictor],
+                     "DecodeVagAdpcmBlocks matches every independent predictor golden vector");
+        Check(raw_decoded && raw_decoded->sample_rate_hz == 22050U &&
+                  raw_decoded->source_frames.size() == 1U &&
+                  raw_decoded->source_frames[0].sample_offset == 0U &&
+                  raw_decoded->source_frames[0].source_flags == predictor,
+              "DecodeVagAdpcmBlocks preserves sample rate and source frame flags");
+    }
+
+    {
+        std::vector<std::byte> two_blocks(32U);
+        const Frame f0 = MakeFrame(4, 4, 0xA5, kGoldenPayload);
+        const Frame f1 = MakeFrame(4, 4, 0x07, kGoldenPayload);
+        std::ranges::copy(f0, two_blocks.begin());
+        std::ranges::copy(f1, two_blocks.begin() + 16);
+        const auto raw_two = omega::retail::DecodeVagAdpcmBlocks(two_blocks, 44100U);
+        Check(raw_two && raw_two->sample_rate_hz == 44100U && raw_two->samples.size() == 56U &&
+                  std::ranges::equal(std::span(raw_two->samples).subspan(0, 28),
+                                     kPredictorGolden[4]) &&
+                  std::ranges::equal(std::span(raw_two->samples).subspan(28, 28),
+                                     kPredictorFourSecondFrameGolden),
+              "DecodeVagAdpcmBlocks carries predictor state across blocks and honors sample_rate_hz");
+    }
+
+    {
+        const auto raw_empty =
+            omega::retail::DecodeVagAdpcmBlocks(std::span<const std::byte>{}, 22050U);
+        Check(raw_empty && raw_empty->sample_rate_hz == 22050U && raw_empty->samples.empty() &&
+                  raw_empty->source_frames.empty(),
+              "DecodeVagAdpcmBlocks accepts an empty aligned block span");
+
+        const Frame valid_block = MakeFrame(2, 4, 0x01, kGoldenPayload);
+        CheckError(omega::retail::DecodeVagAdpcmBlocks(valid_block, 0U),
+                   omega::asset::DecodeErrorCode::Malformed,
+                   "DecodeVagAdpcmBlocks rejects zero sample_rate_hz");
+
+        std::array<std::byte, 15> unaligned_blocks{};
+        CheckError(omega::retail::DecodeVagAdpcmBlocks(unaligned_blocks, 22050U),
+                   omega::asset::DecodeErrorCode::Malformed,
+                   "DecodeVagAdpcmBlocks rejects non-16-byte-aligned input");
+
+        std::vector<std::byte> bad_second_block(32U);
+        std::ranges::copy(valid_block, bad_second_block.begin());
+        std::ranges::copy(MakeFrame(5, 4, 0x00, kGoldenPayload), bad_second_block.begin() + 16);
+        CheckErrorAt(omega::retail::DecodeVagAdpcmBlocks(bad_second_block, 22050U),
+                     omega::asset::DecodeErrorCode::UnsupportedVariant, 16U,
+                     "DecodeVagAdpcmBlocks reports 0-based frame byte offset for bad predictor");
+
+        std::ranges::copy(MakeFrame(2, 13, 0x00, kGoldenPayload), bad_second_block.begin() + 16);
+        CheckErrorAt(omega::retail::DecodeVagAdpcmBlocks(bad_second_block, 22050U),
+                     omega::asset::DecodeErrorCode::UnsupportedVariant, 16U,
+                     "DecodeVagAdpcmBlocks reports 0-based frame byte offset for bad shift");
+
+        vag_test_allocation::Arm(0);
+        const auto raw_alloc_fail0 = omega::retail::DecodeVagAdpcmBlocks(valid_block, 22050U);
+        vag_test_allocation::Disarm();
+        CheckError(raw_alloc_fail0, omega::asset::DecodeErrorCode::LimitExceeded,
+                   "DecodeVagAdpcmBlocks translates first bad_alloc to LimitExceeded");
+    }
 
     return failures;
 }

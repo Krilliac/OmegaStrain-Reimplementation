@@ -42,13 +42,18 @@ disc placement alone does not establish a decoder class, system role, or out-of-
 | `.vag` | [VAG.md](VAG.md) |
 | `.vum` | [VUM.md](VUM.md) |
 
-### structural_envelope_only (4)
+### structural_envelope_only (9)
 
 | Suffix | Dossier |
 | --- | --- |
+| `.bnk` | [BNK.md](BNK.md) |
+| `.bon` | [BON.md](BON.md) |
+| `.gun` | [GUN.md](GUN.md) |
 | `.lpd` | [LPD.md](LPD.md) |
 | `.par` | [PAR.md](PAR.md) |
 | `.skas` | [SKAS.md](SKAS.md) |
+| `.skel` | [SKEL.md](SKEL.md) |
+| `.sub` | [SUB.md](SUB.md) |
 | `.vpk` | [VPK.md](VPK.md) |
 
 ### passive_descriptor_only (5)
@@ -61,20 +66,15 @@ disc placement alone does not establish a decoder class, system role, or out-of-
 | `.so` | [SO.md](SO.md) |
 | `.tbl` | [TBL.md](TBL.md) |
 
-### aggregate_scanner_only (11)
+### aggregate_scanner_only (6)
 
 | Suffix | Dossier |
 | --- | --- |
 | `.bin` | [BIN.md](BIN.md) |
-| `.bnk` | [BNK.md](BNK.md) |
-| `.bon` | [BON.md](BON.md) |
-| `.gun` | [GUN.md](GUN.md) |
 | `.prn` | [PRN_.md](PRN_.md) |
 | `.pss` | [PSS.md](PSS.md) |
 | `.scc` | [SCC.md](SCC.md) |
-| `.skel` | [SKEL.md](SKEL.md) |
 | `.skf` | [SKF.md](SKF.md) |
-| `.sub` | [SUB.md](SUB.md) |
 | `.txt` | [TXT.md](TXT.md) |
 
 ### unknown (2)

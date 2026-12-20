@@ -1459,6 +1459,11 @@ python -B .\tools\probe_native_levels.py .\build\msvc\products\game\Debug\openom
 .\build\msvc\products\game\Debug\openomega.exe --config=.\openomega.cfg --set=log.minimum_severity=debug --frames=120 --developer-diagnostics
 ```
 
+For the offline mounted-level viewer, see [PC controls](docs/PC-Controls.md)
+and [native capture checks](docs/DEBUGGING.md#capture-mounted-native-levels).
+F2 edits primary and secondary bindings. F11 cycles between the level inspector,
+an unobstructed scenery view and the diagnostic scene.
+
 `openomega` is the pure-native SDL3/SDL_GPU host shell. Normal launch is fail-closed after the
 opening movie until an evidenced retail-data presentation is available; it never substitutes the
 project-authored diagnostic menus or gameplay. The exact `--developer-diagnostics` flag enables
@@ -1504,7 +1509,8 @@ rendering resources.
 The current native controls are keyboard/mouse first. W/A/S/D or the arrow keys navigate and move;
 Return, keypad Enter, or F1 select; Space or LMB selects in menus and fires the synthetic diagnostic
 cue in play; Escape or Backspace cancels; T or held RMB targets in play, with RMB acting as back in
-menus; F12 writes one fixed 640x448 BMP to the platform-local private OpenOmega screenshots
+menus; F12 writes one fixed 640x448 BMP by default (or an opt-in 1280x896 HD BMP when
+`OPENOMEGA_HIRES_SCREENSHOT=1` is set) to the platform-local private OpenOmega screenshots
 directory; and F10 quits. F12 is reserved from logical gameplay/menu input and from the opening
 movie skip signal. Screenshot host paths and pixels are never written to logs or version control.
 Target and fire cues follow the latest valid normalized mouse position and use target center when
@@ -1549,8 +1555,16 @@ directory or file is created. `--set=KEY=VALUE` applies one validated command-li
 Current keys are
 `log.minimum_severity`, `log.ring_capacity`, `jobs.worker_count`, `jobs.max_pending_jobs`,
 `frame.simulation_step_ns`, `frame.max_steps_per_frame`, `frame.max_delta_ns`,
-`input.max_events_per_frame`, `input.gamepad_enabled`, `content.data_root`, and
-`content.level_code`. The gamepad key is an exact boolean and defaults to `false`. The content root plus
+`input.max_events_per_frame`, `input.gamepad_enabled`, `content.data_root`,
+`content.level_code`, `content.opening_movie_member`, `accessibility.ui_scale_percent` (`100`–`200`,
+default `100`), `accessibility.high_contrast_hud`, `accessibility.toggle_aim`,
+`accessibility.toggle_crouch`, `accessibility.toggle_sprint`,
+`accessibility.audio_cue_captions`, `graphics.preset` (`ps2-classic` default or `enhanced-pc`),
+`graphics.internal_scale_percent` (`100`–`200`, default `100`), `graphics.enhanced_lighting`,
+`graphics.actor_contact_shadows`, `graphics.anisotropic_filtering`, `graphics.filmic_tonemap`,
+`graphics.pc_adapted_text` (default `true`), and `graphics.ui_style` (`custom-ipca` default or
+`vanilla-disc`). The gamepad, boolean accessibility, and boolean graphics-enhancement keys are
+exact booleans (`graphics.pc_adapted_text` defaults to `true`; the others default to `false`). The content root plus
 optional level form one profile; direct `--data-root`/`--level` options override that profile as one
 pair. Frame defaults are synthetic host-shell engineering values, not claims about the retail tick
 rate. A local root-level `openomega.cfg` is ignored by version control because it may contain a
@@ -1562,6 +1576,127 @@ Architecture, completion criteria, and the compatibility-first engine/SDK direct
 [`docs/07-Engine-and-SDK-Roadmap.md`](docs/07-Engine-and-SDK-Roadmap.md) and its accepted decision in
 [`ADR 0004`](docs/adr/0004-compatibility-first-engine-sdk.md). Research confidence is tracked in
 `analysis/evidence/ledger.jsonl`.
+
+## Developer-diagnostics mounted play & UI parity (Waves 36–65)
+
+When launched with `--developer-diagnostics` and an owner-supplied NTSC-U ISO or extracted disc
+root (`--data-root` / `content.data_root`), the native runtime composes the mounted tactical,
+overlay, progression, and LAN co-op features documented in [`docs/PC-Controls.md`](docs/PC-Controls.md).
+Normal `RetailRequired` launches remain unconditionally fail-closed regardless of
+`graphics.ui_style`, zero retail assets or strings are embedded in the repository or binaries, and
+retail `.SO` modules remain passive structural descriptors that are never interpreted or executed.
+
+- **Three-way UI theme & WCAG accessibility (`graphics.ui_style`, `accessibility.*`)**: Live
+  bidirectional switching (**Home**, Pause Menu **Tab**/**Home**, **F2** Controls Page 4 Row 8,
+  `openomega_launcher.exe`, or `graphics.ui_style=custom-ipca|vanilla-disc`) toggles between the
+  project-authored **Custom IPCA** vector UI (`custom-ipca`, default) and **Vanilla Disc**
+  (`vanilla-disc`), while `accessibility.high_contrast_hud=true` and
+  `accessibility.ui_scale_percent` (`100`–`200`) apply WCAG high-contrast palettes across the
+  tactical HUD, Pause Menu, Command Center, Debrief, Controls, Save Slots, Co-Op LAN Lobby, and
+  Movie Browser. With mounted disc data under `vanilla-disc`, CPU `.FNT` glyph rasterization and
+  decoded `.GUI`/`.IE`/`.TDX`/`.STRINGS` compositions cover all **17/17 verified retail UI screens**
+  (`CommandCenter`, `InGameBaseShell`, `InGamePauseMenu`, `MissionSummary`, `IARCADEN` HUD with
+  dynamic `dangermeter` track and `target_lockswitch` reticle, and 12 `NTSC.HOG` modal/sub-view
+  routes), suppressing baked PS2 static chrome text on repurposed PC modals while preserving strict
+  `LoadFrontEndScreen` validation.
+- **Pause Menu (`P`) & 4-Tab Mission Dossier**: Pressing **P** during non-sandbox mounted play or
+  `--3d-sandbox` freezes active simulation and combat VFX timers (reload, recoil, muzzle flash, hit
+  marker, tracers) and opens **Resume**, **Mission Select**, **Save / Load** (`F8`), **Controls &
+  Graphics** (`F2`, 4 pages), **Movies**, **Co-Op LAN** (`Shift+F2`), **Return to Title**, and
+  **Quit**. Pressing **`[` / `]`** or **Left / Right** (**A / D**) cycles **`1:OBJ`** (objectives),
+  **`2:BRIEF`** (sector briefing), **`3:LOADOUT`** (active weapon `.GUN` reload duration, RPM,
+  damage, and range, plus read-only **`Q`/`E`** `PRIMARY`/`SIDEARM`/`GADGET` slot preview and
+  **`R`** `EQSETUP` <-> `EQMODIFY` `.GUN` barrel/spread/reload/curve-source telemetry across both
+  `VanillaDisc` and `CustomIpca`/WCAG), and **`4:AGENCY`** (persistent Agency Rank, campaign
+  progress/best time, clean-room Agency Medals, and live Co-Op peer vitals). Returning to Title,
+  switching levels, or restarting deterministically clears transient combat VFX, HUD overlays, and
+  stale captions with zero GPU texture leaks.
+- **Command Center 4-Tab Sub-Views, Post-Mission Debrief, Clean-Room Agency Rank & Medals**:
+  Command Center (`BriefingRoom`) supports 4-tab sub-views across **both** `VanillaDisc` and
+  `CustomIpca`/WCAG (`1:HUB`, `2:BRIEFING` with per-sector status/checkpoints/best score/best time,
+  `3:MEDALS` with **`R`** toggle to the **`RANKS`** `R1`–`R8` ladder, and `4:DOSSIER` career
+  totals). Post-mission Debrief toggles between **`01 COMPLETED`** and **`02 FAILED`** objective
+  tabs (**`[` / `]`**, **Left / Right**, or **Tab**), advances (**Enter** / **F4**), replays
+  (**R**), or returns to the briefing hub (**Esc** / **Backspace**), wrapping earned medals cleanly
+  across multiple rows inside the Debrief frame. Persistent project-owned `OOCAMP01` progression
+  (`SaveDatabase`) drives clean-room **Agency Ranks** (`R1`–`R8`), 18-mission Command Center
+  completion ring markers, campaign stats (`NN/MM CLEARED  BEST MM:SS  SCORE N`), and 6 clean-room
+  **Agency Medals** (`FIRST DEPLOY`, `FIELD VETERAN`, `SENIOR AGENT`, `CAMPAIGN CLEAR`,
+  `SHARPSHOOTER`, `GHOST PROTOCOL`) across Command Center, Pause `4:AGENCY`, and Mission Debrief.
+- **Tactical Combat, Checkpoints (`F6`/`F7`/`F8`), Modular Agents & Throwables (`G`)**: Mounted
+  tactical sessions (non-sandbox and `--3d-sandbox`) wire arcing **G** throwables
+  (`BallisticProjectilePool` with `.COL` wall-bounce distraction noise, bounce audio/`"GRENADE
+  BOUNCE"` caption cues, `1.25s` fuse splash detonation, and checkpoint-restore clear), `.GUN`-derived
+  weapon curves/recoil/muzzle-flash/reload timing, stance- and crouch-aware player `.SKA` blending,
+  4-slot per-NPC pose buckets (`PatrolA`/`PatrolB`/`CrouchCover`/`PeekAim`/`Downed`/`Reloading`)
+  with per-NPC visual reload pose cycles (outside checkpoints), dynamic NPC weapon-archetype stances
+  and held-slot selection, `.COL` BVH wall-occluded `.POP SND:` spatial emitters with active
+  camera-forward and smooth overhead panning, rate-limited combat audio
+  (`CombatAudioCooldownGate`), prioritized `"STAGE N/M"` and `"SUPPLY ACQUIRED"` HUD captions, and
+  archive-backed movie `.SUB` subtitles (both post-`AdoptLevelContent` startup movies and
+  `PcMovieBrowser` playback, with trimmed speaker tags). **F6**/**F7** checkpoints and **F8**
+  (**Shift+F8** in `--3d-sandbox`) 8-slot `PcSaveSlotsPanel` (`OOSLOT02` / `OOTAC01`) preserve
+  bit-exact **18/18** level checkpoint replay (including armor, danger level, `Gadget` slot, and
+  `CreateAgent` modular body/head `1–12` variants) while clearing transient combat VFX and
+  post-checkpoint captions on load.
+- **Non-Sandbox Camera/Ground Parity, Controller `R3` Prompt, `F1`/`F5` Inspector, Aim/HUD Feedback, 3D Visuals & Track B/C Parity (Waves 60–65)**:
+  Non-sandbox mounted play unifies Codex-parity follow-camera visual-BVH occlusion and dynamic far
+  plane (`1024K`-face `MountedCameraGeometry` + `MountedCameraGeometry::FarPlane`) with foreground
+  cutout dither-fading (`cutout_fade`), unified spawn/frustum polish (full-span lens-cone pocket
+  escape, 24-yaw/`NOD:` open-sightline framing, and straddled thin-prop diameter-chord nudge),
+  crouch/cover height drop, cover-peek lateral shoulder shift, low-ceiling head-sightline beam
+  ducking, smooth **Aim** FOV zoom (`0.92 -> 0.72 rad`, `0.58 rad` on `Marksman`), and dynamic
+  `.GUN`/recoil reticle expansion with stance/aim-scaled recoil recovery
+  (`ComputeRecoilRecoveryRate`) and `view_target`-centered camera kick. Shared combat audio parity
+  adds stance-aware crouch/walk/sprint footstep cadence (`ComputeFootstepCadence`), dedicated
+  `WeaponSwitch` cues on actual slot changes, `Jump`/`Land` (`ComputeLandingAudioGain`) and
+  crouch-toggle cues, spatialized throwable bounce panning, and `--3d-sandbox` dry-fire/reload
+  mixer parity. Mounted play also adds downhill stair-ramp ground-contact retention
+  (`KeepMountedGroundContact`), radial `.COL` clearance spawn scoring, close-quarters NPC cover
+  break and non-lethal peek suppression with tactical cues, clean-room par-time mission
+  rating/delta helpers (`EvaluateMissionParRating`, `FormatMissionParDelta`), the unbound
+  controller **R3** paused checkpoint prompt (**South** Save / **West** Load / **East** Cancel,
+  with HUD/caption confirmation and focus-loss/disconnect cancel), and **`F1` `LevelDetailsView` +
+  `F5` indexed `LevelAudioPreview`** (supporting both `CustomIpca` and `VanillaDisc` themes with
+  non-sandbox mode-accurate `F1`/`ESC`, `F3`, and `F5` key hints, **F3** LOCAL/SHARED toggle, and
+  up to 512 indexed `.VAG` short-clip audio previews with `<` / `PLAY (F5)` / `>`, pausing
+  simulation and hiding Enhanced HUD until **Esc**/**F1**). The Enhanced Tactical HUD refreshes
+  immediately on scene adopt and surfaces a live `CROUCH`/`COVER` stance badge, reload progress /
+  empty-mag `[R] RELOAD` cue, and `VanillaDisc` reticle/hit-marker/target-lock parity, while
+  mounted 3D visuals add directional actor `PNT:` half-Lambert shading with highlight headroom,
+  `.POP NPC:` walkable-floor Z-up grounding plus bind-pose `.SKM` normalization, beveled
+  directionally-lit IPCA tactical supply cases, and an unlit `scene_clear_color`-anchored
+  `EnhancedPc` sky dome emitted before `AlphaBlend`/`Additive`/`Subtractive` passes so feathery
+  foliage cutouts and night skies render cleanly across all `18/18` retail levels (capturable via
+  `tools/launch_openomega_smoke.py --mode native-play --preset ... --ui-style ... --hires`). Full
+  PC mouse click and zero-regression hover-highlight parity covers `PcPauseMenu` (menu options,
+  Mission Select rows, always-visible 4-tab bar on Tab `0` in `CustomIpca`/WCAG and unmounted
+  `VanillaDisc`), `PcSaveSlots` (`Slot 1–8` rows + `AGENT` badge), `PcDebrief`
+  (`Next`/`Replay`/`Briefing` buttons with gamepad/`.FNT` widths & summary/objectives tabs),
+  `LevelDetails` audio controls, `PcMovieBrowser` (including `VanillaDisc` row hover), `PcMpLobby`
+  (including `ServerRow0`–`ServerRow3` click/hover), `BriefingRoom` Command Center (tabs, actions,
+  sector arrows, `VanillaDisc` Hub rows), `CreateAgent` `BODY`/`HEAD` pill halves, and `PcControls`
+  (with lifted `VanillaDisc` footer, keycap hover, and `controls_page2`–`controls_page4` /
+  `controls-p2`–`controls-p4` preview tokens), alongside `CreateAgent` mouse-drag turntable rotation
+  + gamepad `LB`/`RB` cycling, non-sandbox `LoadAgent` 8-slot paging, `BriefingRoom` gamepad
+  `LB`/`RB` sector cycling, `LevelBrowser`, and `RetailFrontEndFrame`, while Title button routing
+  and `omega_tool` surveys share `kKnownFrontEndButtonIdentifiers` (`newagent`, `loadagent`,
+  `options`). Automated tests and `tools/launch_openomega_smoke.py` default to zero-popup
+  offscreen GPU rendering via `--headless` / `OPENOMEGA_HEADLESS=1` (opt out with
+  `launch_openomega_smoke.py --windowed`), and `--diagnostic-summary` /
+  `OPENOMEGA_DIAGNOSTIC_SUMMARY=1` under `--developer-diagnostics` emits a single-line path-free
+  JSON telemetry summary parsed cleanly by the smoke harness.
+- **Co-Op LAN Synchronization (`Shift+F2`) & Verification Baseline**: OpenOmega's clean-room UDP
+  replacement protocols (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01`
+  upper-nibble `LoadoutSlot` + `kSandboxPoseFlagAiming` / `kSandboxPoseFlagReloading` sync,
+  `OODISC01` LAN discovery) replicate remote peer 3D weapon slot switching and aiming/reloading
+  multi-clip `.SKA` skeletal poses (non-sandbox and `--3d-sandbox`), shared NPC damage
+  and objective masks, `ThrowableToss` projectiles, rate-limited remote combat audio cues, and the
+  top-right HUD squad status strip (`P<N> <HP>%` / `DOWN`). The current verified baseline covers
+  **17/17** real-disc UI screens, **202** CTest targets (`194` non-private + `8` opt-in retail disc),
+  **18/18** bit-exact checkpoint replay across mounted retail levels, and **623** Python tests.
+  All ranks, medals, save formats, controls, and network protocols are original OpenOmega designs
+  and make no claim of PS2 save-byte, campaign-table, or PS2 online wire equivalence.
 
 ## Layout
 

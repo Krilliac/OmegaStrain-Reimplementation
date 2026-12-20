@@ -87,7 +87,15 @@ int RuntimeSettingsFailureCount()
                        omega::runtime::kDefaultMaxFrameDelta &&
                    defaults->max_input_events_per_frame ==
                        omega::runtime::kDefaultMaxInputEventsPerFrame &&
-                   !defaults->gamepad_enabled,
+                   !defaults->gamepad_enabled &&
+                   defaults->accessibility == omega::runtime::AccessibilitySettings{} &&
+                   defaults->accessibility.ui_scale_percent ==
+                       omega::runtime::kDefaultAccessibilityUiScalePercent &&
+                   !defaults->accessibility.high_contrast_hud &&
+                   !defaults->accessibility.toggle_aim &&
+                   !defaults->accessibility.toggle_crouch &&
+                   !defaults->accessibility.toggle_sprint &&
+                   !defaults->accessibility.audio_cue_captions,
             "the empty store resolves to explicit synthetic-shell defaults");
     }
 
@@ -100,7 +108,13 @@ int RuntimeSettingsFailureCount()
         "frame.max_steps_per_frame = 3\n"
         "frame.max_delta_ns = 5000000\n"
         "input.max_events_per_frame = 41\n"
-        "input.gamepad_enabled = true\n");
+        "input.gamepad_enabled = true\n"
+        "accessibility.ui_scale_percent = 150\n"
+        "accessibility.high_contrast_hud = true\n"
+        "accessibility.toggle_aim = true\n"
+        "accessibility.toggle_crouch = true\n"
+        "accessibility.toggle_sprint = true\n"
+        "accessibility.audio_cue_captions = true\n");
     Check(configured.has_value(), "a complete runtime configuration parses");
     if (configured)
     {
@@ -112,7 +126,13 @@ int RuntimeSettingsFailureCount()
                   resolved->frame.max_steps_per_frame == 3U &&
                   resolved->frame.max_frame_delta == std::chrono::milliseconds{5} &&
                   resolved->max_input_events_per_frame == 41U &&
-                  resolved->gamepad_enabled,
+                  resolved->gamepad_enabled &&
+                  resolved->accessibility.ui_scale_percent == 150U &&
+                  resolved->accessibility.high_contrast_hud &&
+                  resolved->accessibility.toggle_aim &&
+                  resolved->accessibility.toggle_crouch &&
+                  resolved->accessibility.toggle_sprint &&
+                  resolved->accessibility.audio_cue_captions,
             "known keys resolve without clamping or hidden defaults");
     }
 
@@ -159,6 +179,62 @@ int RuntimeSettingsFailureCount()
         CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*bad_gamepad),
             "input.gamepad_enabled: config boolean value must be exactly 'true' or 'false'",
             "gamepad opt-in rejects non-boolean values without echoing private input");
+    }
+
+    // Accessibility bounds, exact booleans, and unknown accessibility.* key rejection.
+    for (const int valid_scale : {100, 200})
+    {
+        auto cfg = omega::runtime::ParseConfigText(
+            "accessibility.ui_scale_percent = " + std::to_string(valid_scale) + "\n");
+        Check(cfg.has_value(), "boundary accessibility scale parses");
+        if (cfg)
+        {
+            auto res = omega::runtime::ResolveRuntimeSettings(*cfg);
+            Check(res.has_value() &&
+                      res->accessibility.ui_scale_percent ==
+                          static_cast<std::uint32_t>(valid_scale),
+                "accessibility.ui_scale_percent accepts exact [100, 200] boundaries");
+        }
+    }
+    for (const int invalid_scale : {99, 201})
+    {
+        auto cfg = omega::runtime::ParseConfigText(
+            "accessibility.ui_scale_percent = " + std::to_string(invalid_scale) + "\n");
+        Check(cfg.has_value(), "out-of-range accessibility scale fixture parses");
+        if (cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*cfg),
+                "accessibility.ui_scale_percent must be in [100, 200]",
+                "accessibility.ui_scale_percent rejects out-of-range values without clamping");
+        }
+    }
+    for (const std::string_view bool_key : {
+             "accessibility.high_contrast_hud",
+             "accessibility.toggle_aim",
+             "accessibility.toggle_crouch",
+             "accessibility.toggle_sprint",
+             "accessibility.audio_cue_captions",
+         })
+    {
+        auto cfg = omega::runtime::ParseConfigText(
+            std::string(bool_key) + " = PrivateUser-SecretVault-raw-secret\n");
+        Check(cfg.has_value(), "private accessibility boolean fixture parses");
+        if (cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*cfg),
+                std::string(bool_key) +
+                    ": config boolean value must be exactly 'true' or 'false'",
+                "accessibility boolean settings reject non-booleans without echoing raw input");
+        }
+    }
+    auto unknown_accessibility = omega::runtime::ParseConfigText(
+        "accessibility.nope = PrivateUser-SecretVault-raw-secret\n");
+    Check(unknown_accessibility.has_value(), "unknown accessibility key fixture parses");
+    if (unknown_accessibility)
+    {
+        CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*unknown_accessibility),
+            "unknown runtime setting",
+            "unknown accessibility.* keys remain rejected without echoing key or value");
     }
 
     using omega::runtime::ContentLaunchProfileErrorCode;
@@ -619,6 +695,305 @@ int RuntimeSettingsFailureCount()
                   missing_config.error().find("SecretVault") == std::string::npos,
             "an explicit runtime configuration failure omits private path identity");
     }
+    // Atomic accessibility config persistence: round-trip, unrelated preservation, default
+    // stripping, out-of-range fail-closed, and unsafe-path rejection without path echo.
+    {
+        const auto a11y_dir = root / "nested_a11y";
+        const auto a11y_cfg = a11y_dir / "openomega.cfg";
+        omega::runtime::AccessibilitySettings custom_a11y{
+            .ui_scale_percent = 150U,
+            .high_contrast_hud = true,
+            .toggle_aim = true,
+            .toggle_crouch = false,
+            .toggle_sprint = true,
+            .audio_cue_captions = true,
+        };
+        const auto saved_new =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(a11y_cfg, custom_a11y);
+        Check(saved_new.has_value(),
+            "SaveRuntimeAccessibilitySettingsAtomically creates missing parent and writes file");
+        std::size_t file_count = 0U;
+        std::error_code dir_ec;
+        for (const auto& entry : std::filesystem::directory_iterator(a11y_dir, dir_ec))
+        {
+            (void)entry;
+            ++file_count;
+        }
+        Check(!dir_ec && file_count == 1U,
+            "atomic accessibility save leaves zero lingering temporary files");
+
+        const auto loaded_new = omega::runtime::LoadConfigFile(a11y_cfg);
+        Check(loaded_new.has_value(), "saved accessibility config loads cleanly");
+        if (loaded_new)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_new);
+            Check(resolved.has_value() && resolved->accessibility == custom_a11y &&
+                      loaded_new->entry_count() == 5U,
+                "non-default accessibility keys round-trip cleanly and omit false defaults");
+        }
+
+        // Preserve unrelated existing keys while updating and stripping defaults.
+        const auto preserve_cfg = root / "preserve_a11y.cfg";
+        Check(WriteTextFile(preserve_cfg,
+                  "log.minimum_severity = debug\n"
+                  "input.gamepad_enabled = true\n"
+                  "accessibility.ui_scale_percent = 175\n"
+                  "accessibility.high_contrast_hud = true\n"),
+            "seed existing config with unrelated and accessibility keys");
+        const auto saved_updated =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(preserve_cfg, custom_a11y);
+        Check(saved_updated.has_value(), "updating existing config succeeds");
+        const auto loaded_updated = omega::runtime::LoadConfigFile(preserve_cfg);
+        Check(loaded_updated.has_value(), "updated config loads cleanly");
+        if (loaded_updated)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_updated);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Debug &&
+                      resolved->gamepad_enabled && resolved->accessibility == custom_a11y,
+                "SaveRuntimeAccessibilitySettingsAtomically preserves unrelated keys");
+        }
+
+        const auto saved_defaults = omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(
+            preserve_cfg, omega::runtime::AccessibilitySettings{});
+        Check(saved_defaults.has_value(), "resetting accessibility settings to defaults succeeds");
+        const auto loaded_defaults = omega::runtime::LoadConfigFile(preserve_cfg);
+        Check(loaded_defaults.has_value() && loaded_defaults->entry_count() == 2U,
+            "saving default accessibility strips all accessibility.* keys while keeping unrelated");
+        if (loaded_defaults)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_defaults);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Debug &&
+                      resolved->gamepad_enabled &&
+                      resolved->accessibility == omega::runtime::AccessibilitySettings{},
+                "stripped default accessibility resolves cleanly with unrelated keys intact");
+        }
+
+        // Out-of-range ui_scale_percent fails closed without creating output file.
+        for (const std::uint32_t bad_scale : {99U, 201U})
+        {
+            omega::runtime::AccessibilitySettings bad_a11y{};
+            bad_a11y.ui_scale_percent = bad_scale;
+            const auto bad_out = root / "bad_scale_should_not_exist.cfg";
+            const auto bad_save =
+                omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(bad_out, bad_a11y);
+            std::error_code exists_ec;
+            Check(!bad_save && !std::filesystem::exists(bad_out, exists_ec),
+                "out-of-range accessibility ui_scale_percent fails closed without creating file");
+        }
+
+        // Empty path, directory path, and '..' traversal fail closed without path echo.
+        const auto empty_save = omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(
+            std::filesystem::path{}, custom_a11y);
+        Check(!empty_save, "empty path fails closed");
+        const auto dir_save =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(a11y_dir, custom_a11y);
+        Check(!dir_save && dir_save.error().find("nested_a11y") == std::string::npos,
+            "directory path fails closed without echoing host path");
+        const auto dotdot_path = a11y_dir / ".." / "PrivateUser-SecretVault-dotdot.cfg";
+        const auto dotdot_save =
+            omega::runtime::SaveRuntimeAccessibilitySettingsAtomically(dotdot_path, custom_a11y);
+        std::error_code dotdot_ec;
+        Check(!dotdot_save &&
+                  dotdot_save.error().find("PrivateUser") == std::string::npos &&
+                  dotdot_save.error().find("SecretVault") == std::string::npos &&
+                  !std::filesystem::exists(root / "PrivateUser-SecretVault-dotdot.cfg", dotdot_ec),
+            "'..' traversal fails closed without echoing private path or creating file");
+    }
+
+    // Wave 25: GraphicsSettings preset resolution, sub-key overrides, and atomic persistence.
+    {
+        omega::runtime::LaunchOptions preset_opts;
+        preset_opts.config_overrides.push_back(
+            {.key = "graphics.preset", .value = "enhanced-pc"});
+        const auto preset_cfg = omega::runtime::LoadRuntimeConfig(preset_opts);
+        Check(preset_cfg.has_value(), "graphics.preset=enhanced-pc parses cleanly");
+        if (preset_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*preset_cfg);
+            Check(resolved.has_value() &&
+                      resolved->graphics == omega::runtime::GraphicsSettings::MakeEnhancedPc(),
+                "graphics.preset=enhanced-pc activates full EnhancedPc bundle in one flag");
+        }
+
+        preset_opts.config_overrides.push_back(
+            {.key = "graphics.filmic_tonemap", .value = "false"});
+        preset_opts.config_overrides.push_back(
+            {.key = "graphics.internal_scale_percent", .value = "150"});
+        const auto override_cfg = omega::runtime::LoadRuntimeConfig(preset_opts);
+        if (override_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*override_cfg);
+            auto expected = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            expected.filmic_tonemap = false;
+            expected.internal_scale_percent = 150U;
+            Check(resolved.has_value() && resolved->graphics == expected,
+                "explicit graphics.* sub-keys override the enhanced-pc preset base");
+        }
+
+        omega::runtime::LaunchOptions bad_preset;
+        bad_preset.config_overrides.push_back(
+            {.key = "graphics.preset", .value = "PrivateUser-SecretVault-bad"});
+        const auto bad_preset_cfg = omega::runtime::LoadRuntimeConfig(bad_preset);
+        if (bad_preset_cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*bad_preset_cfg),
+                "graphics.preset: must be ps2-classic or enhanced-pc",
+                "invalid graphics.preset fails closed without echoing raw value");
+        }
+
+        const auto gfx_dir = root / "nested_gfx";
+        const auto gfx_cfg = gfx_dir / "openomega.cfg";
+        const auto saved_enh = omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+            gfx_cfg, omega::runtime::GraphicsSettings::MakeEnhancedPc());
+        Check(saved_enh.has_value(),
+            "SaveRuntimeGraphicsSettingsAtomically writes EnhancedPc preset cleanly");
+        const auto loaded_enh = omega::runtime::LoadConfigFile(gfx_cfg);
+        Check(loaded_enh.has_value() && loaded_enh->entry_count() == 1U,
+            "saving pure EnhancedPc preset emits only graphics.preset = enhanced-pc");
+        if (loaded_enh)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_enh);
+            Check(resolved.has_value() &&
+                      resolved->graphics == omega::runtime::GraphicsSettings::MakeEnhancedPc(),
+                "persisted EnhancedPc preset round-trips cleanly");
+        }
+
+        const auto preserve_gfx = root / "preserve_gfx.cfg";
+        Check(WriteTextFile(preserve_gfx,
+                  "log.minimum_severity = debug\n"
+                  "accessibility.high_contrast_hud = true\n"),
+            "seed config with unrelated + accessibility keys for graphics save test");
+        auto custom_gfx = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        custom_gfx.filmic_tonemap = false;
+        custom_gfx.pc_adapted_text = false;
+        custom_gfx.internal_scale_percent = 150U;
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(preserve_gfx, custom_gfx)
+                  .has_value(),
+            "SaveRuntimeGraphicsSettingsAtomically persists customized EnhancedPc settings");
+        const auto loaded_custom = omega::runtime::LoadConfigFile(preserve_gfx);
+        if (loaded_custom)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_custom);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Debug &&
+                      resolved->accessibility.high_contrast_hud &&
+                      resolved->graphics == custom_gfx,
+                "SaveRuntimeGraphicsSettingsAtomically preserves unrelated keys and round-trips overrides");
+        }
+
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+                  preserve_gfx, omega::runtime::GraphicsSettings::MakeRetailPs2())
+                  .has_value(),
+            "resetting graphics settings to PS2 Classic succeeds");
+        const auto loaded_classic = omega::runtime::LoadConfigFile(preserve_gfx);
+        Check(loaded_classic.has_value() && loaded_classic->entry_count() == 2U,
+            "saving PS2 Classic defaults strips all graphics.* keys while preserving unrelated keys");
+
+        auto bad_gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
+        bad_gfx.internal_scale_percent = 201U;
+        Check(!omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+                  root / "bad_gfx_scale.cfg", bad_gfx),
+            "SaveRuntimeGraphicsSettingsAtomically rejects out-of-range internal_scale_percent");
+        const auto dotdot_gfx = omega::runtime::SaveRuntimeGraphicsSettingsAtomically(
+            gfx_dir / ".." / "PrivateUser-SecretVault-gfx.cfg", custom_gfx);
+        Check(!dotdot_gfx && dotdot_gfx.error().find("PrivateUser") == std::string::npos,
+            "SaveRuntimeGraphicsSettingsAtomically rejects '..' traversal without path echo");
+
+        // Wave 33: UiThemeStyle (custom-ipca vs vanilla-disc) parsing, round-trip, default
+        // omission/stripping, and fail-closed validation.
+        static_assert(omega::runtime::UiThemeStyleName(omega::runtime::UiThemeStyle::CustomIpca) ==
+                      "custom-ipca");
+        static_assert(omega::runtime::UiThemeStyleName(omega::runtime::UiThemeStyle::VanillaDisc) ==
+                      "vanilla-disc");
+
+        omega::runtime::LaunchOptions vanilla_ui_opts;
+        vanilla_ui_opts.config_overrides.push_back(
+            {.key = "graphics.preset", .value = "enhanced-pc"});
+        vanilla_ui_opts.config_overrides.push_back(
+            {.key = "graphics.ui_style", .value = "vanilla-disc"});
+        const auto vanilla_ui_cfg = omega::runtime::LoadRuntimeConfig(vanilla_ui_opts);
+        Check(vanilla_ui_cfg.has_value(), "graphics.ui_style=vanilla-disc parses cleanly");
+        if (vanilla_ui_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*vanilla_ui_cfg);
+            auto expected = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            expected.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+            Check(resolved.has_value() && resolved->graphics == expected,
+                "graphics.ui_style=vanilla-disc resolves cleanly on top of enhanced-pc");
+        }
+
+        omega::runtime::LaunchOptions custom_ui_opts;
+        custom_ui_opts.config_overrides.push_back(
+            {.key = "graphics.ui_style", .value = "custom-ipca"});
+        const auto custom_ui_cfg = omega::runtime::LoadRuntimeConfig(custom_ui_opts);
+        if (custom_ui_cfg)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*custom_ui_cfg);
+            Check(resolved.has_value() &&
+                      resolved->graphics.ui_style == omega::runtime::UiThemeStyle::CustomIpca,
+                "graphics.ui_style=custom-ipca resolves cleanly");
+        }
+
+        omega::runtime::LaunchOptions bad_ui_style;
+        bad_ui_style.config_overrides.push_back(
+            {.key = "graphics.ui_style", .value = "PrivateUser-SecretVault-bad"});
+        const auto bad_ui_cfg = omega::runtime::LoadRuntimeConfig(bad_ui_style);
+        if (bad_ui_cfg)
+        {
+            CheckInputFreeError(omega::runtime::ResolveRuntimeSettings(*bad_ui_cfg),
+                "graphics.ui_style: must be custom-ipca or vanilla-disc",
+                "invalid graphics.ui_style fails closed without echoing raw value");
+        }
+
+        const auto ui_style_cfg = root / "ui_style_gfx.cfg";
+        Check(WriteTextFile(ui_style_cfg,
+                  "log.minimum_severity = warning\n"
+                  "accessibility.audio_cue_captions = true\n"),
+            "seed config with unrelated keys for graphics.ui_style persistence test");
+        auto vanilla_gfx = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+        vanilla_gfx.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(ui_style_cfg, vanilla_gfx)
+                  .has_value(),
+            "SaveRuntimeGraphicsSettingsAtomically persists VanillaDisc ui_style");
+        const auto loaded_vanilla_store = omega::runtime::LoadConfigFile(ui_style_cfg);
+        Check(loaded_vanilla_store.has_value() &&
+                  loaded_vanilla_store->entry_count() == 4U &&
+                  loaded_vanilla_store->GetString("graphics.ui_style") ==
+                      std::optional<std::string_view>{"vanilla-disc"},
+            "persisting VanillaDisc on EnhancedPc writes graphics.preset and graphics.ui_style while preserving unrelated keys");
+        if (loaded_vanilla_store)
+        {
+            const auto resolved = omega::runtime::ResolveRuntimeSettings(*loaded_vanilla_store);
+            Check(resolved.has_value() &&
+                      resolved->minimum_log_severity == omega::runtime::LogSeverity::Warning &&
+                      resolved->accessibility.audio_cue_captions &&
+                      resolved->graphics == vanilla_gfx,
+                "persisted VanillaDisc ui_style round-trips cleanly");
+        }
+
+        vanilla_gfx.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+        Check(omega::runtime::SaveRuntimeGraphicsSettingsAtomically(ui_style_cfg, vanilla_gfx)
+                  .has_value(),
+            "resetting ui_style to CustomIpca saves atomically");
+        const auto stripped_ui_store = omega::runtime::LoadConfigFile(ui_style_cfg);
+        Check(stripped_ui_store.has_value() &&
+                  stripped_ui_store->entry_count() == 3U &&
+                  !stripped_ui_store->Contains("graphics.ui_style") &&
+                  stripped_ui_store->Contains("graphics.preset") &&
+                  stripped_ui_store->Contains("log.minimum_severity") &&
+                  stripped_ui_store->Contains("accessibility.audio_cue_captions"),
+            "resetting ui_style to default CustomIpca strips graphics.ui_style while preserving preset and unrelated keys");
+
+        auto corrupt_ui_gfx = omega::runtime::GraphicsSettings::MakeRetailPs2();
+        corrupt_ui_gfx.ui_style = static_cast<omega::runtime::UiThemeStyle>(99U);
+        CheckInputFreeError(
+            omega::runtime::SaveRuntimeGraphicsSettingsAtomically(ui_style_cfg, corrupt_ui_gfx),
+            "graphics.ui_style is invalid",
+            "SaveRuntimeGraphicsSettingsAtomically rejects invalid UiThemeStyle enum value");
+    }
+
     std::filesystem::remove_all(root, file_error);
     Check(!file_error, "temporary runtime-settings directory is removed");
     return failures;

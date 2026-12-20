@@ -31,6 +31,20 @@ constexpr std::string_view kDataSourceKey = "content.data_root";
 constexpr std::string_view kOpeningMovieMemberKey =
     "content.opening_movie_member";
 constexpr std::string_view kGamepadEnabledKey = "input.gamepad_enabled";
+constexpr std::string_view kAccessibilityUiScaleKey = "accessibility.ui_scale_percent";
+constexpr std::string_view kAccessibilityHighContrastKey = "accessibility.high_contrast_hud";
+constexpr std::string_view kAccessibilityToggleAimKey = "accessibility.toggle_aim";
+constexpr std::string_view kAccessibilityToggleCrouchKey = "accessibility.toggle_crouch";
+constexpr std::string_view kAccessibilityToggleSprintKey = "accessibility.toggle_sprint";
+constexpr std::string_view kAccessibilityAudioCaptionsKey = "accessibility.audio_cue_captions";
+constexpr std::string_view kGraphicsPresetKey = "graphics.preset";
+constexpr std::string_view kGraphicsInternalScaleKey = "graphics.internal_scale_percent";
+constexpr std::string_view kGraphicsEnhancedLightingKey = "graphics.enhanced_lighting";
+constexpr std::string_view kGraphicsActorContactShadowsKey = "graphics.actor_contact_shadows";
+constexpr std::string_view kGraphicsAnisotropicFilteringKey = "graphics.anisotropic_filtering";
+constexpr std::string_view kGraphicsFilmicTonemapKey = "graphics.filmic_tonemap";
+constexpr std::string_view kGraphicsPcAdaptedTextKey = "graphics.pc_adapted_text";
+constexpr std::string_view kGraphicsUiStyleKey = "graphics.ui_style";
 
 [[nodiscard]] bool IsContinuationByte(const unsigned char byte) noexcept
 {
@@ -301,7 +315,7 @@ enum class TemporaryWriteResult : std::uint8_t
     {
         for (std::size_t attempt = 0U; attempt < 64U; ++attempt)
         {
-            const std::filesystem::path temporary =
+            std::filesystem::path temporary =
                 MakeTemporaryPath(target, next_nonce.fetch_add(1U, std::memory_order_relaxed));
             switch (WriteTemporaryFile(temporary, bytes))
             {
@@ -388,6 +402,136 @@ std::expected<LauncherPreferences, std::string> LoadLauncherPreferences(
     if (!gamepad)
         return std::unexpected("launcher gamepad setting: " + gamepad.error());
     preferences.gamepad_enabled = gamepad->value_or(false);
+
+    auto ui_scale = store.GetInt64(kAccessibilityUiScaleKey);
+    if (!ui_scale)
+        return std::unexpected("launcher accessibility ui scale: " + ui_scale.error());
+    if (ui_scale->has_value())
+    {
+        if (**ui_scale < static_cast<std::int64_t>(runtime::kMinAccessibilityUiScalePercent) ||
+            **ui_scale > static_cast<std::int64_t>(runtime::kMaxAccessibilityUiScalePercent))
+        {
+            return std::unexpected(
+                "launcher accessibility ui scale must be between 100 and 200");
+        }
+        preferences.accessibility.ui_scale_percent = static_cast<std::uint32_t>(**ui_scale);
+    }
+
+    const auto read_accessibility_bool = [&](const std::string_view key, bool& out)
+        -> std::expected<void, std::string> {
+        auto parsed = store.GetBool(key);
+        if (!parsed)
+            return std::unexpected("launcher accessibility setting: " + parsed.error());
+        out = parsed->value_or(false);
+        return {};
+    };
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityHighContrastKey, preferences.accessibility.high_contrast_hud);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityToggleAimKey, preferences.accessibility.toggle_aim);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityToggleCrouchKey, preferences.accessibility.toggle_crouch);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityToggleSprintKey, preferences.accessibility.toggle_sprint);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+    if (auto ok = read_accessibility_bool(
+            kAccessibilityAudioCaptionsKey, preferences.accessibility.audio_cue_captions);
+        !ok)
+    {
+        return std::unexpected(std::move(ok).error());
+    }
+
+    preferences.graphics = runtime::GraphicsSettings::MakeRetailPs2();
+    if (const auto preset_val = store.GetString(kGraphicsPresetKey))
+    {
+        if (*preset_val == "ps2-classic")
+        {
+            preferences.graphics = runtime::GraphicsSettings::MakeRetailPs2();
+        }
+        else if (*preset_val == "enhanced-pc")
+        {
+            preferences.graphics = runtime::GraphicsSettings::MakeEnhancedPc();
+        }
+        else
+        {
+            return std::unexpected(
+                "launcher graphics preset must be ps2-classic or enhanced-pc");
+        }
+    }
+    auto render_scale = store.GetInt64(kGraphicsInternalScaleKey);
+    if (!render_scale)
+        return std::unexpected("launcher graphics render scale: " + render_scale.error());
+    if (render_scale->has_value())
+    {
+        if (**render_scale < static_cast<std::int64_t>(runtime::kMinRenderScalePercent) ||
+            **render_scale > static_cast<std::int64_t>(runtime::kMaxRenderScalePercent))
+        {
+            return std::unexpected(
+                "launcher graphics render scale must be between 100 and 200");
+        }
+        preferences.graphics.internal_scale_percent =
+            static_cast<std::uint32_t>(**render_scale);
+    }
+    const auto read_graphics_bool = [&](const std::string_view key, bool& out)
+        -> std::expected<void, std::string> {
+        auto parsed = store.GetBool(key);
+        if (!parsed)
+            return std::unexpected("launcher graphics setting: " + parsed.error());
+        if (parsed->has_value())
+            out = **parsed;
+        return {};
+    };
+    if (auto ok = read_graphics_bool(
+            kGraphicsEnhancedLightingKey, preferences.graphics.enhanced_lighting);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsActorContactShadowsKey, preferences.graphics.actor_contact_shadows);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsAnisotropicFilteringKey, preferences.graphics.anisotropic_filtering);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsFilmicTonemapKey, preferences.graphics.filmic_tonemap);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (auto ok = read_graphics_bool(
+            kGraphicsPcAdaptedTextKey, preferences.graphics.pc_adapted_text);
+        !ok)
+        return std::unexpected(std::move(ok).error());
+    if (const auto ui_style_val = store.GetString(kGraphicsUiStyleKey))
+    {
+        if (*ui_style_val == "custom-ipca")
+        {
+            preferences.graphics.ui_style = runtime::UiThemeStyle::CustomIpca;
+        }
+        else if (*ui_style_val == "vanilla-disc")
+        {
+            preferences.graphics.ui_style = runtime::UiThemeStyle::VanillaDisc;
+        }
+        else
+        {
+            return std::unexpected(
+                "launcher graphics ui style must be custom-ipca or vanilla-disc");
+        }
+    }
     return preferences;
 }
 
@@ -409,15 +553,70 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
         return std::unexpected(
             "launcher opening movie selection is not a valid UTF-8 config value");
     }
+    if (preferences.accessibility.ui_scale_percent < runtime::kMinAccessibilityUiScalePercent ||
+        preferences.accessibility.ui_scale_percent > runtime::kMaxAccessibilityUiScalePercent)
+    {
+        return std::unexpected("launcher accessibility ui scale must be between 100 and 200");
+    }
+    if (preferences.graphics.preset != runtime::RenderingPreset::RetailPs2 &&
+        preferences.graphics.preset != runtime::RenderingPreset::EnhancedPc)
+    {
+        return std::unexpected("launcher graphics preset is invalid");
+    }
+    if (preferences.graphics.internal_scale_percent < runtime::kMinRenderScalePercent ||
+        preferences.graphics.internal_scale_percent > runtime::kMaxRenderScalePercent)
+    {
+        return std::unexpected("launcher graphics render scale must be between 100 and 200");
+    }
+    if (preferences.graphics.ui_style != runtime::UiThemeStyle::CustomIpca &&
+        preferences.graphics.ui_style != runtime::UiThemeStyle::VanillaDisc)
+    {
+        return std::unexpected("launcher graphics ui style is invalid");
+    }
 
     auto existing = LoadExistingStore(config_path);
     if (!existing)
         return std::unexpected(std::move(existing).error());
 
+    const runtime::GraphicsSettings gfx_base =
+        preferences.graphics.preset == runtime::RenderingPreset::EnhancedPc
+            ? runtime::GraphicsSettings::MakeEnhancedPc()
+            : runtime::GraphicsSettings::MakeRetailPs2();
+    const bool write_gfx_preset = preferences.graphics.preset != runtime::RenderingPreset::RetailPs2;
+    const bool write_gfx_scale =
+        preferences.graphics.internal_scale_percent != gfx_base.internal_scale_percent;
+    const bool write_gfx_lighting =
+        preferences.graphics.enhanced_lighting != gfx_base.enhanced_lighting;
+    const bool write_gfx_shadows =
+        preferences.graphics.actor_contact_shadows != gfx_base.actor_contact_shadows;
+    const bool write_gfx_aniso =
+        preferences.graphics.anisotropic_filtering != gfx_base.anisotropic_filtering;
+    const bool write_gfx_filmic = preferences.graphics.filmic_tonemap != gfx_base.filmic_tonemap;
+    const bool write_gfx_pc_text =
+        preferences.graphics.pc_adapted_text != gfx_base.pc_adapted_text;
+    const bool write_gfx_ui_style =
+        preferences.graphics.ui_style != gfx_base.ui_style;
+
     std::string candidate;
     bool wrote_source = false;
     bool wrote_opening_movie_member = false;
     bool wrote_gamepad = false;
+    bool wrote_ui_scale = false;
+    bool wrote_high_contrast = false;
+    bool wrote_toggle_aim = false;
+    bool wrote_toggle_crouch = false;
+    bool wrote_toggle_sprint = false;
+    bool wrote_audio_captions = false;
+    bool wrote_gfx_preset = false;
+    bool wrote_gfx_scale = false;
+    bool wrote_gfx_lighting = false;
+    bool wrote_gfx_shadows = false;
+    bool wrote_gfx_aniso = false;
+    bool wrote_gfx_filmic = false;
+    bool wrote_gfx_pc_text = false;
+    bool wrote_gfx_ui_style = false;
+    const bool non_default_ui_scale =
+        preferences.accessibility.ui_scale_percent != runtime::kDefaultAccessibilityUiScalePercent;
     if (existing->has_value())
     {
         for (const runtime::ConfigEntry& entry : (**existing).entries())
@@ -448,6 +647,141 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
                 }
                 continue;
             }
+            if (entry.key == kAccessibilityUiScaleKey)
+            {
+                if (non_default_ui_scale)
+                {
+                    AppendEntry(candidate, kAccessibilityUiScaleKey,
+                        std::to_string(preferences.accessibility.ui_scale_percent));
+                    wrote_ui_scale = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityHighContrastKey)
+            {
+                if (preferences.accessibility.high_contrast_hud)
+                {
+                    AppendEntry(candidate, kAccessibilityHighContrastKey, "true");
+                    wrote_high_contrast = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityToggleAimKey)
+            {
+                if (preferences.accessibility.toggle_aim)
+                {
+                    AppendEntry(candidate, kAccessibilityToggleAimKey, "true");
+                    wrote_toggle_aim = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityToggleCrouchKey)
+            {
+                if (preferences.accessibility.toggle_crouch)
+                {
+                    AppendEntry(candidate, kAccessibilityToggleCrouchKey, "true");
+                    wrote_toggle_crouch = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityToggleSprintKey)
+            {
+                if (preferences.accessibility.toggle_sprint)
+                {
+                    AppendEntry(candidate, kAccessibilityToggleSprintKey, "true");
+                    wrote_toggle_sprint = true;
+                }
+                continue;
+            }
+            if (entry.key == kAccessibilityAudioCaptionsKey)
+            {
+                if (preferences.accessibility.audio_cue_captions)
+                {
+                    AppendEntry(candidate, kAccessibilityAudioCaptionsKey, "true");
+                    wrote_audio_captions = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsPresetKey)
+            {
+                if (write_gfx_preset)
+                {
+                    AppendEntry(candidate, kGraphicsPresetKey,
+                        runtime::RenderingPresetName(preferences.graphics.preset));
+                    wrote_gfx_preset = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsInternalScaleKey)
+            {
+                if (write_gfx_scale)
+                {
+                    AppendEntry(candidate, kGraphicsInternalScaleKey,
+                        std::to_string(preferences.graphics.internal_scale_percent));
+                    wrote_gfx_scale = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsEnhancedLightingKey)
+            {
+                if (write_gfx_lighting)
+                {
+                    AppendEntry(candidate, kGraphicsEnhancedLightingKey,
+                        preferences.graphics.enhanced_lighting ? "true" : "false");
+                    wrote_gfx_lighting = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsActorContactShadowsKey)
+            {
+                if (write_gfx_shadows)
+                {
+                    AppendEntry(candidate, kGraphicsActorContactShadowsKey,
+                        preferences.graphics.actor_contact_shadows ? "true" : "false");
+                    wrote_gfx_shadows = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsAnisotropicFilteringKey)
+            {
+                if (write_gfx_aniso)
+                {
+                    AppendEntry(candidate, kGraphicsAnisotropicFilteringKey,
+                        preferences.graphics.anisotropic_filtering ? "true" : "false");
+                    wrote_gfx_aniso = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsFilmicTonemapKey)
+            {
+                if (write_gfx_filmic)
+                {
+                    AppendEntry(candidate, kGraphicsFilmicTonemapKey,
+                        preferences.graphics.filmic_tonemap ? "true" : "false");
+                    wrote_gfx_filmic = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsPcAdaptedTextKey)
+            {
+                if (write_gfx_pc_text)
+                {
+                    AppendEntry(candidate, kGraphicsPcAdaptedTextKey,
+                        preferences.graphics.pc_adapted_text ? "true" : "false");
+                    wrote_gfx_pc_text = true;
+                }
+                continue;
+            }
+            if (entry.key == kGraphicsUiStyleKey)
+            {
+                if (write_gfx_ui_style)
+                {
+                    AppendEntry(candidate, kGraphicsUiStyleKey,
+                        runtime::UiThemeStyleName(preferences.graphics.ui_style));
+                    wrote_gfx_ui_style = true;
+                }
+                continue;
+            }
             AppendEntry(candidate, entry.key, entry.value);
         }
     }
@@ -461,6 +795,61 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     if (!wrote_gamepad)
     {
         AppendEntry(candidate, kGamepadEnabledKey, preferences.gamepad_enabled ? "true" : "false");
+    }
+    if (non_default_ui_scale && !wrote_ui_scale)
+    {
+        AppendEntry(candidate, kAccessibilityUiScaleKey,
+            std::to_string(preferences.accessibility.ui_scale_percent));
+    }
+    if (preferences.accessibility.high_contrast_hud && !wrote_high_contrast)
+        AppendEntry(candidate, kAccessibilityHighContrastKey, "true");
+    if (preferences.accessibility.toggle_aim && !wrote_toggle_aim)
+        AppendEntry(candidate, kAccessibilityToggleAimKey, "true");
+    if (preferences.accessibility.toggle_crouch && !wrote_toggle_crouch)
+        AppendEntry(candidate, kAccessibilityToggleCrouchKey, "true");
+    if (preferences.accessibility.toggle_sprint && !wrote_toggle_sprint)
+        AppendEntry(candidate, kAccessibilityToggleSprintKey, "true");
+    if (preferences.accessibility.audio_cue_captions && !wrote_audio_captions)
+        AppendEntry(candidate, kAccessibilityAudioCaptionsKey, "true");
+    if (write_gfx_preset && !wrote_gfx_preset)
+    {
+        AppendEntry(candidate, kGraphicsPresetKey,
+            runtime::RenderingPresetName(preferences.graphics.preset));
+    }
+    if (write_gfx_scale && !wrote_gfx_scale)
+    {
+        AppendEntry(candidate, kGraphicsInternalScaleKey,
+            std::to_string(preferences.graphics.internal_scale_percent));
+    }
+    if (write_gfx_lighting && !wrote_gfx_lighting)
+    {
+        AppendEntry(candidate, kGraphicsEnhancedLightingKey,
+            preferences.graphics.enhanced_lighting ? "true" : "false");
+    }
+    if (write_gfx_shadows && !wrote_gfx_shadows)
+    {
+        AppendEntry(candidate, kGraphicsActorContactShadowsKey,
+            preferences.graphics.actor_contact_shadows ? "true" : "false");
+    }
+    if (write_gfx_aniso && !wrote_gfx_aniso)
+    {
+        AppendEntry(candidate, kGraphicsAnisotropicFilteringKey,
+            preferences.graphics.anisotropic_filtering ? "true" : "false");
+    }
+    if (write_gfx_filmic && !wrote_gfx_filmic)
+    {
+        AppendEntry(candidate, kGraphicsFilmicTonemapKey,
+            preferences.graphics.filmic_tonemap ? "true" : "false");
+    }
+    if (write_gfx_pc_text && !wrote_gfx_pc_text)
+    {
+        AppendEntry(candidate, kGraphicsPcAdaptedTextKey,
+            preferences.graphics.pc_adapted_text ? "true" : "false");
+    }
+    if (write_gfx_ui_style && !wrote_gfx_ui_style)
+    {
+        AppendEntry(candidate, kGraphicsUiStyleKey,
+            runtime::UiThemeStyleName(preferences.graphics.ui_style));
     }
 
     auto validated = runtime::ParseConfigText(candidate);
@@ -488,5 +877,139 @@ std::expected<void, std::string> SaveLauncherPreferencesAtomically(
     if (!temporary)
         return std::unexpected(std::move(temporary).error());
     return ReplaceConfigFile(*temporary, config_path);
+}
+
+std::filesystem::path DefaultLauncherCrashSentinelPath(const std::filesystem::path& config_path)
+{
+    if (config_path.empty())
+        return {};
+    const std::filesystem::path leaf = config_path.filename();
+    if (leaf.empty() || leaf == "." || leaf == "..")
+        return {};
+    const std::filesystem::path parent = config_path.parent_path();
+    if (parent.empty())
+        return std::filesystem::path("openomega-session.sentinel");
+    return parent / "openomega-session.sentinel";
+}
+
+LauncherCrashRecoveryReport InspectLauncherCrashRecoveryStatus(
+    const std::filesystem::path& config_path) noexcept
+{
+    try
+    {
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        if (sentinel_path.empty())
+        {
+            return LauncherCrashRecoveryReport{
+                .status = LauncherCrashRecoveryStatus::Unavailable,
+                .consecutive_unclean_starts = 0U,
+            };
+        }
+
+        const auto inspected = runtime::InspectCrashRecoverySentinel(sentinel_path);
+        if (!inspected)
+        {
+            switch (inspected.error().code)
+            {
+            case runtime::CrashRecoveryErrorCode::MalformedSentinel:
+            case runtime::CrashRecoveryErrorCode::LimitExceeded:
+                return LauncherCrashRecoveryReport{
+                    .status = LauncherCrashRecoveryStatus::MalformedSentinel,
+                    .consecutive_unclean_starts = 1U,
+                };
+            case runtime::CrashRecoveryErrorCode::UnsafePath:
+            case runtime::CrashRecoveryErrorCode::IoError:
+                return LauncherCrashRecoveryReport{
+                    .status = LauncherCrashRecoveryStatus::Unavailable,
+                    .consecutive_unclean_starts = 0U,
+                };
+            }
+            return LauncherCrashRecoveryReport{
+                .status = LauncherCrashRecoveryStatus::Unavailable,
+                .consecutive_unclean_starts = 0U,
+            };
+        }
+
+        if (inspected->recommend_safe_mode)
+        {
+            return LauncherCrashRecoveryReport{
+                .status = LauncherCrashRecoveryStatus::SafeModeRecommended,
+                .consecutive_unclean_starts =
+                    inspected->consecutive_unclean_starts > 0U
+                        ? inspected->consecutive_unclean_starts
+                        : std::uint8_t{1U},
+            };
+        }
+
+        return LauncherCrashRecoveryReport{
+            .status = LauncherCrashRecoveryStatus::Clean,
+            .consecutive_unclean_starts = 0U,
+        };
+    }
+    catch (...)
+    {
+        return LauncherCrashRecoveryReport{
+            .status = LauncherCrashRecoveryStatus::Unavailable,
+            .consecutive_unclean_starts = 0U,
+        };
+    }
+}
+
+std::expected<runtime::CrashRecoveryInspection, std::string> InspectLauncherCrashRecovery(
+    const std::filesystem::path& config_path)
+{
+    try
+    {
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        if (sentinel_path.empty())
+        {
+            return std::unexpected(
+                std::string("launcher crash recovery: config path is unsafe or empty"));
+        }
+        auto inspected = runtime::InspectCrashRecoverySentinel(sentinel_path);
+        if (!inspected)
+        {
+            const std::string detail =
+                inspected.error().message.empty()
+                    ? std::string(runtime::CrashRecoveryErrorCodeName(inspected.error().code))
+                    : inspected.error().message;
+            return std::unexpected("launcher crash recovery: " + detail);
+        }
+        return *inspected;
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string("launcher crash recovery: unable to inspect crash recovery sentinel"));
+    }
+}
+
+std::expected<void, std::string> ClearLauncherCrashRecovery(
+    const std::filesystem::path& config_path)
+{
+    try
+    {
+        const std::filesystem::path sentinel_path = DefaultLauncherCrashSentinelPath(config_path);
+        if (sentinel_path.empty())
+        {
+            return std::unexpected(
+                std::string("launcher crash recovery: config path is unsafe or empty"));
+        }
+        auto cleared = runtime::MarkCleanShutdown(sentinel_path);
+        if (!cleared)
+        {
+            const std::string detail =
+                cleared.error().message.empty()
+                    ? std::string(runtime::CrashRecoveryErrorCodeName(cleared.error().code))
+                    : cleared.error().message;
+            return std::unexpected("launcher crash recovery: " + detail);
+        }
+        return {};
+    }
+    catch (...)
+    {
+        return std::unexpected(
+            std::string("launcher crash recovery: unable to clear crash recovery sentinel"));
+    }
 }
 } // namespace omega::launcher

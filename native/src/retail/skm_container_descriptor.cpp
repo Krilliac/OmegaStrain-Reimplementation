@@ -155,6 +155,8 @@ asset::DecodeResult<SkmContainerDescriptor> InspectSkmContainer(
     // bounded by kMaximumChunkCount; contain that here rather than let it escape this
     // DecodeResult-typed boundary as a raw exception.
     std::uint64_t payload_offset = aligned_header_bytes;
+    std::uint64_t total_qwords = 0;
+    std::uint64_t total_secondaries = 0;
     try
     {
         descriptor.chunks.reserve(chunk_count);
@@ -205,6 +207,9 @@ asset::DecodeResult<SkmContainerDescriptor> InspectSkmContainer(
                 .observed_secondary_count = secondary_count,
                 .payload_region = {.offset = payload_offset, .size = payload_bytes},
             });
+            // Bounded by 61 chunks of at most 55 qwords and 30 secondaries; cannot overflow.
+            total_qwords += qword_count;
+            total_secondaries += secondary_count;
             payload_offset = payload_end;
         }
     }
@@ -237,6 +242,11 @@ asset::DecodeResult<SkmContainerDescriptor> InspectSkmContainer(
         }
     }
 
+    descriptor.payload_region = {
+        .offset = aligned_header_bytes, .size = payload_offset - aligned_header_bytes};
+    descriptor.tail_region = {.offset = payload_offset, .size = bytes.size() - payload_offset};
+    descriptor.total_qword_count = total_qwords;
+    descriptor.total_secondary_count = total_secondaries;
     descriptor.logical_extent = ObservedExtent{
         .observed_bytes = payload_offset,
         .input_bytes = bytes.size(),

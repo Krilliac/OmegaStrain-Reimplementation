@@ -6,6 +6,8 @@
 #include "omega/persistence/native_save_path.h"
 #include "omega/runtime/content_startup.h"
 #include "omega/runtime/content_startup_diagnostic.h"
+#include "omega/runtime/cooked_sandbox_loader.h"
+#include "omega/runtime/crash_recovery_sentinel.h"
 #include "omega/runtime/launch_options.h"
 #include "omega/runtime/runtime_config_discovery.h"
 #include "omega/runtime/runtime_settings.h"
@@ -54,6 +56,24 @@ namespace
     return std::filesystem::path(value);
 }
 #endif
+
+[[nodiscard]] bool ReadDiagnosticSummaryEnvFlag() noexcept
+{
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const wchar_t* const value = _wgetenv(L"OPENOMEGA_DIAGNOSTIC_SUMMARY");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    return value != nullptr && std::wstring_view{value} == L"1";
+#else
+    const char* const value = std::getenv("OPENOMEGA_DIAGNOSTIC_SUMMARY");
+    return value != nullptr && std::string_view{value} == "1";
+#endif
+}
 
 [[nodiscard]] std::expected<std::optional<std::filesystem::path>, std::string>
 CaptureDefaultRuntimeConfigPath()
@@ -110,6 +130,68 @@ CaptureDefaultNativeSavePath()
             "native persistence default path: unable to resolve native-save path");
     }
 }
+
+// [game/main thread, startup] Resolves the sibling crash-recovery sentinel path
+// next to the platform default runtime configuration file, matching the
+// launcher's DefaultLauncherCrashSentinelPath layout. Falls back to the
+// native-save parent directory only if the default config path is unavailable.
+[[nodiscard]] std::optional<std::filesystem::path> ResolveCrashSentinelPath(
+    const std::optional<std::filesystem::path>& default_runtime_config_path,
+    const std::filesystem::path& native_save_parent) noexcept
+{
+    try
+    {
+        if (default_runtime_config_path && !default_runtime_config_path->empty())
+        {
+            const std::filesystem::path parent =
+                default_runtime_config_path->parent_path();
+            if (!parent.empty())
+                return parent / "openomega-session.sentinel";
+        }
+        else
+        {
+            auto discovered = CaptureDefaultRuntimeConfigPath();
+            if (discovered && *discovered && !(*discovered)->empty())
+            {
+                const std::filesystem::path parent = (*discovered)->parent_path();
+                if (!parent.empty())
+                    return parent / "openomega-session.sentinel";
+            }
+        }
+        if (!native_save_parent.empty())
+            return native_save_parent / "openomega-session.sentinel";
+    }
+    catch (...)
+    {
+    }
+    return std::nullopt;
+}
+
+// [game/main thread, startup-to-shutdown] Non-copyable, non-movable RAII guard
+// owning the active session's crash-recovery sentinel path. Any normal return
+// path from main() clears the sentinel via MarkCleanShutdown; an abnormal crash
+// or abort skips unwinding and leaves the active sentinel on disk.
+class CrashRecoveryScopeGuard final
+{
+public:
+    explicit CrashRecoveryScopeGuard(std::filesystem::path sentinel_path) noexcept
+        : sentinel_path_(std::move(sentinel_path))
+    {
+    }
+
+    CrashRecoveryScopeGuard(const CrashRecoveryScopeGuard&) = delete;
+    CrashRecoveryScopeGuard& operator=(const CrashRecoveryScopeGuard&) = delete;
+    CrashRecoveryScopeGuard(CrashRecoveryScopeGuard&&) = delete;
+    CrashRecoveryScopeGuard& operator=(CrashRecoveryScopeGuard&&) = delete;
+
+    ~CrashRecoveryScopeGuard() noexcept
+    {
+        static_cast<void>(omega::runtime::MarkCleanShutdown(sentinel_path_));
+    }
+
+private:
+    std::filesystem::path sentinel_path_;
+};
 
 void PresentStartupFailureDialogAfterStderr(
     const omega::app::StartupFailureStage stage,
@@ -607,47 +689,77 @@ int main(const int argc, char** argv)
         return EXIT_FAILURE;
     }
 
-    auto content_profile = omega::runtime::ResolveContentLaunchProfile(*options, *config);
-    if (!content_profile)
+    std::optional<omega::runtime::CookedSandboxScene> cooked_sandbox_scene;
+    std::optional<omega::runtime::ContentStartupState> content_storage;
+    if (options->cooked_package_path)
     {
-        PrintContentLaunchProfileError(content_profile.error());
-        return EXIT_FAILURE;
-    }
-    options->data_root.reset();
-    options->level_code.reset();
-    if (content_profile->has_value())
-    {
-        options->data_root = (*content_profile)->data_root;
-        options->level_code = (*content_profile)->level_code;
-        if (!options->opening_movie_path && !options->opening_movie_member)
+        auto loaded_cooked = omega::runtime::LoadCookedSandboxSceneFromFile(
+            *options->cooked_package_path);
+        if (!loaded_cooked)
         {
-            options->opening_movie_member =
-                (*content_profile)->opening_movie_member;
+            PrintApplicationStartupError(
+                "cooked sandbox package: " + loaded_cooked.error());
+            return EXIT_FAILURE;
+        }
+        std::cout << "OpenOmega cooked sandbox: spatial_meshes="
+                  << loaded_cooked->spatial_chunk_count
+                  << " audio_clips=" << loaded_cooked->audio_chunk_count
+                  << " chunks=" << loaded_cooked->total_package_chunks << '\n';
+        cooked_sandbox_scene.emplace(std::move(*loaded_cooked));
+        content_storage.emplace();
+    }
+    else
+    {
+        auto content_profile = omega::runtime::ResolveContentLaunchProfile(*options, *config);
+        if (!content_profile)
+        {
+            PrintContentLaunchProfileError(content_profile.error());
+            return EXIT_FAILURE;
+        }
+        options->data_root.reset();
+        options->level_code.reset();
+        if (content_profile->has_value())
+        {
+            options->data_root = (*content_profile)->data_root;
+            options->level_code = (*content_profile)->level_code;
+            if (!options->opening_movie_path && !options->opening_movie_member)
+            {
+                options->opening_movie_member =
+                    (*content_profile)->opening_movie_member;
+            }
+        }
+
+        auto startup = omega::runtime::StartContent(*options);
+        if (!startup)
+        {
+            PrintContentError(startup.error());
+            return EXIT_FAILURE;
+        }
+        content_storage.emplace(std::move(*startup));
+        const omega::runtime::ContentStartupState& content = *content_storage;
+        if (content.game_data)
+        {
+            std::cout << "OpenOmega content: build="
+                      << omega::content::RetailBuildName(content.game_data->identity().build)
+                      << " executable=" << content.game_data->identity().boot_executable << '\n';
+
+            if (content.level_manifest && content.level_content)
+            {
+                std::cout << "OpenOmega level: code=" << *options->level_code
+                           << " terrain_cells=" << content.level_manifest->terrain_cells.size()
+                           << " spatial_meshes="
+                           << content.level_content->spatial.terrain_cells.size()
+                           << " view="
+                           << (options->canonical_level_view
+                                   ? "developer-canonical-level-viewer"
+                                   : (options->sandbox_3d
+                                             ? "developer-3d-sandbox"
+                                             : "synthetic-spatial-wireframe"))
+                           << '\n';
+            }
         }
     }
-
-    auto startup = omega::runtime::StartContent(*options);
-    if (!startup)
-    {
-        PrintContentError(startup.error());
-        return EXIT_FAILURE;
-    }
-    auto content = std::move(*startup);
-    if (content.game_data)
-    {
-        std::cout << "OpenOmega content: build="
-                  << omega::content::RetailBuildName(content.game_data->identity().build)
-                  << " executable=" << content.game_data->identity().boot_executable << '\n';
-
-        if (content.level_manifest && content.level_content)
-        {
-            std::cout << "OpenOmega level: code=" << *options->level_code
-                       << " terrain_cells=" << content.level_manifest->terrain_cells.size()
-                       << " spatial_meshes="
-                       << content.level_content->spatial.terrain_cells.size()
-                       << " view=synthetic-spatial-wireframe\n";
-        }
-    }
+    omega::runtime::ContentStartupState& content = *content_storage;
 
     if (options->probe_only)
     {
@@ -661,6 +773,7 @@ int main(const int argc, char** argv)
         PrintNativePersistencePathError(native_save_path.error());
         return EXIT_FAILURE;
     }
+    const std::filesystem::path native_save_parent = native_save_path->parent_path();
     auto native_persistence =
         omega::app::NativePersistence::Bootstrap(std::move(*native_save_path));
     if (!native_persistence)
@@ -697,11 +810,75 @@ int main(const int argc, char** argv)
         }
     }
     std::cout << "OpenOmega native persistence: profiles=" << startup_profile_count << '\n';
+    if (options->mp_host_port)
+    {
+        std::cout << "OpenOmega multiplayer sandbox: mode=host port="
+                  << *options->mp_host_port;
+        if (options->mp_player_name)
+            std::cout << " name=" << *options->mp_player_name;
+        std::cout << '\n';
+    }
+    else if (options->mp_join_target)
+    {
+        std::cout << "OpenOmega multiplayer sandbox: mode=join host="
+                  << options->mp_join_target->CanonicalHost()
+                  << " port=" << options->mp_join_target->port;
+        if (options->mp_player_name)
+            std::cout << " name=" << *options->mp_player_name;
+        std::cout << '\n';
+    }
+
+    std::optional<std::filesystem::path> crash_sentinel_path =
+        ResolveCrashSentinelPath(default_profile_path, native_save_parent);
 
     if (options->frame_limit == 0)
     {
+        if (crash_sentinel_path)
+        {
+            const auto inspection =
+                omega::runtime::InspectCrashRecoverySentinel(*crash_sentinel_path);
+            if (inspection)
+            {
+                if (inspection->recommend_safe_mode)
+                {
+                    std::cout << "OpenOmega crash recovery: prior unclean exit detected; "
+                                 "safe mode recommended (prior_unclean_starts="
+                              << static_cast<unsigned int>(
+                                     inspection->consecutive_unclean_starts)
+                              << ")\n";
+                }
+            }
+            else if (inspection.error().code ==
+                         omega::runtime::CrashRecoveryErrorCode::MalformedSentinel ||
+                     inspection.error().code ==
+                         omega::runtime::CrashRecoveryErrorCode::LimitExceeded)
+            {
+                std::cout << "OpenOmega crash recovery: prior unclean exit detected; "
+                             "safe mode recommended (prior_unclean_starts=1)\n";
+            }
+        }
         std::cout << "OpenOmega native shell: rendered_frames=0\n";
         return EXIT_SUCCESS;
+    }
+
+    std::optional<CrashRecoveryScopeGuard> crash_recovery_guard;
+    if (crash_sentinel_path)
+    {
+        const auto session =
+            omega::runtime::BeginCrashRecoverySession(*crash_sentinel_path);
+        if (session)
+        {
+            crash_recovery_guard.emplace(std::move(*crash_sentinel_path));
+            if (session->prior_unclean_exit)
+            {
+                *settings = omega::runtime::ApplySafeModeDefaults(*settings);
+                std::cout << "OpenOmega crash recovery: safe mode enabled "
+                             "(consecutive_unclean_starts="
+                          << static_cast<unsigned int>(
+                                 session->consecutive_unclean_starts)
+                          << ")\n";
+            }
+        }
     }
 
 #if defined(OMEGA_GPU_DEBUG)
@@ -746,18 +923,39 @@ int main(const int argc, char** argv)
         }
     }
 
+    const omega::app::SdlGpuPresentationMode gpu_presentation_mode =
+        options->headless ? omega::app::SdlGpuPresentationMode::HeadlessOffscreen
+                          : omega::app::SdlGpuPresentationMode::Windowed;
     auto app = [&]() -> std::expected<omega::app::OmegaApp, std::string> {
         if (opening_movie_source)
         {
             return omega::app::OmegaApp::Create(std::move(*config), *settings,
                 std::move(content), std::move(*native_persistence), debug_device,
                 options->front_end_presentation_mode,
-                std::move(*opening_movie_source));
+                std::move(*opening_movie_source),
+                options->canonical_level_view,
+                options->sandbox_3d,
+                std::move(cooked_sandbox_scene),
+                options->cooked_package_path,
+                options->mp_host_port,
+                options->mp_join_target,
+                options->input_profile_path,
+                options->mp_player_name,
+                gpu_presentation_mode);
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
             options->front_end_presentation_mode,
-            std::move(options->opening_movie_path));
+            std::move(options->opening_movie_path),
+            options->canonical_level_view,
+            options->sandbox_3d,
+            std::move(cooked_sandbox_scene),
+            options->cooked_package_path,
+            options->mp_host_port,
+            options->mp_join_target,
+            options->input_profile_path,
+            options->mp_player_name,
+            gpu_presentation_mode);
     }();
     if (!app)
     {
@@ -834,7 +1032,7 @@ int main(const int argc, char** argv)
             ? omega::app::OmegaAppStartMode::ProjectDiagnosticPlay
             : omega::app::OmegaAppStartMode::CurrentFrontEnd;
     auto run = app->Run(
-        options->frame_limit, options->screenshot_frame, start_mode);
+        options->frame_limit, options->screenshot_frame, start_mode, options->fixed_capture_step);
     if (!run)
     {
         std::cerr << "runtime loop: " << run.error() << '\n';
@@ -846,9 +1044,25 @@ int main(const int argc, char** argv)
               << " input_frames=" << run->input_frames
               << " audio_callbacks=" << run->audio_callback_count
               << " audio_frames_provided=" << run->audio_frames_provided << '\n';
+    if (options->diagnostic_summary ||
+        (options->front_end_presentation_mode ==
+             omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+         ReadDiagnosticSummaryEnvFlag()))
+    {
+        std::cout << "OpenOmega diagnostic summary: "
+                  << app->BuildDiagnosticSummaryJson(*run) << '\n';
+    }
     if (options->frame_limit >= 0 && run->rendered_frames != options->frame_limit)
     {
         std::cerr << "runtime loop ended before the requested frame limit\n";
+        return EXIT_FAILURE;
+    }
+    if (options->fixed_capture_step &&
+        (run->executed_simulation_steps != static_cast<std::uint64_t>(options->frame_limit) ||
+            run->planned_simulation_steps != run->executed_simulation_steps ||
+            run->input_frames != run->executed_simulation_steps))
+    {
+        std::cerr << "fixed capture did not advance exactly once per frame\n";
         return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;

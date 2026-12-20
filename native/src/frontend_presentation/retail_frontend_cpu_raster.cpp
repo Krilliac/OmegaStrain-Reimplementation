@@ -337,27 +337,23 @@ BuildOwnedFrame(const RasterScratch& scratch) noexcept
     }
     return frame;
 }
-} // namespace
 
-RetailFrontEndRasterResult RasterizeRetailFrontEndTriangles(
+constexpr ScreenSpaceClipRect kFullFrame{
+    .left = 0, .top = 0,
+    .right = static_cast<std::int32_t>(kCanonicalRasterWidth),
+    .bottom = static_cast<std::int32_t>(kCanonicalRasterHeight),
+};
+constexpr std::uint32_t kBandHeight = 16U;
+static_assert(kCanonicalRasterHeight % kBandHeight == 0U);
+constexpr std::uint32_t kBandCount = kCanonicalRasterHeight / kBandHeight;
+
+// Work on a half-open set of rows. Every row sees the complete input in its
+// original order, including overlapping translucent triangles and depth ties.
+[[nodiscard]] std::expected<void, RetailFrontEndRasterError> DrawRows(
     const std::span<const RetailFrontEndRasterTriangle> triangles,
-    const RgbaF clear_color,
-    const RetailFrontEndRasterLimits limits) noexcept
+    RasterScratch& scratch, const ScreenSpaceClipRect clip,
+    const std::uint64_t sample_limit) noexcept
 {
-    const auto valid = ValidateInputs(triangles, clear_color, limits);
-    if (!valid)
-        return std::unexpected(valid.error());
-
-    const auto scratch = AcquireClearedScratch(clear_color);
-    if (!scratch)
-        return std::unexpected(scratch.error());
-
-    constexpr ScreenSpaceClipRect clip{
-        .left = 0,
-        .top = 0,
-        .right = static_cast<std::int32_t>(kCanonicalRasterWidth),
-        .bottom = static_cast<std::int32_t>(kCanonicalRasterHeight),
-    };
     std::uint64_t covered_samples = 0U;
     // A frontend screen draws long runs of triangles from one binding, and a
     // binding is immutable for the whole call, so the validated layout is
@@ -407,16 +403,15 @@ RetailFrontEndRasterResult RasterizeRetailFrontEndTriangles(
             validated = &*validated_texture;
         }
 
-        const std::uint64_t remaining =
-            limits.maximum_covered_samples - covered_samples;
+        const std::uint64_t remaining = sample_limit - covered_samples;
         const std::uint64_t kernel_budget = std::min(
             std::max(remaining, std::uint64_t{1U}),
             kScreenSpaceTriangleMaximumCoveredPixels);
         TriangleVisitorContext context{
-            .scratch = *scratch,
+            .scratch = &scratch,
             .texture = validated,
             .covered_before_triangle = covered_samples,
-            .maximum_covered_samples = limits.maximum_covered_samples,
+            .maximum_covered_samples = sample_limit,
         };
         const auto rendered = RasterizeScreenSpaceTriangle(
             kernel_vertices, clip, VisitTriangleSample, &context,
@@ -441,7 +436,101 @@ RetailFrontEndRasterResult RasterizeRetailFrontEndTriangles(
         }
         covered_samples += rendered->covered_pixel_count;
     }
+    return {};
+}
 
+struct RasterBands final
+{
+    std::span<const RetailFrontEndRasterTriangle> triangles;
+    RasterScratch& scratch;
+    std::array<std::uint64_t, kBandCount> budgets{};
+    std::array<bool, kBandCount> completed{};
+};
+
+// Derive disjoint work budgets from conservative boxes. Coordinates have
+// passed finite validation. Clamp before integer conversion and leave one
+// column of slack for the kernel's interpolated edge intersections.
+[[nodiscard]] bool PlanBands(RasterBands& bands, const std::uint64_t limit) noexcept
+{
+    if (bands.triangles.size() > 4096U)
+        return false;
+    std::uint64_t total = 0U;
+    for (const auto& triangle : bands.triangles)
+    {
+        const auto& v = triangle.vertices;
+        const auto column = [](const double x) {
+            return static_cast<std::uint32_t>(std::clamp(x, 0.0,
+                static_cast<double>(kCanonicalRasterWidth)));
+        };
+        const auto row = [](const float y) {
+            return static_cast<std::uint32_t>(std::clamp(std::ceil(y), 0.0F,
+                static_cast<float>(kCanonicalRasterHeight)));
+        };
+        const auto left = column(std::floor(std::min({v[0].x, v[1].x, v[2].x})) - 1.0);
+        const auto right = column(std::ceil(std::max({v[0].x, v[1].x, v[2].x})) + 1.0);
+        const auto top = row(std::min({v[0].y, v[1].y, v[2].y}));
+        const auto bottom = row(std::max({v[0].y, v[1].y, v[2].y}));
+        // Reserve room for the serial error path. A tight budget always
+        // retains the kernel's exact whole-frame coverage checks.
+        total += (right - left) * (bottom - top);
+        if (total > limit / 2U)
+            return false;
+        for (auto y = top; y < bottom;)
+        {
+            const auto band = y / kBandHeight;
+            const auto end = std::min(bottom, (band + 1U) * kBandHeight);
+            bands.budgets[band] += (end - y) * (right - left);
+            y = end;
+        }
+    }
+    return total >= kCanonicalRasterWidth * kCanonicalRasterHeight / 2U;
+}
+
+void DrawBand(void* const context, const std::uint32_t index) noexcept
+{
+    auto& bands = *static_cast<RasterBands*>(context);
+    if (index >= kBandCount)
+        return;
+    auto clip = kFullFrame;
+    clip.top = static_cast<std::int32_t>(index * kBandHeight);
+    clip.bottom = static_cast<std::int32_t>((index + 1U) * kBandHeight);
+    bands.completed[index] =
+        DrawRows(bands.triangles, bands.scratch, clip, bands.budgets[index]).has_value();
+}
+} // namespace
+
+RetailFrontEndRasterResult RasterizeRetailFrontEndTriangles(
+    const std::span<const RetailFrontEndRasterTriangle> triangles,
+    const RgbaF clear_color, const RetailFrontEndRasterLimits limits,
+    const RetailFrontEndRasterExecutor executor) noexcept
+{
+    const auto valid = ValidateInputs(triangles, clear_color, limits);
+    if (!valid)
+        return std::unexpected(valid.error());
+
+    auto scratch = AcquireClearedScratch(clear_color);
+    if (!scratch)
+        return std::unexpected(scratch.error());
+    if (executor.dispatch)
+    {
+        RasterBands bands{.triangles = triangles, .scratch = **scratch};
+        if (PlanBands(bands, limits.maximum_covered_samples))
+        {
+            executor.dispatch(executor.context, kBandCount, DrawBand, &bands);
+            if (std::ranges::all_of(bands.completed, [](bool ok) { return ok; }))
+                return BuildOwnedFrame(**scratch);
+            // An incomplete dispatch or kernel error cannot publish partial
+            // pixels. Restart in submission order for the original error code.
+            scratch = AcquireClearedScratch(clear_color);
+            if (!scratch)
+                return std::unexpected(scratch.error());
+        }
+    }
+
+    const auto drawn = DrawRows(triangles, **scratch, kFullFrame,
+        limits.maximum_covered_samples);
+    if (!drawn)
+        return std::unexpected(drawn.error());
     return BuildOwnedFrame(**scratch);
 }
 } // namespace omega::frontend::presentation

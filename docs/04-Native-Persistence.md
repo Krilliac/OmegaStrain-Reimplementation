@@ -371,6 +371,45 @@ proves only the native transactional/session boundary. It does not establish ret
 character-customization, campaign, checkpoint, mission/level catalog or selection, spawn,
 simulation, world-state, continuation, networking, or behavioral-parity semantics.
 
+## Mounted PC diagnostic checkpoints
+
+The app host uses separate version-one records for explicit F6 and F7
+actions in offline mounted play. The two preparation markers above retain
+their original formats. Inspection views use a separate key namespace.
+
+- Direct diagnostic launches without active identities use
+  `viewer/checkpoints/guest/<level>`. A confirmed character uses
+  `viewer/checkpoints/<profile>/<character>/<level>`. Level codes use
+  lowercase ASCII. A partial identity cannot select either disk slot.
+- A record starts with the four ASCII bytes `OOCP`, little-endian 16-bit
+  version 1 and little-endian 16-bit payload length. Two 32-byte fields
+  bind it to its canonical key and the initial scene. The dynamic payload
+  is capped at 16 KiB. The final 32 bytes are SHA-256 over the preceding
+  bytes. These digests detect inconsistencies. They provide no authentication.
+- At level creation the host fingerprints the ordered collision and cover
+  data, mission topology, initial placements, trigger definitions, patrols,
+  NPC tuning and weapon and inventory templates. The calculation uses a
+  versioned sequence of 64 KiB blocks. Both mount types use the same
+  canonical values. Paths, texture handles and GPU state stay out.
+- If an automatic offline start moves to a lower floor, the viewer
+  calculates both scene fingerprints from the mounted level. Only the
+  starting position and the default zone placement differ. A match to
+  the earlier layout restores its zone with the saved activation state.
+  The next F6 uses that layout until a fresh start or a different layout
+  is loaded. No layout flag or zone coordinates come from the payload.
+- The payload stores changing fields in explicit little-endian order.
+  Decode starts with the current scene's static templates. It checks
+  references, counts, finite values, inventory rules and a copy of the
+  mission graph before publishing a candidate. F7 never commits a record.
+- F6 keeps the session copy on storage failure. Identical saves do not
+  advance the generation. New and replacement writes use `MustBeAbsent`
+  and `ExactRevision` respectively. Incompatible, damaged and future
+  records are preserved. A separate native data root can hold a different
+  scene revision. The viewer never edits the mounted source.
+
+See [PC controls](PC-Controls.md#resume-offline-play-on-pc) for status
+messages and how to resume a saved level.
+
 ## Native directory and startup contract
 
 The executable captures environment roots once at the application boundary and passes them to the

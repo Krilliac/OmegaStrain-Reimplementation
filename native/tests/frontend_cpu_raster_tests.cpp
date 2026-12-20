@@ -4,6 +4,7 @@
 #include "omega/frontend_presentation/screen_space_triangle_kernel.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -42,6 +44,7 @@ using omega::content::FrontEndTextureBinding;
 using omega::content::detail::FrontEndScreenBundleTestAccess;
 using omega::frontend::RgbaF;
 using presentation::RetailFrontEndRasterError;
+using presentation::RetailFrontEndRasterExecutor;
 using presentation::RetailFrontEndRasterLimits;
 using presentation::RetailFrontEndRasterResult;
 using presentation::RetailFrontEndRasterTriangle;
@@ -389,6 +392,271 @@ void TestMalformedFiniteAndLimits()
         "malformed borrowed texture storage returns one identity-free category");
 }
 
+struct DispatchProbe final
+{
+    std::uint32_t calls = 0U;
+    std::uint32_t bands = 0U;
+    std::uint32_t launch_failures = 0U;
+    std::atomic<std::uint32_t> visits{0U};
+    std::atomic<std::uint32_t> participating_threads{0U};
+};
+
+void ReverseDispatch(void* const context, const std::uint32_t count,
+    const RetailFrontEndRasterExecutor::Work work,
+    void* const work_context) noexcept
+{
+    auto& probe = *static_cast<DispatchProbe*>(context);
+    ++probe.calls;
+    probe.bands = count;
+    for (std::uint32_t index = count; index != 0U; --index)
+    {
+        work(work_context, index - 1U);
+        probe.visits.fetch_add(1U, std::memory_order_relaxed);
+    }
+}
+
+void ThreadedDispatch(void* const context, const std::uint32_t count,
+    const RetailFrontEndRasterExecutor::Work work,
+    void* const work_context) noexcept
+{
+    auto& probe = *static_cast<DispatchProbe*>(context);
+    ++probe.calls;
+    probe.bands = count;
+    constexpr std::uint32_t lanes = 4U;
+    std::array<std::thread, lanes> threads;
+    std::uint32_t launched = 0U;
+    const auto run_lane = [&](const std::uint32_t lane) noexcept {
+        probe.participating_threads.fetch_add(1U, std::memory_order_relaxed);
+        for (std::uint32_t index = lane; index < count; index += lanes)
+        {
+            work(work_context, index);
+            probe.visits.fetch_add(1U, std::memory_order_relaxed);
+        }
+    };
+    try
+    {
+        for (; launched < lanes; ++launched)
+            threads[launched] = std::thread(run_lane, launched);
+    }
+    catch (...)
+    {
+        ++probe.launch_failures;
+        // Preserve the synchronous executor contract even on host exhaustion.
+        for (std::uint32_t lane = launched; lane < lanes; ++lane)
+            run_lane(lane);
+    }
+    for (std::uint32_t lane = 0U; lane < launched; ++lane)
+        threads[lane].join();
+}
+
+void IncompleteDispatch(void* const context, const std::uint32_t count,
+    const RetailFrontEndRasterExecutor::Work work,
+    void* const work_context) noexcept
+{
+    auto& probe = *static_cast<DispatchProbe*>(context);
+    ++probe.calls;
+    probe.bands = count;
+    // Deliberately violate the executor contract to exercise fail-closed retry.
+    for (std::uint32_t index = 0U; index + 1U < count; ++index)
+    {
+        work(work_context, index);
+        probe.visits.fetch_add(1U, std::memory_order_relaxed);
+    }
+}
+
+[[nodiscard]] std::array<RetailFrontEndRasterTriangle, 2U> FullScreenPair(
+    const float depth, const RgbaF color,
+    const FrontEndTextureBinding* const texture = nullptr)
+{
+    const auto top_left = MakeVertex(0.0F, 0.0F, depth, color, -0.25F, 0.125F);
+    const auto top_right = MakeVertex(640.0F, 0.0F, depth, color, 1.75F, 0.125F);
+    const auto bottom_left = MakeVertex(0.0F, 448.0F, depth, color, -0.25F, 1.5F);
+    const auto bottom_right = MakeVertex(640.0F, 448.0F, depth, color, 1.75F, 1.5F);
+    return {
+        RetailFrontEndRasterTriangle{
+            .vertices = {top_left, top_right, bottom_left}, .texture = texture},
+        RetailFrontEndRasterTriangle{
+            .vertices = {top_right, bottom_right, bottom_left}, .texture = texture},
+    };
+}
+
+void TestBandExecutorOrderThreadingAndOwnership()
+{
+    const auto texture = FrontEndScreenBundleTestAccess::MakeTexture(
+        IndexedImageIR{
+            .width = 2U,
+            .height = 2U,
+            .source_encoding = IndexedImageEncoding::Indexed4,
+            .indices = {0U, 1U, 2U, 3U},
+            .palette = {RawGsRgba8{255U, 0U, 0U, 128U},
+                RawGsRgba8{0U, 255U, 0U, 64U},
+                RawGsRgba8{0U, 0U, 255U, 32U},
+                RawGsRgba8{255U, 255U, 255U, 96U},
+                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}},
+        },
+        IndexedImageEncoding::Indexed4,
+        FrontEndTextureAlphaMode::UsesPaletteAlpha);
+    std::vector<RetailFrontEndRasterTriangle> scene;
+    const auto append_layer = [&](const float depth, const RgbaF color,
+                                  const FrontEndTextureBinding* binding) {
+        const auto pair = FullScreenPair(depth, color, binding);
+        scene.insert(scene.end(), pair.begin(), pair.end());
+    };
+    append_layer(1.0F, RgbaF{0.2F, 0.4F, 0.8F, 1.0F}, nullptr);
+    append_layer(2.0F, RgbaF{0.8F, 0.6F, 0.9F, 0.5F}, &texture);
+    append_layer(1.0F, RgbaF{1.0F, 0.0F, 0.0F, 1.0F}, nullptr);
+    append_layer(2.0F, RgbaF{0.1F, 0.9F, 0.3F, 0.25F}, nullptr);
+    append_layer(100.0F, RgbaF{1.0F, 1.0F, 1.0F, 0.0F}, nullptr);
+    append_layer(3.0F, RgbaF{0.8F, 0.6F, 0.9F, 0.125F}, &texture);
+    constexpr RgbaF clear{0.05F, 0.1F, 0.15F, 0.2F};
+    const auto serial = presentation::RasterizeRetailFrontEndTriangles(scene, clear);
+    Check(serial.has_value(), "the generated full-screen layered reference succeeds");
+    for (std::uint32_t repeat = 0U; repeat < 3U; ++repeat)
+    {
+        DispatchProbe reverse_probe;
+        const auto reverse = presentation::RasterizeRetailFrontEndTriangles(
+            scene, clear, {}, {&reverse_probe, ReverseDispatch});
+        Check(reverse_probe.calls == 1U && reverse_probe.bands > 1U &&
+                reverse_probe.visits.load() == reverse_probe.bands,
+            "large frames dispatch multiple bands exactly once in reverse order");
+        Check(reverse && reverse == serial,
+            "reverse bands preserve every textured, blended and depth-tested byte");
+
+        DispatchProbe threaded_probe;
+        const auto threaded = presentation::RasterizeRetailFrontEndTriangles(
+            scene, clear, {}, {&threaded_probe, ThreadedDispatch});
+        Check(threaded_probe.calls == 1U && threaded_probe.bands > 1U &&
+                threaded_probe.visits.load() == threaded_probe.bands &&
+                threaded_probe.participating_threads.load() == 4U &&
+                threaded_probe.launch_failures == 0U,
+            "the full-screen fixture executes the band work on real joined threads");
+        Check(threaded && threaded == serial,
+            "threaded bands are byte-identical across all rows and shared edges");
+        const auto cleared = presentation::RasterizeRetailFrontEndTriangles({}, RgbaF{});
+        Check(cleared && threaded == serial,
+            "subsequent scratch reuse cannot alter the owned threaded result");
+    }
+}
+
+void TestBandExecutorFallbackAndFailures()
+{
+    constexpr RgbaF clear{0.1F, 0.2F, 0.3F, 0.4F};
+    const auto pair = FullScreenPair(1.0F, RgbaF{1.0F, 0.5F, 0.25F, 0.5F});
+    const std::span<const RetailFrontEndRasterTriangle> half_screen(pair.data(), 1U);
+    DispatchProbe probe;
+    const RetailFrontEndRasterExecutor executor{&probe, ReverseDispatch};
+    Check(presentation::RasterizeRetailFrontEndTriangles({}, clear, {}, executor) ==
+            presentation::RasterizeRetailFrontEndTriangles({}, clear),
+        "an empty executor render preserves the clear-only frame");
+    const std::array small{OnePixelTriangle(2.0F, 3.0F, 1.0F,
+        RgbaF{1.0F, 0.5F, 0.25F, 0.5F})};
+    Check(presentation::RasterizeRetailFrontEndTriangles(small, clear, {}, executor) ==
+            presentation::RasterizeRetailFrontEndTriangles(small, clear),
+        "a small workload preserves the serial result");
+    Check(probe.calls == 0U, "empty and small workloads do not dispatch");
+
+    auto threshold_triangle = pair[0U];
+    threshold_triangle.vertices[2U].y = 223.0F;
+    const auto threshold_span = std::span<const RetailFrontEndRasterTriangle>(
+        &threshold_triangle, 1U);
+    const auto below_threshold = presentation::RasterizeRetailFrontEndTriangles(
+        threshold_span, clear, {}, executor);
+    Check(below_threshold && probe.calls == 0U,
+        "a 640 by 223 conservative box remains below the dispatch threshold");
+    threshold_triangle.vertices[2U].y = 224.0F;
+    const auto at_threshold = presentation::RasterizeRetailFrontEndTriangles(
+        threshold_span, clear, {}, executor);
+    Check(at_threshold && probe.calls == 1U && probe.bands > 1U &&
+            at_threshold == presentation::RasterizeRetailFrontEndTriangles(
+                                threshold_span, clear),
+        "the 143360-sample conservative box dispatches at the inclusive threshold");
+
+    const auto outside = OnePixelTriangle(-10.0F, -10.0F, 1.0F,
+        RgbaF{1.0F, 1.0F, 1.0F, 1.0F});
+    std::vector<RetailFrontEndRasterTriangle> many(4095U, outside);
+    many.push_back(pair[0U]);
+    DispatchProbe count_probe;
+    const auto at_count_limit = presentation::RasterizeRetailFrontEndTriangles(
+        many, clear, {}, {&count_probe, ReverseDispatch});
+    Check(at_count_limit && count_probe.calls == 1U,
+        "4096 triangles remain eligible when clipped aggregate work fits");
+    many.push_back(outside);
+    const auto above_count_limit = presentation::RasterizeRetailFrontEndTriangles(
+        many, clear, {}, {&count_probe, ReverseDispatch});
+    Check(above_count_limit && above_count_limit == at_count_limit &&
+            count_probe.calls == 1U,
+        "4097 triangles retain serial rendering with the same visible result");
+
+    DispatchProbe tight_probe;
+    const RetailFrontEndRasterExecutor tight_executor_config{
+        &tight_probe, ReverseDispatch};
+
+    // The triangle covers less than 200000 pixels, but its conservative box
+    // covers the whole 640x448 frame: a successful tight budget stays serial.
+    const RetailFrontEndRasterLimits tight{.maximum_covered_samples = 200000U};
+    const auto tight_serial = presentation::RasterizeRetailFrontEndTriangles(
+        half_screen, clear, tight);
+    const auto tight_executor = presentation::RasterizeRetailFrontEndTriangles(
+        half_screen, clear, tight, tight_executor_config);
+    Check(tight_serial && tight_executor == tight_serial && tight_probe.calls == 0U,
+        "a budget below the conservative box still succeeds through serial coverage");
+    const RetailFrontEndRasterLimits exhausted{.maximum_covered_samples = 1U};
+    const auto exhausted_serial = presentation::RasterizeRetailFrontEndTriangles(
+        half_screen, clear, exhausted);
+    const auto exhausted_executor = presentation::RasterizeRetailFrontEndTriangles(
+        half_screen, clear, exhausted, tight_executor_config);
+    CheckError(exhausted_executor, RetailFrontEndRasterError::LimitExceeded,
+        "tight sample exhaustion returns no partial executor frame");
+    Check(exhausted_executor == exhausted_serial && tight_probe.calls == 0U,
+        "tight sample failure keeps its serial category and avoids dispatch");
+
+    const auto bad_texture = MakeTexture(FrontEndTextureAlphaMode::UsesPaletteAlpha,
+        RawGsRgba8{255U, 255U, 255U, 128U}, {});
+    const auto malformed = FullScreenPair(1.0F,
+        RgbaF{1.0F, 1.0F, 1.0F, 1.0F}, &bad_texture);
+    const auto serial_failure = presentation::RasterizeRetailFrontEndTriangles(
+        malformed, clear);
+    DispatchProbe failed_probe;
+    const auto threaded_failure = presentation::RasterizeRetailFrontEndTriangles(
+        malformed, clear, {}, {&failed_probe, ThreadedDispatch});
+    CheckError(threaded_failure, RetailFrontEndRasterError::TextureSamplingFailure,
+        "a malformed texture returns no partial executor frame");
+    Check(threaded_failure == serial_failure && failed_probe.calls == 0U,
+        "an executor preserves the serial texture validation category");
+
+    auto degenerate = OnePixelTriangle(300.0F, 400.0F, 2.0F,
+        RgbaF{1.0F, 1.0F, 1.0F, 1.0F});
+    degenerate.vertices[2U] = degenerate.vertices[1U];
+    auto excessive = pair[0U];
+    excessive.vertices[0U].x =
+        presentation::kScreenSpaceTriangleMaximumCoordinateMagnitude + 1.0F;
+    const std::array kernel_failures{pair[0U], pair[1U], degenerate, excessive};
+    const auto serial_kernel_failure = presentation::RasterizeRetailFrontEndTriangles(
+        kernel_failures, clear);
+    DispatchProbe kernel_probe;
+    const auto threaded_kernel_failure = presentation::RasterizeRetailFrontEndTriangles(
+        kernel_failures, clear, {}, {&kernel_probe, ThreadedDispatch});
+    Check(kernel_probe.calls == 1U && kernel_probe.visits.load() == kernel_probe.bands,
+        "kernel failure occurs after the eligible scene dispatches all its bands");
+    CheckError(threaded_kernel_failure, RetailFrontEndRasterError::DegenerateTriangle,
+        "a worker failure discards pixels and preserves the first submitted error");
+    Check(threaded_kernel_failure == serial_kernel_failure,
+        "failed threaded bands preserve serial error order over later coordinate failures");
+    const auto clean_serial = presentation::RasterizeRetailFrontEndTriangles(pair, clear);
+    DispatchProbe incomplete_probe;
+    const auto incomplete = presentation::RasterizeRetailFrontEndTriangles(
+        pair, clear, {}, {&incomplete_probe, IncompleteDispatch});
+    Check(incomplete_probe.calls == 1U && incomplete_probe.bands > 1U &&
+            incomplete_probe.visits.load() + 1U == incomplete_probe.bands,
+        "the incomplete executor really leaves the final band unprocessed");
+    Check(clean_serial && incomplete == clean_serial,
+        "an incomplete dispatch retries serially instead of publishing missing rows");
+    const auto clean_after_failure = presentation::RasterizeRetailFrontEndTriangles(
+        pair, clear, {}, executor);
+    Check(clean_serial && clean_after_failure == clean_serial,
+        "a failed threaded render cannot contaminate the next successful frame");
+}
+
 void TestDeterminismOwnershipAndPrivacy()
 {
     const auto owned_after_inputs = []() -> RetailFrontEndRasterResult {
@@ -491,6 +759,8 @@ int main()
     TestClippingSharedEdgesAndOrder();
     TestMalformedFiniteAndLimits();
     TestDeterminismOwnershipAndPrivacy();
+    TestBandExecutorOrderThreadingAndOwnership();
+    TestBandExecutorFallbackAndFailures();
 
     if (failures != 0)
     {

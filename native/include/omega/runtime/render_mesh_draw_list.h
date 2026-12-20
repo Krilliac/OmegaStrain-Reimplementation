@@ -2,6 +2,7 @@
 
 #include "omega/asset/geometry_ir.h"
 #include "omega/runtime/render_mesh.h"
+#include "omega/runtime/render_texture.h"
 
 #include <array>
 #include <cstddef>
@@ -13,7 +14,9 @@
 
 namespace omega::runtime
 {
-inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 64U;
+// The largest measured mounted scene asks for 715 material batches before
+// local actors and overlays. Keep the per-frame packet bounded and inline.
+inline constexpr std::size_t kMaximumRenderMeshDrawsPerFrame = 768U;
 
 // Project-owned constant mesh color. All byte combinations are valid and assign no retail material,
 // lighting, blending, or color-space semantics.
@@ -34,12 +37,52 @@ enum class RenderMeshRasterMode : std::uint8_t
     Wireframe = 1U,
 };
 
+enum class RenderMeshBlendMode : std::uint8_t
+{
+    OpaqueCutout = 0U,
+    AlphaBlend = 1U,
+    Additive = 2U,
+    Subtractive = 3U,
+};
+
+enum class RenderMeshAddressMode : std::uint8_t
+{
+    Repeat = 0U,
+    Clamp = 1U,
+};
+
+// Owned renderer-neutral value; copying and moving preserve all fields. No thread affinity;
+// mutation requires exclusive access. Radius zero disables the effect; a positive radius uses
+// the object-space center and radius on textured fills only. All components must be finite.
+struct RenderMeshCutoutFade
+{
+    asset::Float3IR center{};
+    float radius = 0.0F;
+
+    friend constexpr bool operator==(
+        const RenderMeshCutoutFade&, const RenderMeshCutoutFade&) noexcept = default;
+};
+
 struct RenderMeshDrawCommand
 {
     RenderMeshHandle mesh;
     asset::Matrix4x4IR object_to_clip;
     RenderMeshColorRgba8 color;
     RenderMeshRasterMode raster_mode = RenderMeshRasterMode::Fill;
+    // Optional albedo texture sampled with the mesh's per-vertex UV attribute.
+    // A default (invalid) handle selects the flat solid-color mesh pipeline; a
+    // valid handle selects the textured pipeline when available (fail-soft to
+    // flat when unavailable). The caller keeps the referenced texture generation
+    // resident through synchronous consumption, matching mesh lifetime rules.
+    RenderTextureHandle texture{};
+    RenderMeshCutoutFade cutout_fade{};
+    RenderMeshBlendMode blend_mode = RenderMeshBlendMode::OpaqueCutout;
+    RenderMeshAddressMode address_mode = RenderMeshAddressMode::Repeat;
+    bool fog_enabled = true;
+    asset::Float3IR world_origin{};
+    float normal_yaw_radians = 0.0F;
+    bool spherical_reflection_uv = false;
+    bool unlit_sky = false;
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;
@@ -51,6 +94,9 @@ enum class RenderMeshDrawListErrorCode
     InvalidMeshHandle,
     NonFiniteTransform,
     InvalidRasterMode,
+    InvalidCutoutFade,
+    InvalidBlendMode,
+    InvalidAddressMode,
 };
 
 [[nodiscard]] constexpr std::string_view RenderMeshDrawListErrorCodeName(
@@ -66,6 +112,12 @@ enum class RenderMeshDrawListErrorCode
         return "non-finite-transform";
     case RenderMeshDrawListErrorCode::InvalidRasterMode:
         return "invalid-raster-mode";
+    case RenderMeshDrawListErrorCode::InvalidCutoutFade:
+        return "invalid-cutout-fade";
+    case RenderMeshDrawListErrorCode::InvalidBlendMode:
+        return "invalid-blend-mode";
+    case RenderMeshDrawListErrorCode::InvalidAddressMode:
+        return "invalid-address-mode";
     }
     return "unknown";
 }
@@ -83,6 +135,12 @@ enum class RenderMeshDrawListErrorCode
         return "render mesh draw list transform is non-finite";
     case RenderMeshDrawListErrorCode::InvalidRasterMode:
         return "render mesh draw list raster mode is invalid";
+    case RenderMeshDrawListErrorCode::InvalidCutoutFade:
+        return "render mesh draw list cutout fade is invalid";
+    case RenderMeshDrawListErrorCode::InvalidBlendMode:
+        return "render mesh draw list blend mode is invalid";
+    case RenderMeshDrawListErrorCode::InvalidAddressMode:
+        return "render mesh draw list address mode is invalid";
     }
     return "render mesh draw list error is unknown";
 }
@@ -108,6 +166,12 @@ public:
     RenderMeshDrawList() noexcept;
 
     [[nodiscard]] static std::expected<RenderMeshDrawList, RenderMeshDrawListError> Create(
+        std::span<const RenderMeshDrawCommand> commands) noexcept;
+
+    // [exclusive access] Validate the entire span before replacement. Failure
+    // leaves this list intact. Accepts a subspan of the current commands,
+    // owns the result, clears inactive slots and needs no second draw list.
+    [[nodiscard]] std::expected<void, RenderMeshDrawListError> Assign(
         std::span<const RenderMeshDrawCommand> commands) noexcept;
 
     [[nodiscard]] std::span<const RenderMeshDrawCommand> commands() const noexcept
@@ -141,6 +205,10 @@ static_assert(sizeof(RenderMeshColorRgba8) == 4U);
 static_assert(std::is_trivially_copyable_v<RenderMeshColorRgba8>);
 static_assert(std::is_standard_layout_v<RenderMeshColorRgba8>);
 static_assert(sizeof(RenderMeshRasterMode) == 1U);
+static_assert(sizeof(RenderMeshBlendMode) == 1U);
+static_assert(sizeof(RenderMeshAddressMode) == 1U);
+static_assert(std::is_trivially_copyable_v<RenderMeshCutoutFade>);
+static_assert(std::is_standard_layout_v<RenderMeshCutoutFade>);
 static_assert(std::is_trivially_copyable_v<RenderMeshDrawCommand>);
 static_assert(std::is_standard_layout_v<RenderMeshDrawCommand>);
 static_assert(std::is_trivially_copyable_v<RenderMeshDrawList>);
