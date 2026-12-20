@@ -104,12 +104,15 @@ struct OmegaAppTestAccess final
         const runtime::RenderTexturePoolConfig texture_config = {},
         const std::optional<runtime::RenderMeshPoolConfig> mesh_config = std::nullopt,
         std::optional<std::filesystem::path> input_profile_path = std::nullopt,
-        std::unique_ptr<NativePersistence> persistence = nullptr)
+        std::unique_ptr<NativePersistence> persistence = nullptr,
+        const SdlGpuPresentationMode gpu_presentation_mode =
+            SdlGpuPresentationMode::Windowed)
     {
         return OmegaApp::CreateWithTextureConfig(std::move(config), settings,
             std::move(content), std::move(persistence), debug_device, texture_config, std::nullopt,
             presentation_mode, false, mesh_config, false, std::nullopt, std::nullopt,
-            std::nullopt, std::nullopt, std::move(input_profile_path));
+            std::nullopt, std::nullopt, std::move(input_profile_path), std::nullopt,
+            gpu_presentation_mode);
     }
 
     [[nodiscard]] static std::expected<OmegaApp, std::string> CreateNonSandboxCooked(
@@ -484,6 +487,23 @@ struct OmegaAppTestAccess final
         packet->draw_list = app.CurrentFrontEndDrawList();
         packet->mesh_draw_list = app.CurrentFrontEndMeshDrawList();
         return app.host_->CaptureFrameRgba8(*packet);
+    }
+
+    [[nodiscard]] static std::expected<std::vector<std::uint8_t>, std::string>
+    CaptureCurrentScaledFrame(
+        OmegaApp& app, const std::uint32_t width, const std::uint32_t height)
+    {
+        if (!app.host_)
+            return std::unexpected(std::string{"GPU host is unavailable"});
+        auto packet = std::make_unique<runtime::RenderFramePacket>();
+        packet->rendered_frame_index = 0U;
+        packet->completed_simulation_steps = 0U;
+        packet->simulated_time = std::chrono::nanoseconds::zero();
+        packet->alive_entities = 1U;
+        packet->clear_color = app.CurrentRenderClearColor();
+        packet->draw_list = app.CurrentFrontEndDrawList();
+        packet->mesh_draw_list = app.CurrentFrontEndMeshDrawList();
+        return app.host_->CaptureScaledFrameRgba8(*packet, width, height);
     }
 
     static void ReleaseDiagnosticScene(OmegaApp& app) noexcept
@@ -18317,6 +18337,192 @@ void TestWave65SpawnFrustumBriefingHoverAndAiSuppression(
         }
     }
 }
+
+void TestWave65bHeadlessOffscreenAndDiagnosticSummaryJson(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave65b_headless_diag";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "TORONTO1", 2U, true, false),
+        "Wave 65b mounted TORONTO1 fixture writes cleanly");
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "TORONTO1";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 65b mounted level startup and config parse succeed");
+    if (!started || !cfg)
+        return;
+
+    omega::runtime::RuntimeSettings w65b_settings = settings;
+    w65b_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w65b_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w65b_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {}, std::nullopt,
+        std::nullopt, nullptr, omega::app::SdlGpuPresentationMode::HeadlessOffscreen);
+    Check(created.has_value(), "Wave 65b headless offscreen OmegaApp creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.headless(), "Wave 65b OmegaApp::headless() reports true under HeadlessOffscreen");
+
+    auto run = app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay);
+    Check(run.has_value() && run->rendered_frames == 1 &&
+              app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+        "Wave 65b headless OmegaApp runs DiagnosticPlay for 1 frame cleanly");
+    if (!run)
+        return;
+
+    // Verify 640x448 offscreen capture succeeds with non-black rendered output.
+    auto frame_640 = Access::CaptureCurrentFrame(app);
+    Check(frame_640.has_value() && frame_640->size() == 640U * 448U,
+        "Wave 65b headless offscreen 640x448 readback succeeds");
+    if (frame_640)
+    {
+        std::size_t non_black_640 = 0U;
+        for (const auto& px : *frame_640)
+        {
+            if (px.red > 0U || px.green > 0U || px.blue > 0U)
+                ++non_black_640;
+        }
+        Check(non_black_640 > 0U,
+            "Wave 65b headless 640x448 offscreen frame contains non-black pixels");
+    }
+
+    // Verify 1280x896 scaled offscreen capture succeeds with non-black rendered output.
+    auto frame_1280 = Access::CaptureCurrentScaledFrame(app, 1280U, 896U);
+    Check(frame_1280.has_value() && frame_1280->size() == 1280U * 896U * 4U,
+        "Wave 65b headless offscreen 1280x896 readback succeeds");
+    if (frame_1280)
+    {
+        std::size_t non_black_1280 = 0U;
+        for (std::size_t i = 0U; i + 3U < frame_1280->size(); i += 4U)
+        {
+            if ((*frame_1280)[i] > 0U || (*frame_1280)[i + 1U] > 0U ||
+                (*frame_1280)[i + 2U] > 0U)
+            {
+                ++non_black_1280;
+            }
+        }
+        Check(non_black_1280 > 0U,
+            "Wave 65b headless 1280x896 offscreen frame contains non-black pixels");
+    }
+
+    // Validate structured single-line diagnostic summary JSON.
+    const std::string json = app.BuildDiagnosticSummaryJson(*run);
+    Check(!json.empty() && json.front() == '{' && json.back() == '}' &&
+              json.find('\n') == std::string::npos &&
+              json.find('\r') == std::string::npos,
+        "Wave 65b BuildDiagnosticSummaryJson emits one single-line JSON object");
+    Check(json.find("\"headless\":true") != std::string::npos &&
+              json.find("\"gpu_driver\":\"") != std::string::npos &&
+              json.find("\"rendered_frames\":1") != std::string::npos &&
+              json.find("\"executed_simulation_steps\":") != std::string::npos &&
+              json.find("\"screenshots_written\":0") != std::string::npos &&
+              json.find("\"screenshot_width\":0") != std::string::npos &&
+              json.find("\"screenshot_height\":0") != std::string::npos &&
+              json.find("\"front_end_mode\":\"DiagnosticPlay\"") != std::string::npos &&
+              json.find("\"sandbox_3d\":false") != std::string::npos &&
+              json.find("\"level\":\"TORONTO1\"") != std::string::npos &&
+              json.find("\"gpu_mesh_draws\":") != std::string::npos &&
+              json.find("\"gpu_blit_draws\":") != std::string::npos &&
+              json.find("\"resident_textures\":") != std::string::npos &&
+              json.find("\"resident_meshes\":") != std::string::npos,
+        "Wave 65b diagnostic JSON contains all required run, mode, level, and GPU fields");
+
+    const auto parse_uint_field = [&json](const std::string_view key,
+                                          std::uint64_t& out) -> bool {
+        const std::size_t pos = json.find(key);
+        if (pos == std::string::npos)
+            return false;
+        std::size_t cur = pos + key.size();
+        if (cur >= json.size() || json[cur] < '0' || json[cur] > '9')
+            return false;
+        std::uint64_t val = 0U;
+        while (cur < json.size() && json[cur] >= '0' && json[cur] <= '9')
+        {
+            val = val * 10U + static_cast<std::uint64_t>(json[cur] - '0');
+            ++cur;
+        }
+        out = val;
+        return true;
+    };
+    const auto parse_vec3_field = [&json](const std::string_view key,
+                                          std::array<double, 3U>& out) -> bool {
+        const std::size_t pos = json.find(key);
+        if (pos == std::string::npos)
+            return false;
+        std::size_t cur = pos + key.size();
+        if (cur >= json.size() || json[cur] != '[')
+            return false;
+        ++cur;
+        for (std::size_t idx = 0U; idx < 3U; ++idx)
+        {
+            char* end_ptr = nullptr;
+            const double v = std::strtod(json.c_str() + cur, &end_ptr);
+            if (end_ptr == json.c_str() + cur || !std::isfinite(v))
+                return false;
+            out[idx] = v;
+            cur = static_cast<std::size_t>(end_ptr - json.c_str());
+            if (idx < 2U)
+            {
+                if (cur >= json.size() || json[cur] != ',')
+                    return false;
+                ++cur;
+            }
+        }
+        return cur < json.size() && json[cur] == ']';
+    };
+
+    std::uint64_t gpu_submissions = 0U;
+    Check(parse_uint_field("\"gpu_frame_submissions\":", gpu_submissions) &&
+              gpu_submissions >= 1U,
+        "Wave 65b diagnostic JSON reports gpu_frame_submissions >= 1");
+
+    std::array<double, 3U> player_pos{};
+    std::array<double, 3U> camera_eye{};
+    std::array<double, 3U> camera_target{};
+    Check(parse_vec3_field("\"player_pos\":", player_pos) &&
+              parse_vec3_field("\"camera_eye\":", camera_eye) &&
+              parse_vec3_field("\"camera_target\":", camera_target),
+        "Wave 65b diagnostic JSON emits finite player_pos, camera_eye, and camera_target arrays");
+    const double cam_dist = std::hypot(
+        camera_target[0U] - camera_eye[0U],
+        std::hypot(camera_target[1U] - camera_eye[1U],
+                   camera_target[2U] - camera_eye[2U]));
+    Check(cam_dist > 1.0,
+        "Wave 65b diagnostic JSON camera_target lies ahead of camera_eye");
+    Check(json.find("\"player_yaw\":") != std::string::npos &&
+              json.find("\"player_yaw\":null") == std::string::npos &&
+              json.find("nan") == std::string::npos &&
+              json.find("NaN") == std::string::npos &&
+              json.find("inf") == std::string::npos &&
+              json.find("Inf") == std::string::npos,
+        "Wave 65b diagnostic JSON emits finite player_yaw and zero NaN/Inf tokens");
+    Check(json.find("C:\\") == std::string::npos &&
+              json.find("D:\\") == std::string::npos &&
+              json.find("C:/") == std::string::npos &&
+              json.find("D:/") == std::string::npos &&
+              json.find("Users") == std::string::npos &&
+              json.find("wave65b_headless_diag") == std::string::npos,
+        "Wave 65b diagnostic JSON contains zero host paths or user directories");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 65b headless scene tears down with 0 GPU mesh leaks");
+    const std::string unmounted_json = app.BuildDiagnosticSummaryJson(*run);
+    Check(unmounted_json.find("\"level\":\"\"") != std::string::npos &&
+              unmounted_json.find("\"player_pos\":null") != std::string::npos &&
+              unmounted_json.find("\"player_yaw\":null") != std::string::npos &&
+              unmounted_json.find("\"camera_eye\":null") != std::string::npos &&
+              unmounted_json.find("\"camera_target\":null") != std::string::npos,
+        "Wave 65b diagnostic JSON emits null spatial fields and empty level when unmounted");
+}
 } // namespace
 
 int main()
@@ -18394,6 +18600,7 @@ int main()
         TestWave63SkyOrderHoverPreviewTokensAndGameplayParity(settings, work_dir);
         TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(settings, work_dir);
         TestWave65SpawnFrustumBriefingHoverAndAiSuppression(settings, work_dir);
+        TestWave65bHeadlessOffscreenAndDiagnosticSummaryJson(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

@@ -206,10 +206,10 @@ string(CONCAT openomega_usage
     "usage: openomega [-h|--help]\n"
     "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
     "[--frames=N [--capture-run [--replay-capture]]] "
-    "[--screenshot-frame=N] [--fixed-capture-step] "
+    "[--screenshot-frame=N] [--fixed-capture-step] [--headless] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--diagnostic-summary] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
 )
 # E-0089's empty-profile startup exercises the bounded front-end model without entering the frame
 # loop; stdout remains the established process contract and no profile is implicitly created.

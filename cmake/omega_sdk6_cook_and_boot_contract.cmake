@@ -137,6 +137,7 @@ for scene in scene_paths:
         child_env["XDG_DATA_HOME"] = str(iso_appdata)
         child_env["SDL_AUDIO_DRIVER"] = "dummy"
         child_env["OPENOMEGA_DISABLE_STARTUP_DIALOG"] = "1"
+        child_env["OPENOMEGA_HEADLESS"] = "1"
         boot = subprocess.run(
             [
                 str(openomega),

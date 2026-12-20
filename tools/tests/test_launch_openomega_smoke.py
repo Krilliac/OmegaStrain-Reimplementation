@@ -1036,7 +1036,65 @@ class NativeLevelSmokeTests(unittest.TestCase):
             self.assertEqual(summary["modes"][0]["mode"], "native-play")
             self.assertEqual(summary["modes"][0]["level"], "ITALY")
             self.assertEqual(summary["modes"][0]["png_name"], "native-play-ITALY.png")
+            self.assertNotIn("diagnostic", summary["modes"][0])
             self.assertTrue((out / "native-play-ITALY.png").is_file())
+
+    def test_headless_default_windowed_opt_out_and_diagnostic_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+
+            # 1. Default launch sets OPENOMEGA_HEADLESS=1 and omits diagnostic when absent.
+            calls_default: list[dict[str, object]] = []
+            with mock.patch.object(smoke.subprocess, "run",
+                    side_effect=self._runner(calls_default, stdout="OpenOmega native shell: rendered_frames=6\n", stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out_default"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                ])
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(calls_default[0]["env"].get("OPENOMEGA_HEADLESS"), "1")
+            self.assertNotIn("OPENOMEGA_DIAGNOSTIC_SUMMARY", calls_default[0]["env"])
+            self.assertNotIn("diagnostic", json.loads(output)["modes"][0])
+
+            # 2. --windowed pops inherited OPENOMEGA_HEADLESS.
+            calls_windowed: list[dict[str, object]] = []
+            with mock.patch.dict(os.environ, {"OPENOMEGA_HEADLESS": "1"}, clear=False), \
+                    mock.patch.object(smoke.subprocess, "run",
+                        side_effect=self._runner(calls_windowed, stdout="OpenOmega native shell: rendered_frames=6\n", stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out_windowed"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                    "--windowed",
+                ])
+            self.assertEqual(rc, 0, output)
+            self.assertNotIn("OPENOMEGA_HEADLESS", calls_windowed[0]["env"])
+
+            # 3. --diagnostic-summary sets env and parses single-line JSON into result["diagnostic"].
+            calls_diag: list[dict[str, object]] = []
+            diag_stdout = (
+                "OpenOmega native shell: rendered_frames=6\n"
+                'OpenOmega diagnostic summary: {"headless":true,"rendered_frames":6,"level":"ITALY"}\n'
+            )
+            with mock.patch.object(smoke.subprocess, "run",
+                    side_effect=self._runner(calls_diag, stdout=diag_stdout, stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out_diag"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                    "--diagnostic-summary",
+                ])
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(calls_diag[0]["env"].get("OPENOMEGA_HEADLESS"), "1")
+            self.assertEqual(calls_diag[0]["env"].get("OPENOMEGA_DIAGNOSTIC_SUMMARY"), "1")
+            mode_out = json.loads(output)["modes"][0]
+            self.assertEqual(
+                mode_out["diagnostic"],
+                {"headless": True, "rendered_frames": 6, "level": "ITALY"},
+            )
 
 
 if __name__ == "__main__":

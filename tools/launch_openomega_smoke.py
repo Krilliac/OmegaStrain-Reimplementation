@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -43,6 +43,8 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 MAX_TIMEOUT_SECONDS = 120.0
 MAX_BMP_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_DIM = 8192
+MAX_DIAGNOSTIC_SUMMARY_BYTES = 16 * 1024
+DIAGNOSTIC_SUMMARY_PREFIX = "OpenOmega diagnostic summary: "
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
@@ -73,6 +75,7 @@ class ModeSmokeResult:
     png_name: str | None
     png_bytes: int
     errors: list[str]
+    diagnostic: dict[str, object] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -473,6 +476,37 @@ def encode_rgba8_to_png(width: int, height: int, rgba: bytes) -> bytes:
     )
 
 
+def _parse_diagnostic_summary(stdout: bytes) -> dict[str, object] | None:
+    """Parse optional bounded single-line JSON diagnostic summary from stdout."""
+    out_lines = stdout.decode("utf-8", errors="replace").splitlines()
+    matches = [
+        line[len(DIAGNOSTIC_SUMMARY_PREFIX):]
+        for line in out_lines
+        if line.startswith(DIAGNOSTIC_SUMMARY_PREFIX)
+    ]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise SmokeHarnessError("diagnostic summary line ambiguous")
+    raw = matches[0]
+    if len(raw.encode("utf-8")) > MAX_DIAGNOSTIC_SUMMARY_BYTES:
+        raise SmokeHarnessError("diagnostic summary JSON exceeds bounded size ceiling")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SmokeHarnessError("diagnostic summary JSON malformed") from exc
+    if not isinstance(parsed, dict):
+        raise SmokeHarnessError("diagnostic summary must be a JSON object")
+    return parsed
+
+
+def _serialize_mode_result(mode_result: ModeSmokeResult) -> dict[str, object]:
+    payload = asdict(mode_result)
+    if payload.get("diagnostic") is None:
+        payload.pop("diagnostic", None)
+    return payload
+
+
 def _validate_native_play_launch(stdout: bytes, frames: int) -> None:
     """Validate non-sandbox native-play launch frame count without exposing raw logs."""
     out_lines = stdout.decode("utf-8", errors="replace").splitlines()
@@ -599,6 +633,8 @@ def run_mode_smoke(
     preset: str | None = None,
     ui_style: str | None = None,
     hires: bool = False,
+    windowed: bool = False,
+    diagnostic_summary: bool = False,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     min_distinct_colors: int = 2,
     min_luma_stddev: float = 1.0,
@@ -612,17 +648,19 @@ def run_mode_smoke(
     safe_level: str | None = None
     scene: dict[str, object] | None = None
     world: FrameMetrics | None = None
+    diagnostic: dict[str, object] | None = None
 
     def result(**values: object) -> ModeSmokeResult:
         # Results own their fields. Invalid input never becomes a JSON identity.
         if native:
             if values["ok"] and scene is not None and world is not None:
                 return NativeLevelEvidenceResult(**values, level=safe_level, scene=scene,
-                    world_distinct_colors=world.distinct_colors, world_luma_stddev=world.luma_stddev)
-            return NativeLevelSmokeResult(**values, level=safe_level)
+                    world_distinct_colors=world.distinct_colors, world_luma_stddev=world.luma_stddev,
+                    diagnostic=diagnostic)
+            return NativeLevelSmokeResult(**values, level=safe_level, diagnostic=diagnostic)
         if native_play:
-            return NativeLevelSmokeResult(**values, level=safe_level)
-        return ModeSmokeResult(**values)
+            return NativeLevelSmokeResult(**values, level=safe_level, diagnostic=diagnostic)
+        return ModeSmokeResult(**values, diagnostic=diagnostic)
 
     try:
         safe_exe = ensure_no_symlink_in_chain(exe_path, require_exists=True)
@@ -667,6 +705,12 @@ def run_mode_smoke(
                 child_env["HOME"] = str(tmp_root)
             child_env["SDL_AUDIO_DRIVER"] = "dummy"
             child_env["OPENOMEGA_DISABLE_STARTUP_DIALOG"] = "1"
+            if windowed:
+                child_env.pop("OPENOMEGA_HEADLESS", None)
+            else:
+                child_env["OPENOMEGA_HEADLESS"] = "1"
+            if diagnostic_summary:
+                child_env["OPENOMEGA_DIAGNOSTIC_SUMMARY"] = "1"
             if hires:
                 child_env["OPENOMEGA_HIRES_SCREENSHOT"] = "1"
 
@@ -702,6 +746,7 @@ def run_mode_smoke(
                     fixed_capture_step=fixed_capture_step)
             elif native_play:
                 _validate_native_play_launch(proc.stdout, frames)
+            diagnostic = _parse_diagnostic_summary(proc.stdout)
 
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:
@@ -833,6 +878,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Capture 1280x896 HD screenshots (sets OPENOMEGA_HIRES_SCREENSHOT=1).",
     )
     parser.add_argument(
+        "--windowed",
+        action="store_true",
+        help="Run with a visible window instead of default OPENOMEGA_HEADLESS=1.",
+    )
+    parser.add_argument(
+        "--diagnostic-summary",
+        action="store_true",
+        help="Request single-line structured JSON diagnostic summary (sets OPENOMEGA_DIAGNOSTIC_SUMMARY=1).",
+    )
+    parser.add_argument(
         "--frames",
         type=int,
         default=DEFAULT_FRAMES,
@@ -911,6 +966,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             preset=args.preset,
             ui_style=args.ui_style,
             hires=args.hires,
+            windowed=args.windowed,
+            diagnostic_summary=args.diagnostic_summary,
             timeout_seconds=args.timeout,
             min_distinct_colors=args.min_distinct_colors,
             min_luma_stddev=args.min_luma_stddev,
@@ -923,7 +980,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ok": overall_ok,
         "frames": args.frames,
         "screenshot_frame": args.screenshot_frame,
-        "modes": [asdict(r) for r in results],
+        "modes": [_serialize_mode_result(r) for r in results],
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if overall_ok else 1

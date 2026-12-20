@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -10563,7 +10564,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
     std::optional<std::filesystem::path> input_profile_path,
-    std::optional<std::string> mp_player_name)
+    std::optional<std::string> mp_player_name,
+    const SdlGpuPresentationMode gpu_presentation_mode)
 {
     OMEGA_DEBUG_BREAK_SUBSYSTEM_ENTRY("omega_app_host");
     return CreateWithTextureConfig(std::move(config), settings, std::move(content),
@@ -10572,7 +10574,7 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
         canonical_level_view, std::nullopt, sandbox_3d,
         std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
         mp_host_port, mp_join_target, std::move(input_profile_path),
-        std::move(mp_player_name));
+        std::move(mp_player_name), gpu_presentation_mode);
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore config,
@@ -10586,7 +10588,8 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
     std::optional<std::filesystem::path> input_profile_path,
-    std::optional<std::string> mp_player_name)
+    std::optional<std::string> mp_player_name,
+    const SdlGpuPresentationMode gpu_presentation_mode)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config), settings,
         std::move(content),
@@ -10596,7 +10599,7 @@ std::expected<OmegaApp, std::string> OmegaApp::Create(runtime::ConfigStore confi
         presentation_mode, canonical_level_view, std::nullopt, sandbox_3d,
         std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
         mp_host_port, mp_join_target, std::move(input_profile_path),
-        std::move(mp_player_name));
+        std::move(mp_player_name), gpu_presentation_mode);
 }
 
 std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
@@ -10614,7 +10617,8 @@ std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
     std::optional<std::filesystem::path> input_profile_path,
-    std::optional<std::string> mp_player_name)
+    std::optional<std::string> mp_player_name,
+    const SdlGpuPresentationMode gpu_presentation_mode)
 {
     return CreateWithTextureConfigAndOpeningMoviePlayback(std::move(config),
         settings, std::move(content), std::move(native_persistence), debug_device,
@@ -10622,7 +10626,7 @@ std::expected<OmegaApp, std::string> OmegaApp::CreateWithTextureConfig(
         presentation_mode, canonical_level_view, mesh_config, sandbox_3d,
         std::move(cooked_sandbox_scene), std::move(cooked_sandbox_path),
         mp_host_port, mp_join_target, std::move(input_profile_path),
-        std::move(mp_player_name));
+        std::move(mp_player_name), gpu_presentation_mode);
 }
 
 std::expected<OmegaApp, std::string>
@@ -10643,7 +10647,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
     const std::optional<std::uint16_t> mp_host_port,
     const std::optional<runtime::LaunchMpJoinTarget> mp_join_target,
     std::optional<std::filesystem::path> input_profile_path,
-    std::optional<std::string> mp_player_name)
+    std::optional<std::string> mp_player_name,
+    const SdlGpuPresentationMode gpu_presentation_mode)
 {
     if (presentation_mode != runtime::FrontEndPresentationMode::RetailRequired &&
         presentation_mode !=
@@ -11430,7 +11435,8 @@ OmegaApp::CreateWithTextureConfigAndOpeningMoviePlayback(
         return texture_config;
     }();
     auto created_host = SdlGpuHost::Create(*platform, debug_device,
-        effective_texture_config, effective_mesh_config, window_identity);
+        effective_texture_config, effective_mesh_config, window_identity,
+        gpu_presentation_mode);
     if (!created_host)
     {
         log->Error("startup", "SDL/GPU host: " + created_host.error());
@@ -17910,6 +17916,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     }
                     else
                     {
+                        ++screenshots_written_;
+                        last_screenshot_width_ = kHiresWidth;
+                        last_screenshot_height_ = kHiresHeight;
                         log_->Info("screenshot",
                             "saved one private 1280x896 BMP in the platform-local "
                             "OpenOmega screenshots directory");
@@ -17940,6 +17949,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     }
                     else
                     {
+                        ++screenshots_written_;
+                        last_screenshot_width_ = kScreenshotWidth;
+                        last_screenshot_height_ = kScreenshotHeight;
                         log_->Info("screenshot",
                             "saved one private 640x448 BMP in the platform-local "
                             "OpenOmega screenshots directory");
@@ -21145,6 +21157,285 @@ std::size_t OmegaApp::NonSandboxActiveActorClipIndex() const noexcept
 std::string_view OmegaApp::driver_name() const noexcept
 {
     return host_->driver_name();
+}
+
+bool OmegaApp::headless() const noexcept
+{
+    return host_ != nullptr && host_->headless();
+}
+
+std::string OmegaApp::BuildDiagnosticSummaryJson(const RunResult& run) const
+{
+    constexpr std::size_t kMaxDriverNameChars = 64U;
+    constexpr std::size_t kMaxLevelCodeChars = 32U;
+    constexpr float kCameraTargetProbeDistance = 10.0F;
+
+    const auto append_escaped_string =
+        [](std::string& out, const std::string_view value,
+           const std::size_t max_chars) {
+            out.push_back('"');
+            const std::size_t count = std::min(value.size(), max_chars);
+            for (std::size_t i = 0U; i < count; ++i)
+            {
+                const unsigned char ch = static_cast<unsigned char>(value[i]);
+                switch (ch)
+                {
+                case '"':
+                    out.append("\\\"");
+                    break;
+                case '\\':
+                    out.append("\\\\");
+                    break;
+                case '\b':
+                    out.append("\\b");
+                    break;
+                case '\f':
+                    out.append("\\f");
+                    break;
+                case '\n':
+                    out.append("\\n");
+                    break;
+                case '\r':
+                    out.append("\\r");
+                    break;
+                case '\t':
+                    out.append("\\t");
+                    break;
+                default:
+                    if (ch < 0x20U)
+                    {
+                        constexpr char kHex[] = "0123456789abcdef";
+                        out.append("\\u00");
+                        out.push_back(kHex[(ch >> 4U) & 0x0FU]);
+                        out.push_back(kHex[ch & 0x0FU]);
+                    }
+                    else
+                    {
+                        out.push_back(static_cast<char>(ch));
+                    }
+                    break;
+                }
+            }
+            out.push_back('"');
+        };
+
+    const auto append_finite_float = [](std::string& out, float value) {
+        if (!std::isfinite(value))
+            value = 0.0F;
+        if (value == 0.0F)
+            value = 0.0F;
+        std::array<char, 64U> buffer{};
+        const auto [ptr, ec] = std::to_chars(
+            buffer.data(), buffer.data() + buffer.size(),
+            value, std::chars_format::fixed, 4);
+        if (ec == std::errc{} && ptr != buffer.data())
+        {
+            out.append(buffer.data(), static_cast<std::size_t>(ptr - buffer.data()));
+        }
+        else
+        {
+            out.push_back('0');
+        }
+    };
+
+    const auto append_vec3_or_null =
+        [&append_finite_float](std::string& out,
+                               const std::optional<asset::Float3IR>& value) {
+            if (!value.has_value())
+            {
+                out.append("null");
+                return;
+            }
+            out.push_back('[');
+            append_finite_float(out, value->x);
+            out.push_back(',');
+            append_finite_float(out, value->y);
+            out.push_back(',');
+            append_finite_float(out, value->z);
+            out.push_back(']');
+        };
+
+    const auto append_float_or_null =
+        [&append_finite_float](std::string& out, const std::optional<float>& value) {
+            if (!value.has_value())
+            {
+                out.append("null");
+                return;
+            }
+            append_finite_float(out, *value);
+        };
+
+    const auto is_finite_vec3 = [](const asset::Float3IR& v) noexcept -> bool {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+
+    const auto sanitize_level_code =
+        [](const std::string_view raw) noexcept -> std::string_view {
+            if (raw.empty() || raw.size() > kMaxLevelCodeChars)
+                return std::string_view{};
+            for (const char ch : raw)
+            {
+                const bool ok =
+                    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                if (!ok)
+                    return std::string_view{};
+            }
+            return raw;
+        };
+
+    const auto front_end_mode_name = [](const FrontEndMode mode) noexcept -> std::string_view {
+        switch (mode)
+        {
+        case FrontEndMode::Main:
+            return "Main";
+        case FrontEndMode::Profiles:
+            return "Profiles";
+        case FrontEndMode::Characters:
+            return "Characters";
+        case FrontEndMode::AgentCreation:
+            return "AgentCreation";
+        case FrontEndMode::BriefingRoom:
+            return "BriefingRoom";
+        case FrontEndMode::DiagnosticPlay:
+            return "DiagnosticPlay";
+        case FrontEndMode::Controls:
+            return "Controls";
+        case FrontEndMode::AssetTopology:
+            return "AssetTopology";
+        }
+        return "Unknown";
+    };
+
+    const auto extract_camera_eye_and_target =
+        [&is_finite_vec3](const asset::SceneCameraIR& camera,
+                          std::optional<asset::Float3IR>& out_eye,
+                          std::optional<asset::Float3IR>& out_target) noexcept {
+            const auto& m = camera.world_to_view.row_major;
+            const float fx = m[8U];
+            const float fy = m[9U];
+            const float fz = m[10U];
+            const float fwd_len_sq = fx * fx + fy * fy + fz * fz;
+            if (!std::isfinite(fwd_len_sq) || fwd_len_sq <= 0.25F)
+                return;
+            const asset::Float3IR eye = ExtractCameraWorldPosition(camera);
+            if (!is_finite_vec3(eye))
+                return;
+            const float inv_len = 1.0F / std::sqrt(fwd_len_sq);
+            const asset::Float3IR target{
+                .x = eye.x + fx * inv_len * kCameraTargetProbeDistance,
+                .y = eye.y + fy * inv_len * kCameraTargetProbeDistance,
+                .z = eye.z + fz * inv_len * kCameraTargetProbeDistance,
+            };
+            if (!is_finite_vec3(target))
+                return;
+            out_eye = eye;
+            out_target = target;
+        };
+
+    const GpuHostSnapshot gpu_snap = host_ != nullptr ? host_->Snapshot() : GpuHostSnapshot{};
+    const std::string_view gpu_driver =
+        host_ != nullptr ? host_->driver_name() : std::string_view{};
+    const bool sandbox_active = sandbox_3d_active();
+    std::string level_code;
+    std::optional<asset::Float3IR> player_pos;
+    std::optional<float> player_yaw;
+    std::optional<asset::Float3IR> camera_eye;
+    std::optional<asset::Float3IR> camera_target;
+
+    if (sandbox_active)
+    {
+        if (const auto snap = sandbox_3d_snapshot(); snap.has_value())
+        {
+            level_code.assign(sanitize_level_code(snap->active_level_code));
+            if (is_finite_vec3(snap->player_state.position))
+                player_pos = snap->player_state.position;
+            if (std::isfinite(snap->player_yaw))
+                player_yaw = snap->player_yaw;
+            if (diagnostic_scene_presentation_ != nullptr)
+            {
+                extract_camera_eye_and_target(
+                    diagnostic_scene_presentation_->camera, camera_eye, camera_target);
+            }
+            if (!camera_eye.has_value() && is_finite_vec3(snap->active_camera_eye))
+            {
+                camera_eye = snap->active_camera_eye;
+                if (player_pos.has_value())
+                    camera_target = player_pos;
+            }
+        }
+    }
+    else if (diagnostic_scene_presentation_ != nullptr &&
+             diagnostic_scene_presentation_->tactical_runtime != nullptr)
+    {
+        const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+        level_code.assign(sanitize_level_code(rt.active_level_code));
+        if (is_finite_vec3(rt.session.character.position))
+            player_pos = rt.session.character.position;
+        const float afx = rt.aim_forward[0U];
+        const float afy = rt.aim_forward[1U];
+        if (std::isfinite(afx) && std::isfinite(afy) && std::hypot(afx, afy) > 1.0e-4F)
+        {
+            const float yaw = std::atan2(afx, afy);
+            if (std::isfinite(yaw))
+                player_yaw = yaw;
+        }
+        else
+        {
+            player_yaw = 0.0F;
+        }
+        extract_camera_eye_and_target(
+            diagnostic_scene_presentation_->camera, camera_eye, camera_target);
+    }
+    else if (diagnostic_scene_presentation_ != nullptr)
+    {
+        extract_camera_eye_and_target(
+            diagnostic_scene_presentation_->camera, camera_eye, camera_target);
+    }
+
+    const int clamped_rendered_frames = run.rendered_frames > 0 ? run.rendered_frames : 0;
+    std::string json;
+    json.reserve(512U);
+    json.append("{\"headless\":");
+    json.append(headless() ? "true" : "false");
+    json.append(",\"gpu_driver\":");
+    append_escaped_string(json, gpu_driver, kMaxDriverNameChars);
+    json.append(",\"rendered_frames\":");
+    json.append(std::to_string(clamped_rendered_frames));
+    json.append(",\"executed_simulation_steps\":");
+    json.append(std::to_string(run.executed_simulation_steps));
+    json.append(",\"screenshots_written\":");
+    json.append(std::to_string(screenshots_written_));
+    json.append(",\"screenshot_width\":");
+    json.append(std::to_string(last_screenshot_width_));
+    json.append(",\"screenshot_height\":");
+    json.append(std::to_string(last_screenshot_height_));
+    json.append(",\"front_end_mode\":");
+    append_escaped_string(json, front_end_mode_name(front_end_state_.mode), 32U);
+    json.append(",\"sandbox_3d\":");
+    json.append(sandbox_active ? "true" : "false");
+    json.append(",\"level\":");
+    append_escaped_string(json, level_code, kMaxLevelCodeChars);
+    json.append(",\"gpu_frame_submissions\":");
+    json.append(std::to_string(gpu_snap.frame_submissions));
+    json.append(",\"gpu_mesh_draws\":");
+    json.append(std::to_string(gpu_snap.successful_mesh_draws));
+    json.append(",\"gpu_blit_draws\":");
+    json.append(std::to_string(gpu_snap.successful_blit_draws));
+    json.append(",\"resident_textures\":");
+    json.append(std::to_string(gpu_snap.textures.resident_slots));
+    json.append(",\"resident_meshes\":");
+    json.append(std::to_string(gpu_snap.meshes.resident_slots));
+    json.append(",\"player_pos\":");
+    append_vec3_or_null(json, player_pos);
+    json.append(",\"player_yaw\":");
+    append_float_or_null(json, player_yaw);
+    json.append(",\"camera_eye\":");
+    append_vec3_or_null(json, camera_eye);
+    json.append(",\"camera_target\":");
+    append_vec3_or_null(json, camera_target);
+    json.push_back('}');
+    return json;
 }
 
 std::string_view OmegaApp::audio_driver_name() const noexcept

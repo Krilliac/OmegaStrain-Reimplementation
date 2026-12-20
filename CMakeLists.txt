@@ -987,6 +987,7 @@ if(BUILD_TESTING)
             "XDG_DATA_HOME=${profile_root}/xdg-data-home"
             "HOME=${profile_root}/home"
             "OPENOMEGA_DISABLE_STARTUP_DIALOG=1"
+            "OPENOMEGA_HEADLESS=1"
         )
     endfunction()
 
@@ -4306,6 +4307,7 @@ if(BUILD_TESTING)
         if(OMEGA_RUN_GPU_SMOKE_TEST)
             add_test(NAME omega_sdl_gpu_texture_smoke COMMAND omega_sdl_gpu_texture_smoke)
             set_tests_properties(omega_sdl_gpu_texture_smoke PROPERTIES
+                ENVIRONMENT "OPENOMEGA_HEADLESS=1"
                 TIMEOUT 15
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
@@ -4341,6 +4343,7 @@ if(BUILD_TESTING)
         if(OMEGA_RUN_GPU_SMOKE_TEST)
             add_test(NAME omega_sdl_gpu_mesh_smoke COMMAND omega_sdl_gpu_mesh_smoke)
             set_tests_properties(omega_sdl_gpu_mesh_smoke PROPERTIES
+                ENVIRONMENT "OPENOMEGA_HEADLESS=1"
                 TIMEOUT 15
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
@@ -4516,7 +4519,7 @@ if(BUILD_TESTING)
             add_test(NAME omega_app_opening_movie_smoke
                 COMMAND omega_app_opening_movie_smoke)
             set_tests_properties(omega_app_opening_movie_smoke PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 30
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration;opening-movie"
@@ -4528,7 +4531,7 @@ if(BUILD_TESTING)
                 COMMAND omega_app_retail_presentation_smoke --options)
             set_tests_properties(omega_app_retail_presentation_smoke
                 omega_app_preview_options_smoke PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 45
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration;opening-movie;retail-boundary"
@@ -4536,7 +4539,7 @@ if(BUILD_TESTING)
 
             add_test(NAME omega_app_capture_smoke COMMAND omega_app_capture_smoke)
             set_tests_properties(omega_app_capture_smoke PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 60
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
@@ -4545,7 +4548,7 @@ if(BUILD_TESTING)
             add_test(NAME omega_canonical_level_viewer_app_tests
                 COMMAND omega_canonical_level_viewer_app_tests)
             set_tests_properties(omega_canonical_level_viewer_app_tests PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 20
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
@@ -4557,7 +4560,7 @@ if(BUILD_TESTING)
                 COMMAND omega_3d_sandbox_app_tests --material-limits)
             set_tests_properties(omega_3d_sandbox_app_tests
                 omega_3d_sandbox_app_tests_material_limits PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 180
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
@@ -4566,7 +4569,7 @@ if(BUILD_TESTING)
             add_test(NAME omega_textured_level_scene_tests
                 COMMAND omega_textured_level_scene_tests)
             set_tests_properties(omega_textured_level_scene_tests PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 180
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
@@ -4575,7 +4578,7 @@ if(BUILD_TESTING)
             add_test(NAME omega_mp_lobby_app_tests
                 COMMAND omega_mp_lobby_app_tests)
             set_tests_properties(omega_mp_lobby_app_tests PROPERTIES
-                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
+                ENVIRONMENT "SDL_AUDIO_DRIVER=dummy;OPENOMEGA_HEADLESS=1"
                 TIMEOUT 60
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"

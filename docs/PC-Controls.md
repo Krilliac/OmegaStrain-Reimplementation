@@ -869,6 +869,16 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   the Enhanced HUD adds `VanillaDisc` target-lock parity and a compact
   `[R] RELOAD` empty-magazine cue, and `OOPOSE01` co-op pose frames replicate
   remote peer aiming and reloading animations across both modes.
+- **Zero-popup headless mode & structured diagnostic JSON (Wave 65b)**:
+  Pass `--headless` (or set `OPENOMEGA_HEADLESS=1`) to run `openomega.exe`
+  against an offscreen `1280x720` RGBA8 GPU render target on a hidden window
+  with zero popup, taskbar button, or focus steal while keeping `640x448` /
+  `1280x896` screenshot readback intact. Pass `--diagnostic-summary` under
+  `--developer-diagnostics` (or set `OPENOMEGA_DIAGNOSTIC_SUMMARY=1`) to emit a
+  single-line path-free JSON telemetry summary (`OpenOmega diagnostic summary:
+  {...}`). `tools/launch_openomega_smoke.py` defaults to `OPENOMEGA_HEADLESS=1`
+  (pass `--windowed` to show a visible window, and `--diagnostic-summary` to
+  parse and attach the JSON summary).
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,

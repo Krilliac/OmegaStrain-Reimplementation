@@ -318,7 +318,9 @@ public:
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
         std::optional<std::filesystem::path> input_profile_path = std::nullopt,
-        std::optional<std::string> mp_player_name = std::nullopt);
+        std::optional<std::string> mp_player_name = std::nullopt,
+        SdlGpuPresentationMode gpu_presentation_mode =
+            SdlGpuPresentationMode::Windowed);
     [[nodiscard]] static std::expected<OmegaApp, std::string> Create(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
         runtime::ContentStartupState content, NativePersistence native_persistence,
@@ -330,7 +332,9 @@ public:
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
         std::optional<std::filesystem::path> input_profile_path = std::nullopt,
-        std::optional<std::string> mp_player_name = std::nullopt);
+        std::optional<std::string> mp_player_name = std::nullopt,
+        SdlGpuPresentationMode gpu_presentation_mode =
+            SdlGpuPresentationMode::Windowed);
 
     // [game/main thread, after all worker clients have stopped]
     ~OmegaApp() noexcept;
@@ -357,6 +361,11 @@ public:
     [[nodiscard]] std::expected<RunCaptureOutcome, std::string> RunWithCapture(
         int frame_limit);
     [[nodiscard]] std::string_view driver_name() const noexcept;
+    [[nodiscard]] bool headless() const noexcept;
+    // [game/main thread; no concurrent use] Formats one bounded single-line JSON
+    // object summarizing run, GPU residency/draw, screenshot, and camera/player
+    // diagnostics. Never emits host paths, user directories, or raw retail strings.
+    [[nodiscard]] std::string BuildDiagnosticSummaryJson(const RunResult& run) const;
     [[nodiscard]] std::string_view audio_driver_name() const noexcept;
     [[nodiscard]] int audio_sample_rate() const noexcept;
     [[nodiscard]] int audio_channel_count() const noexcept;
@@ -1019,7 +1028,9 @@ private:
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
         std::optional<std::filesystem::path> input_profile_path = std::nullopt,
-        std::optional<std::string> mp_player_name = std::nullopt);
+        std::optional<std::string> mp_player_name = std::nullopt,
+        SdlGpuPresentationMode gpu_presentation_mode =
+            SdlGpuPresentationMode::Windowed);
     [[nodiscard]] static std::expected<OmegaApp, std::string>
     CreateWithTextureConfigAndOpeningMoviePlayback(
         runtime::ConfigStore config, const runtime::RuntimeSettings& settings,
@@ -1039,7 +1050,9 @@ private:
         std::optional<std::uint16_t> mp_host_port = std::nullopt,
         std::optional<runtime::LaunchMpJoinTarget> mp_join_target = std::nullopt,
         std::optional<std::filesystem::path> input_profile_path = std::nullopt,
-        std::optional<std::string> mp_player_name = std::nullopt);
+        std::optional<std::string> mp_player_name = std::nullopt,
+        SdlGpuPresentationMode gpu_presentation_mode =
+            SdlGpuPresentationMode::Windowed);
 
     struct RunLoopResult
     {
@@ -2928,6 +2941,9 @@ private:
     float hit_marker_remaining_seconds_ = 0.0F;
     float objective_banner_remaining_seconds_ = 0.0F;
     std::uint32_t hires_screenshot_sequence_ = 0U;
+    std::uint32_t screenshots_written_ = 0U;
+    std::uint32_t last_screenshot_width_ = 0U;
+    std::uint32_t last_screenshot_height_ = 0U;
     // Optional OOCOOK01 file path and transactional generation cache for --cooked-package
     // F5 / ReloadCookedSandboxPackage hot-reload.
     std::optional<std::filesystem::path> cooked_sandbox_path_;

@@ -1681,7 +1681,11 @@ retail `.SO` modules remain passive structural descriptors that are never interp
   + gamepad `LB`/`RB` cycling, non-sandbox `LoadAgent` 8-slot paging, `BriefingRoom` gamepad
   `LB`/`RB` sector cycling, `LevelBrowser`, and `RetailFrontEndFrame`, while Title button routing
   and `omega_tool` surveys share `kKnownFrontEndButtonIdentifiers` (`newagent`, `loadagent`,
-  `options`).
+  `options`). Automated tests and `tools/launch_openomega_smoke.py` default to zero-popup
+  offscreen GPU rendering via `--headless` / `OPENOMEGA_HEADLESS=1` (opt out with
+  `launch_openomega_smoke.py --windowed`), and `--diagnostic-summary` /
+  `OPENOMEGA_DIAGNOSTIC_SUMMARY=1` under `--developer-diagnostics` emits a single-line path-free
+  JSON telemetry summary parsed cleanly by the smoke harness.
 - **Co-Op LAN Synchronization (`Shift+F2`) & Verification Baseline**: OpenOmega's clean-room UDP
   replacement protocols (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01`
   upper-nibble `LoadoutSlot` + `kSandboxPoseFlagAiming` / `kSandboxPoseFlagReloading` sync,

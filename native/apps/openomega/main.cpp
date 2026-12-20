@@ -57,6 +57,24 @@ namespace
 }
 #endif
 
+[[nodiscard]] bool ReadDiagnosticSummaryEnvFlag() noexcept
+{
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const wchar_t* const value = _wgetenv(L"OPENOMEGA_DIAGNOSTIC_SUMMARY");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    return value != nullptr && std::wstring_view{value} == L"1";
+#else
+    const char* const value = std::getenv("OPENOMEGA_DIAGNOSTIC_SUMMARY");
+    return value != nullptr && std::string_view{value} == "1";
+#endif
+}
+
 [[nodiscard]] std::expected<std::optional<std::filesystem::path>, std::string>
 CaptureDefaultRuntimeConfigPath()
 {
@@ -905,6 +923,9 @@ int main(const int argc, char** argv)
         }
     }
 
+    const omega::app::SdlGpuPresentationMode gpu_presentation_mode =
+        options->headless ? omega::app::SdlGpuPresentationMode::HeadlessOffscreen
+                          : omega::app::SdlGpuPresentationMode::Windowed;
     auto app = [&]() -> std::expected<omega::app::OmegaApp, std::string> {
         if (opening_movie_source)
         {
@@ -919,7 +940,8 @@ int main(const int argc, char** argv)
                 options->mp_host_port,
                 options->mp_join_target,
                 options->input_profile_path,
-                options->mp_player_name);
+                options->mp_player_name,
+                gpu_presentation_mode);
         }
         return omega::app::OmegaApp::Create(std::move(*config), *settings,
             std::move(content), std::move(*native_persistence), debug_device,
@@ -932,7 +954,8 @@ int main(const int argc, char** argv)
             options->mp_host_port,
             options->mp_join_target,
             options->input_profile_path,
-            options->mp_player_name);
+            options->mp_player_name,
+            gpu_presentation_mode);
     }();
     if (!app)
     {
@@ -1021,6 +1044,14 @@ int main(const int argc, char** argv)
               << " input_frames=" << run->input_frames
               << " audio_callbacks=" << run->audio_callback_count
               << " audio_frames_provided=" << run->audio_frames_provided << '\n';
+    if (options->diagnostic_summary ||
+        (options->front_end_presentation_mode ==
+             omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics &&
+         ReadDiagnosticSummaryEnvFlag()))
+    {
+        std::cout << "OpenOmega diagnostic summary: "
+                  << app->BuildDiagnosticSummaryJson(*run) << '\n';
+    }
     if (options->frame_limit >= 0 && run->rendered_frames != options->frame_limit)
     {
         std::cerr << "runtime loop ended before the requested frame limit\n";

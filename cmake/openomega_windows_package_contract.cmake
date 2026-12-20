@@ -1219,10 +1219,10 @@ string(CONCAT launch_usage
     "usage: openomega [-h|--help]\n"
     "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
     "[--frames=N [--capture-run [--replay-capture]]] "
-    "[--screenshot-frame=N] [--fixed-capture-step] "
+    "[--screenshot-frame=N] [--fixed-capture-step] [--headless] "
     "[--data-root=PATH [--level=CODE]] [--probe-only] "
     "[--opening-movie=PATH | --opening-movie-member=NAME] "
-    "[--developer-diagnostics [--start-diagnostic-play] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
+    "[--developer-diagnostics [--start-diagnostic-play] [--diagnostic-summary] [--canonical-level-view | --3d-sandbox [--cooked-package=PATH] [--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n"
 )
 string(CONCAT sentinel_stderr
     "unknown option: --openomega-package-contract-sentinel\n"

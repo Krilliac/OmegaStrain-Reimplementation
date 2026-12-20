@@ -50,6 +50,8 @@ struct LaunchOptions
     bool capture_run = false;
     bool replay_capture = false;
     bool fixed_capture_step = false;
+    bool headless = false;
+    bool diagnostic_summary = false;
     bool probe_only = false;
     bool start_diagnostic_play = false;
     bool canonical_level_view = false;

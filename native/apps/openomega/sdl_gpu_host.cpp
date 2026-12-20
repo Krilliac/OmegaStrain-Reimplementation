@@ -1426,6 +1426,13 @@ struct SdlGpuHost::Impl
     {
         if (device != nullptr)
         {
+            if (headless_in_flight_fence != nullptr)
+            {
+                SDL_GPUFence* fence_to_wait =
+                    std::exchange(headless_in_flight_fence, nullptr);
+                static_cast<void>(SDL_WaitForGPUFences(device, true, &fence_to_wait, 1U));
+                SDL_ReleaseGPUFence(device, fence_to_wait);
+            }
             SDL_WaitForGPUIdle(device);
             for (SDL_GPUTexture*& texture : texture_slots)
             {
@@ -1588,13 +1595,18 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUTransferBuffer(device, overlay_uv_transfer);
                 overlay_uv_transfer = nullptr;
             }
+            if (headless_color_texture != nullptr)
+            {
+                SDL_ReleaseGPUTexture(device, headless_color_texture);
+                headless_color_texture = nullptr;
+            }
             if (window_claimed && window != nullptr)
                 SDL_ReleaseWindowFromGPUDevice(device, window);
             SDL_DestroyGPUDevice(device);
         }
         if (window != nullptr)
         {
-            if (SDL_GetWindowRelativeMouseMode(window))
+            if (!headless && SDL_GetWindowRelativeMouseMode(window))
                 static_cast<void>(SDL_SetWindowRelativeMouseMode(window, false));
             SDL_DestroyWindow(window);
         }
@@ -1613,8 +1625,23 @@ struct SdlGpuHost::Impl
     std::vector<MeshBackendSlot> mesh_slots;
     bool subsystems_initialized = false;
     bool window_claimed = false;
+    bool headless = false;
     SDL_Window* window = nullptr;
     SDL_GPUDevice* device = nullptr;
+    SDL_GPUTexture* headless_color_texture = nullptr;
+    SDL_GPUFence* headless_in_flight_fence = nullptr;
+
+    [[nodiscard]] std::expected<void, std::string> WaitAndReleaseHeadlessFence()
+    {
+        if (headless_in_flight_fence == nullptr)
+            return {};
+        SDL_GPUFence* fence_to_wait = std::exchange(headless_in_flight_fence, nullptr);
+        const bool waited = SDL_WaitForGPUFences(device, true, &fence_to_wait, 1U);
+        SDL_ReleaseGPUFence(device, fence_to_wait);
+        if (!waited)
+            return std::unexpected(SdlError("SDL_WaitForGPUFences(headless)"));
+        return {};
+    }
     SDL_GPUBuffer* mesh_color_buffer = nullptr;
     SDL_GPUTransferBuffer* mesh_color_transfer = nullptr;
     SDL_GPUGraphicsPipeline* mesh_fill_pipeline = nullptr;
@@ -2330,17 +2357,35 @@ std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
     return {};
 }
 
+bool ResolveHeadlessPolicy(const char* const value) noexcept
+{
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool ReadHeadlessPolicyFromEnvironment() noexcept
+{
+    return ResolveHeadlessPolicy(SDL_getenv(kHeadlessEnvironmentVariable));
+}
+
 std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
     const SdlPlatformService& platform, const bool debug_device,
     const runtime::RenderTexturePoolConfig texture_config,
     const runtime::RenderMeshPoolConfig mesh_config,
-    const SdlGpuWindowIdentity window_identity)
+    const SdlGpuWindowIdentity window_identity,
+    const SdlGpuPresentationMode presentation_mode)
 {
     if (!platform.ready())
         return std::unexpected("SDL platform service is not ready");
     if (window_identity != SdlGpuWindowIdentity::NativeRuntime &&
         window_identity != SdlGpuWindowIdentity::DeveloperDiagnostics)
         return std::unexpected("SDL/GPU window identity is invalid");
+    if (presentation_mode != SdlGpuPresentationMode::Windowed &&
+        presentation_mode != SdlGpuPresentationMode::HeadlessOffscreen)
+        return std::unexpected("SDL/GPU presentation mode is invalid");
+
+    const bool headless =
+        (presentation_mode == SdlGpuPresentationMode::HeadlessOffscreen) ||
+        ReadHeadlessPolicyFromEnvironment();
 
     auto created_pool = runtime::RenderTexturePool::Create(texture_config);
     if (!created_pool)
@@ -2361,6 +2406,7 @@ std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
         return std::unexpected("render backend table allocation failed");
     }
 
+    impl->headless = headless;
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
         return std::unexpected(SdlError("SDL_InitSubSystem(video)"));
     impl->subsystems_initialized = true;
@@ -2369,8 +2415,10 @@ std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
         window_identity == SdlGpuWindowIdentity::DeveloperDiagnostics
             ? "OpenOmega - DEVELOPER DIAGNOSTICS"
             : "OpenOmega - native runtime";
-    impl->window = SDL_CreateWindow(window_title, 1280, 720,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    const SDL_WindowFlags window_flags = headless
+        ? (SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY)
+        : (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    impl->window = SDL_CreateWindow(window_title, 1280, 720, window_flags);
     if (impl->window == nullptr)
         return std::unexpected(SdlError("SDL_CreateWindow"));
 
@@ -2379,9 +2427,42 @@ std::expected<SdlGpuHost, std::string> SdlGpuHost::Create(
     impl->device = SDL_CreateGPUDevice(shader_formats, debug_device, nullptr);
     if (impl->device == nullptr)
         return std::unexpected(SdlError("SDL_CreateGPUDevice"));
-    if (!SDL_ClaimWindowForGPUDevice(impl->device, impl->window))
-        return std::unexpected(SdlError("SDL_ClaimWindowForGPUDevice"));
-    impl->window_claimed = true;
+    if (headless)
+    {
+        constexpr SDL_GPUTextureFormat kHeadlessColorFormat =
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        constexpr SDL_GPUTextureUsageFlags kHeadlessColorUsage =
+            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if (!SDL_GPUTextureSupportsFormat(
+                impl->device, kHeadlessColorFormat, SDL_GPU_TEXTURETYPE_2D,
+                kHeadlessColorUsage))
+        {
+            return std::unexpected(
+                "SDL GPU headless offscreen RGBA8 color target format is unsupported");
+        }
+        const SDL_GPUTextureCreateInfo headless_color_info{
+            .type = SDL_GPU_TEXTURETYPE_2D,
+            .format = kHeadlessColorFormat,
+            .usage = kHeadlessColorUsage,
+            .width = 1280U,
+            .height = 720U,
+            .layer_count_or_depth = 1U,
+            .num_levels = 1U,
+            .sample_count = SDL_GPU_SAMPLECOUNT_1,
+            .props = 0,
+        };
+        impl->headless_color_texture =
+            SDL_CreateGPUTexture(impl->device, &headless_color_info);
+        if (impl->headless_color_texture == nullptr)
+            return std::unexpected(SdlError("SDL_CreateGPUTexture(headless)"));
+        impl->window_claimed = false;
+    }
+    else
+    {
+        if (!SDL_ClaimWindowForGPUDevice(impl->device, impl->window))
+            return std::unexpected(SdlError("SDL_ClaimWindowForGPUDevice"));
+        impl->window_claimed = true;
+    }
 
     // Resolved once at device creation so pipelines and depth targets always agree.
     impl->mesh_depth_format = ResolveMeshDepthFormat(impl->device);
@@ -3028,6 +3109,12 @@ std::expected<void, std::string> SdlGpuHost::WaitForIdle()
         {
             if (!SDL_WaitForGPUIdle(impl_->device))
                 return std::unexpected(SdlError("SDL_WaitForGPUIdle"));
+            if (impl_->headless_in_flight_fence != nullptr)
+            {
+                SDL_GPUFence* fence_to_release =
+                    std::exchange(impl_->headless_in_flight_fence, nullptr);
+                SDL_ReleaseGPUFence(impl_->device, fence_to_release);
+            }
             return {};
         });
 }
@@ -3613,6 +3700,11 @@ SdlGpuHost::ReadbackFrameRgba8(const runtime::RenderFramePacket& packet,
                 .alpha_blend = draw.alpha_blend,
             };
         }
+        if (impl_->headless)
+        {
+            if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+                return std::unexpected(std::move(waited.error()));
+        }
         OverlayAlphaContext overlay_alpha_ctx{};
         std::uint32_t overlay_uv_bytes = 0U;
         if (!impl_->PrepareOverlayAlpha(format, texture_draws,
@@ -4067,6 +4159,12 @@ SdlGpuHost::CaptureScaledFrameRgba8(const runtime::RenderFramePacket& packet,
         // Allocate the full RGBA8 output buffer before GPU resource creation and command acquisition.
         std::vector<std::uint8_t> pixels(byte_count);
 
+        if (impl_->headless)
+        {
+            if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+                return std::unexpected(std::move(waited.error()));
+        }
+
         OverlayAlphaContext overlay_alpha_ctx{};
         std::uint32_t overlay_uv_bytes = 0U;
         if (!impl_->PrepareOverlayAlpha(format, texture_draws,
@@ -4506,12 +4604,19 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 return std::unexpected("render frame texture filter mode is invalid");
         }
 
-        const SDL_GPUTextureFormat swapchain_format =
-            SDL_GetGPUSwapchainTextureFormat(impl_->device, impl_->window);
+        if (impl_->headless)
+        {
+            if (auto waited = impl_->WaitAndReleaseHeadlessFence(); !waited)
+                return waited;
+        }
+
+        const SDL_GPUTextureFormat target_format = impl_->headless
+            ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+            : SDL_GetGPUSwapchainTextureFormat(impl_->device, impl_->window);
         if (!mesh_draws.empty())
         {
             auto pipelines = impl_->EnsureMeshPipelines(
-                swapchain_format, need_fill_pipeline, need_wireframe_pipeline, true);
+                target_format, need_fill_pipeline, need_wireframe_pipeline, true);
             if (!pipelines)
                 return pipelines;
 
@@ -4530,7 +4635,7 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
 
         OverlayAlphaContext overlay_alpha_ctx{};
         std::uint32_t overlay_uv_bytes = 0U;
-        if (!impl_->PrepareOverlayAlpha(swapchain_format, texture_draws,
+        if (!impl_->PrepareOverlayAlpha(target_format, texture_draws,
                 std::span<const ResolvedTextureBlit>{resolved_blits.data(), texture_draws.size()},
                 std::span<const runtime::RenderSourceRectPixels>{
                     mapped_sources.data(), texture_draws.size()},
@@ -4560,8 +4665,14 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
         SDL_GPUTexture* swapchain = nullptr;
         std::uint32_t width = 0U;
         std::uint32_t height = 0U;
-        if (!SDL_WaitAndAcquireGPUSwapchainTexture(
-                gpu_commands, impl_->window, &swapchain, &width, &height))
+        if (impl_->headless)
+        {
+            swapchain = impl_->headless_color_texture;
+            width = 1280U;
+            height = 720U;
+        }
+        else if (!SDL_WaitAndAcquireGPUSwapchainTexture(
+                     gpu_commands, impl_->window, &swapchain, &width, &height))
         {
             SetSdlErrorBounded(
                 post_acquire_error, "SDL_WaitAndAcquireGPUSwapchainTexture");
@@ -4748,7 +4859,19 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
                 &overlay_alpha_ctx);
         }
 
-        if (!command_guard.Submit())
+        if (impl_->headless)
+        {
+            SDL_GPUFence* const submitted_fence =
+                SDL_SubmitGPUCommandBufferAndAcquireFence(command_guard.Take());
+            if (submitted_fence == nullptr)
+            {
+                SetSdlErrorBounded(
+                    post_acquire_error, "SDL_SubmitGPUCommandBufferAndAcquireFence");
+                return std::unexpected(std::move(post_acquire_error));
+            }
+            impl_->headless_in_flight_fence = submitted_fence;
+        }
+        else if (!command_guard.Submit())
         {
             SetSdlErrorBounded(post_acquire_error, "SDL_SubmitGPUCommandBuffer");
             return std::unexpected(std::move(post_acquire_error));
@@ -4794,15 +4917,20 @@ std::expected<void, std::string> SdlGpuHost::RenderFrame(
 
 bool SdlGpuHost::SetRelativeMouseMode(const bool enabled) noexcept
 {
-    if (!impl_ || impl_->window == nullptr)
+    if (!impl_ || impl_->headless || impl_->window == nullptr)
         return false;
     return SDL_SetWindowRelativeMouseMode(impl_->window, enabled);
 }
 
 bool SdlGpuHost::RelativeMouseMode() const noexcept
 {
-    return impl_ && impl_->window != nullptr &&
+    return impl_ && !impl_->headless && impl_->window != nullptr &&
            SDL_GetWindowRelativeMouseMode(impl_->window);
+}
+
+bool SdlGpuHost::headless() const noexcept
+{
+    return impl_ && impl_->headless;
 }
 
 runtime::RenderTexturePoolSnapshot SdlGpuHost::TextureSnapshot() const noexcept

@@ -66,6 +66,19 @@ enum class SdlGpuWindowIdentity : std::uint8_t
     DeveloperDiagnostics = 1U,
 };
 
+enum class SdlGpuPresentationMode : std::uint8_t
+{
+    Windowed = 0U,
+    HeadlessOffscreen = 1U,
+};
+
+inline constexpr char kHeadlessEnvironmentVariable[] = "OPENOMEGA_HEADLESS";
+
+// [any thread; pure] Exact "1" enables headless offscreen presentation; all other values disable.
+[[nodiscard]] bool ResolveHeadlessPolicy(const char* value) noexcept;
+// [any thread] Reads kHeadlessEnvironmentVariable via SDL_getenv and applies ResolveHeadlessPolicy.
+[[nodiscard]] bool ReadHeadlessPolicyFromEnvironment() noexcept;
+
 // Non-hot-reloadable main/render-thread owner for SDL window and GPU resources.
 class SdlGpuHost final
 {
@@ -76,7 +89,9 @@ public:
         runtime::RenderTexturePoolConfig texture_config = {},
         runtime::RenderMeshPoolConfig mesh_config = {},
         SdlGpuWindowIdentity window_identity =
-            SdlGpuWindowIdentity::NativeRuntime);
+            SdlGpuWindowIdentity::NativeRuntime,
+        SdlGpuPresentationMode presentation_mode =
+            SdlGpuPresentationMode::Windowed);
 
     // [main/render thread]
     ~SdlGpuHost();
@@ -148,6 +163,7 @@ public:
     // Returns false cleanly when headless or moved-from (no window).
     bool SetRelativeMouseMode(bool enabled) noexcept;
     [[nodiscard]] bool RelativeMouseMode() const noexcept;
+    [[nodiscard]] bool headless() const noexcept;
 
     // [main/render thread] Aggregate-only snapshots; neither exposes a resource identity.
     [[nodiscard]] runtime::RenderTexturePoolSnapshot TextureSnapshot() const noexcept;

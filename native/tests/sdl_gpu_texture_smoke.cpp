@@ -797,6 +797,176 @@ int main()
         unavailable_submissions = final.unavailable_swapchain_submissions;
     }
 
+    // Wave 65b: HeadlessOffscreen policy, hidden-window invariant, offscreen RenderFrame,
+    // and CaptureFrameRgba8 / CaptureScaledFrameRgba8 exact pixel readback.
+    {
+        if (!omega::app::ResolveHeadlessPolicy("1") ||
+            omega::app::ResolveHeadlessPolicy(nullptr) ||
+            omega::app::ResolveHeadlessPolicy("") ||
+            omega::app::ResolveHeadlessPolicy("0") ||
+            omega::app::ResolveHeadlessPolicy("true") ||
+            omega::app::ResolveHeadlessPolicy(" 1") ||
+            omega::app::ResolveHeadlessPolicy("10"))
+        {
+            return Fail("ResolveHeadlessPolicy did not enforce exact \"1\" matching");
+        }
+
+        auto invalid_mode_host = omega::app::SdlGpuHost::Create(platform, false,
+            omega::runtime::RenderTexturePoolConfig{
+                .slot_capacity = 2U,
+                .maximum_resident_logical_bytes = 384U,
+            },
+            {}, omega::app::SdlGpuWindowIdentity::NativeRuntime,
+            static_cast<omega::app::SdlGpuPresentationMode>(99U));
+        if (invalid_mode_host)
+            return Fail("SdlGpuHost::Create accepted an invalid SdlGpuPresentationMode");
+
+        auto created_headless = omega::app::SdlGpuHost::Create(platform, false,
+            omega::runtime::RenderTexturePoolConfig{
+                .slot_capacity = 2U,
+                .maximum_resident_logical_bytes = 384U,
+            },
+            {}, omega::app::SdlGpuWindowIdentity::NativeRuntime,
+            omega::app::SdlGpuPresentationMode::HeadlessOffscreen);
+        if (!created_headless)
+            return Fail("headless GPU host creation failed", created_headless.error());
+        auto headless_host = std::move(*created_headless);
+        if (!headless_host.headless())
+            return Fail("HeadlessOffscreen host did not report headless() == true");
+
+        int window_count = 0;
+        SDL_Window** windows = SDL_GetWindows(&window_count);
+        const bool window_hidden =
+            windows != nullptr && window_count == 1 && windows[0] != nullptr &&
+            (SDL_GetWindowFlags(windows[0]) & SDL_WINDOW_HIDDEN) != 0U;
+        if (windows != nullptr)
+            SDL_free(windows);
+        if (!window_hidden)
+            return Fail("HeadlessOffscreen host did not keep its SDL window hidden");
+
+        if (headless_host.SetRelativeMouseMode(true) || headless_host.RelativeMouseMode())
+            return Fail("HeadlessOffscreen host must reject relative mouse mode");
+
+        auto h_packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+        omega::runtime::RenderFramePacket& h_packet = *h_packet_storage;
+        constexpr omega::runtime::RenderClearColorRgba8 kHeadlessClear{
+            .red = 0x12U,
+            .green = 0x34U,
+            .blue = 0x56U,
+            .alpha = 0xFFU,
+        };
+        h_packet.clear_color = kHeadlessClear;
+        auto rendered_clear = headless_host.RenderFrame(h_packet);
+        if (!rendered_clear)
+            return Fail("headless clear RenderFrame failed", rendered_clear.error());
+        const omega::app::GpuHostSnapshot after_h_clear = headless_host.Snapshot();
+        if (after_h_clear.clear_submissions != 1U ||
+            after_h_clear.frame_submissions != 1U ||
+            after_h_clear.unavailable_swapchain_submissions != 0U)
+        {
+            return Fail("headless clear RenderFrame counters are inconsistent");
+        }
+
+        constexpr omega::runtime::RenderClearColorRgba8 kHeadlessTexColor{
+            .red = 0xAAU,
+            .green = 0x55U,
+            .blue = 0xCCU,
+            .alpha = 0xFFU,
+        };
+        std::array<std::byte, 4U * 4U * 4U> h_tex_pixels{};
+        for (std::size_t off = 0U; off < h_tex_pixels.size(); off += 4U)
+        {
+            h_tex_pixels[off + 0U] = static_cast<std::byte>(kHeadlessTexColor.red);
+            h_tex_pixels[off + 1U] = static_cast<std::byte>(kHeadlessTexColor.green);
+            h_tex_pixels[off + 2U] = static_cast<std::byte>(kHeadlessTexColor.blue);
+            h_tex_pixels[off + 3U] = static_cast<std::byte>(kHeadlessTexColor.alpha);
+        }
+        auto uploaded_h = headless_host.UploadRgba8Texture(
+            omega::runtime::Rgba8TextureUploadView{
+                .width = 4U,
+                .height = 4U,
+                .pixels = h_tex_pixels,
+            });
+        if (!uploaded_h)
+            return Fail("headless texture upload failed", uploaded_h.error());
+
+        const std::array h_commands{
+            omega::runtime::RenderTextureBlitCommand{
+                .texture = *uploaded_h,
+                .source = omega::runtime::RenderSourceRectQ16{
+                    .left = 0U,
+                    .top = 0U,
+                    .right = omega::runtime::kNormalizedRenderExtent,
+                    .bottom = omega::runtime::kNormalizedRenderExtent,
+                },
+                .destination = omega::runtime::RenderTargetRectQ16{
+                    .left = 0U,
+                    .top = 0U,
+                    .right = omega::runtime::kNormalizedRenderExtent,
+                    .bottom = omega::runtime::kNormalizedRenderExtent,
+                },
+                .fit_mode = omega::runtime::RenderTextureFitMode::Stretch,
+                .filter_mode = omega::runtime::RenderTextureFilterMode::Nearest,
+            },
+        };
+        auto h_draw_list = omega::runtime::RenderDrawList::Create(h_commands);
+        if (!h_draw_list)
+            return Fail("headless blit draw-list creation failed");
+        h_packet.rendered_frame_index = 1U;
+        h_packet.draw_list = *h_draw_list;
+        auto rendered_blit = headless_host.RenderFrame(h_packet);
+        if (!rendered_blit)
+            return Fail("headless blit RenderFrame failed", rendered_blit.error());
+        const omega::app::GpuHostSnapshot after_h_blit = headless_host.Snapshot();
+        if (after_h_blit.blit_submissions != 1U ||
+            after_h_blit.successful_blit_draws != 1U ||
+            after_h_blit.frame_submissions != 2U ||
+            after_h_blit.unavailable_swapchain_submissions != 0U)
+        {
+            return Fail("headless blit RenderFrame counters are inconsistent");
+        }
+
+        auto h_capture = headless_host.CaptureFrameRgba8(h_packet);
+        if (!h_capture || h_capture->size() != omega::app::kScreenshotPixelCount ||
+            !std::ranges::all_of(*h_capture,
+                [expected = kHeadlessTexColor](
+                    const omega::runtime::RenderClearColorRgba8 pixel) {
+                    return pixel == expected;
+                }))
+        {
+            return Fail("headless CaptureFrameRgba8 did not match expected RGBA8 pixels");
+        }
+
+        constexpr std::uint32_t kScaledW = 128U;
+        constexpr std::uint32_t kScaledH = 96U;
+        auto h_scaled = headless_host.CaptureScaledFrameRgba8(h_packet, kScaledW, kScaledH);
+        if (!h_scaled || h_scaled->size() != static_cast<std::size_t>(kScaledW) * kScaledH * 4U)
+            return Fail("headless CaptureScaledFrameRgba8 failed or returned wrong byte count");
+        for (std::size_t off = 0U; off < h_scaled->size(); off += 4U)
+        {
+            if ((*h_scaled)[off + 0U] != kHeadlessTexColor.red ||
+                (*h_scaled)[off + 1U] != kHeadlessTexColor.green ||
+                (*h_scaled)[off + 2U] != kHeadlessTexColor.blue ||
+                (*h_scaled)[off + 3U] != kHeadlessTexColor.alpha)
+            {
+                return Fail("headless CaptureScaledFrameRgba8 pixel mismatch");
+            }
+        }
+
+        auto released_h = headless_host.ReleaseTexture(*uploaded_h);
+        if (!released_h)
+            return Fail("headless texture release failed", released_h.error());
+        auto h_idle = headless_host.WaitForIdle();
+        if (!h_idle)
+            return Fail("headless GPU idle wait failed", h_idle.error());
+        const omega::app::GpuHostSnapshot final_h = headless_host.Snapshot();
+        if (!PoolIsEmpty(final_h.textures) ||
+            final_h.unavailable_swapchain_submissions != 0U)
+        {
+            return Fail("headless host did not reach zero-residual residency");
+        }
+    }
+
     std::cout << "omega_sdl_gpu_texture_smoke: passed driver=" << driver
               << " uploads=4 updates=1 releases=4 blit_frames=2 blit_draws=4 unavailable="
               << unavailable_submissions << '\n';

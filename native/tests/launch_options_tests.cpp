@@ -976,14 +976,64 @@ int LaunchOptionsFailureCount()
         "--help cannot be combined with other options",
         "standalone help cannot mask a diagnostic start request");
 
+    // Wave 65b: --headless and --diagnostic-summary positive and negative cases.
+    {
+        const auto headless_only = Parse({"--headless"});
+        Check(headless_only.has_value() && headless_only->headless &&
+                  !headless_only->diagnostic_summary,
+            "--headless parses standalone");
+
+        const auto headless_and_summary =
+            Parse({"--developer-diagnostics", "--headless", "--diagnostic-summary",
+                "--frames=2"});
+        Check(headless_and_summary.has_value() && headless_and_summary->headless &&
+                  headless_and_summary->diagnostic_summary &&
+                  headless_and_summary->frame_limit == 2,
+            "--headless and --diagnostic-summary combine cleanly under --developer-diagnostics");
+
+        const auto headless_capture =
+            Parse({"--developer-diagnostics", "--headless", "--frames=1", "--capture-run"});
+        Check(headless_capture.has_value() && headless_capture->headless &&
+                  headless_capture->capture_run,
+            "--headless combines cleanly with --capture-run");
+
+        CheckError(Parse({"--headless", "--headless"}),
+            "--headless may be specified only once",
+            "duplicate --headless is rejected");
+        CheckError(Parse({"--probe-only", "--headless"}),
+            "--probe-only cannot be combined with --headless",
+            "--probe-only rejects --headless");
+        CheckError(Parse({"--help", "--headless"}),
+            "--help cannot be combined with other options",
+            "--help rejects --headless");
+
+        CheckError(Parse({"--developer-diagnostics", "--diagnostic-summary",
+                             "--diagnostic-summary"}),
+            "--diagnostic-summary may be specified only once",
+            "duplicate --diagnostic-summary is rejected");
+        CheckError(Parse({"--probe-only", "--diagnostic-summary"}),
+            "--probe-only cannot be combined with --diagnostic-summary",
+            "--probe-only rejects --diagnostic-summary");
+        CheckError(Parse({"--developer-diagnostics", "--frames=1", "--capture-run",
+                             "--diagnostic-summary"}),
+            "--diagnostic-summary cannot be combined with --capture-run",
+            "--capture-run rejects --diagnostic-summary");
+        CheckError(Parse({"--diagnostic-summary"}),
+            "--diagnostic-summary requires --developer-diagnostics",
+            "--diagnostic-summary requires --developer-diagnostics");
+        CheckError(Parse({"--help", "--diagnostic-summary"}),
+            "--help cannot be combined with other options",
+            "--help rejects --diagnostic-summary");
+    }
+
     const std::string_view usage = omega::runtime::LaunchUsage();
     Check(usage == "usage: openomega [-h|--help]\n"
                    "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
                    "[--frames=N [--capture-run [--replay-capture]]] "
-                   "[--screenshot-frame=N] [--fixed-capture-step] "
+                   "[--screenshot-frame=N] [--fixed-capture-step] [--headless] "
                    "[--data-root=PATH [--level=CODE]] [--probe-only] "
                    "[--opening-movie=PATH | --opening-movie-member=NAME] "
-                   "[--developer-diagnostics [--start-diagnostic-play] "
+                   "[--developer-diagnostics [--start-diagnostic-play] [--diagnostic-summary] "
                    "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
                    "[--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n",
         "usage documents standalone help plus nested diagnostic, replay, level, input profile, and multiplayer dependencies");

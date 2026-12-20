@@ -229,6 +229,8 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     bool saw_capture_run = false;
     bool saw_replay_capture = false;
     bool saw_probe_only = false;
+    bool saw_headless = false;
+    bool saw_diagnostic_summary = false;
     bool saw_start_diagnostic_play = false;
     bool saw_canonical_level_view = false;
     bool saw_sandbox_3d = false;
@@ -402,6 +404,25 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
             result.fixed_capture_step = true;
             continue;
         }
+        if (argument == "--headless")
+        {
+            if (saw_headless)
+                return std::unexpected("--headless may be specified only once");
+            saw_headless = true;
+            result.headless = true;
+            continue;
+        }
+        if (argument == "--diagnostic-summary")
+        {
+            if (saw_diagnostic_summary)
+            {
+                return std::unexpected(
+                    "--diagnostic-summary may be specified only once");
+            }
+            saw_diagnostic_summary = true;
+            result.diagnostic_summary = true;
+            continue;
+        }
         if (argument == "--developer-diagnostics")
         {
             if (saw_developer_diagnostics)
@@ -565,6 +586,12 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.probe_only && saw_developer_diagnostics)
         return std::unexpected(
             "--probe-only cannot be combined with --developer-diagnostics");
+    if (result.probe_only && result.headless)
+        return std::unexpected(
+            "--probe-only cannot be combined with --headless");
+    if (result.probe_only && result.diagnostic_summary)
+        return std::unexpected(
+            "--probe-only cannot be combined with --diagnostic-summary");
     if (result.show_help && arguments.size() != 1U)
         return std::unexpected("--help cannot be combined with other options");
     if (result.opening_movie_path && result.opening_movie_member)
@@ -584,6 +611,9 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.start_diagnostic_play && result.capture_run)
         return std::unexpected(
             "--start-diagnostic-play cannot be combined with --capture-run");
+    if (result.diagnostic_summary && result.capture_run)
+        return std::unexpected(
+            "--diagnostic-summary cannot be combined with --capture-run");
     if (result.canonical_level_view && result.capture_run)
         return std::unexpected(
             "--canonical-level-view cannot be combined with --capture-run");
@@ -644,6 +674,9 @@ std::expected<LaunchOptions, std::string> ParseLaunchOptions(
     if (result.start_diagnostic_play && !saw_developer_diagnostics)
         return std::unexpected(
             "--start-diagnostic-play requires --developer-diagnostics");
+    if (result.diagnostic_summary && !saw_developer_diagnostics)
+        return std::unexpected(
+            "--diagnostic-summary requires --developer-diagnostics");
     if (result.canonical_level_view && !saw_developer_diagnostics)
         return std::unexpected(
             "--canonical-level-view requires --developer-diagnostics");
@@ -706,10 +739,10 @@ std::string_view LaunchUsage() noexcept
     return "usage: openomega [-h|--help]\n"
            "       openomega [--config=PATH] [--input-profile=PATH] [--set=KEY=VALUE ...] "
            "[--frames=N [--capture-run [--replay-capture]]] "
-           "[--screenshot-frame=N] [--fixed-capture-step] "
+           "[--screenshot-frame=N] [--fixed-capture-step] [--headless] "
            "[--data-root=PATH [--level=CODE]] [--probe-only] "
            "[--opening-movie=PATH | --opening-movie-member=NAME] "
-           "[--developer-diagnostics [--start-diagnostic-play] "
+           "[--developer-diagnostics [--start-diagnostic-play] [--diagnostic-summary] "
            "[--canonical-level-view | --3d-sandbox [--cooked-package=PATH] "
            "[--mp-host[=PORT] | --mp-join=HOST:PORT] [--mp-name=NAME]]]\n";
 }
