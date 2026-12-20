@@ -1265,6 +1265,42 @@ void TestNpcVisualReloadCyclePerArchetypeAndFailSafes()
             "NpcVisualReloadState operates purely outside TacticalWorldSnapshot");
     }
 }
+
+void TestThrowableBounceCuePredicateAndGain()
+{
+    using omega::gameplay::CommandCenterSubViewTab;
+    using omega::gameplay::CommandCenterSubViewTabLabel;
+    using omega::gameplay::kCommandCenterSubViewTabCount;
+    using omega::gameplay::kThrowableBounceAudioGain;
+    using omega::gameplay::ShouldEmitThrowableBounceCue;
+
+    static_assert(!ShouldEmitThrowableBounceCue(0U, 0U));
+    static_assert(!ShouldEmitThrowableBounceCue(0U, 1U));
+    static_assert(ShouldEmitThrowableBounceCue(1U, 0U));
+    static_assert(!ShouldEmitThrowableBounceCue(1U, 1U));
+    static_assert(ShouldEmitThrowableBounceCue(4U, 0U));
+    static_assert(!ShouldEmitThrowableBounceCue(4U, 2U));
+
+    constexpr std::uint32_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    Check(std::fabs(kThrowableBounceAudioGain - 0.32F) <= 1.0e-6F &&
+              !ShouldEmitThrowableBounceCue(0U, 0U) &&
+              !ShouldEmitThrowableBounceCue(0U, 1U) &&
+              !ShouldEmitThrowableBounceCue(0U, kMaxU32) &&
+              ShouldEmitThrowableBounceCue(1U, 0U) &&
+              ShouldEmitThrowableBounceCue(3U, 0U) &&
+              ShouldEmitThrowableBounceCue(kMaxU32, 0U) &&
+              !ShouldEmitThrowableBounceCue(1U, 1U) &&
+              !ShouldEmitThrowableBounceCue(3U, 2U) &&
+              !ShouldEmitThrowableBounceCue(kMaxU32, kMaxU32),
+        "ShouldEmitThrowableBounceCue covers all 4 bounce/detonation zero/nonzero combinations and boundaries");
+
+    Check(kCommandCenterSubViewTabCount == 4U &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Hub) == "HUB" &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Briefing) == "BRIEFING" &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Medals) == "MEDALS" &&
+              CommandCenterSubViewTabLabel(CommandCenterSubViewTab::Dossier) == "DOSSIER",
+        "CommandCenterSubViewTab 4-tab contract stays intact alongside Wave 57 bounce cue helpers");
+}
 } // namespace
 
 int main()
@@ -1282,6 +1318,7 @@ int main()
     TestPauseDossierTabSteppingAndLabels();
     TestCommandCenterSubViewTabSteppingAndLabels();
     TestNpcVisualReloadCyclePerArchetypeAndFailSafes();
+    TestThrowableBounceCuePredicateAndGain();
 
     if (g_failures != 0)
     {

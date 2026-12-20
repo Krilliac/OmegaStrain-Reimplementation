@@ -431,4 +431,17 @@ struct NpcVisualReloadState final
 
     return false;
 }
+
+inline constexpr float kThrowableBounceAudioGain = 0.32F;
+
+// [any thread; reentrant; zero-alloc] Shared predicate for non-sandbox and
+// --3d-sandbox throwable bounce audio/caption feedback: emits once when at
+// least one projectile bounced during the step without any detonation on the
+// same step (so detonation cues never collide with a bounce thud).
+[[nodiscard]] constexpr bool ShouldEmitThrowableBounceCue(
+    const std::uint32_t bounce_count,
+    const std::uint32_t detonation_count) noexcept
+{
+    return (bounce_count > 0U) && (detonation_count == 0U);
+}
 } // namespace omega::gameplay

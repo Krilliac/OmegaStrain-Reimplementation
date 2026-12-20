@@ -2473,6 +2473,14 @@ void CheckExtendedDiscUiCompositors()
             .agency_rank_label = "R3 FIELD",
             .agency_medals_line = "",
         });
+        const auto cc_med_1 = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "MEDALS: 1/6  [FIRST DEPLOY]",
+        });
         const auto cc_med_set = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
             .level_code = "TORONTO1",
             .selected_mission_index = 0U,
@@ -2481,33 +2489,51 @@ void CheckExtendedDiscUiCompositors()
             .agency_rank_label = "R3 FIELD",
             .agency_medals_line = "MEDALS: 4/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, SHARPSHOOTER]",
         });
-        Check(cc_med_base.has_value() && cc_med_empty.has_value() && cc_med_set.has_value() &&
+        const auto cc_med_6 = ComposeRetailCommandCenterFrame(cmd_font_bundle, RetailCommandCenterFrameParams{
+            .level_code = "TORONTO1",
+            .selected_mission_index = 0U,
+            .mission_count = 18U,
+            .campaign_stats_line = "04/18 CLEAR",
+            .agency_rank_label = "R3 FIELD",
+            .agency_medals_line = "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
+        });
+        Check(cc_med_base.has_value() && cc_med_empty.has_value() && cc_med_1.has_value() &&
+                  cc_med_set.has_value() && cc_med_6.has_value() &&
                   cc_med_base->pixels == cc_med_empty->pixels &&
-                  cc_med_set->pixels != cc_med_base->pixels,
-              "ComposeRetailCommandCenterFrame keeps empty agency_medals_line bit-exact and renders non-empty medals");
-        if (cc_med_base && cc_med_set)
+                  cc_med_1->pixels != cc_med_base->pixels &&
+                  cc_med_set->pixels != cc_med_base->pixels &&
+                  cc_med_6->pixels != cc_med_base->pixels &&
+                  cc_med_1->pixels != cc_med_set->pixels &&
+                  cc_med_6->pixels != cc_med_set->pixels,
+              "ComposeRetailCommandCenterFrame keeps empty agency_medals_line bit-exact and renders distinct 1-medal, partial, and 6/6 compact Hub summaries");
+        if (cc_med_base && cc_med_set && cc_med_6)
         {
-            std::size_t left_strip_diffs = 0U;
-            std::size_t outside_strip_diffs = 0U;
-            for (std::uint32_t y = 0U; y < 448U; ++y)
-            {
-                for (std::uint32_t x = 0U; x < 640U; ++x)
+            const auto check_cc_strip = [&](const omega::frontend::presentation::OwnedRgba8Frame& med_frame) {
+                std::size_t left_strip_diffs = 0U;
+                std::size_t outside_strip_diffs = 0U;
+                for (std::uint32_t y = 0U; y < 448U; ++y)
                 {
-                    if (Pixel(*cc_med_base, x, y) != Pixel(*cc_med_set, x, y))
+                    for (std::uint32_t x = 0U; x < 640U; ++x)
                     {
-                        if (x >= 22U && x <= 182U && y >= 348U && y <= 394U)
-                            ++left_strip_diffs;
-                        else
-                            ++outside_strip_diffs;
+                        if (Pixel(*cc_med_base, x, y) != Pixel(med_frame, x, y))
+                        {
+                            if (x >= 22U && x <= 204U && y >= 348U && y <= 398U)
+                                ++left_strip_diffs;
+                            else
+                                ++outside_strip_diffs;
+                        }
                     }
                 }
-            }
-            const auto gold_px = Pixel(*cc_med_set, 26U, 356U);
-            Check(left_strip_diffs > 200U && outside_strip_diffs == 0U &&
-                      gold_px[0U] > 110U && gold_px[1U] > 95U &&
-                      gold_px[2U] < 75U && gold_px[0U] > gold_px[1U] &&
-                      gold_px[1U] > gold_px[2U] && gold_px[3U] == 255U,
-                  "ComposeRetailCommandCenterFrame confines gold agency_medals_line strictly to open lower-left strip (x=22..182, y=348..394)");
+                return left_strip_diffs > 200U && outside_strip_diffs == 0U;
+            };
+            const auto gold_row1 = Pixel(*cc_med_6, 26U, 356U);
+            const auto gold_row2 = Pixel(*cc_med_6, 26U, 372U);
+            Check(check_cc_strip(*cc_med_set) && check_cc_strip(*cc_med_6) &&
+                      gold_row1[0U] > 110U && gold_row1[1U] > 95U &&
+                      gold_row1[2U] < 75U && gold_row1[0U] > gold_row1[1U] &&
+                      gold_row1[1U] > gold_row1[2U] && gold_row1[3U] == 255U &&
+                      gold_row2[0U] > 110U && gold_row2[1U] > 95U && gold_row2[3U] == 255U,
+                  "ComposeRetailCommandCenterFrame confines compact 4/6 and 6/6 gold medals strictly to open lower-left strip (x=22..204, y=348..398)");
         }
     }
 
@@ -2617,6 +2643,111 @@ void CheckExtendedDiscUiCompositors()
                   f_medals_set->pixels != f_comp->pixels &&
                   f_medals_set->pixels != f_medals_base_with_rank->pixels,
               "ComposeRetailMissionSummaryFrame preserves bit-exact baseline when agency_medals_line is empty and renders distinct 640x448 pixels when set");
+
+        // Wave 57: Summary 2-row wrapped 6/6 agency_medals_line + widened "select" continue_prompt
+        // with strict bit-exactness when continue_prompt / agency_medals_line are empty.
+        {
+            FrontendVisualNodeIR root_v57 = MakeQuad("SUM_root", 320.0F, 224.0F,
+                FrontendColorRgba8IR{10U, 24U, 42U, 255U});
+            FrontEndScreenBundle::VisualScopeMap scopes57;
+            scopes57.emplace("SUMMARY", FrontEndScreenBundleTestAccess::MakeScope(
+                omega::asset::FrontendVisualDocumentIR{.root = std::move(root_v57)},
+                FrontEndVisualScope::ResourceSet{"SUM_root"}, {}));
+            FrontendWidgetIR w_root57 = MakeWidget("ROOT");
+            FrontendWidgetIR sel_w = MakeWidget("select");
+            sel_w.kind = FrontendWidgetKind::Text;
+            sel_w.binding.reset();
+            sel_w.rectangle = {.left = -20.0F, .top = -188.0F, .width = 120.0F, .height = 20.0F};
+            sel_w.text_alignment = omega::asset::FrontendTextAlignment::Left;
+            sel_w.text_reference = "$SELECT_KEY";
+            w_root57.children.push_back(std::move(sel_w));
+
+            RetailStringTableIR strings57;
+            strings57.entries.push_back(RetailStringEntryIR{
+                .key = "select_key", .value = "ENTER: OK"});
+
+            FrontEndScreenBundle::FontMap fonts57;
+            FntV3IR fnt57 = MakeFont();
+            fnt57.space_advance = 5;
+            for (auto& g : fnt57.glyphs)
+            {
+                g.u_left = 0.10F;
+                g.u_right = 0.13515625F; // 9px glyph width (+2px tracking = 11px advance -> 325px prompt)
+                g.v_top = 0.10F;
+                g.v_bottom = 0.1625F; // 16px glyph height
+            }
+            fonts57.emplace("DEFAULT.FNT", std::move(fnt57));
+            FrontEndScreenBundle::TextureMap atlases57;
+            atlases57.emplace("SYNTHFNT.TDX", MakeFontAtlas());
+            const auto sum_w57 = FrontEndScreenBundleTestAccess::MakeBundleWithFonts(
+                FrontEndScreenKey::Title,
+                omega::asset::FrontendWidgetDocumentIR{.root = std::move(w_root57)},
+                "SUMMARY", std::move(scopes57), std::move(fonts57), std::move(atlases57),
+                std::move(strings57),
+                RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+
+            const auto f57_base = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                });
+            const auto f57_explicit_empty = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .continue_prompt = "",
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                    .agency_medals_line = "",
+                });
+            const auto f57_wide_prompt = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .continue_prompt = "ENTER: CONTINUE   TAB: FAILED TAB",
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                });
+            const auto f57_med1 = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                    .agency_medals_line = "MEDALS: 1/6  [FIRST DEPLOY]",
+                });
+            const auto f57_med6 = ComposeRetailMissionSummaryFrame(sum_w57, sum_w57,
+                RetailMissionSummaryFrameParams{
+                    .agency_rank_label = "R8 DIRECTOR",
+                    .campaign_progress_line = "18/18 CLEARED",
+                    .agency_medals_line = "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
+                });
+            Check(f57_base.has_value() && f57_explicit_empty.has_value() &&
+                      f57_wide_prompt.has_value() && f57_med1.has_value() && f57_med6.has_value() &&
+                      f57_base->pixels == f57_explicit_empty->pixels,
+                  "ComposeRetailMissionSummaryFrame keeps empty continue_prompt and empty agency_medals_line bit-exact");
+            if (f57_base && f57_wide_prompt && f57_med1 && f57_med6)
+            {
+                // Widened "select" box (left=-20 -> screen x=300, width=332 -> screen x=632)
+                // renders trailing "TAB" glyphs past the old x=590 (290px) boundary.
+                std::size_t prompt_tail_diffs = 0U;
+                for (std::uint32_t y = 410U; y < 436U; ++y)
+                {
+                    for (std::uint32_t x = 592U; x < 632U; ++x)
+                    {
+                        if (Pixel(*f57_base, x, y) != Pixel(*f57_wide_prompt, x, y))
+                            ++prompt_tail_diffs;
+                    }
+                }
+                // 6-medal string wraps onto 2 rows inside y=320..358 (gui top=-96, height=38),
+                // producing second-row glyph pixels in y=336..356 absent from the 1-medal 1-row string.
+                std::size_t medals_row2_diffs = 0U;
+                for (std::uint32_t y = 336U; y < 356U; ++y)
+                {
+                    for (std::uint32_t x = 108U; x < 532U; ++x)
+                    {
+                        if (Pixel(*f57_med1, x, y) != Pixel(*f57_med6, x, y))
+                            ++medals_row2_diffs;
+                    }
+                }
+                Check(prompt_tail_diffs > 80U && medals_row2_diffs > 200U,
+                      "ComposeRetailMissionSummaryFrame renders full widened continue_prompt past x=590 and wraps 6/6 medals across 2 rows");
+            }
+        }
     }
 
     // Wave 53: ComposeRetailSubViewFrame (capabilities, limits, 640x448 compose,

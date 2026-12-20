@@ -661,7 +661,7 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Debrief & Tactical Updates (Waves 36–54)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–57)
 
 In `--developer-diagnostics` mounted level play, the following overlays,
 progression views, and combat controls are active (all `RetailRequired`
@@ -678,11 +678,30 @@ Press **P** during mounted play to pause simulation and open the Pause Menu.
   **Co-Op LAN** (`Shift+F2`), **Return to Title**, and **Quit**.
 - **4-Tab Dossier**: Press **`[` / `]`** or **Left / Right** (**A / D**) to
   cycle **`1:OBJ`**, **`2:BRIEF`**, **`3:LOADOUT`** (displays active weapon
-  `.GUN` reload duration alongside RPM, damage, and range), and **`4:AGENCY`**
-  (displays persistent Agency Rank, campaign progress/best time, clean-room
-  Agency Medals, and live Co-Op peer vitals).
+  `.GUN` reload duration alongside RPM, damage, and range; press **R** on the
+  Pause main screen while on **`3:LOADOUT`** to toggle `EQSETUP` loadout
+  overview <-> `EQMODIFY` active `.GUN` barrel/magazine/reload/spread/range
+  telemetry), and **`4:AGENCY`** (displays persistent Agency Rank, campaign
+  progress/best time, clean-room Agency Medals, and live Co-Op peer vitals).
 - **Live UI switch**: Press **Tab** or **Home** on the Pause Menu main screen
   to toggle `Custom IPCA` <-> `Vanilla Disc` in place.
+
+### Command Center 4-Tab Sub-Views (`BriefingRoom`)
+
+When a profile and operative are confirmed on the `BriefingRoom` / Command
+Center screen:
+
+- **`A` / `D`**, **Left / Right**, or **Tab**: cycle **`1:HUB`**,
+  **`2:BRIEFING`**, **`3:MEDALS`**, and **`4:DOSSIER`** sub-views (`CMDCENTR`,
+  `BRIEFING`, `MEDALS` / `RANKS`, and `DOSSIERS` under `VanillaDisc`, or
+  matching sub-view tabs under `CustomIpca` / WCAG), resetting to **`1:HUB`**
+  when deploying or leaving `BriefingRoom`.
+- **R** (while on **`3:MEDALS`**): toggle between earned clean-room **Agency
+  Medals** (`MEDALS`) and the 8-tier **Agency Rank Ladder** (`RANKS`, `R1`–`R8`
+  with `[CURRENT]` tier highlight).
+- **`[` / `]`**: cycle target mission sectors while preserving the active
+  sub-view tab; **Enter** or **F4** deploys; **Home** toggles
+  `Custom IPCA` <-> `Vanilla Disc` live.
 
 ### PC Save Slots (`F8`) & Quick Checkpoints (`F6` / `F7`)
 
@@ -713,8 +732,9 @@ Press **P** during mounted play to pause simulation and open the Pause Menu.
 
 ### Post-Mission Debrief
 
-When a mounted mission ends, the Debrief overlay reports completion stats,
-persistent **Agency Rank**, and clean-room **Agency Medals**:
+When a mounted mission ends, the Debrief overlay (`CustomIpca` / WCAG and
+`VanillaDisc` `SUMMARY.HOG`) reports completion stats, persistent **Agency
+Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
 
 - **`[` / `]`**, **Left / Right**, or **Tab**: toggle between **`01 COMPLETED`**
   and **`02 FAILED`** objective tabs.
@@ -723,19 +743,28 @@ persistent **Agency Rank**, and clean-room **Agency Medals**:
 - **R**: replay the current mission.
 - **Esc** (or **Backspace**): return to the briefing hub / front-end.
 
-### `CreateAgent` Customization & Live Tactical Features
+### `CreateAgent` Customization, Sandbox Audio/Subtitles & Live Tactical Features
 
 - **Modular agent appearance (`CreateAgent`)**: When the decoded `VanillaDisc`
   `CreateAgent` preview is active, press **Q** / **E** to step body variants
   `1–12`, **R** / **H** / **F** (keyboard fire) to step head variants `1–12`,
   **Left / Right** to rotate the preview, and **F4** to create and deploy.
-- **Arcing throwables (`G`)**: Pressing **G** in live mounted play (as well as
-  `--3d-sandbox`) launches an arcing throwable with collision wall-bounce
-  distraction noise, `1.25s` fuse detonation cues/splash damage, and `OOCOOP01`
-  co-op replication; mid-flight throwables clear cleanly on **F7** checkpoint
-  restore.
-- **`VanillaDisc` disc UI coverage**: Decoded `NTSC.HOG` and HUD disc chrome
-  with `.FNT` glyph rendering covers all 17 verified retail UI screens
-  (`CommandCenter`, `InGameBaseShell`, `InGamePauseMenu`, `MissionSummary`,
-  `IARCADEN` HUD, and 12 modal/sub-view routes) when `graphics.ui_style=vanilla-disc`
-  is active under `--developer-diagnostics`.
+- **Arcing throwables (`G`) & bounce cues**: Pressing **G** in live mounted play
+  and `--3d-sandbox` launches an arcing throwable with `.COL` wall-bounce
+  distraction noise, non-detonating bounce audio cues and `"SFX"` /
+  `"GRENADE BOUNCE"` accessibility captions, `1.25s` fuse detonation
+  cues/splash damage, and `OOCOOP01` co-op replication; mid-flight throwables
+  clear cleanly on **F7** checkpoint restore.
+- **Spatial `.SND` occlusion & movie `.SUB` captions**: Both non-sandbox mounted
+  play and `--3d-sandbox` evaluate `.COL` BVH wall occlusion on `.POP SND:`
+  ambient emitters and render trimmed archive-backed `.SUB` subtitle captions
+  during opening movies and `PcMovieBrowser` playback when captions are active.
+- **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
+  `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
+  verified retail UI screens (`CommandCenter`, `InGameBaseShell`,
+  `InGamePauseMenu`, `MissionSummary`, `IARCADEN` HUD, and 12 modal/sub-view
+  routes including `GAMEOPT`, `GAMEOPT2`, `AGENTOPN`, `SHELL`, `JOINMIS`,
+  `BRIEFING`, `EQSETUP`, `EQMODIFY`, `STATS`, `MEDALS`, `RANKS`, and
+  `DOSSIERS`), suppressing baked PS2 static text on repurposed PC overlays
+  while preserving strict `LoadFrontEndScreen` validation and `RetailRequired`
+  fail-closed behavior.

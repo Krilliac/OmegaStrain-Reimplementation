@@ -12,6 +12,7 @@
 #include "omega/asset/interchange_exporters.h"
 #include "omega/content/game_data_service.h"
 #include "omega/frontend_presentation/retail_front_end_frame.h"
+#include "omega/profiles/campaign_progress.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 
 #include <array>
@@ -420,15 +421,15 @@ int main()
             const frontend::presentation::RetailCommandCenterFrameParams qa_cc{
                 .level_code = "SECTOR 01",
                 .agent_callsign = "OPERATIVE",
-                .rank_label = "AGENT IV",
-                .primary_title = "SECTOR 01",
+                .rank_label = "R8",
+                .primary_title = "OPERATION ALPHA",
                 .secondary_title = "SECTOR 01  (18/18 CLEARED)",
                 .animation_tick = 0U,
                 .adapt_ps2_text_for_pc = true,
                 .selected_mission_index = 0U,
                 .mission_count = 18U,
                 .campaign_stats_line = "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
-                .agency_rank_label = "AGENT IV DIRECTOR",
+                .agency_rank_label = "R8 DIRECTOR",
                 .completed_mission_mask = 0x3FFFFU,
                 .agency_medals_line =
                     "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP | CAMPAIGN | SHARPSHOOTER | GHOST]",
@@ -606,7 +607,7 @@ int main()
                     constexpr std::array<std::string_view, 3U> lines{{
                         "SECTOR 1 / 18: SECTOR 01 [READY]",
                         "CAMPAIGN ZONES CLEARED: 18 / 18",
-                        "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP]",
+                        "MEDALS EARNED: 6 / 6",
                     }};
                     dump_sub("pause_briefing_1280x896.png", base_ptr,
                         "BRIEFING", "MISSION BRIEFING", lines, "[ / ] TAB   ESC: RESUME");
@@ -619,17 +620,32 @@ int main()
                 {
                     constexpr std::array<std::string_view, 3U> lines{{
                         "SLOT: PRIMARY   CLASS: CARBINE [.GUN]",
-                        "MAGAZINE: 30 / 120   RELOAD: 1.45s",
+                        "MAGAZINE: 30 / 120   RELOAD: 1.45S",
                         "GADGET: TACTICAL THROWABLE",
                     }};
                     dump_sub("pause_eqsetup_1280x896.png", base_ptr,
-                        "LOADOUT", "EQUIPMENT SETUP", lines, "[ / ] TAB   ESC: RESUME");
+                        "LOADOUT", "EQUIPMENT SETUP", lines,
+                        "[ / ] TAB  R: MODIFY  ESC: RESUME");
+                    break;
+                }
+                case content::RetailUiScreenKey::EquipModify:
+                {
+                    constexpr std::array<std::string_view, 5U> lines{{
+                        "SLOT: PRIMARY   CLASS: CARBINE [.GUN]",
+                        "MAG: 30 / 120   RPM: 600",
+                        "RELOAD: 1.45S   RANGE: 55M   DMG: 24",
+                        "BARREL: TACTICAL   SPREAD: 1.10 DEG",
+                        "CURVE SOURCE: RETAIL .GUN TABLE",
+                    }};
+                    dump_sub("pause_eqmodify_1280x896.png", base_ptr,
+                        "LOADOUT MODIFY", "WEAPON TUNING", lines,
+                        "[ / ] TAB  R: SETUP  ESC: RESUME");
                     break;
                 }
                 case content::RetailUiScreenKey::Stats:
                 {
                     constexpr std::array<std::string_view, 3U> lines{{
-                        "RANK: AGENT IV DIRECTOR",
+                        "RANK: R8 DIRECTOR",
                         "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
                         "SQUAD LINK: SOLO   PEERS: 0",
                     }};
@@ -639,26 +655,31 @@ int main()
                 }
                 case content::RetailUiScreenKey::Medals:
                 {
-                    constexpr std::array<std::string_view, 4U> lines{{
-                        "RANK TIER: AGENT IV DIRECTOR",
+                    constexpr std::array<std::string_view, 9U> lines{{
+                        "RANK TIER: R8 DIRECTOR",
                         "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
-                        "MEDALS: 6/6  [FIRST DEPLOY | FIELD VET | SENIOR OP]",
-                        "  * CAMPAIGN CLEAR  * SHARPSHOOTER  * GHOST PROTOCOL",
+                        "MEDALS EARNED: 6 / 6",
+                        "  * FIRST DEPLOYMENT",
+                        "  * FIELD VETERAN",
+                        "  * SENIOR OPERATIVE",
+                        "  * CAMPAIGN CLEAR",
+                        "  * SHARPSHOOTER",
+                        "  * GHOST PROTOCOL",
                     }};
                     dump_sub("pause_medals_1280x896.png", base_ptr,
                         "MEDALS", "AGENCY COMMENDATIONS", lines, "[ / ] TAB   ESC: RESUME");
                     dump_sub("cmdcentr_medals_1280x896.png", base_ptr,
-                        "AGENCY MEDALS & RANKS", "AGENT IV - DIRECTOR", lines,
-                        "TAB: HUB BRIEFING [MEDALS] DOSSIER (A/D)");
+                        "AGENCY MEDALS", "R8 - DIRECTOR", lines,
+                        "VIEW: HUB BRIEF [MEDALS] DOSS  R:RANKS");
                     break;
                 }
                 case content::RetailUiScreenKey::Dossiers:
                 {
                     constexpr std::array<std::string_view, 4U> lines{{
                         "CALLSIGN: OPERATIVE",
-                        "AGENCY RANK: AGENT IV DIRECTOR",
+                        "AGENCY RANK: R8 DIRECTOR",
                         "UNIFORM VARIANT: BODY 1/4   HEAD 1/4",
-                        "MEDALS: 6/6",
+                        "MEDALS EARNED: 6 / 6",
                     }};
                     dump_sub("cmdcentr_dossiers_1280x896.png", base_ptr,
                         "OPERATIVE DOSSIER", "AGENT: OPERATIVE", lines,
@@ -667,14 +688,17 @@ int main()
                 }
                 case content::RetailUiScreenKey::Ranks:
                 {
-                    constexpr std::array<std::string_view, 3U> lines{{
-                        "RANK TIER: AGENT IV DIRECTOR",
-                        "CAMPAIGN: 18/18 CLEARED | SCORE 36000",
-                        "MEDALS: 6/6",
-                    }};
+                    std::array<std::string, profiles::kAgencyRankTierCount> rank_rows_owned{};
+                    std::array<std::string_view, profiles::kAgencyRankTierCount> rank_rows_views{};
+                    for (std::uint32_t tier = 1U; tier <= profiles::kAgencyRankTierCount; ++tier)
+                    {
+                        rank_rows_owned[tier - 1U] =
+                            profiles::FormatAgencyRankLadderRow(tier, 8U, 18U);
+                        rank_rows_views[tier - 1U] = rank_rows_owned[tier - 1U];
+                    }
                     dump_sub("cmdcentr_ranks_1280x896.png", base_ptr,
-                        "AGENCY RANKS", "AGENT IV - DIRECTOR", lines,
-                        "TAB: HUB BRIEFING [MEDALS] DOSSIER (A/D)");
+                        "AGENCY RANK LADDER", "R8 - DIRECTOR", rank_rows_views,
+                        "VIEW: HUB BRIEF [RANKS] DOSS  R:MEDALS");
                     break;
                 }
                 default:

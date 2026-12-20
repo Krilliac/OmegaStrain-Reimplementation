@@ -135,6 +135,32 @@ struct CampaignAgencyRankInfo final {
 ComputeCampaignAgencyRank(const CampaignSummary &summary,
                           std::uint32_t total_campaign_missions = 18U) noexcept;
 
+inline constexpr std::uint32_t kAgencyRankTierCount = 8U;
+
+struct AgencyRankLadderEntry final {
+  std::uint32_t tier = 1U;
+  std::uint32_t min_completed_missions = 0U;
+  std::string_view rank_code{};
+  std::string_view rank_title{};
+
+  [[nodiscard]] bool
+  operator==(const AgencyRankLadderEntry &) const noexcept = default;
+};
+
+// [any thread; reentrant] Returns clean-room rank ladder metadata for `tier`
+// (clamped to [1, kAgencyRankTierCount]; `total_campaign_missions == 0`
+// defaults to 18).
+[[nodiscard]] AgencyRankLadderEntry
+GetAgencyRankLadderEntry(std::uint32_t tier,
+                         std::uint32_t total_campaign_missions = 18U) noexcept;
+
+// [any thread; reentrant] Formats a compact ASCII rank-ladder row (<= 40 chars,
+// e.g. "R1 FIELD TRAINEE (0)" or "R8 DIRECTOR (18+) [CURRENT]") suitable for
+// Command Center RANKS sub-views.
+[[nodiscard]] std::string
+FormatAgencyRankLadderRow(std::uint32_t tier, std::uint32_t current_rank_tier,
+                          std::uint32_t total_campaign_missions = 18U);
+
 // [any thread; reentrant] Formats a compact MM:SS or H:MM:SS best-time label
 // ("--:--" when `total_best_time_ms` is 0).
 [[nodiscard]] std::string

@@ -1512,6 +1512,10 @@ struct OmegaAppTestAccess final
             ui_cache.equip_setup_screen.emplace(std::move(bundle));
             ui_cache.equip_setup_load_attempted = true;
             break;
+        case content::RetailUiScreenKey::EquipModify:
+            ui_cache.equip_modify_screen.emplace(std::move(bundle));
+            ui_cache.equip_modify_load_attempted = true;
+            break;
         case content::RetailUiScreenKey::Stats:
             ui_cache.stats_screen.emplace(std::move(bundle));
             ui_cache.stats_load_attempted = true;
@@ -1531,6 +1535,16 @@ struct OmegaAppTestAccess final
         default:
             break;
         }
+    }
+
+    [[nodiscard]] static bool PauseMenuLoadoutModifySubview(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return false;
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->loadout_modify_subview;
     }
 
     static void SetIpcaPreviewModeForTest(
@@ -15168,6 +15182,220 @@ void TestWave56CommandCenterMedalsSubViewsNpcReloadAndDebriefParity(
             "Wave 56 non-sandbox test tears down with 0 GPU mesh or caption leaks");
     }
 }
+
+void TestWave57PauseLoadoutModifyAndCommandCenterRanksParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "wave55_parity_root";
+    omega::runtime::RuntimeSettings w57_settings = settings;
+    w57_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w57_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+    w57_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    const ScopedWindowFocusLossDisabled focus_guard;
+
+    // 1. Pause Loadout EQSETUP <-> EQMODIFY toggle on R (kSandboxReloadAction).
+    {
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(),
+            "Wave 57 resolves mounted MINSK startup cleanly");
+        if (!started || !cfg)
+            return;
+
+        auto created = Access::CreateNonSandbox(
+            std::move(*cfg), w57_settings, std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt);
+        Check(created.has_value(), "Wave 57 non-sandbox app creates cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "Wave 57 enters DiagnosticPlay cleanly");
+
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+    const auto capture_pause = [&]() {
+        const auto sp = Access::PcPauseMenuPixels(app);
+        return std::vector<std::uint8_t>(sp.begin(), sp.end());
+    };
+
+    // Install synthetic clean-room disc sub-view bundles for Pause Loadout (EQSETUP/EQMODIFY)
+    // and Command Center Medals/Ranks (MEDALS/RANKS).
+    Access::InstallVanillaDiscSubViewBundleForTest(app,
+        omega::content::RetailUiScreenKey::EquipSetup, MakeSyntheticVanillaFontTitleBundle());
+    Access::InstallVanillaDiscSubViewBundleForTest(app,
+        omega::content::RetailUiScreenKey::EquipModify, MakeSyntheticVanillaFontTitleBundle());
+    Access::InstallVanillaDiscSubViewBundleForTest(app,
+        omega::content::RetailUiScreenKey::Medals, MakeSyntheticVanillaFontTitleBundle());
+    Access::InstallVanillaDiscSubViewBundleForTest(app,
+        omega::content::RetailUiScreenKey::Ranks, MakeSyntheticVanillaFontTitleBundle());
+
+    // 1. Pause Loadout EQSETUP <-> EQMODIFY toggle on R (kSandboxReloadAction).
+    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+              Access::PauseMenuDossierTab(app) == 0U &&
+              !Access::PauseMenuLoadoutModifySubview(app),
+        "Wave 57 P opens Pause Menu on Tab 0 with loadout_modify_subview=false");
+    Check(tap_zero_sim(SDL_SCANCODE_R) && !Access::PauseMenuLoadoutModifySubview(app),
+        "Wave 57 R is a no-op on Pause Tab 0 (Objectives)");
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              Access::PauseMenuDossierTab(app) == 2U &&
+              !Access::PauseMenuLoadoutModifySubview(app),
+        "Wave 57 navigates to Pause Tab 2 (Loadout EQSETUP)");
+    const auto px_eqsetup = capture_pause();
+
+    Check(tap_zero_sim(SDL_SCANCODE_R) && Access::PauseMenuLoadoutModifySubview(app),
+        "Wave 57 R toggles Pause Loadout EQSETUP -> EQMODIFY");
+    const auto px_eqmodify = capture_pause();
+    Check(!px_eqsetup.empty() && px_eqmodify.size() == px_eqsetup.size() &&
+              px_eqmodify != px_eqsetup,
+        "Wave 57 Pause Loadout EQMODIFY renders distinct .GUN tuning telemetry pixels");
+
+    Check(tap_zero_sim(SDL_SCANCODE_R) && !Access::PauseMenuLoadoutModifySubview(app),
+        "Wave 57 second R toggles Pause Loadout EQMODIFY -> EQSETUP");
+    const auto px_eqsetup_back = capture_pause();
+    Check(px_eqsetup_back == px_eqsetup,
+        "Wave 57 toggling back to EQSETUP reproduces exact baseline pixels");
+
+    // Switching tab away from Loadout resets loadout_modify_subview to false.
+    Check(tap_zero_sim(SDL_SCANCODE_R) && Access::PauseMenuLoadoutModifySubview(app) &&
+              tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) &&
+              Access::PauseMenuDossierTab(app) == 3U &&
+              !Access::PauseMenuLoadoutModifySubview(app),
+        "Wave 57 leaving Pause Loadout tab automatically resets loadout_modify_subview");
+    Check(tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+        "Wave 57 P closes Pause Menu cleanly");
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 57 Part 1 Pause Loadout Modify tears down with 0 GPU mesh or caption leaks");
+    }
+
+    // 2. Command Center Medals tab MEDALS <-> RANKS toggle on R (kSandboxReloadAction).
+    {
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        omega::persistence::SaveDatabaseLimits cc_limits{};
+        cc_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto cc_persistence = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave57_cc_persistence_db", cc_limits);
+        auto started_cc = omega::runtime::StartContent(opts);
+        auto cfg_cc = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(cc_persistence.has_value() && started_cc.has_value() && cfg_cc.has_value(),
+            "Wave 57 Part 2 Command Center persistence + content + config bootstrap cleanly");
+        if (!cc_persistence || !started_cc || !cfg_cc)
+            return;
+
+        auto created_cc = Access::CreateNonSandbox(
+            std::move(*cfg_cc), w57_settings, std::move(*started_cc), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, std::nullopt, std::nullopt,
+            std::make_unique<omega::app::NativePersistence>(std::move(*cc_persistence)));
+        Check(created_cc.has_value(), "Wave 57 Part 2 Command Center app creates cleanly");
+        if (!created_cc)
+            return;
+
+        auto app_cc = std::move(*created_cc);
+        Access::InstallRetailBundleForTest(app_cc,
+            omega::content::FrontEndScreenKey::Title, MakeSyntheticVanillaFontTitleBundle());
+        Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+            omega::content::RetailUiScreenKey::Medals, MakeSyntheticVanillaFontTitleBundle());
+        Access::InstallVanillaDiscSubViewBundleForTest(app_cc,
+            omega::content::RetailUiScreenKey::Ranks, MakeSyntheticVanillaFontTitleBundle());
+        const auto p1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+        const auto p2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveProfile,
+            .profile_slot = omega::app::FrontEndProfileSlot::First});
+        const auto c1 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+        const auto c2 = Access::ApplyCommand(app_cc, omega::app::FrontEndCommand{
+            .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+            .character_slot = omega::app::FrontEndCharacterSlot::First});
+        Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+            "Wave 57 Part 2 confirms profile + character cleanly");
+
+        const auto tap_cc = [&](const SDL_Scancode code) {
+            if (!PushKey(code, true) || !PushKey(code, false))
+                return false;
+            Access::SetNextRunElapsedOverride(app_cc, std::chrono::nanoseconds{0});
+            return app_cc.Run(1).has_value();
+        };
+
+        Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::BriefingRoom);
+        Check(app_cc.Run(1).has_value() && app_cc.vanilla_command_center_active() &&
+                  app_cc.command_center_sub_view_tab() ==
+                      omega::gameplay::CommandCenterSubViewTab::Hub &&
+                  !app_cc.command_center_show_ranks(),
+            "Wave 57 enters BriefingRoom on Hub with command_center_show_ranks=false");
+        Check(tap_cc(SDL_SCANCODE_R) && !app_cc.command_center_show_ranks(),
+            "Wave 57 R is a no-op on Command Center Hub tab");
+
+        Check(tap_cc(SDL_SCANCODE_D) && tap_cc(SDL_SCANCODE_D) &&
+                  app_cc.command_center_sub_view_tab() ==
+                      omega::gameplay::CommandCenterSubViewTab::Medals &&
+                  !app_cc.command_center_show_ranks(),
+            "Wave 57 steps Command Center Hub -> Briefing -> Medals cleanly");
+        const auto cc_medals_span = Access::VanillaCommandCenterPixels(app_cc);
+        const std::vector<std::uint8_t> cc_medals_px(
+            cc_medals_span.begin(), cc_medals_span.end());
+
+        Check(tap_cc(SDL_SCANCODE_R) && app_cc.command_center_show_ranks(),
+            "Wave 57 R toggles Command Center Medals -> Ranks ladder (RANKS.HOG)");
+        const auto cc_ranks_span = Access::VanillaCommandCenterPixels(app_cc);
+        const std::vector<std::uint8_t> cc_ranks_px(cc_ranks_span.begin(), cc_ranks_span.end());
+        Check(!cc_medals_px.empty() && cc_ranks_px.size() == cc_medals_px.size() &&
+                  cc_ranks_px != cc_medals_px,
+            "Wave 57 Command Center Ranks ladder invalidates FNV-1a dirty hash and renders distinct 8-tier rows");
+
+        // Verify IpcaPreviewPanel (CustomIpca TacticalBriefing) dirty hash also reflects show_ranks.
+        app_cc.ToggleUiThemeLive(); // CustomIpca
+        Access::SetIpcaPreviewModeForTest(
+            app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::TacticalBriefing);
+        Check(Access::RefreshIpcaPreviewDirectForTest(app_cc),
+            "Wave 57 CustomIpca TacticalBriefing preview builds on Ranks view");
+        const auto ipca_ranks_span = Access::IpcaPreviewPixels(app_cc);
+        const std::vector<std::byte> ipca_ranks(ipca_ranks_span.begin(), ipca_ranks_span.end());
+        app_cc.ToggleCommandCenterRanksViewLive(); // back to Medals
+        Check(!app_cc.command_center_show_ranks() &&
+                  Access::RefreshIpcaPreviewDirectForTest(app_cc),
+            "Wave 57 CustomIpca TacticalBriefing preview refreshes back to Medals view");
+        const auto ipca_medals_span = Access::IpcaPreviewPixels(app_cc);
+        const std::vector<std::byte> ipca_medals(
+            ipca_medals_span.begin(), ipca_medals_span.end());
+        Check(!ipca_ranks.empty() && ipca_medals.size() == ipca_ranks.size() &&
+                  ipca_medals != ipca_ranks,
+            "Wave 57 IpcaPreviewPanel dirty hash and sub_view_tab_hint update between RANKS and MEDALS");
+
+        // Leaving BriefingRoom resets both command_center_sub_view_tab and command_center_show_ranks.
+        app_cc.ToggleCommandCenterRanksViewLive();
+        Check(app_cc.command_center_show_ranks(), "Wave 57 re-enables Ranks view before exit check");
+        Access::SetIpcaPreviewModeForTest(
+            app_cc, omega::app::OmegaApp::IpcaPreviewViewMode::None);
+        Access::SetFrontEndModeForTest(app_cc, omega::app::FrontEndMode::Title);
+        Check(app_cc.Run(1).has_value() &&
+                  app_cc.command_center_sub_view_tab() ==
+                      omega::gameplay::CommandCenterSubViewTab::Hub &&
+                  !app_cc.command_center_show_ranks(),
+            "Wave 57 exiting BriefingRoom to Title resets both sub_view_tab and show_ranks");
+
+        Access::ReleaseDiagnosticScene(app_cc);
+        Check(!Access::HasCaptionStripTexture(app_cc) &&
+                  Access::HostMeshSnapshot(app_cc).resident_slots == 0U,
+            "Wave 57 Part 2 Command Center tears down with 0 GPU mesh or caption leaks");
+    }
+}
 } // namespace
 
 int main()
@@ -15236,6 +15464,7 @@ int main()
         TestWave54PauseDossierTabsMedalsAndDiscSubViewsParity(settings, work_dir);
         TestWave55DebriefMedalsThrowableBounceAndDiscModalBackdropsParity(settings, work_dir);
         TestWave56CommandCenterMedalsSubViewsNpcReloadAndDebriefParity(settings, work_dir);
+        TestWave57PauseLoadoutModifyAndCommandCenterRanksParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

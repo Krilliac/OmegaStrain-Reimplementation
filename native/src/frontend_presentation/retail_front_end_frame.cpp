@@ -2431,6 +2431,60 @@ void RasterizeHudWeaponPreview3D(
         }
     }
 }
+[[nodiscard]] std::string FormatCompactCommandCenterMedalsText(
+    const std::string_view raw_medals_line)
+{
+    if (raw_medals_line.find('\n') != std::string_view::npos)
+        return std::string(raw_medals_line);
+    const std::size_t split = raw_medals_line.find("  [");
+    if (split == std::string_view::npos)
+        return std::string(raw_medals_line);
+
+    const std::string_view header = raw_medals_line.substr(0U, split);
+    const std::string_view bracketed = raw_medals_line.substr(split + 2U);
+    if (bracketed.size() <= 16U)
+    {
+        std::string out;
+        out.reserve(header.size() + 1U + bracketed.size());
+        out.append(header);
+        out.push_back('\n');
+        out.append(bracketed);
+        return out;
+    }
+
+    std::string_view second_line = "VIEW: MEDALS TAB";
+    if (bracketed.find("NONE EARNED") != std::string_view::npos)
+    {
+        second_line = "NONE EARNED";
+    }
+    else if (const std::size_t slash = header.find('/');
+             slash != std::string_view::npos && slash > 0U)
+    {
+        std::size_t lhs_start = slash;
+        while (lhs_start > 0U &&
+               header[lhs_start - 1U] >= '0' && header[lhs_start - 1U] <= '9')
+        {
+            --lhs_start;
+        }
+        std::size_t rhs_end = slash + 1U;
+        while (rhs_end < header.size() &&
+               header[rhs_end] >= '0' && header[rhs_end] <= '9')
+        {
+            ++rhs_end;
+        }
+        const std::string_view lhs = header.substr(lhs_start, slash - lhs_start);
+        const std::string_view rhs = header.substr(slash + 1U, rhs_end - (slash + 1U));
+        if (!lhs.empty() && lhs == rhs && lhs != "0")
+            second_line = "ALL EARNED";
+    }
+
+    std::string out;
+    out.reserve(header.size() + 1U + second_line.size());
+    out.append(header);
+    out.push_back('\n');
+    out.append(second_line);
+    return out;
+}
 } // namespace
 
 RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
@@ -2591,28 +2645,17 @@ RetailFrontEndFrameResult ComposeRetailCommandCenterFrame(
             }
             if (!params.agency_medals_line.empty())
             {
-                // Render earned agency medals in the wide-open lower-left strip (screen x=22..182,
-                // y=348..394), strictly below Marker 6 (y<=347), left of Marker 4 (x>=212), and
-                // above the bottom-left [L1 R1] rotate arrows (y>=398).
-                std::string two_line_medals;
-                std::string_view medals_text = params.agency_medals_line;
-                if (medals_text.find('\n') == std::string_view::npos)
-                {
-                    if (const std::size_t split = medals_text.find("  [");
-                        split != std::string_view::npos)
-                    {
-                        two_line_medals.reserve(medals_text.size());
-                        two_line_medals.append(medals_text.substr(0U, split));
-                        two_line_medals.push_back('\n');
-                        two_line_medals.append(medals_text.substr(split + 2U));
-                        medals_text = two_line_medals;
-                    }
-                }
-                (void)AppendFontTextInRect(font, atlas, medals_text,
-                    {.left = -298.0F, .top = -124.0F, .width = 160.0F, .height = 46.0F},
+                // Render earned agency medals in the wide-open lower-left strip (screen x=22..204,
+                // y=348..398), strictly below Marker 6 (y<=347), left of Marker 4 (x>=207), and
+                // above the bottom-left [L1 R1] rotate arrows (y>=398) with compact multi-medal
+                // summary lines so zero ellipsis clipping occurs on Hub.
+                const std::string compact_medals =
+                    FormatCompactCommandCenterMedalsText(params.agency_medals_line);
+                (void)AppendFontTextInRect(font, atlas, compact_medals,
+                    {.left = -298.0F, .top = -124.0F, .width = 182.0F, .height = 50.0F},
                     frontend::HorizontalTextAlignment::Left,
                     frontend::VerticalTextAlignment::Top,
-                    frontend::TextWrapMode::ExplicitNewlinesOnly,
+                    frontend::TextWrapMode::SpacesAndExplicitNewlines,
                     RgbaF{0.96F, 0.86F, 0.44F, 1.0F}, budget, triangles);
             }
         }
@@ -2849,7 +2892,9 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
     if (auto* sel = FindWidgetMutable(root_widget, "select"); sel != nullptr)
     {
         sel->binding.reset();
-        sel->rectangle.width = 290.0F;
+        sel->rectangle.width = params.continue_prompt.empty()
+            ? 290.0F
+            : std::max(290.0F, 312.0F - sel->rectangle.left);
     }
 
     std::map<std::string_view, std::string_view> overrides{
@@ -2953,11 +2998,14 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
             }
         }
         // Place persistent agency rank & campaign summary in the open lower band inside the
-        // summary panel (screen x=108..532, y=300..338), clear of top header & bottom rule.
+        // summary panel (screen x=108..532), lifting rank/progress slightly when medals are
+        // present so 2-row wrapped 6/6 medal summaries fit cleanly above the panel bottom border.
+        const bool has_medals_line = !params.agency_medals_line.empty();
         if (!params.agency_rank_label.empty())
         {
             (void)AppendFontTextInRect(font, atlas, params.agency_rank_label,
-                {.left = -212.0F, .top = -76.0F, .width = 424.0F, .height = 18.0F},
+                {.left = -212.0F, .top = has_medals_line ? -60.0F : -76.0F,
+                    .width = 424.0F, .height = 18.0F},
                 frontend::HorizontalTextAlignment::Left,
                 frontend::VerticalTextAlignment::Center,
                 frontend::TextWrapMode::SpacesAndExplicitNewlines,
@@ -2966,19 +3014,20 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
         if (!params.campaign_progress_line.empty())
         {
             (void)AppendFontTextInRect(font, atlas, params.campaign_progress_line,
-                {.left = -212.0F, .top = -96.0F, .width = 424.0F, .height = 18.0F},
+                {.left = -212.0F, .top = has_medals_line ? -78.0F : -96.0F,
+                    .width = 424.0F, .height = 18.0F},
                 frontend::HorizontalTextAlignment::Left,
                 frontend::VerticalTextAlignment::Center,
                 frontend::TextWrapMode::SpacesAndExplicitNewlines,
                 RgbaF{0.76F, 0.90F, 1.0F, 1.0F}, budget, triangles);
         }
-        if (!params.agency_medals_line.empty())
+        if (has_medals_line)
         {
             (void)AppendFontTextInRect(font, atlas, params.agency_medals_line,
-                {.left = -212.0F, .top = -114.0F, .width = 424.0F, .height = 16.0F},
+                {.left = -212.0F, .top = -96.0F, .width = 424.0F, .height = 38.0F},
                 frontend::HorizontalTextAlignment::Left,
-                frontend::VerticalTextAlignment::Center,
-                frontend::TextWrapMode::ExplicitNewlinesOnly,
+                frontend::VerticalTextAlignment::Top,
+                frontend::TextWrapMode::SpacesAndExplicitNewlines,
                 RgbaF{0.92F, 0.90F, 0.62F, 1.0F}, budget, triangles);
         }
     }
@@ -3534,11 +3583,11 @@ RetailFrontEndFrameResult ComposeRetailSubViewFrame(
 
             if (font != nullptr && atlas != nullptr)
             {
-                // Title-safe bounds: screen x = 36..612 -> gui left = -284, width = 576;
+                // Title-safe bounds: screen x = 28..620 -> gui left = -292, width = 592;
                 // footer lifted to screen y = 368..392 (gui top = -144) to stay cleanly above
                 // the y>=400 retail D-pad and button legend icons across all shell backdrops.
-                constexpr float kSafeLeft = -284.0F;
-                constexpr float kSafeWidth = 576.0F;
+                constexpr float kSafeLeft = -292.0F;
+                constexpr float kSafeWidth = 592.0F;
                 constexpr std::size_t kMaxBodyLines = 12U;
 
                 if (!params.heading.empty())

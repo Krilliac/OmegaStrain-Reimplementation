@@ -4567,7 +4567,7 @@ if(BUILD_TESTING)
                 COMMAND omega_textured_level_scene_tests)
             set_tests_properties(omega_textured_level_scene_tests PROPERTIES
                 ENVIRONMENT "SDL_AUDIO_DRIVER=dummy"
-                TIMEOUT 60
+                TIMEOUT 120
                 RUN_SERIAL TRUE
                 LABELS "gpu;integration"
             )

@@ -157,6 +157,17 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->sandbox->spatial_emitter_occluded_triggers;
     }
 
+    [[nodiscard]] static std::uint32_t SandboxThrowableBounceCues(
+        const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return 0U;
+        }
+        return app.diagnostic_scene_presentation_->sandbox->throwable_bounce_cues;
+    }
+
     [[nodiscard]] static std::optional<SandboxSpatialEmitterTelemetry>
     SandboxAmbientEmitterTelemetry(const OmegaApp& app, const std::size_t idx) noexcept
     {
@@ -14039,6 +14050,71 @@ void TestWave56SandboxSpatialSndOcclusionAndMovieSubtitlesParity(
     std::error_code rm_ec;
     std::filesystem::remove_all(work_dir, rm_ec);
 }
+
+void TestWave57SandboxThrowableBounceCueParity(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "Wave 57 sandbox bounce test config parses");
+    if (!cfg)
+        return;
+    omega::runtime::RuntimeSettings sb_settings = settings;
+    sb_settings.accessibility.audio_cue_captions = true;
+    auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "Wave 57 --3d-sandbox boots cleanly for bounce cue parity");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto snap0 = app.sandbox_3d_snapshot();
+    Check(snap0.has_value() && Access::SandboxThrowableBounceCues(app) == 0U,
+        "Wave 57 --3d-sandbox starts with 0 throwable_bounce_cues");
+
+    omega::app::Sandbox3DInput throw_input{};
+    throw_input.throw_pressed = true;
+    Check(app.StepSandbox3D(throw_input, 1.0F / 60.0F).has_value(),
+        "Wave 57 --3d-sandbox launches arcing throwable cleanly");
+
+    const omega::app::Sandbox3DInput idle_input{};
+    bool saw_bounce_cue_before_detonation = false;
+    for (int i = 0; i < 90; ++i)
+    {
+        Check(app.StepSandbox3D(idle_input, 1.0F / 60.0F).has_value(),
+            "Wave 57 --3d-sandbox throwable flight step succeeds");
+        const auto snap = app.sandbox_3d_snapshot();
+        if (snap && Access::SandboxThrowableBounceCues(app) >= 1U &&
+            snap->projectile_detonations == 0U)
+        {
+            saw_bounce_cue_before_detonation =
+                Access::SandboxHasCaptionStripTexture(app) &&
+                Access::SandboxCaptionStripLastLine(app).find("[SFX] GRENADE BOUNCE") !=
+                    std::string_view::npos;
+            break;
+        }
+    }
+    Check(saw_bounce_cue_before_detonation &&
+              Access::SandboxThrowableBounceCues(app) >= 1U,
+        "Wave 57 --3d-sandbox throwable bounce emits footstep audio cue and [SFX] GRENADE BOUNCE caption before detonation");
+
+    for (int i = 0; i < 60; ++i)
+    {
+        const auto snap = app.sandbox_3d_snapshot();
+        if (snap && snap->projectile_detonations >= 1U)
+            break;
+        Check(app.StepSandbox3D(idle_input, 1.0F / 60.0F).has_value(),
+            "Wave 57 --3d-sandbox post-bounce detonation step succeeds");
+    }
+    const auto snap_end = app.sandbox_3d_snapshot();
+    Check(snap_end.has_value() && snap_end->projectile_detonations >= 1U,
+        "Wave 57 --3d-sandbox throwable detonates cleanly after bounce");
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::SandboxHasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 57 --3d-sandbox throwable bounce parity tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -14111,6 +14187,7 @@ int main(int argc, char** argv)
     TestWave18AtmosphereBriefingAndCombatFeel(settings);
     TestWave40SandboxCoopWeaponSlotSync(settings);
     TestWave56SandboxSpatialSndOcclusionAndMovieSubtitlesParity(settings);
+    TestWave57SandboxThrowableBounceCueParity(settings);
 
     if (failures != 0)
     {

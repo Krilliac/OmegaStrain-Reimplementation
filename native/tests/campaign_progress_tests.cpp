@@ -23,6 +23,7 @@ using omega::persistence::SaveWriteCondition;
 using omega::profiles::AgencyMedalBit;
 using omega::profiles::AgencyMedalDisplayName;
 using omega::profiles::AgencyMedalSummary;
+using omega::profiles::AgencyRankLadderEntry;
 using omega::profiles::CampaignAgencyRankInfo;
 using omega::profiles::CampaignProgress;
 using omega::profiles::CampaignProgressError;
@@ -37,10 +38,13 @@ using omega::profiles::ComputeCampaignAgencyRank;
 using omega::profiles::ComputeCampaignSummary;
 using omega::profiles::EvaluateAgencyMedals;
 using omega::profiles::FormatAgencyMedalsSummaryLine;
+using omega::profiles::FormatAgencyRankLadderRow;
 using omega::profiles::FormatCampaignBestTime;
 using omega::profiles::FormatCampaignBriefLine;
 using omega::profiles::FormatCampaignStatsLine;
+using omega::profiles::GetAgencyRankLadderEntry;
 using omega::profiles::kAgencyMedalCount;
+using omega::profiles::kAgencyRankTierCount;
 using omega::profiles::IsMissionSlotUnlocked;
 using omega::profiles::IsMissionUnlocked;
 using omega::profiles::kCampaignProgressKeyBytes;
@@ -725,6 +729,84 @@ void TestCampaignSummaryUnlockQueriesAndBriefLine() {
     Check(FormatAgencyMedalsSummaryLine(zero_total_field) ==
               "MEDALS: 3/6  [FIRST DEPLOY, SHARPSHOOTER, GHOST PROTOCOL]",
           "FormatAgencyMedalsSummaryLine falls back to kAgencyMedalCount when total_count is 0");
+  }
+
+  // 8. Clean-room 8-tier Agency Rank ladder metadata and compact row formatting.
+  {
+    constexpr std::array<std::uint32_t, kAgencyRankTierCount> kExpectedMins{{
+        0U, 1U, 3U, 6U, 9U, 12U, 15U, 18U,
+    }};
+    for (std::uint32_t t = 1U; t <= kAgencyRankTierCount; ++t) {
+      const AgencyRankLadderEntry entry = GetAgencyRankLadderEntry(t, 18U);
+      Check(entry.tier == t &&
+                entry.min_completed_missions == kExpectedMins[t - 1U],
+            "GetAgencyRankLadderEntry matches expected 18-mission threshold");
+
+      CampaignSummary at_threshold{};
+      at_threshold.completed_missions = entry.min_completed_missions;
+      const CampaignAgencyRankInfo computed =
+          ComputeCampaignAgencyRank(at_threshold, 18U);
+      Check(computed.rank_tier == entry.tier &&
+                computed.rank_code == entry.rank_code &&
+                computed.rank_title == entry.rank_title,
+            "ladder entry matches ComputeCampaignAgencyRank at exact threshold");
+
+      if (t >= 2U) {
+        CampaignSummary below_threshold{};
+        below_threshold.completed_missions = entry.min_completed_missions - 1U;
+        Check(ComputeCampaignAgencyRank(below_threshold, 18U).rank_tier ==
+                  t - 1U,
+              "one mission below ladder threshold stays in prior rank tier");
+      }
+
+      // Zero campaign total defaults to 18 missions.
+      Check(GetAgencyRankLadderEntry(t, 0U) == entry,
+            "GetAgencyRankLadderEntry treats total_campaign_missions=0 as 18");
+
+      // Both highlighted and plain rows stay strictly <= 40 chars for RANKS.HOG.
+      const std::string plain_row = FormatAgencyRankLadderRow(t, 0U, 18U);
+      const std::string current_row = FormatAgencyRankLadderRow(t, t, 18U);
+      Check(!plain_row.empty() && plain_row.size() <= 40U &&
+                current_row.size() <= 40U &&
+                current_row == plain_row + " [CURRENT]",
+            "FormatAgencyRankLadderRow stays <= 40 chars with and without [CURRENT]");
+    }
+
+    // Tier clamping and exact formatted strings.
+    Check(GetAgencyRankLadderEntry(0U, 18U) == GetAgencyRankLadderEntry(1U, 18U) &&
+              GetAgencyRankLadderEntry(99U, 18U) ==
+                  GetAgencyRankLadderEntry(kAgencyRankTierCount, 18U),
+          "GetAgencyRankLadderEntry clamps out-of-range tiers to [1..8]");
+    Check(FormatAgencyRankLadderRow(1U, 3U, 18U) == "R1 FIELD TRAINEE (0)" &&
+              FormatAgencyRankLadderRow(1U, 1U, 18U) ==
+                  "R1 FIELD TRAINEE (0) [CURRENT]" &&
+              FormatAgencyRankLadderRow(6U, 6U, 18U) ==
+                  "R6 LEAD OPERATIVE (12+) [CURRENT]" &&
+              FormatAgencyRankLadderRow(8U, 8U, 18U) ==
+                  "R8 DIRECTOR (18+) [CURRENT]" &&
+              FormatAgencyRankLadderRow(0U, 1U, 18U) ==
+                  "R1 FIELD TRAINEE (0) [CURRENT]" &&
+              FormatAgencyRankLadderRow(99U, 8U, 18U) ==
+                  "R8 DIRECTOR (18+) [CURRENT]",
+          "FormatAgencyRankLadderRow formats exact compact ASCII rank rows");
+
+    // Short 6-mission campaign caps thresholds monotonically at total=6.
+    const std::array<std::uint32_t, kAgencyRankTierCount> kShortExpected{{
+        0U, 1U, 3U, 6U, 6U, 6U, 6U, 6U,
+    }};
+    for (std::uint32_t t = 1U; t <= kAgencyRankTierCount; ++t) {
+      const AgencyRankLadderEntry short_entry = GetAgencyRankLadderEntry(t, 6U);
+      Check(short_entry.min_completed_missions == kShortExpected[t - 1U],
+            "total_campaign_missions=6 clamps ladder thresholds monotonically to <= 6");
+    }
+    CampaignSummary six_done{};
+    six_done.completed_missions = 6U;
+    Check(ComputeCampaignAgencyRank(six_done, 6U).rank_tier == 8U &&
+              FormatAgencyRankLadderRow(8U, 8U, 6U) ==
+                  "R8 DIRECTOR (6+) [CURRENT]" &&
+              FormatAgencyRankLadderRow(8U, 8U, 0U) ==
+                  "R8 DIRECTOR (18+) [CURRENT]",
+          "total=6 reaches R8 DIRECTOR at 6+ while total=0 defaults to 18+");
   }
 }
 } // namespace

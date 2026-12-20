@@ -622,6 +622,66 @@ ComputeCampaignAgencyRank(const CampaignSummary &summary,
   };
 }
 
+AgencyRankLadderEntry
+GetAgencyRankLadderEntry(const std::uint32_t tier,
+                         const std::uint32_t total_campaign_missions) noexcept {
+  struct BaseAgencyRankSpec {
+    std::uint32_t rank_tier;
+    std::uint32_t base_min_completed;
+    std::string_view code;
+    std::string_view title;
+  };
+  static constexpr std::array<BaseAgencyRankSpec, kAgencyRankTierCount> kSpecs{{
+      {1U, 0U, "R1", "FIELD TRAINEE"},
+      {2U, 1U, "R2", "JUNIOR AGENT"},
+      {3U, 3U, "R3", "FIELD AGENT"},
+      {4U, 6U, "R4", "SENIOR AGENT"},
+      {5U, 9U, "R5", "SPECIALIST"},
+      {6U, 12U, "R6", "LEAD OPERATIVE"},
+      {7U, 15U, "R7", "SECTION CHIEF"},
+      {8U, 18U, "R8", "DIRECTOR"},
+  }};
+
+  const std::uint32_t capped_total =
+      total_campaign_missions > 0U ? total_campaign_missions : 18U;
+  const std::uint32_t clamped_tier =
+      std::clamp(tier, 1U, kAgencyRankTierCount);
+  const BaseAgencyRankSpec &spec = kSpecs[clamped_tier - 1U];
+  const std::uint32_t min_completed =
+      (clamped_tier == kAgencyRankTierCount)
+          ? capped_total
+          : std::min(spec.base_min_completed, capped_total);
+  return AgencyRankLadderEntry{
+      .tier = spec.rank_tier,
+      .min_completed_missions = min_completed,
+      .rank_code = spec.code,
+      .rank_title = spec.title,
+  };
+}
+
+std::string
+FormatAgencyRankLadderRow(const std::uint32_t tier,
+                          const std::uint32_t current_rank_tier,
+                          const std::uint32_t total_campaign_missions) {
+  const AgencyRankLadderEntry entry =
+      GetAgencyRankLadderEntry(tier, total_campaign_missions);
+  std::string out;
+  out.reserve(40U);
+  out += entry.rank_code;
+  out.push_back(' ');
+  out += entry.rank_title;
+  out += " (";
+  out += std::to_string(entry.min_completed_missions);
+  if (entry.min_completed_missions > 0U) {
+    out.push_back('+');
+  }
+  out.push_back(')');
+  if (current_rank_tier == entry.tier) {
+    out += " [CURRENT]";
+  }
+  return out;
+}
+
 std::string FormatCampaignBestTime(const std::uint64_t total_best_time_ms) {
   if (total_best_time_ms == 0ULL) {
     return "--:--";

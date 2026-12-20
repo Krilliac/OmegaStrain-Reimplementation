@@ -711,7 +711,9 @@ public:
     [[nodiscard]] bool vanilla_ui_font_loaded() const noexcept;
     [[nodiscard]] bool vanilla_command_center_active() const noexcept;
     [[nodiscard]] gameplay::CommandCenterSubViewTab command_center_sub_view_tab() const noexcept;
+    [[nodiscard]] bool command_center_show_ranks() const noexcept;
     void StepCommandCenterSubViewTabLive(int delta) noexcept;
+    void ToggleCommandCenterRanksViewLive() noexcept;
     void ResetCommandCenterSubViewTab() noexcept;
     void ToggleUiThemeLive() noexcept;
     [[nodiscard]] bool non_sandbox_debrief_open() const noexcept;
@@ -1519,6 +1521,7 @@ private:
         std::uint32_t stealth_noise_alerts_triggered = 0U;
         std::uint32_t projectiles_spawned = 0U;
         std::uint32_t projectile_bounces = 0U;
+        std::uint32_t throwable_bounce_cues = 0U;
         std::uint32_t projectile_detonations = 0U;
         std::uint32_t projectile_splash_hits = 0U;
 
@@ -1967,6 +1970,7 @@ private:
         BriefingRoomSession briefing_room_session{};
         gameplay::CommandCenterSubViewTab command_center_sub_view_tab =
             gameplay::CommandCenterSubViewTab::Hub;
+        bool command_center_show_ranks = false;
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
@@ -1977,6 +1981,7 @@ private:
             std::size_t selected_main_index = 0U;
             std::size_t selected_mission_index = 0U;
             std::uint8_t dossier_tab = 0U; // PauseDossierTab (0=Obj, 1=Brief, 2=Loadout, 3=Agency)
+            bool loadout_modify_subview = false; // Loadout tab: false=EQSETUP, true=EQMODIFY
             struct MissionRow final
             {
                 std::string code{};
@@ -2017,6 +2022,7 @@ private:
             std::uint64_t built_campaign_hash = 0ULL;
             gameplay::CommandCenterSubViewTab built_command_center_tab =
                 gameplay::CommandCenterSubViewTab::Hub;
+            bool built_command_center_show_ranks = false;
         };
         std::unique_ptr<IpcaPreviewPanel> ipca_preview;
         struct VanillaCommandCenterPanel final
@@ -2066,6 +2072,7 @@ private:
             std::optional<content::FrontEndScreenBundle> mp_join_lobby{};
             std::optional<content::FrontEndScreenBundle> briefing_screen{};
             std::optional<content::FrontEndScreenBundle> equip_setup_screen{};
+            std::optional<content::FrontEndScreenBundle> equip_modify_screen{};
             std::optional<content::FrontEndScreenBundle> stats_screen{};
             std::optional<content::FrontEndScreenBundle> medals_screen{};
             std::optional<content::FrontEndScreenBundle> dossiers_screen{};
@@ -2093,6 +2100,7 @@ private:
             bool mp_lobby_load_attempted = false;
             bool briefing_load_attempted = false;
             bool equip_setup_load_attempted = false;
+            bool equip_modify_load_attempted = false;
             bool stats_load_attempted = false;
             bool medals_load_attempted = false;
             bool dossiers_load_attempted = false;
@@ -2432,9 +2440,11 @@ private:
         std::string* out_medals_storage = nullptr,
         std::string* out_tab_hint_storage = nullptr) const;
     void LazyLoadVanillaCommandCenterSubViewBundle(
-        gameplay::CommandCenterSubViewTab active_tab) noexcept;
+        gameplay::CommandCenterSubViewTab active_tab,
+        bool show_ranks = false) noexcept;
     [[nodiscard]] bool TryComposeVanillaCommandCenterSubView(
         gameplay::CommandCenterSubViewTab active_tab,
+        bool show_ranks,
         const VanillaCommandCenterViewData& data,
         const profiles::CampaignAgencyRankInfo& rank_info,
         const profiles::AgencyMedalSummary& medals_summary,
