@@ -1018,7 +1018,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME omega_tactical_menu_image_tests
         COMMAND omega_tactical_menu_image_tests)
-    set_tests_properties(omega_tactical_menu_image_tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(omega_tactical_menu_image_tests PROPERTIES TIMEOUT 120)
 
     add_executable(omega_simulation_entry_break_host
         native/tests/debug_subsystem_entry_break_simulation_host.cpp

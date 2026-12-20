@@ -378,7 +378,7 @@ void TestGroundContactGuards()
         "a nearby cliff edge cannot bridge missing center support");
     // The center is over a narrow crack; triangle edges remain within the sphere.
     std::vector<CollisionTriangle> crack_triangles;
-    for (const auto bounds : {std::pair{-40.0F, -0.25F}, std::pair{0.25F, 40.0F}})
+    for (const auto& bounds : {std::pair{-40.0F, -0.25F}, std::pair{0.25F, 40.0F}})
         AddQuad(crack_triangles, {bounds.first, -40.0F, 4.0F},
             {bounds.second, -40.0F, 4.0F}, {bounds.second, 40.0F, -4.0F},
             {bounds.first, 40.0F, -4.0F});

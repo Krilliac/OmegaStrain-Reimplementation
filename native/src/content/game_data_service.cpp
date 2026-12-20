@@ -6787,9 +6787,10 @@ GameDataService::LoadWeaponPreviewMeshes(
         scan_scope("GAMEDATA/SHARED", true);
 
         auto read_ref = [&](const MemberRef& ref,
-                            const std::uint64_t cap = kMaxMemberReadBytes)
+                            const std::optional<std::uint64_t> cap = std::nullopt)
             -> std::optional<std::vector<std::byte>> {
-            if (ref.size == 0U || ref.size > cap)
+            const std::uint64_t effective_cap = cap.value_or(kMaxMemberReadBytes);
+            if (ref.size == 0U || ref.size > effective_cap)
                 return std::nullopt;
             std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
             if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))

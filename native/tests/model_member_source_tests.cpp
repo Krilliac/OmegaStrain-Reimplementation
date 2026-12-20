@@ -544,7 +544,7 @@ void RunModelStreamCoverageTests(const std::filesystem::path& root)
         StreamCommand(chunk, 16, static_cast<std::uint8_t>(command | 0x80U));
         trial(chunk, 32, 32, 32, 32, "documented immediate command consumes exactly one word");
     }
-    for (const auto lengths : {std::pair{std::uint8_t{0}, std::uint8_t{1}},
+    for (const auto& lengths : {std::pair{std::uint8_t{0}, std::uint8_t{1}},
              std::pair{std::uint8_t{0}, std::uint8_t{0}},
              std::pair{std::uint8_t{4}, std::uint8_t{4}}})
     {
@@ -552,7 +552,7 @@ void RunModelStreamCoverageTests(const std::filesystem::path& root)
         StreamCommand(chunk, 16, 0x01, 0, lengths.first, lengths.second);
         trial(chunk, 32, 32, 32, 32, "STCYCL zero normalization and equal lengths are accepted");
     }
-    for (const auto lengths : {std::pair{std::uint8_t{1}, std::uint8_t{0}},
+    for (const auto& lengths : {std::pair{std::uint8_t{1}, std::uint8_t{0}},
              std::pair{std::uint8_t{1}, std::uint8_t{2}}})
     {
         auto chunk = all;
