@@ -79,6 +79,10 @@ struct PcPauseMissionDossier
     std::span<const std::string_view> failed_objectives{};
     std::array<std::uint8_t, 3U> coop_peer_health_percents{};
     std::array<bool, 3U> coop_peer_downed{};
+    std::uint8_t dossier_tab = 0U; // 0=Objectives, 1=Briefing, 2=Loadout, 3=Agency
+    std::uint32_t weapon_reload_ms = 0U;
+    std::string_view agency_medals_line{};
+    std::span<const std::string_view> agency_medal_names{};
 };
 
 struct PcPauseMenuViewData
@@ -232,6 +236,370 @@ inline void DrawPauseUiText(const ipca_ui::Rgba8Surface s, const std::string_vie
     }
 }
 
+inline void AppendReloadDurationText(ipca_ui::StackText& out,
+    const std::uint32_t reload_ms) noexcept
+{
+    if (reload_ms == 0U)
+    {
+        out.Append("--");
+        return;
+    }
+    const std::uint32_t centis = (reload_ms + 5U) / 10U;
+    out.AppendU32(centis / 100U);
+    out.AppendChar('.');
+    out.AppendTwoDigits(centis % 100U);
+    out.AppendChar('S');
+}
+
+inline void AppendSquadLinkVitalsText(ipca_ui::StackText& out,
+    const PcPauseMissionDossier& d, const bool compact_prefix, bool& any_peer_downed) noexcept
+{
+    any_peer_downed = false;
+    const bool coop_active = d.coop_is_host || d.coop_peer_count > 0U;
+    if (!coop_active)
+    {
+        out.Append("SOLO");
+        return;
+    }
+    if (d.coop_is_host)
+    {
+        out.Append(compact_prefix && d.coop_peer_count > 0U ? "HOST +" : "CO-OP HOST +");
+        out.AppendU32(d.coop_peer_count);
+    }
+    else
+    {
+        out.Append(compact_prefix && d.coop_peer_count > 0U ? "PEER +" : "CO-OP PEER +");
+        out.AppendU32(d.coop_peer_count);
+    }
+    if (d.coop_peer_count > 0U)
+    {
+        const std::size_t peer_n = std::min<std::size_t>(
+            d.coop_peer_count, d.coop_peer_health_percents.size());
+        out.Append(compact_prefix ? " | " : " [");
+        for (std::size_t pi = 0U; pi < peer_n; ++pi)
+        {
+            if (pi > 0U)
+                out.AppendChar(' ');
+            out.AppendChar('P');
+            out.AppendU32(static_cast<std::uint32_t>(pi + 2U));
+            out.AppendChar(':');
+            if (d.coop_peer_downed[pi])
+            {
+                out.Append("DOWN");
+                any_peer_downed = true;
+            }
+            else
+            {
+                out.AppendU32(std::min<std::uint32_t>(d.coop_peer_health_percents[pi], 100U));
+                out.AppendChar('%');
+            }
+        }
+        if (!compact_prefix)
+            out.AppendChar(']');
+    }
+}
+
+inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
+    const float rx, const float rx_end, const PcPauseMenuViewData& data,
+    const std::uint8_t active_tab) noexcept
+{
+    using namespace ipca_ui;
+    const float rw = std::max(120.0F, rx_end - rx);
+    const PcPauseMissionDossier& d = data.dossier;
+
+    const Rgba8 ps2_white{244U, 248U, 255U, 255U};
+    const Rgba8 ps2_silver{196U, 214U, 232U, 255U};
+    const Rgba8 ps2_muted{136U, 168U, 200U, 255U};
+    const Rgba8 ps2_ice{164U, 218U, 255U, 255U};
+    const Rgba8 ps2_gold{255U, 217U, 51U, 255U};
+    const Rgba8 ps2_green{86U, 224U, 142U, 255U};
+    const Rgba8 ps2_armor{54U, 148U, 232U, 255U};
+    const Rgba8 ps2_life{206U, 26U, 34U, 255U};
+    const Rgba8 ps2_hairline{126U, 164U, 202U, 165U};
+
+    // 4-tab strip at top of right PDA pane (y=46..64).
+    constexpr std::array<std::string_view, 4U> kTabLabels{
+        "1:OBJ", "2:BRIEF", "3:LOADOUT", "4:AGENCY"};
+    const float tab_gap = 4.0F;
+    const float tab_w = (rw - tab_gap * 3.0F) * 0.25F;
+    for (std::size_t ti = 0U; ti < kTabLabels.size(); ++ti)
+    {
+        const float tx = rx + static_cast<float>(ti) * (tab_w + tab_gap);
+        const bool is_active = (static_cast<std::uint8_t>(ti) == active_tab);
+        FillRoundedRectAa(s, tx, 46.0F, tab_w, 16.5F, 1.8F,
+            is_active ? Rgba8{18U, 48U, 82U, 236U} : Rgba8{6U, 15U, 28U, 192U},
+            is_active ? Rgba8{118U, 204U, 255U, 240U} : Rgba8{72U, 108U, 146U, 150U}, 1.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, kTabLabels[ti], tx + 5.0F, 50.0F, 8.0F,
+            is_active ? ps2_gold : ps2_muted, is_active, {0U, 0U, 0U, 0U}, tab_w - 8.0F);
+    }
+    DrawLineAa(s, rx, 66.5F, rx_end, 66.5F, 0.9F, ps2_hairline);
+
+    const float val_x = rx + 106.0F;
+    const float val_w = std::max(80.0F, rx_end - val_x);
+
+    if (active_tab == 1U)
+    {
+        // Tab 1: BRIEFING
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATION BRIEFING", rx, 73.0F, 9.6F,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+        const std::string_view code = data.active_level_code.empty()
+            ? std::string_view{"MISSION"}
+            : std::string_view{data.active_level_code};
+        const std::string_view loc = MissionLocationLabel(code);
+        StackText op_line;
+        op_line.Append(code);
+        if (!loc.empty())
+        {
+            op_line.Append(" // ");
+            op_line.Append(loc);
+        }
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, op_line.View(), rx + 6.0F, 92.0F, 9.2F,
+            ps2_gold, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+
+        const std::uint32_t st_total = d.stage_total > 0U
+            ? static_cast<std::uint32_t>(d.stage_total)
+            : (d.objectives_total > 0U ? d.objectives_total : 4U);
+        const std::uint32_t st_idx = d.stage_index > 0U
+            ? std::min<std::uint32_t>(d.stage_index, st_total)
+            : (d.objectives_total > 0U
+                    ? std::min<std::uint32_t>(d.objectives_completed + 1U, st_total)
+                    : 1U);
+        StackText stage_line;
+        stage_line.Append("STAGE ");
+        stage_line.AppendU32(st_idx);
+        stage_line.AppendChar('/');
+        stage_line.AppendU32(st_total);
+        if (!d.stage_label.empty())
+        {
+            stage_line.Append(": ");
+            stage_line.Append(d.stage_label);
+        }
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, stage_line.View(), rx + 6.0F, 113.0F, 8.8F,
+            ps2_white, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+
+        StackText prog_line;
+        prog_line.Append("PRIMARY ");
+        prog_line.AppendU32(d.objectives_completed);
+        prog_line.AppendChar('/');
+        prog_line.AppendU32(d.objectives_total);
+        prog_line.Append("    BONUS ");
+        prog_line.AppendU32(d.bonus_completed);
+        prog_line.AppendChar('/');
+        prog_line.AppendU32(d.bonus_total);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, prog_line.View(), rx + 6.0F, 134.0F, 8.6F,
+            ps2_silver, true, {0U, 0U, 0U, 0U}, rw - 8.0F);
+
+        DrawLineAa(s, rx, 155.0F, rx_end, 155.0F, 0.9F, ps2_hairline);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "FAILED OBJECTIVES", rx, 163.0F, 9.2F,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+
+        if (d.failed_objectives.empty())
+        {
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "NONE FAILED", rx + 8.0F, 184.0F, 8.8F,
+                ps2_green, true, {0U, 0U, 0U, 0U}, rw - 10.0F);
+        }
+        else
+        {
+            const std::size_t fail_n = std::min<std::size_t>(d.failed_objectives.size(), 6U);
+            for (std::size_t fi = 0U; fi < fail_n; ++fi)
+            {
+                StackText fl;
+                fl.Append("- ");
+                fl.Append(d.failed_objectives[fi]);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, fl.View(), rx + 8.0F,
+                    184.0F + static_cast<float>(fi) * 24.0F, 8.4F,
+                    Rgba8{255U, 144U, 132U, 255U}, true, {0U, 0U, 0U, 0U}, rw - 12.0F);
+            }
+        }
+    }
+    else if (active_tab == 2U)
+    {
+        // Tab 2: LOADOUT
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "TACTICAL LOADOUT", rx, 73.0F, 9.6F,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, rw - 64.0F);
+        if (d.weapon_curve_from_gun)
+        {
+            FillRoundedRectAa(s, rx_end - 44.0F, 71.0F, 44.0F, 14.0F, 2.0F,
+                Rgba8{14U, 46U, 72U, 232U}, ps2_ice, 1.0F);
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ".GUN", rx_end - 37.0F, 74.0F, 8.0F,
+                ps2_gold, true, {0U, 0U, 0U, 0U}, 36.0F);
+        }
+
+        StackText wpn_txt;
+        wpn_txt.Append(d.active_slot_label.empty()
+                           ? std::string_view{"PRIMARY"}
+                           : std::string_view{d.active_slot_label});
+        wpn_txt.Append(" / ");
+        wpn_txt.Append(d.weapon_class_label.empty()
+                           ? std::string_view{"STANDARD"}
+                           : std::string_view{d.weapon_class_label});
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "WEAPON:", rx + 8.0F, 96.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, wpn_txt.View(), val_x, 96.0F, 8.8F,
+            ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+        StackText ammo_txt;
+        ammo_txt.AppendU32(d.ammo_in_magazine);
+        ammo_txt.Append(" / ");
+        ammo_txt.AppendU32(d.ammo_reserve);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "MAG / RES:", rx + 8.0F, 119.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, ammo_txt.View(), val_x, 119.0F, 8.8F,
+            d.ammo_in_magazine == 0U ? ps2_life : ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+
+        StackText rpm_txt;
+        if (d.weapon_rpm > 0U) rpm_txt.AppendU32(d.weapon_rpm); else rpm_txt.Append("--");
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "FIRE RATE:", rx + 8.0F, 142.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rpm_txt.View(), val_x, 142.0F, 8.8F,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+
+        StackText dmg_txt;
+        if (d.weapon_damage > 0U) dmg_txt.AppendU32(d.weapon_damage); else dmg_txt.Append("--");
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "BASE DAMAGE:", rx + 8.0F, 165.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, dmg_txt.View(), val_x, 165.0F, 8.8F,
+            ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+        StackText rng_txt;
+        if (d.weapon_range_m > 0U)
+        {
+            rng_txt.AppendU32(d.weapon_range_m);
+            rng_txt.AppendChar('M');
+        }
+        else
+        {
+            rng_txt.Append("--");
+        }
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "EFF RANGE:", rx + 8.0F, 188.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rng_txt.View(), val_x, 188.0F, 8.8F,
+            ps2_silver, true, {0U, 0U, 0U, 0U}, val_w);
+
+        StackText rel_txt;
+        rel_txt.Append("RELOAD: ");
+        AppendReloadDurationText(rel_txt, d.weapon_reload_ms);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RELOAD TIME:", rx + 8.0F, 211.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, rel_txt.View(), val_x, 211.0F, 8.8F,
+            ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+
+        DrawLineAa(s, rx, 236.0F, rx_end, 236.0F, 0.9F, ps2_hairline);
+        const std::uint32_t var_count = std::max<std::uint32_t>(1U, d.agent_variant_count);
+        const std::uint32_t body_var =
+            std::clamp<std::uint32_t>(d.agent_body_variant, 1U, var_count);
+        const std::uint32_t head_var =
+            std::clamp<std::uint32_t>(d.agent_head_variant, 1U, var_count);
+        StackText op_txt;
+        op_txt.Append("BODY ");
+        op_txt.AppendU32(body_var);
+        op_txt.AppendChar('/');
+        op_txt.AppendU32(var_count);
+        op_txt.Append(" // HEAD ");
+        op_txt.AppendU32(head_var);
+        op_txt.AppendChar('/');
+        op_txt.AppendU32(var_count);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "OPERATIVE:", rx + 8.0F, 248.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, op_txt.View(), val_x, 248.0F, 8.8F,
+            ps2_white, true, {0U, 0U, 0U, 0U}, val_w);
+
+        const std::uint32_t armor_pct = std::min(d.armor_percent, 100U);
+        const std::uint32_t health_pct = std::min(d.health_percent, 100U);
+        const float half_w = std::max(72.0F, (val_w - 14.0F) * 0.5F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "VITALS:", rx + 8.0F, 276.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        FillRoundedRectAa(s, val_x, 281.0F, half_w, 6.0F, 1.0F,
+            Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+        if (armor_pct > 0U)
+        {
+            FillRoundedRectAa(s, val_x + 1.5F, 282.5F,
+                (half_w - 3.0F) * (static_cast<float>(armor_pct) / 100.0F), 3.0F, 0.5F, ps2_armor);
+        }
+        const float lx = val_x + half_w + 14.0F;
+        FillRoundedRectAa(s, lx, 281.0F, half_w, 6.0F, 1.0F,
+            Rgba8{6U, 13U, 24U, 224U}, Rgba8{152U, 176U, 198U, 215U}, 0.9F);
+        if (health_pct > 0U)
+        {
+            FillRoundedRectAa(s, lx + 1.5F, 282.5F,
+                (half_w - 3.0F) * (static_cast<float>(health_pct) / 100.0F), 3.0F, 0.5F, ps2_life);
+        }
+    }
+    else
+    {
+        // Tab 3: AGENCY
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "AGENCY SERVICE RECORD", rx, 73.0F, 9.6F,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "RANK:", rx + 8.0F, 95.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font,
+            d.agency_rank_label.empty() ? std::string_view{"FIELD OPERATIVE"} : d.agency_rank_label,
+            val_x, 95.0F, 8.8F, ps2_gold, true, {0U, 0U, 0U, 0U}, val_w);
+
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CAMPAIGN:", rx + 8.0F, 117.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        StackText camp_txt;
+        camp_txt.Append(d.campaign_progress_line.empty()
+                            ? std::string_view{"CAMPAIGN 0/18"}
+                            : d.campaign_progress_line);
+        const bool has_best_already =
+            d.campaign_progress_line.find("BEST ") != std::string_view::npos;
+        if (!d.best_time_label.empty() && !has_best_already)
+        {
+            camp_txt.Append("  //  BEST ");
+            camp_txt.Append(d.best_time_label);
+        }
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, camp_txt.View(), val_x, 117.0F, 8.2F,
+            ps2_ice, true, {0U, 0U, 0U, 0U}, val_w);
+
+        DrawLineAa(s, rx, 140.0F, rx_end, 140.0F, 0.9F, ps2_hairline);
+        const std::string_view medals_hdr = d.agency_medals_line.empty()
+            ? std::string_view{"MEDALS: 0/6  [NONE EARNED]"}
+            : d.agency_medals_line;
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, medals_hdr, rx + 6.0F, 149.0F, 8.4F,
+            ps2_gold, true, {0U, 0U, 0U, 0U}, rw - 10.0F);
+
+        const std::size_t medal_n = std::min<std::size_t>(d.agency_medal_names.size(), 6U);
+        if (medal_n == 0U)
+        {
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "NO COMMENDATIONS ON FILE",
+                rx + 10.0F, 174.0F, 8.4F, ps2_muted, true, {0U, 0U, 0U, 0U}, rw - 16.0F);
+        }
+        else
+        {
+            const float col_w = (rw - 12.0F) * 0.5F;
+            for (std::size_t mi = 0U; mi < medal_n; ++mi)
+            {
+                const float mx = rx + 4.0F + static_cast<float>(mi % 2U) * (col_w + 4.0F);
+                const float my = 172.0F + static_cast<float>(mi / 2U) * 28.0F;
+                FillRoundedRectAa(s, mx, my, col_w, 22.0F, 2.0F,
+                    Rgba8{10U, 26U, 46U, 212U}, Rgba8{112U, 176U, 224U, 180U}, 0.9F);
+                DrawFilledCircleAa(s, mx + 8.0F, my + 11.0F, 2.4F, ps2_gold);
+                DrawVanillaBitmapTextRgba8(s, data.vanilla_font, d.agency_medal_names[mi],
+                    mx + 15.0F, my + 6.5F, 8.0F, ps2_white, true, {0U, 0U, 0U, 0U}, col_w - 20.0F);
+            }
+        }
+
+        DrawLineAa(s, rx, 266.0F, rx_end, 266.0F, 0.9F, ps2_hairline);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "SQUAD LINK:", rx + 8.0F, 278.0F, 8.6F,
+            ps2_muted, true, {0U, 0U, 0U, 0U}, 94.0F);
+        bool any_peer_downed = false;
+        StackText coop_txt;
+        AppendSquadLinkVitalsText(coop_txt, d, false, any_peer_downed);
+        const bool coop_active = d.coop_is_host || d.coop_peer_count > 0U;
+        const Rgba8 coop_col = any_peer_downed
+            ? Rgba8{255U, 126U, 112U, 255U}
+            : (coop_active ? ps2_ice : ps2_silver);
+        DrawVanillaBitmapTextRgba8(s, data.vanilla_font, coop_txt.View(), val_x, 278.0F, 8.0F,
+            coop_col, true, {0U, 0U, 0U, 0U}, val_w);
+    }
+
+    // Bottom footer inside right pane with [ / ] TAB affordance.
+    DrawLineAa(s, rx, 369.0F, rx_end, 369.0F, 0.9F, ps2_hairline);
+    DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "[ / ] TAB    IPCA TACTICAL DOSSIER",
+        rx, 377.0F, 8.4F, ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
+}
+
 inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
     const std::uint32_t width, const std::uint32_t height,
     const PcPauseMenuViewData& data) noexcept
@@ -339,7 +707,14 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             const float rx_end = std::min(616.0F, fw - 20.0F);
             const float rw = std::max(120.0F, rx_end - kRx);
             const PcPauseMissionDossier& d = data.dossier;
+            const std::uint8_t active_tab = d.dossier_tab < 4U ? d.dossier_tab : 0U;
 
+            if (d.available && active_tab != 0U)
+            {
+                DrawPs2VanillaPauseTabbedDossier(s, kRx, rx_end, data, active_tab);
+            }
+            else
+            {
             // Section A: CURRENT OBJECTIVES
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "CURRENT OBJECTIVES", kRx, 48.0F, 10.0F,
                 ps2_ice, true, {0U, 0U, 0U, 0U}, rw);
@@ -736,6 +1111,7 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             summary.Append("    SOLO PAR: 12:00");
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, summary.View(), kRx, 377.0F, 8.6F,
                 ps2_white, true, {0U, 0U, 0U, 0U}, rw);
+            }
         }
 
         // 4. Bottom PDA footer bar keeping [TAB] UI: VANILLA / UI: CUSTOM cleanly inside [370..606) x [398..426).
@@ -908,7 +1284,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     const float dx, const float dy, const float dw, const float dh,
     const PcPauseMissionDossier& dossier, const bool high_contrast,
     const bool vanilla_mode = false,
-    const VanillaBitmapFontView& vanilla_font = {}) noexcept
+    const VanillaBitmapFontView& vanilla_font = {},
+    const std::string_view active_level_code = {}) noexcept
 {
     (void)vanilla_mode;
     (void)vanilla_font;
@@ -943,6 +1320,358 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     const float ix = dx + 14.0F;
     const float ir = dx + dw - 14.0F;
     const float iw = ir - ix;
+
+    const std::uint8_t active_tab = dossier.dossier_tab < 4U ? dossier.dossier_tab : 0U;
+    if (active_tab != 0U)
+    {
+        // Crisp 4-tab header strip (1:OBJ, 2:BRIEF, 3:LOADOUT, 4:AGENCY).
+        constexpr std::array<std::string_view, 4U> kTabLabels{
+            "1:OBJ", "2:BRIEF", "3:LOADOUT", "4:AGENCY"};
+        constexpr float kTabGap = 4.0F;
+        const float tab_strip_x = dx + 6.0F;
+        const float tab_strip_w = dw - 12.0F;
+        const float tab_w = (tab_strip_w - kTabGap * 3.0F) * 0.25F;
+        for (std::size_t ti = 0U; ti < kTabLabels.size(); ++ti)
+        {
+            const float tx = tab_strip_x + static_cast<float>(ti) * (tab_w + kTabGap);
+            const bool is_active = (static_cast<std::uint8_t>(ti) == active_tab);
+            const Rgba8 tab_fill = is_active
+                ? (high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{20U, 54U, 92U, 240U})
+                : (high_contrast ? Rgba8{12U, 12U, 12U, 250U} : Rgba8{10U, 22U, 40U, 212U});
+            const Rgba8 tab_bd = is_active
+                ? (high_contrast ? Rgba8{255U, 255U, 255U, 255U} : accent_fg)
+                : WithAlpha(border_col, 155U);
+            const Rgba8 tab_fg = is_active
+                ? (high_contrast ? Rgba8{0U, 0U, 0U, 255U} : gold_col)
+                : (high_contrast ? primary_ink : p.muted);
+            FillRoundedRectAa(s, tx, dy + 4.5F, tab_w, 19.0F, 2.5F, tab_fill, tab_bd, 1.0F);
+            DrawIpcaTextFitted(s, kTabLabels[ti], tx + 4.5F, dy + 10.2F, 7.2F, tab_fg,
+                tab_w - 9.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.4F);
+        }
+        DrawLineAa(s, ix, dy + 26.5F, ir, dy + 26.5F, 1.0F, WithAlpha(p.electric_blue, 160U));
+
+        if (active_tab == 1U)
+        {
+            // Tab 1: BRIEFING
+            const std::string_view code = active_level_code.empty()
+                ? std::string_view{"MISSION"}
+                : active_level_code;
+            const std::string_view loc = MissionLocationLabel(code);
+            DrawIpcaTextFitted(s, "01 // MISSION BRIEFING", ix, dy + 32.0F, 7.2F, eyebrow_col,
+                iw - 82.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
+            const float cw = std::min(78.0F, MeasureIpcaTextWidth(code, 7.4F, 0.12F));
+            DrawIpcaTextFitted(s, code, ir - cw, dy + 32.0F, 7.4F, accent_fg, 78.0F, 0.12F, false,
+                {0U, 0U, 0U, 0U}, 5.6F);
+
+            FillRoundedRectAa(s, ix, dy + 45.0F, iw, 44.0F, 3.0F, tile_bg,
+                WithAlpha(border_col, 160U), 1.0F);
+            DrawIpcaTextFitted(s, loc.empty() ? code : loc, ix + 8.0F, dy + 51.0F, 9.8F, gold_col,
+                iw - 16.0F, 0.12F, true, WithAlpha(accent_line, 55U), 6.8F);
+
+            const std::uint32_t st_total = dossier.stage_total > 0U
+                ? static_cast<std::uint32_t>(dossier.stage_total)
+                : (dossier.objectives_total > 0U ? dossier.objectives_total : 4U);
+            const std::uint32_t st_idx = dossier.stage_index > 0U
+                ? std::min<std::uint32_t>(dossier.stage_index, st_total)
+                : (dossier.objectives_total > 0U
+                        ? std::min<std::uint32_t>(dossier.objectives_completed + 1U, st_total)
+                        : 1U);
+            StackText stage_line;
+            stage_line.Append("STAGE ");
+            stage_line.AppendU32(st_idx);
+            stage_line.AppendChar('/');
+            stage_line.AppendU32(st_total);
+            if (!dossier.stage_label.empty())
+            {
+                stage_line.Append(": ");
+                stage_line.Append(dossier.stage_label);
+            }
+            DrawIpcaTextFitted(s, stage_line.View(), ix + 8.0F, dy + 70.0F, 8.2F, primary_ink,
+                iw - 16.0F, 0.11F, false, {0U, 0U, 0U, 0U}, 6.0F);
+
+            // Primary + Bonus progress bar block.
+            const bool obj_done = dossier.objectives_total > 0U &&
+                dossier.objectives_completed >= dossier.objectives_total;
+            const float obj_frac = dossier.objectives_total > 0U
+                ? std::clamp(static_cast<float>(dossier.objectives_completed) /
+                                 static_cast<float>(dossier.objectives_total),
+                      0.0F, 1.0F)
+                : 0.0F;
+            StackText obj_txt;
+            obj_txt.Append("OBJ ");
+            obj_txt.AppendU32(dossier.objectives_completed);
+            obj_txt.AppendChar('/');
+            obj_txt.AppendU32(dossier.objectives_total);
+            obj_txt.Append("   BONUS ");
+            obj_txt.AppendU32(dossier.bonus_completed);
+            obj_txt.AppendChar('/');
+            obj_txt.AppendU32(dossier.bonus_total);
+            DrawIpcaTextFitted(s, obj_txt.View(), ix, dy + 97.0F, 7.8F,
+                obj_done ? p.green_ok : primary_ink, iw, 0.11F, false, {0U, 0U, 0U, 0U}, 5.8F);
+            FillRoundedRectAa(s, ix, dy + 111.0F, iw, 9.0F, 2.0F, track_col,
+                WithAlpha(accent_line, 180U), 1.0F);
+            const float inner_w = (iw - 3.0F) * obj_frac;
+            if (inner_w > 1.0F)
+            {
+                FillRoundedRectAa(s, ix + 1.5F, dy + 112.5F, inner_w, 6.0F, 1.5F,
+                    obj_done ? p.green_ok : accent_fg);
+            }
+
+            DrawLineAa(s, ix, dy + 128.0F, ir, dy + 128.0F, 1.0F, div_col);
+            DrawIpcaTextFitted(s, "FAILED OBJECTIVES", ix, dy + 135.0F, 7.2F, eyebrow_col,
+                iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
+
+            if (dossier.failed_objectives.empty())
+            {
+                FillRoundedRectAa(s, ix, dy + 149.0F, iw, 26.0F, 3.0F,
+                    high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{12U, 42U, 36U, 220U},
+                    WithAlpha(p.green_ok, 210U), 1.0F);
+                DrawIpcaTextFitted(s, "NONE FAILED", ix + 10.0F, dy + 157.5F, 8.6F,
+                    high_contrast ? gold_col : p.green_ok, iw - 20.0F, 0.12F, false,
+                    {0U, 0U, 0U, 0U}, 6.2F);
+            }
+            else
+            {
+                const std::size_t fail_n =
+                    std::min<std::size_t>(dossier.failed_objectives.size(), 6U);
+                for (std::size_t fi = 0U; fi < fail_n; ++fi)
+                {
+                    const float ry = dy + 148.0F + static_cast<float>(fi) * 23.0F;
+                    FillRoundedRectAa(s, ix, ry, iw, 19.5F, 2.5F,
+                        high_contrast ? Rgba8{24U, 8U, 8U, 250U} : Rgba8{48U, 16U, 22U, 216U},
+                        WithAlpha(p.danger_red, 200U), 0.9F);
+                    StackText fl;
+                    fl.Append("- ");
+                    fl.Append(dossier.failed_objectives[fi]);
+                    DrawIpcaTextFitted(s, fl.View(), ix + 7.0F, ry + 5.5F, 7.8F,
+                        high_contrast ? Rgba8{255U, 128U, 128U, 255U}
+                                      : Rgba8{255U, 168U, 158U, 255U},
+                        iw - 14.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.6F);
+                }
+            }
+        }
+        else if (active_tab == 2U)
+        {
+            // Tab 2: LOADOUT
+            DrawIpcaTextFitted(s, "02 // TACTICAL LOADOUT", ix, dy + 32.0F, 7.2F, eyebrow_col,
+                iw - 50.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
+            if (dossier.weapon_curve_from_gun)
+            {
+                const float gw = MeasureIpcaTextWidth(".GUN", 7.2F, 0.12F);
+                const float pw = gw + 12.0F;
+                FillRoundedRectAa(s, ir - pw, dy + 29.5F, pw, 14.0F, 2.5F,
+                    high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{14U, 46U, 72U, 228U},
+                    accent_fg, 1.0F);
+                DrawIpcaTextFitted(s, ".GUN", ir - pw + 6.0F, dy + 32.8F, 7.2F, gold_col,
+                    gw + 2.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.6F);
+            }
+
+            FillRoundedRectAa(s, ix, dy + 47.0F, iw, 34.0F, 3.0F, tile_bg,
+                WithAlpha(border_col, 160U), 1.0F);
+            StackText wpn_txt;
+            wpn_txt.Append(dossier.active_slot_label.empty()
+                               ? std::string_view{"PRIMARY"}
+                               : std::string_view{dossier.active_slot_label});
+            wpn_txt.Append(" / ");
+            wpn_txt.Append(dossier.weapon_class_label.empty()
+                               ? std::string_view{"STANDARD"}
+                               : std::string_view{dossier.weapon_class_label});
+            StackText ammo_txt;
+            ammo_txt.Append("AMMO ");
+            ammo_txt.AppendU32(dossier.ammo_in_magazine);
+            ammo_txt.AppendChar('/');
+            ammo_txt.AppendU32(dossier.ammo_reserve);
+            const float ammo_w = std::min(108.0F, MeasureIpcaTextWidth(ammo_txt.View(), 8.4F, 0.10F));
+            const Rgba8 ammo_col = dossier.ammo_in_magazine == 0U
+                ? p.danger_red
+                : (dossier.ammo_in_magazine <= 3U ? p.amber_warn : gold_col);
+            DrawIpcaTextFitted(s, wpn_txt.View(), ix + 8.0F, dy + 58.0F, 9.2F, primary_ink,
+                std::max(80.0F, iw - ammo_w - 22.0F), 0.11F, true, {0U, 0U, 0U, 0U}, 6.4F);
+            DrawIpcaTextFitted(s, ammo_txt.View(), ir - ammo_w - 8.0F, dy + 59.0F, 8.4F, ammo_col,
+                ammo_w + 4.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.0F);
+
+            // 2x2 Ballistics grid: RPM, BASE DAMAGE, EFFECTIVE RANGE, RELOAD.
+            const float cell_w = (iw - 8.0F) * 0.5F;
+            constexpr float kCellH = 38.0F;
+            const auto draw_stat = [&](const float cx, const float cy,
+                                       const std::string_view lbl, const std::string_view val,
+                                       const Rgba8 vcol) {
+                FillRoundedRectAa(s, cx, cy, cell_w, kCellH, 3.0F, tile_bg,
+                    WithAlpha(border_col, 155U), 1.0F);
+                DrawIpcaTextFitted(s, lbl, cx + 8.0F, cy + 5.5F, 6.8F, p.muted,
+                    cell_w - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.5F);
+                DrawIpcaTextFitted(s, val, cx + 8.0F, cy + 19.0F, 10.2F, vcol,
+                    cell_w - 16.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 6.6F);
+            };
+            StackText rpm_txt;
+            if (dossier.weapon_rpm > 0U) rpm_txt.AppendU32(dossier.weapon_rpm); else rpm_txt.Append("--");
+            StackText dmg_txt;
+            if (dossier.weapon_damage > 0U) dmg_txt.AppendU32(dossier.weapon_damage); else dmg_txt.Append("--");
+            StackText rng_txt;
+            if (dossier.weapon_range_m > 0U)
+            {
+                rng_txt.AppendU32(dossier.weapon_range_m);
+                rng_txt.AppendChar('M');
+            }
+            else
+            {
+                rng_txt.Append("--");
+            }
+            StackText rel_txt;
+            rel_txt.Append("RELOAD: ");
+            AppendReloadDurationText(rel_txt, dossier.weapon_reload_ms);
+
+            draw_stat(ix, dy + 89.0F, "FIRE RATE (RPM)", rpm_txt.View(), accent_fg);
+            draw_stat(ix + cell_w + 8.0F, dy + 89.0F, "BASE DAMAGE", dmg_txt.View(), primary_ink);
+            draw_stat(ix, dy + 134.0F, "EFFECTIVE RANGE", rng_txt.View(), primary_ink);
+            draw_stat(ix + cell_w + 8.0F, dy + 134.0F, "RELOAD CURVE", rel_txt.View(), gold_col);
+
+            DrawLineAa(s, ix, dy + 181.0F, ir, dy + 181.0F, 1.0F, div_col);
+            DrawIpcaTextFitted(s, "OPERATIVE APPEARANCE & VITALS", ix, dy + 188.0F, 7.2F,
+                eyebrow_col, iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.8F);
+
+            const std::uint32_t var_count = std::max<std::uint32_t>(1U, dossier.agent_variant_count);
+            const std::uint32_t body_var =
+                std::clamp<std::uint32_t>(dossier.agent_body_variant, 1U, var_count);
+            const std::uint32_t head_var =
+                std::clamp<std::uint32_t>(dossier.agent_head_variant, 1U, var_count);
+            FillRoundedRectAa(s, ix, dy + 202.0F, iw, 26.0F, 3.0F, tile_bg,
+                WithAlpha(border_col, 155U), 1.0F);
+            StackText op_txt;
+            op_txt.Append("BODY ");
+            op_txt.AppendU32(body_var);
+            op_txt.AppendChar('/');
+            op_txt.AppendU32(var_count);
+            op_txt.Append("  //  HEAD ");
+            op_txt.AppendU32(head_var);
+            op_txt.AppendChar('/');
+            op_txt.AppendU32(var_count);
+            DrawIpcaTextFitted(s, op_txt.View(), ix + 8.0F, dy + 210.5F, 8.6F, primary_ink,
+                iw - 16.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 6.2F);
+
+            const std::uint32_t armor_pct = std::min(dossier.armor_percent, 100U);
+            const std::uint32_t health_pct = std::min(dossier.health_percent, 100U);
+            const float half_w = (iw - 8.0F) * 0.5F;
+            StackText av;
+            av.Append("ARMOR ");
+            av.AppendU32(armor_pct);
+            av.AppendChar('%');
+            StackText hv;
+            hv.Append("HEALTH ");
+            hv.AppendU32(health_pct);
+            hv.AppendChar('%');
+            DrawIpcaTextFitted(s, av.View(), ix, dy + 238.0F, 7.4F, armor_col, half_w, 0.11F,
+                false, {0U, 0U, 0U, 0U}, 5.8F);
+            DrawAngledParallelogramBarAa(s, ix, dy + 250.0F, half_w - 8.0F, 9.0F, 5.0F,
+                static_cast<float>(armor_pct) / 100.0F, armor_col, track_col,
+                WithAlpha(accent_line, 195U));
+            DrawIpcaTextFitted(s, hv.View(), ix + half_w + 8.0F, dy + 238.0F, 7.4F, health_col,
+                half_w, 0.11F, false, {0U, 0U, 0U, 0U}, 5.8F);
+            DrawAngledParallelogramBarAa(s, ix + half_w + 8.0F, dy + 250.0F, half_w - 8.0F, 9.0F,
+                5.0F, static_cast<float>(health_pct) / 100.0F, health_col, track_col,
+                WithAlpha(accent_line, 195U));
+        }
+        else
+        {
+            // Tab 3: AGENCY
+            DrawIpcaTextFitted(s, "03 // AGENCY RECORD", ix, dy + 32.0F, 7.2F, eyebrow_col,
+                iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
+
+            FillRoundedRectAa(s, ix, dy + 45.0F, iw, 52.0F, 3.0F, tile_bg,
+                WithAlpha(border_col, 165U), 1.0F);
+            DrawIpcaTextFitted(s,
+                dossier.agency_rank_label.empty()
+                    ? std::string_view{"FIELD OPERATIVE"}
+                    : dossier.agency_rank_label,
+                ix + 8.0F, dy + 52.0F, 10.2F, gold_col, iw - 16.0F, 0.12F, true,
+                WithAlpha(accent_line, 55U), 6.8F);
+
+            StackText camp_line;
+            camp_line.Append(dossier.campaign_progress_line.empty()
+                                 ? std::string_view{"CAMPAIGN 0/18"}
+                                 : dossier.campaign_progress_line);
+            const bool has_best_already =
+                dossier.campaign_progress_line.find("BEST ") != std::string_view::npos;
+            if (!dossier.best_time_label.empty() && !has_best_already)
+            {
+                camp_line.Append("  //  BEST ");
+                camp_line.Append(dossier.best_time_label);
+            }
+            DrawIpcaTextFitted(s, camp_line.View(), ix + 8.0F, dy + 74.0F, 8.0F, accent_fg,
+                iw - 16.0F, 0.11F, false, {0U, 0U, 0U, 0U}, 5.8F);
+
+            DrawLineAa(s, ix, dy + 105.0F, ir, dy + 105.0F, 1.0F, div_col);
+            const std::string_view medals_hdr = dossier.agency_medals_line.empty()
+                ? std::string_view{"MEDALS: 0/6  [NONE EARNED]"}
+                : dossier.agency_medals_line;
+            DrawIpcaTextFitted(s, medals_hdr, ix, dy + 112.0F, 7.4F, gold_col, iw, 0.11F, false,
+                {0U, 0U, 0U, 0U}, 5.6F);
+
+            const std::size_t medal_n =
+                std::min<std::size_t>(dossier.agency_medal_names.size(), 6U);
+            if (medal_n == 0U)
+            {
+                FillRoundedRectAa(s, ix, dy + 128.0F, iw, 28.0F, 3.0F, tile_bg,
+                    WithAlpha(border_col, 140U), 1.0F);
+                DrawIpcaTextFitted(s, "NO COMMENDATIONS ON FILE", ix + 8.0F, dy + 138.0F, 8.0F,
+                    p.muted, iw - 16.0F, 0.11F, false, {0U, 0U, 0U, 0U}, 5.8F);
+            }
+            else
+            {
+                const float col_w = (iw - 8.0F) * 0.5F;
+                for (std::size_t mi = 0U; mi < medal_n; ++mi)
+                {
+                    const float mx = ix + static_cast<float>(mi % 2U) * (col_w + 8.0F);
+                    const float my = dy + 128.0F + static_cast<float>(mi / 2U) * 28.0F;
+                    FillRoundedRectAa(s, mx, my, col_w, 23.0F, 2.5F,
+                        high_contrast ? Rgba8{20U, 20U, 0U, 250U} : Rgba8{14U, 36U, 60U, 224U},
+                        WithAlpha(gold_col, 210U), 1.0F);
+                    DrawFilledCircleAa(s, mx + 8.5F, my + 11.5F, 2.5F, gold_col);
+                    DrawIpcaTextFitted(s, dossier.agency_medal_names[mi], mx + 15.0F, my + 7.5F,
+                        7.6F, primary_ink, col_w - 20.0F, 0.10F, false, {0U, 0U, 0U, 0U}, 5.6F);
+                }
+            }
+
+            DrawLineAa(s, ix, dy + 220.0F, ir, dy + 220.0F, 1.0F, div_col);
+            DrawIpcaTextFitted(s, "SQUAD CO-OP TELEMETRY", ix, dy + 227.0F, 7.2F, eyebrow_col,
+                iw, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
+
+            bool any_peer_downed = false;
+            StackText coop_txt;
+            AppendSquadLinkVitalsText(coop_txt, dossier, true, any_peer_downed);
+            const bool coop_active = dossier.coop_is_host || dossier.coop_peer_count > 0U;
+            const Rgba8 pill_bg = coop_active
+                ? (high_contrast ? Rgba8{20U, 20U, 0U, 255U}
+                                 : (any_peer_downed ? Rgba8{54U, 18U, 24U, 232U}
+                                                    : Rgba8{12U, 46U, 66U, 232U}))
+                : tile_bg;
+            const Rgba8 pill_bd = any_peer_downed
+                ? p.danger_red
+                : (coop_active ? accent_fg : WithAlpha(border_col, 175U));
+            const Rgba8 pill_fg = any_peer_downed
+                ? (high_contrast ? Rgba8{255U, 84U, 84U, 255U} : Rgba8{255U, 148U, 138U, 255U})
+                : (coop_active ? (high_contrast ? gold_col : accent_fg)
+                               : (high_contrast ? primary_ink : p.muted));
+            FillRoundedRectAa(s, ix, dy + 242.0F, iw, 24.0F, 3.0F, pill_bg, pill_bd, 1.1F);
+            if (coop_active)
+            {
+                DrawFilledCircleAa(s, ix + 9.0F, dy + 254.0F, 2.5F,
+                    any_peer_downed ? p.danger_red : p.green_ok);
+            }
+            DrawIpcaTextFitted(s, coop_txt.View(), ix + (coop_active ? 17.0F : 8.0F), dy + 249.5F,
+                8.2F, pill_fg, iw - (coop_active ? 24.0F : 16.0F), 0.11F, false,
+                {0U, 0U, 0U, 0U}, 5.6F);
+        }
+
+        // Crisp dossier footer showing [ / ] TAB affordance.
+        const float foot_y = dy + dh - 17.5F;
+        DrawLineAa(s, ix, foot_y - 4.0F, ir, foot_y - 4.0F, 1.0F, div_col);
+        DrawIpcaTextFitted(s, "[ / ] TAB", ix, foot_y + 1.0F, 7.2F, gold_col, 72.0F, 0.12F,
+            false, {0U, 0U, 0U, 0U}, 5.6F);
+        DrawIpcaTextFitted(s, "IPCA TACTICAL DOSSIER", ir - 140.0F, foot_y + 1.0F, 7.0F,
+            high_contrast ? primary_ink : p.muted, 140.0F, 0.12F, false, {0U, 0U, 0U, 0U}, 5.4F);
+        return;
+    }
 
     // Header strip inside dossier card.
     const Rgba8 hdr_bg = high_contrast ? Rgba8{20U, 20U, 0U, 255U} : Rgba8{16U, 40U, 72U, 216U};
@@ -1484,7 +2213,8 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
         if (show_dossier)
         {
             pc_pause_menu_detail::DrawPauseMissionDossier(
-                s, 292.0F, 74.0F, 324.0F, 314.0F, data.dossier, data.high_contrast);
+                s, 292.0F, 74.0F, 324.0F, 314.0F, data.dossier, data.high_contrast,
+                false, {}, data.active_level_code);
         }
 
         if (height >= 428U)

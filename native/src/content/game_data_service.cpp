@@ -695,6 +695,145 @@ private:
     std::uint64_t peak_scratch_bytes_ = 0;
 };
 
+struct ExtendedFrontEndTdxResult final
+{
+    std::optional<asset::IndexedImageIR> image;
+    FrontEndTextureAlphaMode alpha_mode = FrontEndTextureAlphaMode::IgnoresTextureAlpha;
+    std::uint64_t decoded_items = 0U;
+    std::uint64_t logical_output_bytes = 0U;
+    std::uint64_t peak_scratch_bytes = 0U;
+};
+
+[[nodiscard]] asset::DecodeResult<ExtendedFrontEndTdxResult>
+DecodeExtendedFrontEndTdxViaStorage(
+    const std::span<const std::byte> bytes, const asset::DecodeLimits limits)
+{
+    if (bytes.size() < 4U)
+    {
+        return std::unexpected(AssetError(
+            asset::DecodeErrorCode::Truncated, "extended front-end texture header is truncated"));
+    }
+    const std::uint16_t header_flags = static_cast<std::uint16_t>(
+        std::to_integer<std::uint8_t>(bytes[2U]) |
+        (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[3U])) << 8U));
+
+    auto measured = retail::DecodeTdxTextureStorageMeasured(bytes, limits);
+    if (!measured)
+        return std::unexpected(measured.error());
+
+    DiagnosticProjectionPolicy policy{};
+    policy.block_index = 0U;
+    policy.plane_index = 0U;
+    policy.packed24_rgb_order = DiagnosticRgbOrder::Rgb;
+    policy.indexed_channel_order = DiagnosticChannelOrder::Rgba;
+    policy.indexed_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+    policy.indexed8_palette_order = DiagnosticPaletteOrder::Ps2Csm1BlockSwap;
+    policy.indexed4_nibble_order = DiagnosticNibbleOrder::LowNibbleFirst;
+    policy.packed32_channel_order = DiagnosticChannelOrder::Rgba;
+    policy.packed32_alpha_scale = DiagnosticAlphaScale::Ps2GsDoubleClamped;
+    policy.indexed_packed32_swizzle = DiagnosticSwizzleOrder::Ps2GsPsmct32;
+
+    const auto expanded = ExpandTextureStorageToRgba8(measured->storage, policy);
+    if (!expanded)
+    {
+        return std::unexpected(AssetError(asset::DecodeErrorCode::UnsupportedVariant,
+            "extended front-end texture storage could not be expanded"));
+    }
+    if (expanded->width == 0U || expanded->height == 0U)
+    {
+        return std::unexpected(AssetError(
+            asset::DecodeErrorCode::Malformed, "extended front-end texture has zero dimension"));
+    }
+    std::uint64_t pixel_count = 0U;
+    std::uint64_t expected_rgba_bytes = 0U;
+    if (!Multiply(expanded->width, expanded->height, pixel_count) ||
+        !Multiply(pixel_count, 4ULL, expected_rgba_bytes) ||
+        expanded->rgba8_pixels.size() != expected_rgba_bytes)
+    {
+        return std::unexpected(AssetError(asset::DecodeErrorCode::Malformed,
+            "extended front-end texture pixel count is inconsistent"));
+    }
+
+    asset::IndexedImageIR image{};
+    image.width = expanded->width;
+    image.height = expanded->height;
+    image.source_encoding = asset::IndexedImageEncoding::Indexed8;
+    image.indices.resize(static_cast<std::size_t>(pixel_count));
+    std::unordered_map<std::uint32_t, std::uint8_t> palette_lookup;
+    palette_lookup.reserve(256U);
+
+    bool too_many_colors = false;
+    for (std::size_t i = 0U; i < static_cast<std::size_t>(pixel_count); ++i)
+    {
+        const std::size_t p = i * 4U;
+        const std::uint8_t r = expanded->rgba8_pixels[p + 0U];
+        const std::uint8_t g = expanded->rgba8_pixels[p + 1U];
+        const std::uint8_t b = expanded->rgba8_pixels[p + 2U];
+        const std::uint8_t a = expanded->rgba8_pixels[p + 3U];
+        const std::uint8_t gs_a =
+            static_cast<std::uint8_t>((static_cast<std::uint32_t>(a) * 128U + 127U) / 255U);
+        const std::uint32_t packed =
+            static_cast<std::uint32_t>(r) |
+            (static_cast<std::uint32_t>(g) << 8U) |
+            (static_cast<std::uint32_t>(b) << 16U) |
+            (static_cast<std::uint32_t>(gs_a) << 24U);
+        const auto found = palette_lookup.find(packed);
+        if (found != palette_lookup.end())
+        {
+            image.indices[i] = found->second;
+        }
+        else if (image.palette.size() >= 256U)
+        {
+            too_many_colors = true;
+            break;
+        }
+        else
+        {
+            const auto idx = static_cast<std::uint8_t>(image.palette.size());
+            palette_lookup.emplace(packed, idx);
+            image.palette.push_back(asset::RawGsRgba8{
+                .red = r,
+                .green = g,
+                .blue = b,
+                .alpha = gs_a,
+            });
+            image.indices[i] = idx;
+        }
+    }
+
+    const FrontEndTextureAlphaMode alpha_mode = ((header_flags & 4U) != 0U)
+        ? FrontEndTextureAlphaMode::UsesPaletteAlpha
+        : FrontEndTextureAlphaMode::IgnoresTextureAlpha;
+    if (too_many_colors)
+    {
+        return ExtendedFrontEndTdxResult{
+            .image = std::nullopt,
+            .alpha_mode = alpha_mode,
+            .decoded_items = measured->decoded_items,
+            .logical_output_bytes = measured->logical_output_bytes,
+            .peak_scratch_bytes = expanded->rgba8_pixels.size(),
+        };
+    }
+
+    std::uint64_t palette_bytes = 0U;
+    std::uint64_t retained_output = 0U;
+    if (!Multiply(image.palette.size(), sizeof(asset::RawGsRgba8), palette_bytes) ||
+        !Add(sizeof(asset::IndexedImageIR), image.indices.size(), retained_output) ||
+        !Add(retained_output, palette_bytes, retained_output))
+    {
+        return std::unexpected(AssetError(
+            asset::DecodeErrorCode::Overflow, "extended front-end texture output size overflows"));
+    }
+
+    return ExtendedFrontEndTdxResult{
+        .image = std::move(image),
+        .alpha_mode = alpha_mode,
+        .decoded_items = measured->decoded_items,
+        .logical_output_bytes = retained_output,
+        .peak_scratch_bytes = expanded->rgba8_pixels.size(),
+    };
+}
+
 class FrontEndLoadBudget final
 {
 public:
@@ -2159,8 +2298,54 @@ GameDataService::LoadFrontEndScreenRoute(const FrontEndScreenKey nominal_key,
         }
         const auto bytes = screen_archive->payload(**entry);
         auto decoded = retail::DecodeTdxFrontEnd(bytes, *texture_limits);
+        if (!decoded && allow_extended_ui_records &&
+            decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+        {
+            decoded = retail::DecodeTdxScopedFrontEnd(bytes, *texture_limits);
+        }
         if (!decoded)
         {
+            if (allow_extended_ui_records &&
+                decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+            {
+                auto ext = DecodeExtendedFrontEndTdxViaStorage(bytes, *texture_limits);
+                if (!ext)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to decode front-end texture", ext.error()));
+                }
+                std::uint64_t combined_output = ext->logical_output_bytes;
+                if (ext->image.has_value())
+                {
+                    auto entry_output = FrontEndMapEntryOutputBytes<
+                        FrontEndScreenBundle::TextureMap>(reference);
+                    if (!entry_output)
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to retain front-end texture", entry_output.error()));
+                    }
+                    if (!Add(ext->logical_output_bytes, *entry_output, combined_output))
+                    {
+                        return std::unexpected(DecodeFailure("unable to retain front-end texture",
+                            AssetError(asset::DecodeErrorCode::Overflow,
+                                "front-end texture output size overflows")));
+                    }
+                }
+                auto texture_commit = budget.Commit(bytes.size(), ext->decoded_items,
+                    combined_output, ext->peak_scratch_bytes, "front-end texture");
+                if (!texture_commit)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to retain front-end texture", texture_commit.error()));
+                }
+                if (ext->image.has_value())
+                {
+                    screen_textures.emplace(reference,
+                        FrontEndTextureBinding(std::move(*ext->image),
+                            asset::IndexedImageEncoding::Indexed8, ext->alpha_mode));
+                }
+                continue;
+            }
             return std::unexpected(DecodeFailure(
                 "unable to decode front-end texture", decoded.error()));
         }
@@ -2361,6 +2546,51 @@ GameDataService::LoadFrontEndScreenRoute(const FrontEndScreenKey nominal_key,
             auto decoded = retail::DecodeTdxScopedFrontEnd(bytes, *texture_limits);
             if (!decoded)
             {
+                if (allow_extended_ui_records &&
+                    decoded.error().code == asset::DecodeErrorCode::UnsupportedVariant)
+                {
+                    auto ext = DecodeExtendedFrontEndTdxViaStorage(bytes, *texture_limits);
+                    if (!ext)
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to decode front-end scoped texture", ext.error()));
+                    }
+                    std::uint64_t combined_output = ext->logical_output_bytes;
+                    if (ext->image.has_value())
+                    {
+                        auto entry_output = FrontEndMapEntryOutputBytes<
+                            FrontEndVisualScope::TextureMap>(reference);
+                        if (!entry_output)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to retain front-end scoped texture",
+                                entry_output.error()));
+                        }
+                        if (!Add(ext->logical_output_bytes, *entry_output, combined_output))
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to retain front-end scoped texture",
+                                AssetError(asset::DecodeErrorCode::Overflow,
+                                    "front-end scoped texture output size overflows")));
+                        }
+                    }
+                    auto texture_commit = budget.Commit(bytes.size(), ext->decoded_items,
+                        combined_output, ext->peak_scratch_bytes,
+                        "front-end scoped texture");
+                    if (!texture_commit)
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to retain front-end scoped texture",
+                            texture_commit.error()));
+                    }
+                    if (ext->image.has_value())
+                    {
+                        scoped_textures.emplace(reference,
+                            FrontEndTextureBinding(std::move(*ext->image),
+                                asset::IndexedImageEncoding::Indexed8, ext->alpha_mode));
+                    }
+                    continue;
+                }
                 return std::unexpected(DecodeFailure(
                     "unable to decode front-end scoped texture", decoded.error()));
             }

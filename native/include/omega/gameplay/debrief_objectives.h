@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace omega::gameplay
 {
@@ -163,5 +164,51 @@ struct DebriefObjectivePartition final
         }
     }
     return out;
+}
+
+enum class PauseDossierTab : std::uint8_t
+{
+    Objectives = 0U,
+    Briefing = 1U,
+    Loadout = 2U,
+    Agency = 3U,
+};
+
+inline constexpr std::size_t kPauseDossierTabCount = 4U;
+
+// [any thread; reentrant; zero-alloc] Steps PauseDossierTab forward/backward
+// modulo kPauseDossierTabCount, clamping out-of-range enum values to
+// Objectives and handling INT_MIN safely via unsigned arithmetic.
+[[nodiscard]] constexpr PauseDossierTab StepPauseDossierTab(
+    const PauseDossierTab current, const int delta) noexcept
+{
+    const std::size_t raw = static_cast<std::size_t>(current);
+    const std::size_t base = (raw < kPauseDossierTabCount) ? raw : 0U;
+    if (delta >= 0)
+    {
+        const std::size_t step = static_cast<std::size_t>(delta) % kPauseDossierTabCount;
+        return static_cast<PauseDossierTab>((base + step) % kPauseDossierTabCount);
+    }
+    const std::size_t abs_delta = static_cast<std::size_t>(-(delta + 1)) + 1U;
+    const std::size_t step = abs_delta % kPauseDossierTabCount;
+    return static_cast<PauseDossierTab>(
+        (base + kPauseDossierTabCount - step) % kPauseDossierTabCount);
+}
+
+[[nodiscard]] constexpr std::string_view PauseDossierTabLabel(
+    const PauseDossierTab tab) noexcept
+{
+    switch (tab)
+    {
+    case PauseDossierTab::Objectives:
+        return "OBJECTIVES";
+    case PauseDossierTab::Briefing:
+        return "BRIEFING";
+    case PauseDossierTab::Loadout:
+        return "LOADOUT";
+    case PauseDossierTab::Agency:
+        return "AGENCY";
+    }
+    return "OBJECTIVES";
 }
 } // namespace omega::gameplay

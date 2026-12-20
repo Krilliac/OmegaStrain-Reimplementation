@@ -24,6 +24,13 @@ constexpr std::string_view kGuiCharacterDisplay = "GuiCharacterDisplay";
 constexpr std::string_view kGuiTextListWidget = "GuiTextListWidget";
 constexpr std::string_view kGuiMissionStatList = "GuiMissionStatList";
 constexpr std::string_view kGuiSliderWidget = "GuiSliderWidget";
+constexpr std::string_view kGuiScrollBarWidget = "GuiScrollBarWidget";
+constexpr std::string_view kGuiMLTextWidget = "GuiMLTextWidget";
+constexpr std::string_view kGuiWeaponDisplay = "GuiWeaponDisplay";
+constexpr std::string_view kGuiBitmapWidget = "GuiBitmapWidget";
+constexpr std::string_view kGuiChatWindow = "GuiChatWindow";
+constexpr std::string_view kGuiMissionList = "GuiMissionList";
+constexpr std::string_view kGuiTextArrayWidget = "GuiTextArrayWidget";
 constexpr std::string_view kGuiTextEditWidget = "GuiTextEditWidget";
 constexpr std::string_view kGuiInterfaceDecorator = "GuiInterfaceDecorator";
 constexpr std::string_view kVertexTrack = "VERTEX";
@@ -411,7 +418,10 @@ ParseGuiNode(Reader &reader, const std::uint64_t depth,
     node.kind = asset::FrontendWidgetKind::CharacterDisplay;
   else if (allow_extended_ui_records &&
            (*factory == kGuiTextListWidget || *factory == kGuiMissionStatList ||
-            *factory == kGuiSliderWidget))
+            *factory == kGuiSliderWidget || *factory == kGuiScrollBarWidget ||
+            *factory == kGuiMLTextWidget || *factory == kGuiWeaponDisplay ||
+            *factory == kGuiBitmapWidget || *factory == kGuiChatWindow ||
+            *factory == kGuiMissionList || *factory == kGuiTextArrayWidget))
     node.kind = asset::FrontendWidgetKind::Container;
   else if (allow_extended_ui_records && *factory == kGuiTextEditWidget) {
     node.kind = asset::FrontendWidgetKind::Text;

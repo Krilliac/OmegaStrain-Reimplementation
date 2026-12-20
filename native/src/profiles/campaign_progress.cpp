@@ -668,6 +668,102 @@ std::string FormatCampaignStatsLine(const CampaignSummary &summary,
   return out;
 }
 
+AgencyMedalSummary EvaluateAgencyMedals(
+    const CampaignSummary &summary,
+    const std::uint32_t total_campaign_missions,
+    const std::uint32_t session_shots_fired,
+    const std::uint32_t session_shots_hit,
+    const std::uint32_t session_damage_taken,
+    const std::uint32_t session_completed_objectives,
+    const std::uint32_t session_bonus_completed) noexcept {
+  const std::uint32_t completed =
+      (total_campaign_missions > 0U)
+          ? std::min(summary.completed_missions, total_campaign_missions)
+          : summary.completed_missions;
+  std::uint32_t mask = 0U;
+  if (completed >= 1U) {
+    mask |= static_cast<std::uint32_t>(AgencyMedalBit::FirstDeployment);
+  }
+  if (completed >= 5U) {
+    mask |= static_cast<std::uint32_t>(AgencyMedalBit::FieldVeteran);
+  }
+  if (completed >= 12U) {
+    mask |= static_cast<std::uint32_t>(AgencyMedalBit::SeniorOperative);
+  }
+  if (total_campaign_missions > 0U && completed >= total_campaign_missions) {
+    mask |= static_cast<std::uint32_t>(AgencyMedalBit::CampaignClear);
+  }
+  if (session_shots_fired >= 5U &&
+      static_cast<std::uint64_t>(session_shots_hit) * 100ULL >=
+          static_cast<std::uint64_t>(session_shots_fired) * 60ULL) {
+    mask |= static_cast<std::uint32_t>(AgencyMedalBit::Sharpshooter);
+  }
+  if (session_bonus_completed > 0U ||
+      (session_completed_objectives > 0U && session_damage_taken == 0U)) {
+    mask |= static_cast<std::uint32_t>(AgencyMedalBit::GhostProtocol);
+  }
+
+  return AgencyMedalSummary{
+      .earned_mask = mask,
+      .earned_count = static_cast<std::uint32_t>(std::popcount(mask)),
+      .total_count = kAgencyMedalCount,
+  };
+}
+
+std::string_view AgencyMedalDisplayName(const AgencyMedalBit bit) noexcept {
+  switch (bit) {
+  case AgencyMedalBit::FirstDeployment:
+    return "FIRST DEPLOY";
+  case AgencyMedalBit::FieldVeteran:
+    return "FIELD VETERAN";
+  case AgencyMedalBit::SeniorOperative:
+    return "SENIOR AGENT";
+  case AgencyMedalBit::CampaignClear:
+    return "CAMPAIGN CLEAR";
+  case AgencyMedalBit::Sharpshooter:
+    return "SHARPSHOOTER";
+  case AgencyMedalBit::GhostProtocol:
+    return "GHOST PROTOCOL";
+  }
+  return "UNKNOWN";
+}
+
+std::string FormatAgencyMedalsSummaryLine(const AgencyMedalSummary &medals) {
+  constexpr std::array<AgencyMedalBit, kAgencyMedalCount> kOrderedBits{{
+      AgencyMedalBit::FirstDeployment,
+      AgencyMedalBit::FieldVeteran,
+      AgencyMedalBit::SeniorOperative,
+      AgencyMedalBit::CampaignClear,
+      AgencyMedalBit::Sharpshooter,
+      AgencyMedalBit::GhostProtocol,
+  }};
+
+  std::string names;
+  std::uint32_t count = 0U;
+  for (const AgencyMedalBit bit : kOrderedBits) {
+    if (medals.Has(bit)) {
+      if (count > 0U) {
+        names += ", ";
+      }
+      names += AgencyMedalDisplayName(bit);
+      ++count;
+    }
+  }
+
+  const std::uint32_t total =
+      medals.total_count > 0U ? medals.total_count : kAgencyMedalCount;
+  std::string out;
+  out.reserve(32U + names.size());
+  out += "MEDALS: ";
+  out += std::to_string(count);
+  out.push_back('/');
+  out += std::to_string(total);
+  out += "  [";
+  out += (count > 0U ? std::string_view(names) : std::string_view("NONE EARNED"));
+  out.push_back(']');
+  return out;
+}
+
 std::string_view
 MissionProgressStatusName(const MissionProgressStatus status) noexcept {
   switch (status) {

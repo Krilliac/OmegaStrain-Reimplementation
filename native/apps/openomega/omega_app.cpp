@@ -32420,6 +32420,7 @@ bool OmegaApp::OpenPauseMenu() noexcept
         panel->mode = static_cast<std::uint8_t>(PcPauseMenuMode::Main);
         panel->selected_main_index = 0U;
         panel->selected_mission_index = 0U;
+        panel->dossier_tab = 0U;
 
         std::vector<std::string> level_codes;
         std::string active_code;
@@ -32543,6 +32544,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             !mp_host_port_.has_value() && !mp_join_target_.has_value();
 
         PcPauseMissionDossier dossier{};
+        std::uint32_t session_damage_taken = 0U;
         if (textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr)
         {
@@ -32559,6 +32561,12 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             if (rt.mission_world != nullptr)
             {
                 dossier.shots_hit = rt.mission_world->shots_hit();
+                const float raw_damage_taken = rt.mission_world->total_damage_taken();
+                if (std::isfinite(raw_damage_taken) && raw_damage_taken > 0.0F)
+                {
+                    session_damage_taken = static_cast<std::uint32_t>(
+                        std::clamp(std::lround(raw_damage_taken), 0L, 999999L));
+                }
                 dossier.npcs_neutralized = std::max<std::uint32_t>(
                     rt.mission_world->npcs_neutralized(),
                     rt.mission_world->defeated_npc_count());
@@ -32642,6 +32650,18 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                     : 0.0F;
                 dossier.weapon_range_m = static_cast<std::uint32_t>(rng + 0.5F);
             }
+            {
+                float reload_sec = rt.slot_weapon_reload_durations[slot_idx];
+                if (!(std::isfinite(reload_sec) && reload_sec > 0.0F))
+                {
+                    reload_sec = gameplay::ReloadAnimDurationForStance(
+                        gameplay::WeaponStanceFromArchetypeId(
+                            static_cast<std::uint8_t>(rt.slot_weapon_archetypes[slot_idx])));
+                }
+                reload_sec = std::clamp(reload_sec, 0.90F, 2.40F);
+                dossier.weapon_reload_ms = static_cast<std::uint32_t>(
+                    std::clamp(std::lround(static_cast<double>(reload_sec) * 1000.0), 900L, 2400L));
+            }
             const std::uint32_t packed_variant =
                 NormalizePackedAgentVariant(active_agent_variant_index_);
             dossier.agent_body_variant = content::UnpackAgentBodyVariant(packed_variant) + 1U;
@@ -32700,6 +32720,26 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             profiles::FormatCampaignStatsLine(pause_camp_summary, pause_total_missions);
         const std::string pause_best_time_str =
             profiles::FormatCampaignBestTime(pause_camp_summary.total_play_milliseconds);
+        const profiles::AgencyMedalSummary pause_medals = profiles::EvaluateAgencyMedals(
+            pause_camp_summary, pause_total_missions,
+            dossier.shots_fired, dossier.shots_hit, session_damage_taken,
+            dossier.objectives_completed, dossier.bonus_completed);
+        const std::string pause_medals_str = profiles::FormatAgencyMedalsSummaryLine(pause_medals);
+        std::array<std::string_view, profiles::kAgencyMedalCount> pause_medal_names{};
+        std::size_t pause_medal_name_count = 0U;
+        constexpr std::array<profiles::AgencyMedalBit, profiles::kAgencyMedalCount> kAllMedalBits{{
+            profiles::AgencyMedalBit::FirstDeployment,
+            profiles::AgencyMedalBit::FieldVeteran,
+            profiles::AgencyMedalBit::SeniorOperative,
+            profiles::AgencyMedalBit::CampaignClear,
+            profiles::AgencyMedalBit::Sharpshooter,
+            profiles::AgencyMedalBit::GhostProtocol,
+        }};
+        for (const profiles::AgencyMedalBit bit : kAllMedalBits)
+        {
+            if (pause_medals.Has(bit) && pause_medal_name_count < pause_medal_names.size())
+                pause_medal_names[pause_medal_name_count++] = profiles::AgencyMedalDisplayName(bit);
+        }
         std::vector<std::string> pause_failed_owned;
         if (textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr &&
@@ -32728,11 +32768,16 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
         for (const std::string& s : pause_failed_owned)
             pause_failed_views.push_back(s);
 
-        dossier.show_failed_tab = false;
+        dossier.dossier_tab = panel.dossier_tab;
+        dossier.show_failed_tab =
+            (panel.dossier_tab == static_cast<std::uint8_t>(gameplay::PauseDossierTab::Briefing));
         dossier.agency_rank_label = pause_rank_str;
         dossier.campaign_progress_line = pause_progress_str;
         dossier.best_time_label = pause_best_time_str;
         dossier.failed_objectives = pause_failed_views;
+        dossier.agency_medals_line = pause_medals_str;
+        dossier.agency_medal_names =
+            std::span<const std::string_view>(pause_medal_names.data(), pause_medal_name_count);
 
         const bool vanilla_pause_style =
             graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc;
@@ -32755,6 +32800,179 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                             content::RetailUiScreenKey::InGameBaseShell))
                         ui_cache.in_game_base.emplace(std::move(*b));
                 }
+                if (static_cast<PcPauseMenuMode>(panel.mode) == PcPauseMenuMode::Main &&
+                    panel.dossier_tab != 0U)
+                {
+                    const auto tab = static_cast<gameplay::PauseDossierTab>(panel.dossier_tab);
+                    const content::FrontEndScreenBundle* tab_bundle = nullptr;
+                    if (tab == gameplay::PauseDossierTab::Briefing)
+                    {
+                        if (!ui_cache.briefing_screen && !ui_cache.briefing_load_attempted)
+                        {
+                            ui_cache.briefing_load_attempted = true;
+                            if (auto b = content_->game_data->LoadRetailUiScreen(
+                                    content::RetailUiScreenKey::Briefing))
+                                ui_cache.briefing_screen.emplace(std::move(*b));
+                        }
+                        if (ui_cache.briefing_screen)
+                            tab_bundle = &*ui_cache.briefing_screen;
+                    }
+                    else if (tab == gameplay::PauseDossierTab::Loadout)
+                    {
+                        if (!ui_cache.equip_setup_screen && !ui_cache.equip_setup_load_attempted)
+                        {
+                            ui_cache.equip_setup_load_attempted = true;
+                            if (auto b = content_->game_data->LoadRetailUiScreen(
+                                    content::RetailUiScreenKey::EquipSetup))
+                                ui_cache.equip_setup_screen.emplace(std::move(*b));
+                        }
+                        if (ui_cache.equip_setup_screen)
+                            tab_bundle = &*ui_cache.equip_setup_screen;
+                    }
+                    else if (tab == gameplay::PauseDossierTab::Agency)
+                    {
+                        if (!ui_cache.stats_screen && !ui_cache.stats_load_attempted)
+                        {
+                            ui_cache.stats_load_attempted = true;
+                            if (auto b = content_->game_data->LoadRetailUiScreen(
+                                    content::RetailUiScreenKey::Stats))
+                                ui_cache.stats_screen.emplace(std::move(*b));
+                        }
+                        if (ui_cache.stats_screen)
+                        {
+                            tab_bundle = &*ui_cache.stats_screen;
+                        }
+                        else
+                        {
+                            if (!ui_cache.medals_screen && !ui_cache.medals_load_attempted)
+                            {
+                                ui_cache.medals_load_attempted = true;
+                                if (auto b = content_->game_data->LoadRetailUiScreen(
+                                        content::RetailUiScreenKey::Medals))
+                                    ui_cache.medals_screen.emplace(std::move(*b));
+                            }
+                            if (ui_cache.medals_screen)
+                                tab_bundle = &*ui_cache.medals_screen;
+                        }
+                    }
+
+                    if (tab_bundle != nullptr)
+                    {
+                        std::string tab_heading(gameplay::PauseDossierTabLabel(tab));
+                        std::string tab_subheading = active_code.empty()
+                            ? std::string("OPERATION DOSSIER")
+                            : active_code;
+                        std::vector<std::string> tab_body_owned;
+                        tab_body_owned.reserve(12U);
+                        auto push_line = [&](std::string line) {
+                            if (tab_body_owned.size() < 12U && !line.empty())
+                                tab_body_owned.push_back(std::move(line));
+                        };
+                        std::array<char, 80U> fmt_buf{};
+                        if (tab == gameplay::PauseDossierTab::Briefing)
+                        {
+                            tab_subheading = active_code.empty()
+                                ? std::string("MISSION BRIEFING")
+                                : (active_code + " - " +
+                                      std::string(
+                                          pc_pause_menu_detail::MissionLocationLabel(active_code)));
+                            if (!dossier.stage_label.empty())
+                            {
+                                std::snprintf(fmt_buf.data(), fmt_buf.size(), "STAGE %u/%u: %s",
+                                    static_cast<unsigned>(dossier.stage_index),
+                                    static_cast<unsigned>(dossier.stage_total),
+                                    dossier.stage_label.c_str());
+                                push_line(fmt_buf.data());
+                            }
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                                "OBJECTIVES: %u / %u   BONUS: %u / %u",
+                                dossier.objectives_completed, dossier.objectives_total,
+                                dossier.bonus_completed, dossier.bonus_total);
+                            push_line(fmt_buf.data());
+                            if (pause_failed_owned.empty())
+                            {
+                                push_line("FAILED OBJECTIVES: NONE FAILED");
+                            }
+                            else
+                            {
+                                push_line("FAILED OBJECTIVES:");
+                                for (const std::string& f : pause_failed_owned)
+                                    push_line("  - " + f);
+                            }
+                        }
+                        else if (tab == gameplay::PauseDossierTab::Loadout)
+                        {
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(), "SLOT: %s  CLASS: %s%s",
+                                dossier.active_slot_label.c_str(),
+                                dossier.weapon_class_label.c_str(),
+                                dossier.weapon_curve_from_gun ? " [.GUN]" : "");
+                            push_line(fmt_buf.data());
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                                "AMMO: %u / %u   RPM: %u",
+                                dossier.ammo_in_magazine, dossier.ammo_reserve, dossier.weapon_rpm);
+                            push_line(fmt_buf.data());
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                                "DAMAGE: %u   RANGE: %uM   RELOAD: %.2fS",
+                                dossier.weapon_damage, dossier.weapon_range_m,
+                                static_cast<double>(dossier.weapon_reload_ms) * 0.001);
+                            push_line(fmt_buf.data());
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                                "OPERATIVE: BODY %u/%u // HEAD %u/%u",
+                                dossier.agent_body_variant, dossier.agent_variant_count,
+                                dossier.agent_head_variant, dossier.agent_variant_count);
+                            push_line(fmt_buf.data());
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                                "VITALS: HP %u%%   ARMOR %u%%",
+                                dossier.health_percent, dossier.armor_percent);
+                            push_line(fmt_buf.data());
+                        }
+                        else if (tab == gameplay::PauseDossierTab::Agency)
+                        {
+                            if (!pause_rank_str.empty())
+                                push_line("RANK: " + pause_rank_str);
+                            if (!pause_progress_str.empty())
+                                push_line(pause_progress_str);
+                            if (!pause_best_time_str.empty())
+                                push_line("BEST TIME: " + pause_best_time_str);
+                            push_line(pause_medals_str);
+                            for (std::size_t mi = 0U; mi < pause_medal_name_count; ++mi)
+                                push_line("  * " + std::string(pause_medal_names[mi]));
+                            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                                "SQUAD LINK: %s  PEERS: %u",
+                                dossier.coop_is_host
+                                    ? "HOST"
+                                    : (dossier.coop_peer_count > 0U ? "PEER" : "SOLO"),
+                                dossier.coop_peer_count);
+                            push_line(fmt_buf.data());
+                        }
+                        std::vector<std::string_view> tab_body_views;
+                        tab_body_views.reserve(tab_body_owned.size());
+                        for (const std::string& line : tab_body_owned)
+                            tab_body_views.push_back(line);
+                        const frontend::presentation::RetailSubViewFrameParams sparams{
+                            .heading = tab_heading,
+                            .subheading = tab_subheading,
+                            .body_lines = tab_body_views,
+                            .footer_prompt = "[ / ] TAB   ESC: RESUME",
+                            .adapt_ps2_text_for_pc = true,
+                            .suppress_static_gui_text = true,
+                        };
+                        if (auto composed = frontend::presentation::ComposeRetailSubViewFrame(
+                                *tab_bundle,
+                                ui_cache.in_game_base ? &*ui_cache.in_game_base : nullptr,
+                                sparams);
+                            composed && composed->width == kPcPauseMenuWidth &&
+                            composed->height == kPcPauseMenuHeight &&
+                            composed->pixels.size() ==
+                                static_cast<std::size_t>(kPcPauseMenuWidth) *
+                                    kPcPauseMenuHeight * 4U)
+                        {
+                            disc_pause_pixels = std::move(composed->pixels);
+                        }
+                    }
+                }
+                else
+                {
                 if (!ui_cache.in_game_pause)
                 {
                     if (auto p = content_->game_data->LoadRetailUiScreen(
@@ -32858,6 +33076,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                     {
                         disc_pause_pixels = std::move(composed->pixels);
                     }
+                }
                 }
             }
         }
@@ -32989,10 +33208,24 @@ void OmegaApp::HandlePcPauseMenuInput(
     {
         constexpr std::size_t kOptionCount =
             static_cast<std::size_t>(PcPauseMenuOption::Count);
+        const bool tab_left =
+            input_snapshot.WasPressed(kSandboxBriefingPrevAction) ||
+            input_snapshot.WasPressed(kDebugMoveLeftAction);
+        const bool tab_right =
+            input_snapshot.WasPressed(kSandboxBriefingNextAction) ||
+            input_snapshot.WasPressed(kDebugMoveRightAction);
         if (input_snapshot.WasPressed(kToggleUiThemeAction) ||
             input_snapshot.WasPressed(kSandboxToggleCameraAction))
         {
             ToggleUiThemeLive();
+            panel.dirty = true;
+        }
+        else if (tab_left || tab_right)
+        {
+            const auto current_tab = static_cast<gameplay::PauseDossierTab>(panel.dossier_tab);
+            const auto next_tab = gameplay::StepPauseDossierTab(current_tab, tab_right ? 1 : -1);
+            panel.dossier_tab = static_cast<std::uint8_t>(next_tab);
+            PlayNonSandboxUiSwitchAudio();
             panel.dirty = true;
         }
         else if (up)

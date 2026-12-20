@@ -147,6 +147,53 @@ FormatCampaignBestTime(std::uint64_t total_best_time_ms);
 FormatCampaignStatsLine(const CampaignSummary &summary,
                         std::uint32_t total_campaign_missions = 18U);
 
+// Clean-room operational commendation bits (zero retail medal IDs or prose).
+enum class AgencyMedalBit : std::uint32_t {
+  FirstDeployment = 1U << 0U,
+  FieldVeteran = 1U << 1U,
+  SeniorOperative = 1U << 2U,
+  CampaignClear = 1U << 3U,
+  Sharpshooter = 1U << 4U,
+  GhostProtocol = 1U << 5U,
+};
+
+inline constexpr std::uint32_t kAgencyMedalCount = 6U;
+
+struct AgencyMedalSummary final {
+  std::uint32_t earned_mask = 0U;
+  std::uint32_t earned_count = 0U;
+  std::uint32_t total_count = kAgencyMedalCount;
+
+  [[nodiscard]] constexpr bool Has(const AgencyMedalBit bit) const noexcept {
+    return (earned_mask & static_cast<std::uint32_t>(bit)) != 0U;
+  }
+
+  [[nodiscard]] friend constexpr bool
+  operator==(const AgencyMedalSummary &,
+             const AgencyMedalSummary &) noexcept = default;
+};
+
+// [any thread; reentrant] Evaluates clean-room agency commendation bits from
+// campaign progression and optional tactical session stats.
+[[nodiscard]] AgencyMedalSummary EvaluateAgencyMedals(
+    const CampaignSummary &summary,
+    std::uint32_t total_campaign_missions = 18U,
+    std::uint32_t session_shots_fired = 0U,
+    std::uint32_t session_shots_hit = 0U,
+    std::uint32_t session_damage_taken = 0U,
+    std::uint32_t session_completed_objectives = 0U,
+    std::uint32_t session_bonus_completed = 0U) noexcept;
+
+// [any thread; reentrant] Returns the compact uppercase ASCII display label for
+// an AgencyMedalBit.
+[[nodiscard]] std::string_view
+AgencyMedalDisplayName(AgencyMedalBit bit) noexcept;
+
+// [any thread; reentrant] Formats "MEDALS: N/6  [NAME1, NAME2, ...]" or
+// "MEDALS: 0/6  [NONE EARNED]".
+[[nodiscard]] std::string
+FormatAgencyMedalsSummaryLine(const AgencyMedalSummary &medals);
+
 struct CampaignProgressSnapshot {
   ProfileId profile_id;
   CharacterId character_id;

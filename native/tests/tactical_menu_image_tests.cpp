@@ -1247,6 +1247,114 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
           "PcPauseMenuView renders distinct live Co-Op peer HP/DOWN telemetry "
           "across CustomIpca, high_contrast, and VanillaDisc with clean bounds");
   }
+
+  // 6g. Wave 54: PcPauseMenuView 4-tab Dossier (0=Objectives bit-exact baseline,
+  //     1=Briefing, 2=Loadout with reload_ms, 3=Agency with medals) across
+  //     CustomIpca, WCAG high_contrast, VanillaDisc, plus disc_composed passthrough.
+  {
+    const std::array<std::string_view, 2U> brief_failed{
+        "MISSED SECONDARY INTEL",
+        "COURTYARD ALARM TRIGGERED",
+    };
+    const std::array<std::string_view, 3U> medal_names{
+        "FIRST DEPLOY",
+        "SHARPSHOOTER",
+        "GHOST PROTOCOL",
+    };
+
+    PcPauseMenuViewData base_tab = pause;
+    base_tab.dossier.active_slot_label = "PRIMARY";
+    base_tab.dossier.weapon_class_label = "RIFLE";
+    base_tab.dossier.weapon_curve_from_gun = true;
+    base_tab.dossier.weapon_reload_ms = 1350U;
+    base_tab.dossier.failed_objectives = brief_failed;
+    base_tab.dossier.agency_rank_label = "SENIOR AGENT";
+    base_tab.dossier.campaign_progress_line = "CAMPAIGN 12/18";
+    base_tab.dossier.best_time_label = "22:14";
+    base_tab.dossier.agency_medals_line = "MEDALS: 3/6  [FIRST DEPLOY, SHARPSHOOTER, GHOST PROTOCOL]";
+    base_tab.dossier.agency_medal_names = medal_names;
+
+    // Default dossier_tab (0U) matches explicit 0U bit-exact in CustomIpca, HC, and VanillaDisc.
+    PcPauseMenuViewData tab0_explicit = base_tab;
+    tab0_explicit.dossier.dossier_tab = 0U;
+    const auto c_tab0_def = render_pause(base_tab);
+    const auto c_tab0_exp = render_pause(tab0_explicit);
+
+    PcPauseMenuViewData hc_base = base_tab;
+    hc_base.high_contrast = true;
+    PcPauseMenuViewData hc_tab0_exp = tab0_explicit;
+    hc_tab0_exp.high_contrast = true;
+    const auto h_tab0_def = render_pause(hc_base);
+    const auto h_tab0_exp = render_pause(hc_tab0_exp);
+
+    PcPauseMenuViewData van_base = base_tab;
+    van_base.vanilla_style = true;
+    van_base.vanilla_font = font_view;
+    PcPauseMenuViewData van_tab0_exp = tab0_explicit;
+    van_tab0_exp.vanilla_style = true;
+    van_tab0_exp.vanilla_font = font_view;
+    const auto v_tab0_def = render_pause(van_base);
+    const auto v_tab0_exp = render_pause(van_tab0_exp);
+
+    Check(c_tab0_def == c_tab0_exp && h_tab0_def == h_tab0_exp &&
+              v_tab0_def == v_tab0_exp,
+          "PcPauseMenuView default dossier_tab==0U matches explicit 0U bit-for-bit "
+          "across CustomIpca, WCAG high_contrast, and VanillaDisc");
+
+    // Verify new fields on Tab 0 do not alter the existing bare pause_custom baseline.
+    PcPauseMenuViewData bare_tab0 = pause;
+    bare_tab0.dossier.weapon_reload_ms = 1350U;
+    bare_tab0.dossier.agency_medals_line = base_tab.dossier.agency_medals_line;
+    bare_tab0.dossier.agency_medal_names = medal_names;
+    Check(render_pause(bare_tab0) == pause_custom,
+          "PcPauseMenuView Tab 0 remains bit-exact identical to pre-Wave-54 baseline");
+
+    auto render_tab_set = [&](PcPauseMenuViewData tmpl) {
+      std::array<std::vector<std::uint8_t>, 4U> frames;
+      for (std::uint8_t t = 0U; t < 4U; ++t) {
+        tmpl.dossier.dossier_tab = t;
+        frames[t] = render_pause(tmpl);
+      }
+      return frames;
+    };
+
+    const auto c_tabs = render_tab_set(base_tab);
+    const auto h_tabs = render_tab_set(hc_base);
+    const auto v_tabs = render_tab_set(van_base);
+
+    auto tabs_all_distinct = [](const std::array<std::vector<std::uint8_t>, 4U> &f) {
+      return !f[1U].empty() && !f[2U].empty() && !f[3U].empty() &&
+             f[1U] != f[0U] && f[2U] != f[1U] && f[2U] != f[0U] &&
+             f[3U] != f[2U] && f[3U] != f[1U] && f[3U] != f[0U];
+    };
+
+    bool tabs_bounds_clean = true;
+    for (std::size_t t = 1U; t < 4U; ++t) {
+      const auto g_ref = PixelAtRgba8(c_tabs[t], kPauseW, 286U, 392U);
+      const auto r_ref = PixelAtRgba8(c_tabs[t], kPauseW, 622U, 392U);
+      for (std::uint32_t y = 74U; y <= 388U; ++y) {
+        if (PixelAtRgba8(c_tabs[t], kPauseW, 286U, y) != g_ref ||
+            PixelAtRgba8(c_tabs[t], kPauseW, 622U, y) != r_ref) {
+          tabs_bounds_clean = false;
+          break;
+        }
+      }
+    }
+
+    // disc_composed_rgba8 pass-through stays bit-exact even on non-zero dossier_tab.
+    std::vector<std::uint8_t> synth_pause_disc(kPauseBytes, 42U);
+    PcPauseMenuViewData van_disc_tab2 = van_base;
+    van_disc_tab2.dossier.dossier_tab = 2U;
+    van_disc_tab2.disc_composed_rgba8 = synth_pause_disc;
+    const auto van_disc_out = render_pause(van_disc_tab2);
+
+    Check(tabs_all_distinct(c_tabs) && tabs_all_distinct(h_tabs) &&
+              tabs_all_distinct(v_tabs) && h_tabs[2U] != c_tabs[2U] &&
+              tabs_bounds_clean && van_disc_out == synth_pause_disc,
+          "PcPauseMenuView renders distinct Briefing/Loadout/Agency dossier tabs "
+          "across CustomIpca, WCAG high_contrast, and VanillaDisc with clean bounds "
+          "and intact disc_composed_rgba8 passthrough");
+  }
 }
 } // namespace
 

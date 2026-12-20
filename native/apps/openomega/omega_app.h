@@ -1954,6 +1954,7 @@ private:
             std::uint8_t mode = 0U; // PcPauseMenuMode (0=Main, 1=MissionSelect)
             std::size_t selected_main_index = 0U;
             std::size_t selected_mission_index = 0U;
+            std::uint8_t dossier_tab = 0U; // PauseDossierTab (0=Obj, 1=Brief, 2=Loadout, 3=Agency)
             struct MissionRow final
             {
                 std::string code{};
@@ -2039,6 +2040,10 @@ private:
             std::optional<content::FrontEndScreenBundle> agent_menu{};
             std::optional<content::FrontEndScreenBundle> shell_modal{};
             std::optional<content::FrontEndScreenBundle> mp_join_lobby{};
+            std::optional<content::FrontEndScreenBundle> briefing_screen{};
+            std::optional<content::FrontEndScreenBundle> equip_setup_screen{};
+            std::optional<content::FrontEndScreenBundle> stats_screen{};
+            std::optional<content::FrontEndScreenBundle> medals_screen{};
             std::vector<std::uint8_t> options_backdrop_rgba8{};
             std::uint32_t options_backdrop_w = 0U;
             std::uint32_t options_backdrop_h = 0U;
@@ -2060,6 +2065,10 @@ private:
             bool agent_load_attempted = false;
             bool shell_load_attempted = false;
             bool mp_lobby_load_attempted = false;
+            bool briefing_load_attempted = false;
+            bool equip_setup_load_attempted = false;
+            bool stats_load_attempted = false;
+            bool medals_load_attempted = false;
         };
         std::unique_ptr<CachedVanillaDiscUiBundles> vanilla_disc_ui;
         std::unique_ptr<CreateAgentTurntableState> create_agent_turntable;

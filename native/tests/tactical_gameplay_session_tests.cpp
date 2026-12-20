@@ -960,6 +960,38 @@ void TestSpatialAudioMixAndEmitterSelection()
               SelectSpatialEmitterClipIndex("", 0U, 11U, 8U) == (11U % 8U),
         "SelectSpatialEmitterClipIndex is deterministic, case-insensitive, and bounds-safe");
 }
+
+void TestPauseDossierTabSteppingAndLabels()
+{
+    using omega::gameplay::kPauseDossierTabCount;
+    using omega::gameplay::PauseDossierTab;
+    using omega::gameplay::PauseDossierTabLabel;
+    using omega::gameplay::StepPauseDossierTab;
+
+    Check(kPauseDossierTabCount == 4U &&
+              PauseDossierTabLabel(PauseDossierTab::Objectives) == "OBJECTIVES" &&
+              PauseDossierTabLabel(PauseDossierTab::Briefing) == "BRIEFING" &&
+              PauseDossierTabLabel(PauseDossierTab::Loadout) == "LOADOUT" &&
+              PauseDossierTabLabel(PauseDossierTab::Agency) == "AGENCY" &&
+              PauseDossierTabLabel(static_cast<PauseDossierTab>(99U)) == "OBJECTIVES",
+        "PauseDossierTabLabel returns canonical labels and clamps invalid enum");
+
+    // Forward/backward wrap, multi-step (+5, -5, 0), INT_MIN safety, and invalid clamp.
+    Check(StepPauseDossierTab(PauseDossierTab::Objectives, 0) == PauseDossierTab::Objectives &&
+              StepPauseDossierTab(PauseDossierTab::Objectives, 1) == PauseDossierTab::Briefing &&
+              StepPauseDossierTab(PauseDossierTab::Agency, 1) == PauseDossierTab::Objectives &&
+              StepPauseDossierTab(PauseDossierTab::Objectives, -1) == PauseDossierTab::Agency &&
+              StepPauseDossierTab(PauseDossierTab::Briefing, -1) == PauseDossierTab::Objectives &&
+              StepPauseDossierTab(PauseDossierTab::Objectives, 5) == PauseDossierTab::Briefing &&
+              StepPauseDossierTab(PauseDossierTab::Objectives, -5) == PauseDossierTab::Agency &&
+              StepPauseDossierTab(PauseDossierTab::Loadout, std::numeric_limits<int>::min()) ==
+                  PauseDossierTab::Loadout &&
+              StepPauseDossierTab(static_cast<PauseDossierTab>(77U), 0) ==
+                  PauseDossierTab::Objectives &&
+              StepPauseDossierTab(static_cast<PauseDossierTab>(77U), 1) ==
+                  PauseDossierTab::Briefing,
+        "StepPauseDossierTab wraps forward/backward, handles INT_MIN, and clamps invalid values");
+}
 } // namespace
 
 int main()
@@ -974,6 +1006,7 @@ int main()
     TestActorPoseClipSelectionAndCrossfadeBlend();
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
     TestSpatialAudioMixAndEmitterSelection();
+    TestPauseDossierTabSteppingAndLabels();
 
     if (g_failures != 0)
     {

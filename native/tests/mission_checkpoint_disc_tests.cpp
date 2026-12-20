@@ -351,8 +351,37 @@ int main()
             f_hud && f_hud->width == 640U && f_hud->height == 448U)
             ++ui_screens_ok;
     }
-    std::cout << "  disc_ui_screens=" << ui_screens_ok << "/5\n";
-    if (ui_screens_ok != 5U)
+    const content::FrontEndScreenBundle* base_ptr = base ? &*base : nullptr;
+    for (const content::RetailUiScreenKey sub_key : {
+             content::RetailUiScreenKey::OptionsMenu,
+             content::RetailUiScreenKey::AgentMenu,
+             content::RetailUiScreenKey::ShellModal,
+             content::RetailUiScreenKey::MpJoinLobby,
+             content::RetailUiScreenKey::Briefing,
+             content::RetailUiScreenKey::Dossiers,
+             content::RetailUiScreenKey::EquipSetup,
+             content::RetailUiScreenKey::EquipModify,
+             content::RetailUiScreenKey::OptionsAdvanced,
+             content::RetailUiScreenKey::Medals,
+             content::RetailUiScreenKey::Ranks,
+             content::RetailUiScreenKey::Stats,
+         })
+    {
+        if (const auto bundle = service->LoadRetailUiScreen(sub_key); bundle.has_value())
+        {
+            if (const auto frame = frontend::presentation::ComposeRetailSubViewFrame(
+                    *bundle, base_ptr,
+                    {.heading = "VERIFY",
+                     .adapt_ps2_text_for_pc = true,
+                     .suppress_static_gui_text = true});
+                frame && frame->width == 640U && frame->height == 448U)
+            {
+                ++ui_screens_ok;
+            }
+        }
+    }
+    std::cout << "  disc_ui_screens=" << ui_screens_ok << "/17\n";
+    if (ui_screens_ok != 17U)
     {
         std::cout << "ERROR retail UI disc composition failed\n";
         return 1;

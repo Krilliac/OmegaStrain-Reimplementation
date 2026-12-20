@@ -1473,6 +1473,57 @@ struct OmegaAppTestAccess final
             .triangle_count();
     }
 
+    [[nodiscard]] static std::uint8_t PauseMenuDossierTab(const OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ == nullptr ||
+            app.telemetry_and_panel_state_->pc_pause_menu == nullptr)
+        {
+            return 0U;
+        }
+        return app.telemetry_and_panel_state_->pc_pause_menu->dossier_tab;
+    }
+
+    [[nodiscard]] static bool RefreshPauseMenuDirectForTest(OmegaApp& app) noexcept
+    {
+        return app.RefreshPcPauseMenuPanel();
+    }
+
+    static void InstallVanillaDiscSubViewBundleForTest(
+        OmegaApp& app,
+        const content::RetailUiScreenKey key,
+        content::FrontEndScreenBundle bundle)
+    {
+        if (app.telemetry_and_panel_state_ == nullptr)
+            return;
+        if (!app.telemetry_and_panel_state_->vanilla_disc_ui)
+        {
+            app.telemetry_and_panel_state_->vanilla_disc_ui =
+                std::make_unique<OmegaApp::AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
+        }
+        auto& ui_cache = *app.telemetry_and_panel_state_->vanilla_disc_ui;
+        switch (key)
+        {
+        case content::RetailUiScreenKey::Briefing:
+            ui_cache.briefing_screen.emplace(std::move(bundle));
+            ui_cache.briefing_load_attempted = true;
+            break;
+        case content::RetailUiScreenKey::EquipSetup:
+            ui_cache.equip_setup_screen.emplace(std::move(bundle));
+            ui_cache.equip_setup_load_attempted = true;
+            break;
+        case content::RetailUiScreenKey::Stats:
+            ui_cache.stats_screen.emplace(std::move(bundle));
+            ui_cache.stats_load_attempted = true;
+            break;
+        case content::RetailUiScreenKey::Medals:
+            ui_cache.medals_screen.emplace(std::move(bundle));
+            ui_cache.medals_load_attempted = true;
+            break;
+        default:
+            break;
+        }
+    }
+
     static void SeedNonSandboxLevelSubtitlesForTest(
         OmegaApp& app, std::vector<retail::SubCueIR> cues)
     {
@@ -13996,6 +14047,237 @@ void TestWave53SpatialSndOcclusionSubBracketsAndDiscUiParity(
         }
     }
 }
+
+void TestWave54PauseDossierTabsMedalsAndDiscSubViewsParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave54_pause_tabs_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        Check(!copy_ec, "Wave 54 copies isolated wave30_full_parity_root fixture cleanly");
+        if (copy_ec)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w54_settings = settings;
+    w54_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w54_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w54_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 54 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w54_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 54 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 54 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto tap_zero_sim = [&](const SDL_Scancode code) {
+        if (!PushKey(code, true) || !PushKey(code, false))
+            return false;
+        Access::SetNextRunElapsedOverride(app, std::chrono::nanoseconds{0});
+        return app.Run(1).has_value();
+    };
+    const auto capture_pause = [&]() -> std::vector<std::uint8_t> {
+        const auto px = Access::PcPauseMenuPixels(app);
+        return std::vector<std::uint8_t>(px.begin(), px.end());
+    };
+    const auto has_nonzero_pixels = [](const std::vector<std::uint8_t>& px) noexcept {
+        for (const std::uint8_t b : px)
+        {
+            if (b != 0U)
+                return true;
+        }
+        return false;
+    };
+
+    // Seed progressed campaign summary (5/18 completed -> FieldVeteran + FirstDeployment medals).
+    {
+        omega::profiles::CampaignProgress prog{};
+        for (std::uint16_t m = 0U; m < 5U; ++m)
+        {
+            prog.missions.push_back(omega::profiles::MissionProgressRecord{
+                .mission_slot = m,
+                .status = omega::profiles::MissionProgressStatus::Completed,
+                .best_score = 1000U,
+                .best_time_milliseconds = 180000U + static_cast<std::uint32_t>(m) * 15000U,
+                .checkpoint_mask = 0x7U,
+            });
+        }
+        Access::SeedCampaignSummaryForTest(app, prog);
+    }
+
+    // 1. CustomIpca: open Pause (starts on Tab 0), cycle ] 0->1->2->3->0 and [ 0->3->2.
+    Check(tap_zero_sim(SDL_SCANCODE_P) && app.pause_menu_open() &&
+              Access::PauseMenuDossierTab(app) == 0U,
+        "Wave 54 Pause Menu opens on Dossier Tab 0 (Objectives)");
+    const auto custom_tab0 = capture_pause();
+    Check(custom_tab0.size() == 640U * 448U * 4U && has_nonzero_pixels(custom_tab0),
+        "Wave 54 CustomIpca Pause Tab 0 renders non-empty 640x448 frame");
+
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 1U,
+        "Wave 54 ] advances Pause Dossier Tab 0 -> 1 (Briefing)");
+    const auto custom_tab1 = capture_pause();
+
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 2U,
+        "Wave 54 ] advances Pause Dossier Tab 1 -> 2 (Loadout)");
+    const auto custom_tab2 = capture_pause();
+
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 3U,
+        "Wave 54 ] advances Pause Dossier Tab 2 -> 3 (Agency)");
+    const auto custom_tab3 = capture_pause();
+
+    Check(custom_tab1.size() == custom_tab0.size() && has_nonzero_pixels(custom_tab1) &&
+              custom_tab2.size() == custom_tab0.size() && has_nonzero_pixels(custom_tab2) &&
+              custom_tab3.size() == custom_tab0.size() && has_nonzero_pixels(custom_tab3) &&
+              custom_tab1 != custom_tab0 && custom_tab2 != custom_tab1 &&
+              custom_tab3 != custom_tab2 && custom_tab3 != custom_tab0,
+        "Wave 54 CustomIpca Pause Tabs 0/1/2/3 render pairwise distinct 640x448 frames");
+
+    // Validate Tab 3 (Agency) PNG export + optional OPENOMEGA_TEST_W54_PAUSE_TAB_PNG capture.
+    const auto tab3_png = omega::asset::ExportRgba8ToPng(
+        640U, 448U, std::span<const std::uint8_t>{custom_tab3});
+    Check(tab3_png.has_value() &&
+              omega::asset::ValidatePngContainer(*tab3_png).has_value(),
+        "Wave 54 Pause Dossier Tab 3 (Agency) exports and validates cleanly as PNG");
+    if (tab3_png.has_value())
+    {
+        std::string out_env_val;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        if (const char* const out_env = std::getenv("OPENOMEGA_TEST_W54_PAUSE_TAB_PNG");
+            out_env != nullptr && *out_env != '\0')
+        {
+            out_env_val = out_env;
+        }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        if (!out_env_val.empty())
+        {
+            const std::filesystem::path out_path(out_env_val);
+            std::error_code dir_ec;
+            if (out_path.has_parent_path())
+                std::filesystem::create_directories(out_path.parent_path(), dir_ec);
+            Check(WriteFileBytes(out_path, *tab3_png),
+                "Wave 54 writes optional OPENOMEGA_TEST_W54_PAUSE_TAB_PNG capture cleanly");
+        }
+    }
+
+    // Wrap forward 3 -> 0 (byte-exact with initial Tab 0) and backward 0 -> 3 -> 2.
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 0U &&
+              capture_pause() == custom_tab0,
+        "Wave 54 ] wraps Pause Dossier Tab 3 -> 0 with byte-exact Tab 0 baseline");
+    Check(tap_zero_sim(SDL_SCANCODE_LEFTBRACKET) && Access::PauseMenuDossierTab(app) == 3U &&
+              tap_zero_sim(SDL_SCANCODE_LEFTBRACKET) && Access::PauseMenuDossierTab(app) == 2U,
+        "Wave 54 [ wraps Pause Dossier Tab 0 -> 3 -> 2 cleanly");
+
+    // 2. WCAG high_contrast: all 4 tabs render distinct non-empty 640x448 frames.
+    {
+        omega::runtime::AccessibilitySettings hc = w54_settings.accessibility;
+        hc.high_contrast_hud = true;
+        Access::ApplyAccessibilityLiveForTest(app, hc);
+        Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 3U,
+            "Wave 54 high_contrast advances to Tab 3");
+        const auto hc_tab3 = capture_pause();
+        Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 0U,
+            "Wave 54 high_contrast wraps to Tab 0");
+        const auto hc_tab0 = capture_pause();
+        Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 1U,
+            "Wave 54 high_contrast advances to Tab 1");
+        const auto hc_tab1 = capture_pause();
+        Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 2U,
+            "Wave 54 high_contrast advances to Tab 2");
+        const auto hc_tab2 = capture_pause();
+        Check(has_nonzero_pixels(hc_tab0) && has_nonzero_pixels(hc_tab1) &&
+                  has_nonzero_pixels(hc_tab2) && has_nonzero_pixels(hc_tab3) &&
+                  hc_tab1 != hc_tab0 && hc_tab2 != hc_tab1 && hc_tab3 != hc_tab2 &&
+                  hc_tab3 != custom_tab3,
+            "Wave 54 WCAG high_contrast Pause Tabs 0/1/2/3 render distinct frames from each other and standard palette");
+        hc.high_contrast_hud = false;
+        Access::ApplyAccessibilityLiveForTest(app, hc);
+    }
+
+    // 3. VanillaDisc: fail-soft fallback when BRIEFING/EQSETUP/STATS HOGs are absent,
+    //    then genuine ComposeRetailSubViewFrame composition when disc bundles are installed.
+    Check(tap_zero_sim(SDL_SCANCODE_HOME),
+        "Wave 54 HOME toggles VanillaDisc live inside Pause Menu");
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 3U,
+        "Wave 54 VanillaDisc fallback navigates to Tab 3");
+    const auto vd_fb_tab3 = capture_pause();
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 0U,
+        "Wave 54 VanillaDisc fallback wraps to Tab 0");
+    const auto vd_fb_tab0 = capture_pause();
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 1U,
+        "Wave 54 VanillaDisc fallback advances to Tab 1");
+    const auto vd_fb_tab1 = capture_pause();
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 2U,
+        "Wave 54 VanillaDisc fallback advances to Tab 2");
+    const auto vd_fb_tab2 = capture_pause();
+    Check(has_nonzero_pixels(vd_fb_tab0) && has_nonzero_pixels(vd_fb_tab1) &&
+              has_nonzero_pixels(vd_fb_tab2) && has_nonzero_pixels(vd_fb_tab3) &&
+              vd_fb_tab1 != vd_fb_tab0 && vd_fb_tab2 != vd_fb_tab1 && vd_fb_tab3 != vd_fb_tab2,
+        "Wave 54 VanillaDisc fail-soft fallback renders distinct non-empty Tabs 0/1/2/3");
+
+    // Install synthetic clean-room disc sub-view bundles and confirm genuine ComposeRetailSubViewFrame path.
+    Access::InstallVanillaDiscSubViewBundleForTest(
+        app, omega::content::RetailUiScreenKey::Briefing, MakeSyntheticVanillaFontTitleBundle());
+    Access::InstallVanillaDiscSubViewBundleForTest(
+        app, omega::content::RetailUiScreenKey::EquipSetup, MakeSyntheticVanillaFontTitleBundle());
+    Access::InstallVanillaDiscSubViewBundleForTest(
+        app, omega::content::RetailUiScreenKey::Stats, MakeSyntheticVanillaFontTitleBundle());
+    Check(Access::RefreshPauseMenuDirectForTest(app),
+        "Wave 54 refreshes Pause Menu Tab 2 with installed EquipSetup disc bundle");
+    const auto vd_disc_tab2 = capture_pause();
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 3U,
+        "Wave 54 VanillaDisc advances to Tab 3 with installed Stats disc bundle");
+    const auto vd_disc_tab3 = capture_pause();
+    Check(tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 0U &&
+              tap_zero_sim(SDL_SCANCODE_RIGHTBRACKET) && Access::PauseMenuDossierTab(app) == 1U,
+        "Wave 54 VanillaDisc cycles to Tab 1 with installed Briefing disc bundle");
+    const auto vd_disc_tab1 = capture_pause();
+    Check(has_nonzero_pixels(vd_disc_tab1) && has_nonzero_pixels(vd_disc_tab2) &&
+              has_nonzero_pixels(vd_disc_tab3) &&
+              vd_disc_tab1 != vd_fb_tab1 && vd_disc_tab2 != vd_fb_tab2 &&
+              vd_disc_tab3 != vd_fb_tab3 && vd_disc_tab1 != vd_disc_tab2 &&
+              vd_disc_tab2 != vd_disc_tab3,
+        "Wave 54 VanillaDisc genuine ComposeRetailSubViewFrame composes distinct Tabs 1/2/3 over disc bundles");
+
+    // 4. Close Pause (P) and verify 0 GPU leaks on teardown.
+    Check(tap_zero_sim(SDL_SCANCODE_P) && !app.pause_menu_open(),
+        "Wave 54 P closes Pause Menu cleanly");
+    Access::ReleaseDiagnosticScene(app);
+    Check(!app.pause_menu_open() &&
+              !Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 54 tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main()
@@ -14061,6 +14343,7 @@ int main()
         TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(settings, work_dir);
         TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(settings, work_dir);
         TestWave53SpatialSndOcclusionSubBracketsAndDiscUiParity(settings, work_dir);
+        TestWave54PauseDossierTabsMedalsAndDiscSubViewsParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

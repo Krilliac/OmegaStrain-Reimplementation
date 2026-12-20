@@ -20,6 +20,9 @@ using omega::persistence::SaveDatabase;
 using omega::persistence::SaveDatabaseConfig;
 using omega::persistence::SaveMutation;
 using omega::persistence::SaveWriteCondition;
+using omega::profiles::AgencyMedalBit;
+using omega::profiles::AgencyMedalDisplayName;
+using omega::profiles::AgencyMedalSummary;
 using omega::profiles::CampaignAgencyRankInfo;
 using omega::profiles::CampaignProgress;
 using omega::profiles::CampaignProgressError;
@@ -32,9 +35,12 @@ using omega::profiles::CharacterId;
 using omega::profiles::CharacterMetadata;
 using omega::profiles::ComputeCampaignAgencyRank;
 using omega::profiles::ComputeCampaignSummary;
+using omega::profiles::EvaluateAgencyMedals;
+using omega::profiles::FormatAgencyMedalsSummaryLine;
 using omega::profiles::FormatCampaignBestTime;
 using omega::profiles::FormatCampaignBriefLine;
 using omega::profiles::FormatCampaignStatsLine;
+using omega::profiles::kAgencyMedalCount;
 using omega::profiles::IsMissionSlotUnlocked;
 using omega::profiles::IsMissionUnlocked;
 using omega::profiles::kCampaignProgressKeyBytes;
@@ -549,6 +555,89 @@ void TestCampaignSummaryUnlockQueriesAndBriefLine() {
     Check(FormatCampaignStatsLine(sum, 18U) ==
               "02/18 CLEARED  BEST 03:10  SCORE 10000",
           "FormatCampaignStatsLine produces compact deterministic summary");
+  }
+
+  // 7. Clean-room agency commendation evaluation and formatting.
+  {
+    const AgencyMedalSummary none = EvaluateAgencyMedals(CampaignSummary{}, 18U);
+    Check(none.earned_mask == 0U && none.earned_count == 0U &&
+              none.total_count == kAgencyMedalCount &&
+              !none.Has(AgencyMedalBit::FirstDeployment) &&
+              !none.Has(AgencyMedalBit::Sharpshooter) &&
+              !none.Has(AgencyMedalBit::GhostProtocol),
+          "empty summary and zero session stats earn 0 medals");
+    Check(FormatAgencyMedalsSummaryLine(none) == "MEDALS: 0/6  [NONE EARNED]",
+          "zero medals format cleanly as NONE EARNED");
+
+    // Zero-mission total must not falsely award CampaignClear; <5 shots guards Sharpshooter.
+    CampaignSummary zero_total_sum{};
+    zero_total_sum.completed_missions = 1U;
+    const AgencyMedalSummary guarded = EvaluateAgencyMedals(
+        zero_total_sum, 0U, 4U, 4U, 10U, 1U, 0U);
+    Check(guarded.Has(AgencyMedalBit::FirstDeployment) &&
+              !guarded.Has(AgencyMedalBit::CampaignClear) &&
+              !guarded.Has(AgencyMedalBit::Sharpshooter) &&
+              !guarded.Has(AgencyMedalBit::GhostProtocol) &&
+              guarded.earned_count == 1U,
+          "zero campaign total prevents CampaignClear and <5 shots prevents Sharpshooter");
+
+    // Threshold boundaries: 5 completed (FieldVeteran), 12 completed (SeniorOperative),
+    // 60% of 5 shots = 3 hits (Sharpshooter), 0 damage with objective (GhostProtocol),
+    // and bonus objective even with damage > 0 (GhostProtocol).
+    CampaignSummary vet_sum{};
+    vet_sum.completed_missions = 5U;
+    const AgencyMedalSummary vet = EvaluateAgencyMedals(
+        vet_sum, 18U, 5U, 3U, 0U, 1U, 0U);
+    Check(vet.Has(AgencyMedalBit::FirstDeployment) &&
+              vet.Has(AgencyMedalBit::FieldVeteran) &&
+              !vet.Has(AgencyMedalBit::SeniorOperative) &&
+              !vet.Has(AgencyMedalBit::CampaignClear) &&
+              vet.Has(AgencyMedalBit::Sharpshooter) &&
+              vet.Has(AgencyMedalBit::GhostProtocol) &&
+              vet.earned_count == 4U,
+          "threshold checks award FirstDeployment, FieldVeteran, 60% Sharpshooter, and no-damage GhostProtocol");
+
+    CampaignSummary almost_sharp_sum{};
+    almost_sharp_sum.completed_missions = 12U;
+    const AgencyMedalSummary senior = EvaluateAgencyMedals(
+        almost_sharp_sum, 18U, 10U, 5U, 25U, 2U, 1U);
+    Check(senior.Has(AgencyMedalBit::SeniorOperative) &&
+              !senior.Has(AgencyMedalBit::Sharpshooter) &&
+              senior.Has(AgencyMedalBit::GhostProtocol) &&
+              senior.earned_count == 4U,
+          "12 missions grants SeniorOperative, 5/10 fails Sharpshooter, bonus grants GhostProtocol");
+
+    // Overflow-safe accuracy check with large UINT32 counts (~75% hit rate).
+    CampaignSummary clear_sum{};
+    clear_sum.completed_missions = 18U;
+    const AgencyMedalSummary all_earned = EvaluateAgencyMedals(
+        clear_sum, 18U, 100'000'000U, 75'000'000U, 0U, 3U, 1U);
+    Check(all_earned.earned_count == 6U &&
+              all_earned.Has(AgencyMedalBit::CampaignClear) &&
+              all_earned.Has(AgencyMedalBit::Sharpshooter),
+          "18/18 missions and large 75% hit counts earn all 6 medals without overflow");
+
+    Check(AgencyMedalDisplayName(AgencyMedalBit::FirstDeployment) == "FIRST DEPLOY" &&
+              AgencyMedalDisplayName(AgencyMedalBit::FieldVeteran) == "FIELD VETERAN" &&
+              AgencyMedalDisplayName(AgencyMedalBit::SeniorOperative) == "SENIOR AGENT" &&
+              AgencyMedalDisplayName(AgencyMedalBit::CampaignClear) == "CAMPAIGN CLEAR" &&
+              AgencyMedalDisplayName(AgencyMedalBit::Sharpshooter) == "SHARPSHOOTER" &&
+              AgencyMedalDisplayName(AgencyMedalBit::GhostProtocol) == "GHOST PROTOCOL",
+          "AgencyMedalDisplayName returns exact uppercase labels");
+    Check(FormatAgencyMedalsSummaryLine(all_earned) ==
+              "MEDALS: 6/6  [FIRST DEPLOY, FIELD VETERAN, SENIOR AGENT, CAMPAIGN CLEAR, SHARPSHOOTER, GHOST PROTOCOL]",
+          "FormatAgencyMedalsSummaryLine lists all 6 earned medals in bit order");
+
+    // Clamping: completed_missions > total_campaign_missions must clamp to total_campaign_missions.
+    CampaignSummary clamped_sum{};
+    clamped_sum.completed_missions = 5U;
+    const AgencyMedalSummary clamped_medals =
+        EvaluateAgencyMedals(clamped_sum, 2U);
+    Check(clamped_medals.Has(AgencyMedalBit::FirstDeployment) &&
+              clamped_medals.Has(AgencyMedalBit::CampaignClear) &&
+              !clamped_medals.Has(AgencyMedalBit::FieldVeteran) &&
+              clamped_medals.earned_count == 2U,
+          "EvaluateAgencyMedals clamps completed_missions to total_campaign_missions when > 0");
   }
 }
 } // namespace
