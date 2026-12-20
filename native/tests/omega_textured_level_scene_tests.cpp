@@ -680,9 +680,15 @@ struct OmegaAppTestAccess final
             ->npcs().front().character.position;
     }
 
-    [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(OmegaApp& app) noexcept
+    [[nodiscard]] static bool LaunchSavedAgent(OmegaApp& app, const std::uint8_t index) noexcept
     {
-        app.active_agent_variant_index_ = 2U;
+        return app.TryLaunchPcSaveSlotFromLoadAgent(index);
+    }
+
+    [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(
+        OmegaApp& app, const std::uint32_t selected = 2U) noexcept
+    {
+        app.active_agent_variant_index_ = selected;
         app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
         app.retail_composed_nav_ = app.retail_nav_;
         app.retail_front_end_ready_ = true;
@@ -691,7 +697,7 @@ struct OmegaAppTestAccess final
             return false;
         return !app.RetailPreviewActive() &&
             app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
-            app.active_agent_variant_index() == 2U &&
+            app.active_agent_variant_index() == selected &&
             app.textured_level_scene_active();
     }
 
@@ -7035,6 +7041,24 @@ void TestWave26CrossLevelPcSaveResumeAndAgentVariant(
               std::fabs(restored_session->character.position.y + 3.5F) < 0.05F,
         "LoadFromPcSlot auto-switches ITALY -> MINSK and restores agent_variant_index=2 and saved coordinates");
 
+    // A valid record envelope with a malformed checkpoint must not replace the live actor.
+    if (auto* db = Access::PersistenceDatabase(app))
+    {
+        omega::persistence::PcSaveSlotStore store(*db);
+        omega::persistence::PcSaveSlotRecord bad{};
+        bad.summary.occupied = true;
+        bad.summary.label = "BAD SNAPSHOT";
+        bad.summary.level_code = "MINSK";
+        bad.summary.agent_variant_index = 0U;
+        bad.checkpoint_blob = {std::byte{1U}};
+        bad.summary.checkpoint_blob_bytes = 1U;
+        Check(store.WriteSlot(3U, bad).has_value(), "seed malformed same-level checkpoint");
+        const auto before = Access::HostGpuSnapshot(app);
+        Check(!app.LoadFromPcSlot(3U) && app.active_agent_variant_index() == 2U &&
+                  Access::HostGpuSnapshot(app) == before,
+            "rejected same-level checkpoint preserves appearance and GPU state");
+    }
+
     // Unknown level_code in a save slot must fail closed without altering active level.
     if (auto* db = Access::PersistenceDatabase(app))
     {
@@ -7651,6 +7675,51 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                       (*slot0)->summary.occupied &&
                       (*slot0)->summary.agent_variant_index == 2U,
                 "CreateAgent Save -> Deploy persists occupied PC Save Slot 0 with agent variant 2");
+            if (slot0 && *slot0)
+            {
+                // This fixture deliberately has no actor materials. A request for a
+                // different appearance must not claim success on the previous one.
+                omega::persistence::PcSaveSlotStore writer(*db);
+                auto other = **slot0;
+                other.summary.agent_variant_index = 3U;
+                other.summary.label = "OTHER";
+                Check(writer.WriteSlot(1U, other).has_value(), "seed unavailable appearance");
+                Check(!app.LoadFromPcSlot(1U) && app.active_agent_variant_index() == 2U,
+                    "same-level load rejects an unavailable requested appearance");
+                other.checkpoint_blob.clear();
+                other.summary.checkpoint_blob_bytes = 0U;
+                Check(writer.WriteSlot(1U, other).has_value() && !Access::LaunchSavedAgent(app, 1U),
+                    "summary-only load cannot silently reuse the previous appearance");
+
+                for (std::size_t i = 2U; i < omega::persistence::kMaxPcSaveSlots; ++i)
+                    Check(writer.WriteSlot(i, other).has_value(), "populate synthetic save catalog");
+                const auto before = store.ListSlots();
+                const auto saved_zero = store.ReadSlot(0U);
+                Check(before && saved_zero && *saved_zero &&
+                          !Access::ExerciseCreateAgentSaveAndDeploy(app),
+                    "creation refuses a full save catalog");
+                const auto after = store.ListSlots();
+                const auto current_zero = store.ReadSlot(0U);
+                Check(before && after && *before == *after && saved_zero && current_zero &&
+                          *saved_zero == *current_zero,
+                    "creation with no free slots preserves slot zero and all summaries");
+                Check(writer.DeleteSlot(5U).value_or(false) &&
+                          Access::ExerciseCreateAgentSaveAndDeploy(app),
+                    "creation succeeds after freeing a nonzero slot");
+                const auto reused = store.ReadSlot(5U);
+                const auto first = store.ReadSlot(0U);
+                Check(reused && *reused && (*reused)->summary.agent_variant_index == 2U &&
+                          first && saved_zero && *first == *saved_zero,
+                    "creation fills the available slot without touching the first record");
+                const std::array damaged_catalog{
+                    omega::persistence::SaveMutation::Put("pc_save_slot_7", 1U, {std::byte{0xFF}})};
+                Check(db->Commit(damaged_catalog).has_value() && !store.ListSlots() &&
+                          !Access::ExerciseCreateAgentSaveAndDeploy(app),
+                    "an unreadable catalog blocks creation instead of selecting slot zero");
+                const auto after_damage = store.ReadSlot(0U);
+                Check(after_damage && saved_zero && *after_damage == *saved_zero,
+                    "unreadable catalog preserves the existing first checkpoint");
+            }
         }
     }
 
@@ -12454,6 +12523,53 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                                   app2.active_agent_variant_index()) == 3U &&
                               app2.NonSandboxIsoActorTriangles() != default_tris,
                         "Wave 41 Part A cross-lifetime OOSLOT02 reload restores exact (body=1, head=3) and live GPU actor geometry");
+                    Access::ReleaseDiagnosticScene(app2);
+                    if (auto* db = Access::PersistenceDatabase(app2))
+                    {
+                        omega::persistence::PcSaveSlotStore store(*db);
+                        const auto original = store.ReadSlot(2U);
+                        if (original && *original)
+                        {
+                            auto damaged = **original;
+                            damaged.summary.agent_variant_index = 0U;
+                            damaged.checkpoint_blob = {std::byte{1U}};
+                            damaged.summary.checkpoint_blob_bytes = 1U;
+                            Check(store.WriteSlot(3U, damaged).has_value() &&
+                                      !Access::LaunchSavedAgent(app2, 3U) &&
+                                      !app2.textured_level_scene_active() &&
+                                      app2.active_agent_variant_index() == packed_1_3 &&
+                                      Access::HostMeshSnapshot(app2).resident_slots == 0U,
+                                "a rejected cold load leaves the prior selection and no active scene");
+                            Check(Access::LaunchSavedAgent(app2, 2U) &&
+                                      app2.active_agent_variant_index() == packed_1_3 &&
+                                      app2.NonSandboxIsoActorTriangles() != default_tris,
+                                "Load Agent restores saved appearance after a rejected launch");
+                            Check(Access::ExerciseCreateAgentSaveAndDeploy(app2, 0U) &&
+                                      app2.NonSandboxIsoActorTriangles() == default_tris,
+                                "Create Agent deploys the default selection to the first available level");
+                            // The first deployment can switch levels. Only the second one is
+                            // guaranteed to reuse the scene, so it must replace the mesh itself.
+                            const auto deployed_level = Access::NonSandboxActiveLevelCode(app2);
+                            Check(!deployed_level.empty() &&
+                                      Access::ExerciseCreateAgentSaveAndDeploy(app2, packed_1_3) &&
+                                      Access::NonSandboxActiveLevelCode(app2) == deployed_level &&
+                                      app2.NonSandboxIsoActorTriangles() != default_tris,
+                                "same-scene Create Agent replaces the live mesh with the selected variant");
+                            Check(Access::LaunchSavedAgent(app2, 0U) &&
+                                      Access::NonSandboxActiveLevelCode(app2) == deployed_level &&
+                                      app2.active_agent_variant_index() == 0U &&
+                                      app2.NonSandboxIsoActorTriangles() == default_tris,
+                                "same-scene Load Agent restores the earlier default appearance");
+                            Check(Access::LaunchSavedAgent(app2, 2U) &&
+                                      app2.active_agent_variant_index() == packed_1_3 &&
+                                      app2.NonSandboxIsoActorTriangles() != default_tris,
+                                "Load Agent switches back to the saved modular appearance");
+                        }
+                        else
+                            Check(false, "cross-lifetime saved agent remains readable");
+                    }
+                    else
+                        Check(false, "cross-lifetime native persistence remains available");
                     Access::ReleaseDiagnosticScene(app2);
                     Check(Access::HostMeshSnapshot(app2).resident_slots == 0U,
                         "Wave 41 Part A lifetime 2 tears down with 0 GPU mesh leaks");

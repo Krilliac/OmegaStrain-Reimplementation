@@ -937,6 +937,8 @@ public:
         std::vector<runtime::RenderTextureHandle> textures{};
         std::uint32_t total_triangles = 0U;
         std::optional<asset::Matrix4x4IR> hand_grip_transform{};
+        // Menu edits can change the selected variant before replacing live geometry.
+        std::optional<std::uint32_t> player_variant;
         bool active_clip_is_crouch = false;
 
         [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
@@ -2465,7 +2467,7 @@ private:
     [[nodiscard]] std::expected<std::string, std::string> DeployBriefingTarget(
         bool require_mounted_view);
     [[nodiscard]] std::expected<std::string, std::string> SwitchSandboxLevel(
-        std::string_view level_code, bool require_mounted_view);
+        std::string_view level_code, bool require_mounted_view, bool require_player = false);
     void HideLevelDetails(Sandbox3DState& sandbox) noexcept;
     // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
     // sandbox objective progress when a confirmed profile+character exists and the
@@ -2542,7 +2544,8 @@ private:
     void AttachNonSandboxRealtimeAudio() noexcept;
     void UpgradeInputBindingsForTexturedLevelScene() noexcept;
     [[nodiscard]] std::expected<std::string, std::string>
-    SwitchNonSandboxTexturedLevel(std::string_view level_code);
+    SwitchNonSandboxTexturedLevel(std::string_view level_code,
+        const persistence::PcSaveSlotRecord* saved = nullptr);
     // [game thread] Local PC input editor. Never consumes replay or movie input.
     [[nodiscard]] bool RefreshPcControls();
     // [game/main thread] Read metadata on entry, open only the explicitly
@@ -2608,8 +2611,10 @@ private:
     [[nodiscard]] bool TryLaunchPcSaveSlotFromLoadAgent(
         std::uint8_t slot_index) noexcept;
     [[nodiscard]] bool TryCreateAndDeployAgentFromCreateScreen() noexcept;
-    [[nodiscard]] bool BootTexturedLevelSceneIfNeeded(
-        std::string_view level_code) noexcept;
+    [[nodiscard]] static bool RestoreCandidateSlot(DiagnosticScenePresentation& candidate,
+        const persistence::PcSaveSlotRecord& saved) noexcept;
+    [[nodiscard]] bool BootTexturedLevelSceneIfNeeded(std::string_view level_code,
+        const persistence::PcSaveSlotRecord* saved = nullptr) noexcept;
     [[nodiscard]] bool OpenPauseMenu() noexcept;
     void ClosePauseMenu(bool refresh_hud = true) noexcept;
     [[nodiscard]] bool RefreshPcPauseMenuPanel() noexcept;

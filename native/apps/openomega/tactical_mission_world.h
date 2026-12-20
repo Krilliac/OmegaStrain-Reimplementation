@@ -1537,6 +1537,16 @@ public:
         TacticalGameplaySession& session,
         const TacticalWorldSnapshot& snapshot)
     {
+        return RestoreCheckpointIf(session, snapshot, []() noexcept { return true; });
+    }
+
+    // The caller may need to stage an associated presentation change. Invoke
+    // its guard once after validation and allocations, before changing live state.
+    template <typename BeforeCommit>
+    [[nodiscard]] bool RestoreCheckpointIf(
+        TacticalGameplaySession& session, const TacticalWorldSnapshot& snapshot,
+        BeforeCommit&& before_commit)
+    {
         if (!gameplay::IsLoadoutValid(snapshot.loadout))
             return false;
         if (!IsFiniteFloat3(snapshot.character.position) ||
@@ -1623,6 +1633,9 @@ public:
         std::vector<MissionNpcEntry> npcs_copy = snapshot.npcs;
         std::vector<MissionTriggerEntry> triggers_copy = snapshot.triggers;
         std::vector<MissionPickupState> pickups_copy = snapshot.pickups;
+
+        if (!before_commit())
+            return false;
 
         // All invariants verified and allocations succeeded: commit atomically.
         bound_session_.ptr = &session;

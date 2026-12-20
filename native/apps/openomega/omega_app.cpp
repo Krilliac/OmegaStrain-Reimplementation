@@ -6407,6 +6407,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::vector<retail::PopPointLight> pop_point_lights;
     std::vector<retail::PopSoundEmitter> pop_sound_emitters;
     std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle;
+    std::uint32_t player_variant = 0U;
     std::string active_level_code;
 };
 
@@ -6517,6 +6518,7 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             !actor_bundle->model.mesh.triangle_indices.empty())
                         {
                             result->iso_actor_bundle = std::move(*actor_bundle);
+                            result->player_variant = agent_variant_index;
                         }
                     }
                 }
@@ -9449,6 +9451,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     sandbox_target_height))
             {
                 sandbox.iso_player_gpu = std::move(*player_gpu);
+                sandbox.iso_player_gpu.player_variant = loaded_assets->player_variant;
             }
             if (auto npc_gpu = UploadIsoActorGpu(
                     host, *sandbox.iso_actor_bundle, first_clip, 0.0F,
@@ -22678,6 +22681,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         *host_, *actor_bundle, first_clip, 0.0F, kIsoActorNativeHeight))
                 {
                     runtime_state->iso_actor_gpu = std::move(*uploaded_gpu);
+                    runtime_state->iso_actor_gpu.player_variant = active_agent_variant_index_;
                     runtime_state->iso_actor_mesh_handle =
                         runtime_state->iso_actor_gpu.parts.front().mesh;
                     for (const runtime::RenderTextureHandle& th :
@@ -23359,8 +23363,35 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
     }
 }
 
+// Decode against the destination's mission state while the current scene is
+// still owned by the caller. Rejection must not publish the candidate.
+bool OmegaApp::RestoreCandidateSlot(DiagnosticScenePresentation& candidate,
+    const persistence::PcSaveSlotRecord& saved) noexcept
+{
+    if (!candidate.tactical_runtime)
+        return false;
+    if (saved.checkpoint_blob.empty())
+        return candidate.tactical_runtime->iso_actor_gpu.valid();
+    if (!candidate.tactical_runtime->mission_world)
+        return false;
+    try
+    {
+        auto& rt = *candidate.tactical_runtime;
+        auto snapshot = rt.mission_world->CaptureCheckpoint(rt.session);
+        if (!ApplyTacticalWorldSnapshotBlob(saved.checkpoint_blob, snapshot) ||
+            !rt.mission_world->RestoreCheckpoint(rt.session, snapshot))
+            return false;
+        rt.session_checkpoint = std::move(snapshot);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 std::expected<std::string, std::string> OmegaApp::SwitchNonSandboxTexturedLevel(
-    const std::string_view level_code)
+    const std::string_view level_code, const persistence::PcSaveSlotRecord* const saved)
 {
     if (!textured_level_scene_active() || host_ == nullptr ||
         diagnostic_scene_presentation_->tactical_runtime == nullptr)
@@ -23456,6 +23487,12 @@ std::expected<std::string, std::string> OmegaApp::SwitchNonSandboxTexturedLevel(
         ReleaseDiagnosticScenePresentation(*candidate);
         return std::unexpected(
             std::string{"non-sandbox level switch tactical runtime initialization failed"});
+    }
+
+    if (saved != nullptr && !RestoreCandidateSlot(**candidate, *saved))
+    {
+        ReleaseDiagnosticScenePresentation(*candidate);
+        return std::unexpected(std::string{"PC save slot checkpoint failed validation"});
     }
 
     // Stage 3: Wait for idle workers, swap LevelTextureStore, and recreate
@@ -28337,7 +28374,7 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandbox3DLevel(
 }
 
 std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
-    const std::string_view level_code, const bool require_mounted_view)
+    const std::string_view level_code, const bool require_mounted_view, const bool require_player)
 {
     if (!sandbox_3d_active() || host_ == nullptr)
         return std::unexpected(std::string{"3D sandbox is not active"});
@@ -28422,6 +28459,13 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
     {
         return std::unexpected(
             "3D sandbox level switch presentation failed: " + candidate.error());
+    }
+
+    if (require_player && (!(*candidate)->sandbox ||
+            !(*candidate)->sandbox->iso_player_gpu.valid()))
+    {
+        ReleaseDiagnosticScenePresentation(*candidate);
+        return std::unexpected(std::string{"PC save slot appearance unavailable"});
     }
 
     // A saved view or agent reset requires the requested mounted geometry.
@@ -32059,13 +32103,14 @@ std::expected<void, std::string> OmegaApp::SaveToPcSlot(
 bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) noexcept
 {
     const std::uint32_t clamped = NormalizePackedAgentVariant(variant_index);
-    if (clamped == active_agent_variant_index_ &&
-        ((textured_level_scene_active() &&
-             diagnostic_scene_presentation_->tactical_runtime != nullptr &&
-             diagnostic_scene_presentation_->tactical_runtime->iso_actor_gpu.valid()) ||
-         (sandbox_3d_active() &&
-             diagnostic_scene_presentation_->sandbox->iso_player_gpu.valid())))
+    const UploadedIsoActorGpu* current = nullptr;
+    if (textured_level_scene_active() && diagnostic_scene_presentation_->tactical_runtime)
+        current = &diagnostic_scene_presentation_->tactical_runtime->iso_actor_gpu;
+    else if (sandbox_3d_active())
+        current = &diagnostic_scene_presentation_->sandbox->iso_player_gpu;
+    if (current != nullptr && current->valid() && current->player_variant == clamped)
     {
+        active_agent_variant_index_ = clamped;
         return true;
     }
 
@@ -32105,11 +32150,13 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             const runtime::RenderTextureHandle old_tex = rt.iso_actor_texture_handle;
             const std::uint32_t old_tris = rt.iso_actor_triangle_count;
             const std::size_t old_clip = rt.active_actor_clip_index;
+            const float old_time = rt.iso_actor_anim_time;
             auto old_bundle = std::move(rt.iso_actor_bundle);
             auto old_peer_slots = std::move(rt.mp_remote_peer_pose_slots);
             rt.mp_remote_peer_pose_slots = {};
 
             rt.iso_actor_gpu = std::move(*uploaded_gpu);
+            rt.iso_actor_gpu.player_variant = clamped;
             rt.iso_actor_mesh_handle = rt.iso_actor_gpu.parts.front().mesh;
             rt.iso_actor_texture_handle = {};
             for (const runtime::RenderTextureHandle& th : rt.iso_actor_gpu.textures)
@@ -32134,6 +32181,7 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
                 rt.iso_actor_texture_handle = old_tex;
                 rt.iso_actor_triangle_count = old_tris;
                 rt.active_actor_clip_index = old_clip;
+                rt.iso_actor_anim_time = old_time;
                 rt.iso_actor_bundle = std::move(old_bundle);
                 rt.mp_remote_peer_pose_slots = std::move(old_peer_slots);
                 return false;
@@ -32187,6 +32235,7 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             auto old_peer_slots = std::move(sb.mp_remote_peer_pose_slots);
             sb.mp_remote_peer_pose_slots = {};
             sb.iso_player_gpu = std::move(*uploaded_gpu);
+            sb.iso_player_gpu.player_variant = clamped;
             sb.iso_actor_bundle = std::move(*actor_bundle);
             sb.player_skin_dirty = true;
             if (!RefreshSandbox3DDrawList().has_value())
@@ -32282,7 +32331,7 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
 
             const std::uint32_t prior_variant = active_agent_variant_index_;
             active_agent_variant_index_ = target_variant;
-            auto switched = SwitchNonSandboxTexturedLevel(*target_code);
+            auto switched = SwitchNonSandboxTexturedLevel(*target_code, &record);
             if (!switched)
             {
                 active_agent_variant_index_ = prior_variant;
@@ -32296,18 +32345,25 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
                     std::string{"PC save slot level switch produced no active tactical runtime"});
             }
         }
-        else if (target_variant != active_agent_variant_index_)
+        else
         {
-            static_cast<void>(ApplyPlayerAgentVariantLive(target_variant));
+            auto& rt = rt_initial;
+            auto restored = rt.mission_world->CaptureCheckpoint(rt.session);
+            if (!ApplyTacticalWorldSnapshotBlob(record.checkpoint_blob, restored))
+                return std::unexpected(std::string{"PC save slot snapshot payload is invalid"});
+            bool appearance_ok = true;
+            if (!rt.mission_world->RestoreCheckpointIf(rt.session, restored, [&]() noexcept {
+                    appearance_ok = (target_variant == active_agent_variant_index_ &&
+                        !rt.iso_actor_gpu.valid()) || ApplyPlayerAgentVariantLive(target_variant);
+                    return appearance_ok;
+                }))
+            {
+                return std::unexpected(std::string{appearance_ok
+                    ? "PC save slot checkpoint failed validation"
+                    : "PC save slot appearance unavailable"});
+            }
+            rt.session_checkpoint = std::move(restored);
         }
-
-        auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
-        TacticalWorldSnapshot restored_snap = rt.mission_world->CaptureCheckpoint(rt.session);
-        if (!ApplyTacticalWorldSnapshotBlob(record.checkpoint_blob, restored_snap))
-            return std::unexpected(std::string{"PC save slot snapshot payload is invalid"});
-        if (!rt.mission_world->RestoreCheckpoint(rt.session, restored_snap))
-            return std::unexpected(std::string{"PC save slot checkpoint failed validation"});
-        rt.session_checkpoint = std::move(restored_snap);
         static_cast<void>(ApplyTexturedLevelSceneCamera(
             diagnostic_scene_presentation_->camera));
         FinalizeNonSandboxCheckpointRestore(
@@ -32374,9 +32430,10 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
             if (!sandbox_3d_active())
                 return std::unexpected(std::string{"sandbox level switch lost active sandbox"});
         }
-        else if (target_variant != active_agent_variant_index_)
+        else if ((target_variant != active_agent_variant_index_ || sb_initial.iso_player_gpu.valid()) &&
+                 !ApplyPlayerAgentVariantLive(target_variant))
         {
-            static_cast<void>(ApplyPlayerAgentVariantLive(target_variant));
+            return std::unexpected(std::string{"PC save slot appearance unavailable"});
         }
 
         auto& sb = *diagnostic_scene_presentation_->sandbox;
@@ -39391,7 +39448,8 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
     }
 }
 
-bool OmegaApp::BootTexturedLevelSceneIfNeeded(const std::string_view level_code) noexcept
+bool OmegaApp::BootTexturedLevelSceneIfNeeded(const std::string_view level_code,
+    const persistence::PcSaveSlotRecord* const saved) noexcept
 {
     if (textured_level_scene_active() || sandbox_3d_active())
         return true;
@@ -39436,7 +39494,8 @@ bool OmegaApp::BootTexturedLevelSceneIfNeeded(const std::string_view level_code)
         InitializeNonSandboxTacticalRuntime(**candidate, resolved_code,
             std::move(available_codes), &level_content->spatial, &*content_->game_data,
             0U, 0U);
-        if ((*candidate)->tactical_runtime == nullptr)
+        if ((*candidate)->tactical_runtime == nullptr ||
+            (saved != nullptr && !RestoreCandidateSlot(**candidate, *saved)))
         {
             ReleaseDiagnosticScenePresentation(*candidate);
             return false;
@@ -39498,6 +39557,32 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
     }
     try
     {
+        // A missing catalog or a full one must never default to overwriting slot zero.
+        std::optional<std::uint8_t> free_slot;
+        if (native_persistence_ != nullptr)
+        {
+            const persistence::PcSaveSlotStore store(native_persistence_->database());
+            const auto slots = store.ListSlots();
+            if (!slots)
+            {
+                log_->Warning("persistence", "Create Agent could not read the save slots");
+                return false;
+            }
+            for (const auto& slot : *slots)
+            {
+                if (!slot.occupied)
+                {
+                    free_slot = static_cast<std::uint8_t>(slot.slot_index);
+                    break;
+                }
+            }
+            if (!free_slot)
+            {
+                log_->Warning("persistence", "Create Agent requires a free save slot");
+                return false;
+            }
+        }
+
         std::vector<std::string> levels;
         if (textured_level_scene_active() &&
             diagnostic_scene_presentation_->tactical_runtime != nullptr &&
@@ -39536,23 +39621,15 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
             if (!SwitchSandboxLevel(target_level, /*require_mounted_view=*/false).has_value())
                 return false;
         }
-        static_cast<void>(ApplyPlayerAgentVariantLive(active_agent_variant_index_));
+        // A generated scene may only have the procedural placeholder. Where
+        // a player mesh or preview exists, require the selected variant to bind.
+        const bool expects_model = NonSandboxIsoActorLoaded() || CreateAgentTurntableActive() ||
+            (sandbox_3d_active() && diagnostic_scene_presentation_->sandbox->iso_player_gpu.valid());
+        if (!ApplyPlayerAgentVariantLive(active_agent_variant_index_) && expects_model)
+            return false;
 
-        if (native_persistence_ != nullptr)
+        if (free_slot)
         {
-            persistence::PcSaveSlotStore store(native_persistence_->database());
-            std::uint8_t free_slot = 0U;
-            if (auto all_slots = store.ListSlots())
-            {
-                for (std::size_t i = 0U; i < all_slots->size(); ++i)
-                {
-                    if (!(*all_slots)[i].occupied)
-                    {
-                        free_slot = static_cast<std::uint8_t>(i);
-                        break;
-                    }
-                }
-            }
             const std::uint32_t normalized_variant =
                 NormalizePackedAgentVariant(active_agent_variant_index_);
             const std::uint32_t body_idx =
@@ -39563,17 +39640,10 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
                 ? ("AGENT #" + std::to_string(body_idx + 1U))
                 : ("AGENT B" + std::to_string(body_idx + 1U) + " H" +
                       std::to_string(head_idx + 1U));
-            if (!SaveToPcSlot(free_slot, agent_label).has_value())
+            if (!SaveToPcSlot(*free_slot, agent_label))
             {
-                persistence::PcSaveSlotRecord fallback{};
-                fallback.summary.slot_index = free_slot;
-                fallback.summary.occupied = true;
-                fallback.summary.label = agent_label;
-                fallback.summary.agent_name = agent_label;
-                fallback.summary.level_code = target_level;
-                fallback.summary.agent_variant_index = normalized_variant;
-                fallback.summary.player_health = 100U;
-                static_cast<void>(store.WriteSlot(free_slot, fallback));
+                log_->Warning("persistence", "Create Agent could not save a checkpoint");
+                return false;
             }
         }
 
@@ -39612,13 +39682,21 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
         {
             const std::uint32_t prior_variant = active_agent_variant_index_;
             active_agent_variant_index_ = target_variant;
-            if (!BootTexturedLevelSceneIfNeeded(rec.summary.level_code))
+            const bool has_checkpoint = !rec.checkpoint_blob.empty();
+            if (!BootTexturedLevelSceneIfNeeded(rec.summary.level_code, &rec))
             {
                 active_agent_variant_index_ = prior_variant;
                 return false;
             }
+            if (has_checkpoint)
+            {
+                static_cast<void>(ApplyTexturedLevelSceneCamera(
+                    diagnostic_scene_presentation_->camera));
+                FinalizeNonSandboxCheckpointRestore(
+                    *diagnostic_scene_presentation_, "PC SAVE SLOT LOADED");
+            }
         }
-        if (!rec.checkpoint_blob.empty())
+        else if (!rec.checkpoint_blob.empty())
         {
             auto loaded = LoadFromPcSlot(slot_index);
             if (!loaded)
@@ -39626,23 +39704,29 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
         }
         else
         {
-            if (textured_level_scene_active() &&
+            const bool change_scene = textured_level_scene_active() &&
                 diagnostic_scene_presentation_->tactical_runtime != nullptr &&
                 diagnostic_scene_presentation_->tactical_runtime->active_level_code !=
-                    rec.summary.level_code)
+                    rec.summary.level_code;
+            const bool change_sandbox = sandbox_3d_active() &&
+                diagnostic_scene_presentation_->sandbox->active_level_code != rec.summary.level_code;
+            if (change_scene || change_sandbox)
             {
-                if (!SwitchNonSandboxTexturedLevel(rec.summary.level_code).has_value())
+                // Build the requested appearance in the candidate scene. Do not
+                // commit a level switch and only then discover it cannot bind.
+                const auto prior_variant = active_agent_variant_index_;
+                active_agent_variant_index_ = target_variant;
+                const auto switched = change_scene
+                    ? SwitchNonSandboxTexturedLevel(rec.summary.level_code, &rec)
+                    : SwitchSandboxLevel(rec.summary.level_code, false, true);
+                if (!switched)
+                {
+                    active_agent_variant_index_ = prior_variant;
                     return false;
+                }
             }
-            else if (sandbox_3d_active() &&
-                     diagnostic_scene_presentation_->sandbox->active_level_code !=
-                         rec.summary.level_code)
-            {
-                if (!SwitchSandboxLevel(
-                        rec.summary.level_code, /*require_mounted_view=*/false).has_value())
-                    return false;
-            }
-            static_cast<void>(ApplyPlayerAgentVariantLive(target_variant));
+            else if (!ApplyPlayerAgentVariantLive(target_variant))
+                return false;
         }
         ReleaseCreateAgentTurntable();
         retail_front_end_ready_ = false;
