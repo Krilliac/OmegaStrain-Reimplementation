@@ -660,3 +660,82 @@ atlas on CPU (falling back cleanly to built-in glyphs when unmounted, and
 honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
+
+## Pause Menu, Save Slots, Co-Op LAN, Debrief & Tactical Updates (Waves 36–54)
+
+In `--developer-diagnostics` mounted level play, the following overlays,
+progression views, and combat controls are active (all `RetailRequired`
+launches remain strictly fail-closed):
+
+### Pause Menu & 4-Tab Mission Dossier (`P`)
+
+Press **P** during mounted play to pause simulation and open the Pause Menu.
+
+- **Main options** (**Up**/**Down** or **W**/**S** to select, **Enter** to
+  activate, **Esc** or **P** to resume): **Resume** (`RESUME MISSION`),
+  **Mission Select** (`MISSION SELECT` sector browser), **Save / Load** (`F8`),
+  **Controls & Graphics** (`F2` Page 4), **Movies** (disc movie browser),
+  **Co-Op LAN** (`Shift+F2`), **Return to Title**, and **Quit**.
+- **4-Tab Dossier**: Press **`[` / `]`** or **Left / Right** (**A / D**) to
+  cycle **`1:OBJ`**, **`2:BRIEF`**, **`3:LOADOUT`** (displays active weapon
+  `.GUN` reload duration alongside RPM, damage, and range), and **`4:AGENCY`**
+  (displays persistent Agency Rank, campaign progress/best time, clean-room
+  Agency Medals, and live Co-Op peer vitals).
+- **Live UI switch**: Press **Tab** or **Home** on the Pause Menu main screen
+  to toggle `Custom IPCA` <-> `Vanilla Disc` in place.
+
+### PC Save Slots (`F8`) & Quick Checkpoints (`F6` / `F7`)
+
+- Press **F8** during non-sandbox mounted play (or **Shift+F8** in
+  `--3d-sandbox`, where **F8** cycles levels) to open `PcSaveSlotsPanel`:
+  - **Up / Down** (or **W / S**): select slot
+  - **Enter**: save to selected slot
+  - **L** (or **F7**): load selected slot
+  - **Delete**: clear selected slot
+  - **A / D** or **H**: step player body / head variant (`1–12`)
+  - **Home**: toggle `Custom IPCA` <-> `Vanilla Disc` live
+  - **F8** or **Esc**: close panel
+- **F6** / **F7** remain active during play for direct quicksave / quickload of
+  the current level checkpoint.
+
+### Co-Op LAN Lobby (`Shift+F2`) & Live Squad Telemetry
+
+- Press **Shift+F2** (or select **Co-Op LAN** in the Pause Menu) to toggle the
+  Co-Op LAN Lobby using OpenOmega's clean-room UDP replacement protocols
+  (`OOMP0001` lobby/session, `OOCOOP01` replicated gameplay events, `OODISC01`
+  LAN discovery):
+  - **Up / Down**: navigate rows; **Enter**: confirm / host / connect; **R**:
+    toggle ready; **F5**: start match (host); **Delete**: leave session;
+    **Shift+F2** or **Esc**: close lobby.
+- During live co-op matches, the HUD renders a top-right squad status strip
+  (`P<N> <HP>%` / `DOWN`) and the Pause Dossier **4:AGENCY** tab reports live
+  peer health and downed state.
+
+### Post-Mission Debrief
+
+When a mounted mission ends, the Debrief overlay reports completion stats,
+persistent **Agency Rank**, and clean-room **Agency Medals**:
+
+- **`[` / `]`**, **Left / Right**, or **Tab**: toggle between **`01 COMPLETED`**
+  and **`02 FAILED`** objective tabs.
+- **Enter** (or **F4**): advance to the next mounted mission (or return to the
+  briefing hub when a single level is mounted).
+- **R**: replay the current mission.
+- **Esc** (or **Backspace**): return to the briefing hub / front-end.
+
+### `CreateAgent` Customization & Live Tactical Features
+
+- **Modular agent appearance (`CreateAgent`)**: When the decoded `VanillaDisc`
+  `CreateAgent` preview is active, press **Q** / **E** to step body variants
+  `1–12`, **R** / **H** / **F** (keyboard fire) to step head variants `1–12`,
+  **Left / Right** to rotate the preview, and **F4** to create and deploy.
+- **Arcing throwables (`G`)**: Pressing **G** in live mounted play (as well as
+  `--3d-sandbox`) launches an arcing throwable with collision wall-bounce
+  distraction noise, `1.25s` fuse detonation cues/splash damage, and `OOCOOP01`
+  co-op replication; mid-flight throwables clear cleanly on **F7** checkpoint
+  restore.
+- **`VanillaDisc` disc UI coverage**: Decoded `NTSC.HOG` and HUD disc chrome
+  with `.FNT` glyph rendering covers all 17 verified retail UI screens
+  (`CommandCenter`, `InGameBaseShell`, `InGamePauseMenu`, `MissionSummary`,
+  `IARCADEN` HUD, and 12 modal/sub-view routes) when `graphics.ui_style=vanilla-disc`
+  is active under `--developer-diagnostics`.

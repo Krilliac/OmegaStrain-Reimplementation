@@ -1085,6 +1085,45 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
               render_debrief(deb_c_comp) != deb_custom,
           "PcDebriefView toggles visually between 01 COMPLETED and 02 FAILED "
           "tabs and displays persistent agency rank/campaign stats in both styles");
+
+    // Wave 55: empty agency_medals_line is bit-exact against baseline, and non-empty
+    // renders distinct non-empty 640x448 frames across CustomIpca, WCAG high_contrast,
+    // and VanillaDisc fallback.
+    PcDebriefSummary deb_c_empty_med = deb_c_comp;
+    deb_c_empty_med.agency_medals_line = {};
+    PcDebriefSummary deb_hc_base = deb_c_comp;
+    deb_hc_base.high_contrast = true;
+    PcDebriefSummary deb_hc_empty_med = deb_hc_base;
+    deb_hc_empty_med.agency_medals_line = {};
+    PcDebriefSummary deb_v_empty_med = deb_v_comp;
+    deb_v_empty_med.agency_medals_line = {};
+
+    const auto px_c_base = render_debrief(deb_c_comp);
+    const auto px_hc_base = render_debrief(deb_hc_base);
+    const auto px_v_base = render_debrief(deb_v_comp);
+
+    Check(render_debrief(deb_c_empty_med) == px_c_base &&
+              render_debrief(deb_hc_empty_med) == px_hc_base &&
+              render_debrief(deb_v_empty_med) == px_v_base,
+          "PcDebriefView with empty agency_medals_line stays bit-exact against baselines");
+
+    PcDebriefSummary deb_c_med = deb_c_comp;
+    deb_c_med.agency_medals_line = "MEDALS: 2/6  [FIRST DEPLOY, SHARPSHOOTER]";
+    PcDebriefSummary deb_hc_med = deb_hc_base;
+    deb_hc_med.agency_medals_line = deb_c_med.agency_medals_line;
+    PcDebriefSummary deb_v_med = deb_v_comp;
+    deb_v_med.agency_medals_line = deb_c_med.agency_medals_line;
+
+    const auto px_c_med = render_debrief(deb_c_med);
+    const auto px_hc_med = render_debrief(deb_hc_med);
+    const auto px_v_med = render_debrief(deb_v_med);
+    Check(px_c_med.size() == static_cast<std::size_t>(kDebW) * kDebH * 4U &&
+              px_c_med != px_c_base &&
+              px_hc_med != px_hc_base &&
+              px_v_med != px_v_base &&
+              px_c_med != px_hc_med &&
+              px_c_med != px_v_med,
+          "PcDebriefView renders non-empty agency_medals_line distinctly across CustomIpca, WCAG high_contrast, and VanillaDisc");
   }
 
   // 6e. PcPauseMenuView persistent campaign rank & stats in VanillaDisc and CustomIpca

@@ -224,6 +224,7 @@ struct RetailMissionSummaryFrameParams final
     std::span<const std::string_view> failed_lines{};
     std::string_view agency_rank_label{};
     std::string_view campaign_progress_line{};
+    std::string_view agency_medals_line{};
 };
 
 // [any thread; stateless/reentrant] Composes the genuine disc Post-Mission

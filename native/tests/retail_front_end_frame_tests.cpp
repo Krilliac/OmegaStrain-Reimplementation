@@ -2496,6 +2496,40 @@ void CheckExtendedDiscUiCompositors()
                   f_fail_empty->pixels != f_fail->pixels &&
                   f_fail_empty->pixels != f_comp->pixels,
               "ComposeRetailMissionSummaryFrame toggles 01 COMPLETED vs 02 FAILED and renders empty-failed notice without falling back to summary_lines");
+
+        // Wave 55: agency_medals_line empty bit-exact baseline vs non-empty distinct 640x448 render.
+        const auto f_medals_empty = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+                .agency_medals_line = {},
+            });
+        const auto f_medals_set = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+                .agency_rank_label = "SENIOR AGENT",
+                .campaign_progress_line = "CAMPAIGN 12/18",
+                .agency_medals_line = "MEDALS: 3/6  [FIRST DEPLOY]",
+            });
+        const auto f_medals_base_with_rank = ComposeRetailMissionSummaryFrame(sum_bundle, sum_bundle,
+            RetailMissionSummaryFrameParams{
+                .show_failed_tab = false,
+                .summary_lines = comp_lines,
+                .failed_lines = fail_lines,
+                .agency_rank_label = "SENIOR AGENT",
+                .campaign_progress_line = "CAMPAIGN 12/18",
+            });
+        Check(f_medals_empty.has_value() && f_medals_set.has_value() &&
+                  f_medals_base_with_rank.has_value() &&
+                  f_medals_empty->pixels == f_comp->pixels &&
+                  f_medals_set->width == 640U && f_medals_set->height == 448U &&
+                  f_medals_set->pixels.size() == 640U * 448U * 4U &&
+                  f_medals_set->pixels != f_comp->pixels &&
+                  f_medals_set->pixels != f_medals_base_with_rank->pixels,
+              "ComposeRetailMissionSummaryFrame preserves bit-exact baseline when agency_medals_line is empty and renders distinct 640x448 pixels when set");
     }
 
     // Wave 53: ComposeRetailSubViewFrame (capabilities, limits, 640x448 compose,

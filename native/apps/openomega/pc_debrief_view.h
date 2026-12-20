@@ -44,6 +44,7 @@ struct PcDebriefSummary
     std::string_view best_time_label{};
     std::span<const std::string_view> completed_objectives{};
     std::span<const std::string_view> failed_objectives{};
+    std::string_view agency_medals_line{};
 };
 
 namespace pc_debrief_detail
@@ -549,6 +550,11 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
             : std::string_view{"CLEARANCE: IPCA VERIFIED"};
         DrawVanillaBitmapTextRgba8(s, data.vanilla_font, clearance_line, kRx + 2.0F, 336.5F,
             7.0F, ps2_ice, true, {0U, 0U, 0U, 0U}, kRw);
+        if (!data.agency_medals_line.empty())
+        {
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.agency_medals_line,
+                kRx + 2.0F, 349.0F, 6.2F, ps2_gold, true, {0U, 0U, 0U, 0U}, kRw - 4.0F);
+        }
     }
 
     // 6. Clean PS2 footer prompts below metallic rule (y=368).
@@ -1088,9 +1094,20 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         const std::string_view badge_footer = !data.campaign_progress_line.empty()
             ? data.campaign_progress_line
             : std::string_view{"IPCA VERIFIED"};
-        pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 339.5F, 7.5F,
-            !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
-            rw - 14.0F, 0.12F, 4.6F);
+        if (data.agency_medals_line.empty())
+        {
+            pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 339.5F, 7.5F,
+                !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
+                rw - 14.0F, 0.12F, 4.6F);
+        }
+        else
+        {
+            pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 333.5F, 6.5F,
+                !data.campaign_progress_line.empty() ? ui_accent : ui_muted,
+                rw - 14.0F, 0.12F, 4.4F);
+            pc_debrief_detail::DrawCenteredIpcaFitted(s, data.agency_medals_line, mcx, 344.0F,
+                6.2F, ui_gold, rw - 14.0F, 0.10F, 4.2F);
+        }
     }
 
     // 7. Footer Key-Badge Pill Bar (keyboard or gamepad).

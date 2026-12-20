@@ -15396,6 +15396,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             }
                             rt.visual_throwable_count = write_idx;
                         }
+                        if (throw_res.bounce_count > 0U && throw_res.detonation_count == 0U)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Footstep, 0.32F);
+                            ++rt.throwable_bounce_cues;
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "SFX", "GRENADE BOUNCE");
+                        }
                         if (throw_res.detonation_count > 0U)
                         {
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Detonate, 0.90F);
@@ -26581,43 +26588,26 @@ VanillaDiscPanelStyle OmegaApp::BuildVanillaDiscPanelStyle(
             if (auto loaded = content_->game_data->LoadRetailUiScreen(screen_key))
             {
                 bundle_slot->emplace(std::move(*loaded));
-                // AGENTOPN.HOG composes baked front-end prompt/slot strings ("LOAD AGENT",
-                // "PC SAVE slot 1", "Nav (Keys)") that would bleed behind PcSaveSlotsPanel;
-                // keep the crisp PS2 PDA chrome backdrop for AgentMenu.
-                if (screen_key == content::RetailUiScreenKey::OptionsAdvanced)
+                // Suppress baked PS2 static GUI text widgets across all 5 modal screens
+                // (OptionsMenu, OptionsAdvanced, AgentMenu, ShellModal, MpJoinLobby) so disc
+                // IE chrome renders cleanly behind PC modal overlays without label bleed-through.
+                if (auto composed = frontend::presentation::ComposeRetailSubViewFrame(
+                        **bundle_slot, nullptr,
+                        frontend::presentation::RetailSubViewFrameParams{
+                            .adapt_ps2_text_for_pc = true,
+                            .suppress_static_gui_text = true,
+                        });
+                    composed && composed->width > 0U && composed->height > 0U &&
+                    composed->pixels.size() ==
+                        static_cast<std::size_t>(composed->width) * composed->height * 4U)
                 {
-                    if (auto composed = frontend::presentation::ComposeRetailSubViewFrame(
-                            **bundle_slot, nullptr,
-                            frontend::presentation::RetailSubViewFrameParams{
-                                .adapt_ps2_text_for_pc = true,
-                                .suppress_static_gui_text = true,
-                            });
-                        composed && composed->width > 0U && composed->height > 0U &&
-                        composed->pixels.size() ==
-                            static_cast<std::size_t>(composed->width) * composed->height * 4U)
-                    {
-                        *backdrop_pixels = std::move(composed->pixels);
-                        *backdrop_w = composed->width;
-                        *backdrop_h = composed->height;
-                    }
-                }
-                else if (screen_key != content::RetailUiScreenKey::AgentMenu)
-                {
-                    if (auto composed = frontend::presentation::ComposeRetailFrontEndFrame(
-                            **bundle_slot, {}, nullptr, {}, 0U, {}, {}, true);
-                        composed && composed->width > 0U && composed->height > 0U &&
-                        composed->pixels.size() ==
-                            static_cast<std::size_t>(composed->width) * composed->height * 4U)
-                    {
-                        *backdrop_pixels = std::move(composed->pixels);
-                        *backdrop_w = composed->width;
-                        *backdrop_h = composed->height;
-                    }
+                    *backdrop_pixels = std::move(composed->pixels);
+                    *backdrop_w = composed->width;
+                    *backdrop_h = composed->height;
                 }
             }
         }
-        if (screen_key != content::RetailUiScreenKey::AgentMenu &&
-            !backdrop_pixels->empty() && *backdrop_w > 0U && *backdrop_h > 0U)
+        if (!backdrop_pixels->empty() && *backdrop_w > 0U && *backdrop_h > 0U)
         {
             style.disc_backdrop_rgba8 = backdrop_pixels->data();
             style.disc_backdrop_width = *backdrop_w;
@@ -31121,6 +31111,12 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
             std::string(debrief_rank_info.rank_title);
         const std::string debrief_progress_str =
             profiles::FormatCampaignStatsLine(camp_summary, debrief_total_missions);
+        const profiles::AgencyMedalSummary debrief_medals = profiles::EvaluateAgencyMedals(
+            camp_summary, debrief_total_missions,
+            summary.shots_fired, summary.shots_hit, summary.damage_taken,
+            summary.objectives_completed, summary.bonus_completed);
+        const std::string debrief_medals_str =
+            profiles::FormatAgencyMedalsSummaryLine(debrief_medals);
 
         auto format_objective_id = [](const std::uint32_t obj_id,
                                       const bool completed) -> std::string {
@@ -31192,6 +31188,7 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         summary.agency_rank_label = debrief_rank_str;
         summary.campaign_progress_line = debrief_progress_str;
         summary.best_time_label = {};
+        summary.agency_medals_line = debrief_medals_str;
         summary.completed_objectives = completed_obj_views;
         summary.failed_objectives = failed_obj_views;
         summary.vanilla_style =
@@ -31283,6 +31280,7 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
                         .failed_lines = failed_obj_views,
                         .agency_rank_label = summary.agency_rank_label,
                         .campaign_progress_line = summary.campaign_progress_line,
+                        .agency_medals_line = summary.agency_medals_line,
                     };
                     if (auto composed = frontend::presentation::ComposeRetailMissionSummaryFrame(
                             *ui_cache.mission_summary, *ui_cache.in_game_base, sparams))
@@ -31326,6 +31324,8 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         for (const char ch : summary.campaign_progress_line)
             mix(static_cast<std::uint8_t>(ch));
         for (const char ch : summary.best_time_label)
+            mix(static_cast<std::uint8_t>(ch));
+        for (const char ch : summary.agency_medals_line)
             mix(static_cast<std::uint8_t>(ch));
         mix(summary.completed_objectives.size());
         mix(summary.failed_objectives.size());

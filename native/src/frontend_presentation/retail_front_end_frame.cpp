@@ -2945,6 +2945,15 @@ RetailFrontEndFrameResult ComposeRetailMissionSummaryFrame(
                 frontend::TextWrapMode::SpacesAndExplicitNewlines,
                 RgbaF{0.76F, 0.90F, 1.0F, 1.0F}, budget, triangles);
         }
+        if (!params.agency_medals_line.empty())
+        {
+            (void)AppendFontTextInRect(font, atlas, params.agency_medals_line,
+                {.left = -212.0F, .top = -114.0F, .width = 424.0F, .height = 16.0F},
+                frontend::HorizontalTextAlignment::Left,
+                frontend::VerticalTextAlignment::Center,
+                frontend::TextWrapMode::ExplicitNewlinesOnly,
+                RgbaF{0.92F, 0.90F, 0.62F, 1.0F}, budget, triangles);
+        }
     }
     catch (const std::bad_alloc&)
     {

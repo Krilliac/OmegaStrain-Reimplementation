@@ -10,6 +10,7 @@
 #include "omega/content/game_data_service.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/level_texture_store.h"
+#include "omega/frontend_presentation/retail_front_end_frame.h"
 #include "omega/persistence/pc_save_slot_store.h"
 #include "omega/retail/frontend_tdx_decoder.h"
 #include "omega/runtime/config_service.h"
@@ -1522,6 +1523,38 @@ struct OmegaAppTestAccess final
         default:
             break;
         }
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxThrowableBounceCues(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->throwable_bounce_cues
+            : 0U;
+    }
+
+    [[nodiscard]] static VanillaDiscPanelStyle BuildVanillaDiscPanelStyleForTest(
+        OmegaApp& app,
+        const content::RetailUiScreenKey key,
+        const bool allow_vanilla_disc,
+        const bool high_contrast) noexcept
+    {
+        return app.BuildVanillaDiscPanelStyle(key, allow_vanilla_disc, high_contrast);
+    }
+
+    [[nodiscard]] static std::expected<content::FrontEndScreenBundle, content::GameDataError>
+    LoadRetailUiScreenForTest(
+        const OmegaApp& app,
+        const content::RetailUiScreenKey key)
+    {
+        if (app.content_ == nullptr || !app.content_->game_data.has_value())
+        {
+            return std::unexpected(content::GameDataError{
+                .code = content::GameDataErrorCode::InvalidConfiguration,
+                .message = "game data service unavailable",
+            });
+        }
+        return app.content_->game_data->LoadRetailUiScreen(key);
     }
 
     static void SeedNonSandboxLevelSubtitlesForTest(
@@ -14278,6 +14311,462 @@ void TestWave54PauseDossierTabsMedalsAndDiscSubViewsParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 54 tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave55DebriefMedalsThrowableBounceAndDiscModalBackdropsParity(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path src_root = work_dir / "wave30_full_parity_root";
+    const std::filesystem::path root = work_dir / "wave55_parity_root";
+    {
+        std::error_code copy_ec;
+        std::filesystem::remove_all(root, copy_ec);
+        copy_ec.clear();
+        std::filesystem::copy(src_root, root,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing,
+            copy_ec);
+        std::error_code dir_ec;
+        std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", dir_ec);
+        std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", dir_ec);
+
+        auto write_u16 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint16_t v) {
+            b[off] = static_cast<std::byte>(v & 0xFFU);
+            b[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+        };
+        auto write_u32 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint32_t v) {
+            for (unsigned s = 0U; s < 32U; s += 8U)
+                b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+        };
+        auto write_u64 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint64_t v) {
+            for (unsigned s = 0U; s < 64U; s += 8U)
+                b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+        };
+        auto write_f32 = [&](std::vector<std::byte>& b, const std::size_t off, const float v) {
+            write_u32(b, off, std::bit_cast<std::uint32_t>(v));
+        };
+        auto append_u16 = [](std::vector<std::byte>& b, const std::uint16_t v) {
+            b.push_back(static_cast<std::byte>(v & 0xFFU));
+            b.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+        };
+        auto append_u32 = [](std::vector<std::byte>& b, const std::uint32_t v) {
+            for (unsigned s = 0U; s < 32U; s += 8U)
+                b.push_back(static_cast<std::byte>((v >> s) & 0xFFU));
+        };
+        auto append_f32 = [&](std::vector<std::byte>& b, const float v) {
+            append_u32(b, std::bit_cast<std::uint32_t>(v));
+        };
+        auto append_cstr = [](std::vector<std::byte>& b, const std::string_view s) {
+            for (const char ch : s)
+                b.push_back(static_cast<std::byte>(ch));
+            b.push_back(std::byte{0});
+        };
+        auto align4 = [](std::vector<std::byte>& b) {
+            while ((b.size() & 3U) != 0U)
+                b.push_back(std::byte{0});
+        };
+        auto align16 = [](std::vector<std::byte>& b) {
+            while ((b.size() & 15U) != 0U)
+                b.push_back(std::byte{0});
+        };
+
+        const auto make_indexed_tdx = [&](const std::uint8_t seed, const bool bright_font) {
+            constexpr std::size_t kHdr = 64U;
+            constexpr std::size_t kPalObj = kHdr + 0x40U;
+            constexpr std::size_t kPriObj = kHdr + 0xC0U;
+            constexpr std::size_t kPalData = kHdr + 0x120U;
+            constexpr std::size_t kPriData = kHdr + 0x520U;
+            constexpr std::uint16_t width = 32U;
+            constexpr std::uint16_t height = 32U;
+            constexpr std::uint16_t up_w = 16U;
+            constexpr std::uint16_t up_h = 16U;
+            constexpr std::uint32_t pri_bytes = up_w * up_h * 4U;
+            constexpr std::uint32_t pal_bytes = 16U * 16U * 4U;
+            constexpr std::uint32_t stride = 0x520U + pri_bytes;
+            std::vector<std::byte> b(kHdr + stride, std::byte{0});
+            write_u16(b, 0x00U, 5U);
+            write_u16(b, 0x02U, 5U);
+            write_u16(b, 0x04U, width);
+            write_u16(b, 0x06U, height);
+            write_u16(b, 0x08U, 8U);
+            write_u16(b, 0x0AU, 0x13U);
+            write_u16(b, 0x0CU, 2U);
+            write_u16(b, 0x0EU, 4U);
+            write_u16(b, 0x10U, 16U);
+            write_u16(b, 0x12U, 16U);
+            write_u16(b, 0x14U, 32U);
+            write_u16(b, 0x18U, 1U);
+            write_u16(b, 0x1AU, 4U);
+            write_u16(b, 0x22U, 1U);
+            write_u16(b, 0x24U, 1U);
+            write_u16(b, 0x26U, 1U);
+            write_u16(b, 0x34U, 128U);
+            write_u16(b, 0x36U, 128U);
+            write_u32(b, 0x38U, stride);
+            write_u32(b, kHdr + 0x00U, 0x20U);
+            write_u32(b, kHdr + 0x14U, 0x20U);
+            write_u32(b, kHdr + 0x18U, 0xA0U);
+            write_u32(b, kHdr + 0x1CU, 0x20U);
+            for (const std::size_t p : {kHdr + 0x20U, kHdr + 0xA0U})
+            {
+                write_u32(b, p + 0x00U, (1U << 28U) | 6U);
+                write_u64(b, p + 0x10U, (1ULL << 60U) | 4U);
+                write_u64(b, p + 0x18U, 0x0EULL);
+            }
+            auto write_pkt = [&](const std::size_t obj, const std::uint16_t w,
+                                 const std::uint16_t h, const std::uint32_t payload) {
+                const std::uint32_t qw = payload / 16U;
+                write_u32(b, obj + 0x04U, 1U << 16U);
+                write_u64(b, obj + 0x08U, 0x50U);
+                write_u64(b, obj + 0x18U, 0x51U);
+                write_u32(b, obj + 0x20U, w);
+                write_u32(b, obj + 0x24U, h);
+                write_u64(b, obj + 0x28U, 0x52U);
+                write_u64(b, obj + 0x38U, 0x53U);
+                write_u32(b, obj + 0x40U, qw);
+                write_u32(b, obj + 0x44U, 0x08000000U);
+                write_u32(b, obj + 0x50U, 0x30000000U | qw);
+            };
+            write_pkt(kPriObj, up_w, up_h, pri_bytes);
+            write_pkt(kPalObj, 16U, 16U, pal_bytes);
+            for (std::uint32_t i = 0U; i < 256U; ++i)
+            {
+                b[kPalData + i * 4U] = bright_font ? std::byte{0xFF} : static_cast<std::byte>(i & 0xFFU);
+                b[kPalData + i * 4U + 1U] = bright_font ? std::byte{0xFF} : static_cast<std::byte>(seed);
+                b[kPalData + i * 4U + 2U] = bright_font ? std::byte{0xFF} : std::byte{0x44};
+                b[kPalData + i * 4U + 3U] = std::byte{0x80};
+            }
+            for (std::uint32_t i = 0U; i < pri_bytes; ++i)
+                b[kPriData + i] = static_cast<std::byte>((i + seed) & 0xFFU);
+            return b;
+        };
+
+        const auto make_fnt = [&]() {
+            constexpr std::string_view kAtlas = "SYNTH001.TDX";
+            constexpr std::size_t kGlyphOff = 19U;
+            constexpr std::size_t kGlyphCount = 95U;
+            constexpr std::size_t kGlyphStride = 16U;
+            constexpr std::size_t kStructuralEnd = kGlyphOff + kGlyphCount * kGlyphStride + 2U;
+            constexpr std::size_t kAlignedSize = (kStructuralEnd + 15U) & ~std::size_t{15U};
+            std::vector<std::byte> b(kAlignedSize, std::byte{0});
+            write_u16(b, 0U, 3U);
+            b[2U] = std::byte{13};
+            for (std::size_t i = 0U; i < kAtlas.size(); ++i)
+                b[3U + i] = static_cast<std::byte>(kAtlas[i]);
+            b[16U] = std::byte{4};
+            b[17U] = std::byte{12};
+            b[18U] = static_cast<std::byte>(kGlyphCount);
+            for (std::size_t g = 0U; g < kGlyphCount; ++g)
+            {
+                const std::size_t go = kGlyphOff + g * kGlyphStride;
+                write_f32(b, go + 0U, 0.0F);
+                write_f32(b, go + 4U, 0.25F);
+                write_f32(b, go + 8U, 0.0F);
+                write_f32(b, go + 12U, 0.5F);
+            }
+            b[kGlyphOff + kGlyphCount * kGlyphStride] = std::byte{6};
+            b[kGlyphOff + kGlyphCount * kGlyphStride + 1U] = std::byte{0};
+            return b;
+        };
+
+        const auto make_strings = [&]() {
+            std::vector<std::byte> b;
+            append_u32(b, 1U);
+            align4(b);
+            const std::size_t k_off = b.size();
+            b.resize(k_off + 16U, std::byte{0});
+            const std::string_view key = "SubViewOk";
+            for (std::size_t i = 0U; i < key.size(); ++i)
+                b[k_off + i] = static_cast<std::byte>(key[i]);
+            const std::string_view val = "SYNTHETIC MODAL LABEL";
+            append_u32(b, static_cast<std::uint32_t>(val.size() + 1U));
+            append_cstr(b, val);
+            align4(b);
+            return b;
+        };
+
+        const auto make_gui = [&](const std::string_view id) {
+            std::vector<std::byte> b{
+                std::byte{'G'}, std::byte{'U'}, std::byte{'I'},
+                std::byte{0x7E}, std::byte{0x34}, std::byte{0x12}};
+            auto append_node = [&](const std::string_view factory, const std::string_view node_id,
+                                   const float left, const float top,
+                                   const float width, const float height,
+                                   const bool is_text, const std::uint16_t children) {
+                append_cstr(b, factory);
+                append_cstr(b, "");
+                append_cstr(b, node_id);
+                align4(b);
+                append_f32(b, left);
+                append_f32(b, top);
+                append_f32(b, width);
+                append_f32(b, height);
+                append_u16(b, 1U);
+                append_u16(b, 0U);
+                if (is_text)
+                {
+                    append_cstr(b, "$SubViewOk");
+                    append_cstr(b, "default");
+                    align4(b);
+                    append_f32(b, 1.0F);
+                    append_f32(b, 1.0F);
+                    append_f32(b, 1.0F);
+                    append_u32(b, 0U);
+                }
+                append_u16(b, children);
+            };
+            append_node("GuiWidget", id, -320.0F, -224.0F, 640.0F, 448.0F, false, 1U);
+            append_node("GuiTextWidget", "modal_lbl", -120.0F, 20.0F, 240.0F, 40.0F, true, 0U);
+            align16(b);
+            return b;
+        };
+
+        const auto make_ie = [&](const std::string_view id, const std::string_view tex_stem) {
+            std::vector<std::byte> b{
+                std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+            auto append_ie = [&](const std::string_view node_id, const std::string_view tex,
+                                 const std::uint32_t children) {
+                append_cstr(b, node_id);
+                append_cstr(b, tex);
+                align4(b);
+                for (unsigned i = 0U; i < 12U; ++i)
+                    append_f32(b, static_cast<float>(i));
+                for (unsigned i = 0U; i < 6U; ++i)
+                    append_u32(b, 0U);
+                append_u32(b, children);
+            };
+            append_ie(std::string(id) + "_root", "", 1U);
+            append_ie("panel_bg", tex_stem, 0U);
+            align16(b);
+            return b;
+        };
+
+        const auto make_modal_hog = [&](const std::string_view stem,
+                                        const std::string_view tex_stem,
+                                        const std::uint8_t seed) {
+            const std::vector<HogMember> members{
+                HogMember{.name = std::string(stem) + ".GUI", .payload = make_gui(stem)},
+                HogMember{.name = std::string(stem) + ".IE", .payload = make_ie(stem, tex_stem)},
+                HogMember{.name = std::string(tex_stem) + ".TDX",
+                    .payload = make_indexed_tdx(seed, false)},
+            };
+            return MakeHog(members);
+        };
+
+        const std::vector<HogMember> ntsc_members{
+            {.name = "GAMEOPT.HOG", .payload = make_modal_hog("GAMEOPT", "OPT1TX", 0x18U)},
+            {.name = "GAMEOPT2.HOG", .payload = make_modal_hog("GAMEOPT2", "OPT2TX", 0x28U)},
+            {.name = "AGENTOPN.HOG", .payload = make_modal_hog("AGENTOPN", "AGNTTX", 0x38U)},
+            {.name = "SHELL.HOG", .payload = make_modal_hog("SHELL", "SHLLTX", 0x48U)},
+            {.name = "JOINMIS.HOG", .payload = make_modal_hog("JOINMIS", "JOINTX", 0x58U)},
+        };
+        const std::vector<HogMember> fonts_members{
+            {.name = "DEFAULT.FNT", .payload = make_fnt()},
+            {.name = "SYNTH001.TDX", .payload = make_indexed_tdx(0xFFU, true)},
+        };
+        const bool wrote_ntsc =
+            WriteFileBytes(root / "GAMEDATA" / "FRONTEND" / "NTSC.HOG", MakeHog(ntsc_members)) &&
+            WriteFileBytes(root / "GAMEDATA" / "COMMON" / "FONTS.HOG", MakeHog(fonts_members)) &&
+            WriteFileBytes(root / "GAMEDATA" / "COMMON" / "STRINGS.DAT", make_strings());
+        Check(!copy_ec && !dir_ec && wrote_ntsc,
+            "Wave 55 isolated MINSK + 5-modal NTSC.HOG fixture writes cleanly");
+        if (copy_ec || dir_ec || !wrote_ntsc)
+            return;
+    }
+
+    omega::runtime::RuntimeSettings w55_settings = settings;
+    w55_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w55_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    w55_settings.accessibility.audio_cue_captions = true;
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 55 MINSK content + config start cleanly");
+    if (!started || !cfg)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*cfg), w55_settings, std::move(*started), false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+        {}, std::nullopt, std::nullopt);
+    Check(created.has_value(), "Wave 55 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 55 enters DiagnosticPlay cleanly");
+
+    const ScopedWindowFocusLossDisabled focus_guard;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    const auto step_one = [&]() {
+        Access::SetNextRunElapsedOverride(app, w55_settings.frame.simulation_step);
+        return app.Run(1).has_value();
+    };
+
+    // Part A: Throwable bounce audio & caption before 1.25s fuse detonation.
+    // Stand at (-32, 16, 1.6) abeam AGENT_A's (0, 12)<->(0, 20) patrol (|cos(angle)| <= 0.125 < 0.5,
+    // outside its 120-deg cone both ways so HOSTILE ALERTED never preempts Action GRENADE BOUNCE;
+    // throw along -Y lands ~(-32, -4.8, 0) inside [-40, +40] and >36m from AGENT_A).
+    Access::SetNonSandboxPlayerPosition(
+        app, omega::asset::Float3IR{
+                 .x = -32.0F,
+                 .y = 16.0F,
+                 .z = omega::app::kMissionPlayerColliderRadius,
+             });
+    Check(Access::SetNonSandboxAimForward(app, {0.0F, -1.0F, 0.0F}) && step_one(),
+        "Wave 55 Part A positions player abeam patrol on floor cleanly");
+    Access::AdvanceSubtitlesAndRefresh(app, 3500U);
+
+    Check(PushKey(SDL_SCANCODE_G, true) && step_one() && PushKey(SDL_SCANCODE_G, false),
+        "Wave 55 Part A launches non-sandbox arcing throwable via G");
+    bool saw_bounce_before_detonation = false;
+    for (int i = 0; i < 72; ++i)
+    {
+        Check(step_one(), "Wave 55 Part A pre-detonation flight step succeeds");
+        if (Access::NonSandboxThrowableBounceCues(app) >= 1U &&
+            Access::NonSandboxThrowableDetonations(app) == 0U)
+        {
+            saw_bounce_before_detonation =
+                Access::CaptionStripLastLine(app).find("GRENADE BOUNCE") !=
+                std::string_view::npos;
+            break;
+        }
+    }
+    Check(saw_bounce_before_detonation && Access::NonSandboxThrowableBounceCues(app) >= 1U,
+        "Wave 55 Part A grenade bounce emits audio cue and GRENADE BOUNCE caption before fuse detonation");
+    for (int i = 0; i < 40 && Access::NonSandboxThrowableDetonations(app) == 0U; ++i)
+        Check(step_one(), "Wave 55 Part A fuse completion step succeeds");
+    Check(Access::NonSandboxThrowableDetonations(app) >= 1U &&
+              Access::CaptionStripLastLine(app).find("DETONATION") != std::string_view::npos,
+        "Wave 55 Part A detonation follows GRENADE BOUNCE cleanly");
+
+    // Part B: Post-Mission Debrief Agency Medals & FNV-1a dirty hash invalidation.
+    Access::TriggerNonSandboxDebrief(app);
+    Check(Access::RefreshDebriefDirect(app), "Wave 55 Part B opens Debrief cleanly (0 medals)");
+    const auto debrief_0_span = Access::PcDebriefPixels(app);
+    const std::vector<std::uint8_t> debrief_0(debrief_0_span.begin(), debrief_0_span.end());
+    Check(debrief_0.size() == 640U * 448U * 4U,
+        "Wave 55 Part B baseline CustomIpca Debrief has 640x448 RGBA8 pixels");
+
+    {
+        omega::profiles::CampaignProgress prog{};
+        for (std::uint16_t m = 0U; m < 2U; ++m)
+        {
+            prog.missions.push_back(omega::profiles::MissionProgressRecord{
+                .mission_slot = m,
+                .status = omega::profiles::MissionProgressStatus::Completed,
+                .best_score = 2000U,
+                .best_time_milliseconds = 175000U + static_cast<std::uint32_t>(m) * 15000U,
+                .checkpoint_mask = 0x7U,
+            });
+        }
+        Access::SeedCampaignSummaryForTest(app, prog);
+    }
+    Check(Access::RefreshDebriefDirect(app),
+        "Wave 55 Part B refreshes Debrief after campaign medals update");
+    const auto debrief_medals_span = Access::PcDebriefPixels(app);
+    const std::vector<std::uint8_t> debrief_medals(
+        debrief_medals_span.begin(), debrief_medals_span.end());
+    Check(debrief_medals.size() == debrief_0.size() && debrief_medals != debrief_0,
+        "Wave 55 Part B Debrief Agency Medals invalidate FNV-1a dirty hash and update CustomIpca pixels");
+
+    const auto debrief_png = omega::asset::ExportRgba8ToPng(
+        640U, 448U, std::span<const std::uint8_t>{debrief_medals});
+    Check(debrief_png.has_value() &&
+              omega::asset::ValidatePngContainer(*debrief_png).has_value(),
+        "Wave 55 Part B CustomIpca Debrief with Agency Medals exports and validates cleanly as PNG");
+    if (debrief_png.has_value())
+    {
+        std::string out_env_val;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+        if (const char* const out_env = std::getenv("OPENOMEGA_TEST_W55_DEBRIEF_PNG");
+            out_env != nullptr && *out_env != '\0')
+        {
+            out_env_val = out_env;
+        }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        if (!out_env_val.empty())
+        {
+            const std::filesystem::path out_path(out_env_val);
+            std::error_code dir_ec;
+            if (out_path.has_parent_path())
+                std::filesystem::create_directories(out_path.parent_path(), dir_ec);
+            Check(WriteFileBytes(out_path, *debrief_png),
+                "Wave 55 Part B writes optional OPENOMEGA_TEST_W55_DEBRIEF_PNG capture cleanly");
+        }
+    }
+
+    app.ToggleUiThemeLive();
+    Check(Access::RefreshDebriefDirect(app),
+        "Wave 55 Part B refreshes Debrief under VanillaDisc");
+    const auto debrief_vd_span = Access::PcDebriefPixels(app);
+    const std::vector<std::uint8_t> debrief_vd(debrief_vd_span.begin(), debrief_vd_span.end());
+    Check(debrief_vd.size() == debrief_medals.size() && debrief_vd != debrief_medals,
+        "Wave 55 Part B VanillaDisc Debrief renders distinct valid 640x448 frame");
+
+    // Part C: Suppress baked PS2 static GUI text across ALL 5 VanillaDisc modal backdrops.
+    constexpr std::array<omega::content::RetailUiScreenKey, 5U> kModalKeys{{
+        omega::content::RetailUiScreenKey::OptionsMenu,
+        omega::content::RetailUiScreenKey::OptionsAdvanced,
+        omega::content::RetailUiScreenKey::AgentMenu,
+        omega::content::RetailUiScreenKey::ShellModal,
+        omega::content::RetailUiScreenKey::MpJoinLobby,
+    }};
+    for (const omega::content::RetailUiScreenKey key : kModalKeys)
+    {
+        const omega::app::VanillaDiscPanelStyle style =
+            Access::BuildVanillaDiscPanelStyleForTest(app, key, true, false);
+        const auto loaded = Access::LoadRetailUiScreenForTest(app, key);
+        Check(style.disc_backdrop_rgba8 != nullptr &&
+                  style.disc_backdrop_width == 640U &&
+                  style.disc_backdrop_height == 448U &&
+                  loaded.has_value(),
+            "Wave 55 Part C BuildVanillaDiscPanelStyle composes 640x448 backdrop for modal screen");
+        if (style.disc_backdrop_rgba8 != nullptr && loaded.has_value())
+        {
+            const auto suppressed = omega::frontend::presentation::ComposeRetailSubViewFrame(
+                *loaded, nullptr,
+                omega::frontend::presentation::RetailSubViewFrameParams{
+                    .adapt_ps2_text_for_pc = true,
+                    .suppress_static_gui_text = true,
+                });
+            const auto unsuppressed = omega::frontend::presentation::ComposeRetailSubViewFrame(
+                *loaded, nullptr,
+                omega::frontend::presentation::RetailSubViewFrameParams{
+                    .adapt_ps2_text_for_pc = true,
+                    .suppress_static_gui_text = false,
+                });
+            const std::size_t expected_bytes =
+                static_cast<std::size_t>(style.disc_backdrop_width) *
+                style.disc_backdrop_height * 4U;
+            const std::span<const std::uint8_t> actual_px(
+                style.disc_backdrop_rgba8, expected_bytes);
+            const bool matches_suppressed = suppressed.has_value() &&
+                suppressed->pixels.size() == expected_bytes &&
+                std::equal(actual_px.begin(), actual_px.end(), suppressed->pixels.begin());
+            const bool differs_unsuppressed = unsuppressed.has_value() &&
+                suppressed.has_value() &&
+                suppressed->pixels != unsuppressed->pixels;
+            Check(matches_suppressed && differs_unsuppressed,
+                "Wave 55 Part C modal backdrop matches suppress_static_gui_text=true and omits baked PS2 static text");
+        }
+    }
+
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U,
+        "Wave 55 tears down with 0 GPU mesh or caption leaks");
+}
 } // namespace
 
 int main()
@@ -14344,6 +14833,7 @@ int main()
         TestWave52NonSandboxThrowablesCoopTossAndMovieSubtitlesParity(settings, work_dir);
         TestWave53SpatialSndOcclusionSubBracketsAndDiscUiParity(settings, work_dir);
         TestWave54PauseDossierTabsMedalsAndDiscSubViewsParity(settings, work_dir);
+        TestWave55DebriefMedalsThrowableBounceAndDiscModalBackdropsParity(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

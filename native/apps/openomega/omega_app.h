@@ -1753,6 +1753,7 @@ private:
             std::array<NonSandboxVisualThrowable, kMaxNonSandboxVisualThrowables>
                 visual_throwables{};
             std::size_t visual_throwable_count = 0U;
+            std::uint32_t throwable_bounce_cues = 0U;
             // Lazy 448x16 live HUD strip (uploaded only when F3 HUD or mission debrief is open).
             runtime::RenderTextureHandle hud_texture_handle{};
             std::vector<std::byte> hud_pixels{};
