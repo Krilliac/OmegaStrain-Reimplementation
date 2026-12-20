@@ -6169,6 +6169,31 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             return has_head && has_torso && has_arms && has_feet;
         };
 
+        // Called only after validating the one-to-one manifest/range mapping.
+        // Ignore ambiguous declarations and atlases also used by other parts.
+        auto creation_hair_slot = [&](const retail::SklManifestIR& manifest,
+                                      const LoadedSkinnedActorBundle& actor)
+            -> std::optional<std::size_t> {
+            std::optional<std::size_t> result;
+            for (std::size_t i = 0U; i < manifest.parts.size(); ++i)
+            {
+                std::string mesh, material, ext;
+                extract_stem_and_ext(manifest.parts[i].skm_name, mesh, ext);
+                if (!mesh.starts_with("1HAIR_") && !mesh.starts_with("2HAIR_"))
+                    continue;
+                extract_stem_and_ext(manifest.parts[i].tdx_name, material, ext);
+                if (result || mesh.size() <= 6U || material.size() <= 6U ||
+                    material.compare(0U, 6U, mesh, 0U, 6U) != 0)
+                    return std::nullopt;
+                const auto slot = actor.part_ranges[i].texture_index;
+                if (std::count_if(actor.part_ranges.begin(), actor.part_ranges.end(),
+                        [slot](const auto& part) { return part.texture_index == slot; }) != 1)
+                    return std::nullopt;
+                result = slot;
+            }
+            return result;
+        };
+
         // The observed face family varies two digits in a three-digit
         // suffix. Keep the complete prefix (including skin group) and
         // final digit fixed. The rotation is native, not a retail menu ID.
@@ -6294,6 +6319,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                             }) ||
                         !select_creation_face(*manifest, *assembled)))
                     return std::nullopt;
+                if (!creation_preset.empty())
+                    assembled->creation_hair_slot = creation_hair_slot(*manifest, *assembled);
                 if (!require_full_multipart ||
                     (assembled->decoded_part_count >= 9U && assembled->part_textures.size() >= 4U &&
                      is_headed_full_body(*assembled)))

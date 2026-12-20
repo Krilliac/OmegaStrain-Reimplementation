@@ -543,7 +543,8 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->tactical_runtime->next_subtitle_index;
     }
 
-    [[nodiscard]] static bool ExerciseCreateAgentTurntable(OmegaApp& app) noexcept
+    [[nodiscard]] static bool ExerciseCreateAgentTurntable(
+        OmegaApp& app, const bool expect_hair = false) noexcept
     {
         if (!app.host_)
             return false;
@@ -603,6 +604,12 @@ struct OmegaAppTestAccess final
             front_cmds[0U].destination.bottom == ((56U + 20U) * kFull + 224U) / 448U;
         const auto& mesh_cmds = app.CurrentFrontEndMeshDrawList().commands();
         const std::size_t mesh_count = mesh_cmds.size();
+        const bool hair_order_ok = !expect_hair ||
+            (mesh_count == 5U && mesh_cmds.back().texture.valid() &&
+                mesh_cmds.back().blend_mode == runtime::RenderMeshBlendMode::AlphaBlend &&
+                std::all_of(mesh_cmds.begin(), mesh_cmds.end() - 1, [](const auto& cmd) {
+                    return cmd.blend_mode == runtime::RenderMeshBlendMode::OpaqueCutout;
+                }));
         const bool backdrop_cmd_ok =
             mesh_count >= 2U &&
             mesh_cmds[0U].texture == *uploaded &&
@@ -640,7 +647,7 @@ struct OmegaAppTestAccess final
         static_cast<void>(app.host_->ReleaseTexture(*uploaded));
 
         return active_v0 && active_v1 && released_clean &&
-            pill_cmd_ok && backdrop_cmd_ok && atm_neutral && clear_default;
+            pill_cmd_ok && backdrop_cmd_ok && hair_order_ok && atm_neutral && clear_default;
     }
 
     [[nodiscard]] static const runtime::RenderDrawList& ActiveFrontEndDrawList(
@@ -9389,7 +9396,8 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
         push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
         push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
     };
-    auto make_skm_quads = [&](const std::size_t quad_count, const std::int16_t extent) {
+    auto make_skm_quads = [&](const std::size_t quad_count, const std::int16_t extent,
+                                const std::uint16_t joint = 1U) {
         std::vector<std::byte> chunk;
         auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
             AppendU32(chunk, static_cast<std::uint32_t>(imm) |
@@ -9405,7 +9413,7 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
         push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
         push_u16(chunk, 0U);
         push_u16(chunk, vcount);
-        push_u16(chunk, 140U);
+        push_u16(chunk, static_cast<std::uint16_t>(133U + joint * 7U));
         push_u16(chunk, 0U);
         push_u16(chunk, vcount);
         push_u16(chunk, vcount);
@@ -9616,6 +9624,78 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
               WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({})) &&
               WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
         "Wave 31 synthetic glass + reflection + cover + pickup fixture writes cleanly");
+
+    // A separate synthetic mount puts the hair group first, ahead of
+    // three depth-writing groups. Exercise the actual upload and draws.
+    {
+        const auto hair_root = work_dir / "creation_hair";
+        const auto front = hair_root / "GAMEDATA" / "FRONTEND";
+        constexpr std::string_view manifest =
+            "NONE_BON\r\nPRESET\r\nNONE_SHADOW\r\nMALE.SKEL\r\n"
+            "1HAIR_TEST\r\n1HAIR_A\r\nFACE\r\nSKIN\r\nARM\r\nSHIRT\r\n"
+            "ARM\r\nSHIRT\r\nTORSO\r\nSHIRT\r\nTORSO\r\nSHIRT\r\n"
+            "LEG\r\nPANTS\r\nLEG\r\nPANTS\r\nLEG\r\nPANTS\r\n";
+        const std::vector<HogMember> parts{
+            {"MALE.SKEL", skel_file}, {"1HAIR_TEST.SKM", make_skm_quads(1U, 512, 14U)},
+            {"FACE.SKM", make_skm_quads(1U, 512, 14U)}, {"ARM.SKM", make_skm_quads(1U, 256, 17U)},
+            {"TORSO.SKM", make_skm_quads(1U, 256, 2U)}, {"LEG.SKM", make_skm_quads(1U, 256, 12U)},
+            {"1HAIR_A.TDX", MakeTranslucent32Tdx8x8(50U, 48U)},
+            {"SKIN.TDX", MakeDirect24Tdx8x8(70U)}, {"SHIRT.TDX", MakeDirect24Tdx8x8(90U)},
+            {"PANTS.TDX", MakeDirect24Tdx8x8(110U)},
+        };
+        const auto level = hair_root / "GAMEDATA" / "MINSK";
+        Check(WriteMountedRootHeader(hair_root) &&
+                  WriteFileBytes(level / "DATA.POP", pop) &&
+                  WriteFileBytes(level / "DATA.HOG", MakeHog(data_members)) &&
+                  WriteFileBytes(level / "TEX.HOG", MakeHog(tex_members)) &&
+                  WriteFileBytes(level / "MAPTEX.HOG", MakeHog({})) &&
+                  WriteFileBytes(hair_root / "GAMEDATA/SHARED/COMMON.HOG", MakeHog(shared_members)) &&
+                  WriteFileText(front / "MALE.SKL", manifest) &&
+                  WriteFileBytes(front / "PARTS.HOG", MakeHog(parts)),
+            "synthetic creation hair mount writes cleanly");
+        omega::runtime::LaunchOptions launch{};
+        launch.data_root = hair_root;
+        launch.level_code = "MINSK";
+        auto content = omega::runtime::StartContent(launch);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(content && config, "creation hair mount opens");
+        if (content && config)
+        {
+            auto hair_settings = settings;
+            hair_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            auto run = Access::CreateNonSandbox(
+                std::move(*config), hair_settings, std::move(*content));
+            Check(run && run->Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay),
+                "creation hair scene starts");
+            if (run)
+            {
+                const auto hair_last = [&]() {
+                    std::size_t count = 0U;
+                    for (const auto& cmd : Access::ActiveMeshDrawList(*run).commands())
+                    {
+                        // The NPC starts behind the player on the same sightline.
+                        // A later opaque draw could overwrite the blended hair.
+                        if (count == 4U && cmd.blend_mode == omega::runtime::RenderMeshBlendMode::OpaqueCutout)
+                            return false;
+                        if (!Access::MatchesNonSandboxPlayerActorMesh(*run, cmd.mesh))
+                            continue;
+                        ++count;
+                        const auto expected = count == 4U ? omega::runtime::RenderMeshBlendMode::AlphaBlend
+                                                          : omega::runtime::RenderMeshBlendMode::OpaqueCutout;
+                        if (!cmd.texture.valid() || cmd.blend_mode != expected)
+                            return false;
+                    }
+                    return count == 4U;
+                };
+                Check(hair_last(), "creation hair draws after the depth-writing player groups");
+                Check(Access::ExerciseCreateAgentTurntable(*run, true),
+                    "turntable draws only hair with alpha blending and releases resources");
+                Access::ReleaseDiagnosticScene(*run);
+                Check(Access::HostMeshSnapshot(*run).resident_slots == 0U,
+                    "creation hair scene releases all meshes");
+            }
+        }
+    }
 
     omega::runtime::RuntimeSettings w31_settings = settings;
     w31_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();

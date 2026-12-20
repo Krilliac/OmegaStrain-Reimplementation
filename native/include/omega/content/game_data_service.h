@@ -185,6 +185,8 @@ struct LoadedSkinnedActorBundle
     std::size_t total_triangles = 0U;
     bool has_skeleton = false;
     std::vector<asset::Float3IR> part_normals;
+    // Only an unshared, matching hair binding on a complete creation preset.
+    std::optional<std::size_t> creation_hair_slot;
 };
 
 enum class WeaponMeshArchetype : std::uint8_t

@@ -938,6 +938,7 @@ public:
     {
         runtime::RenderMeshHandle mesh{};
         std::size_t texture_index = static_cast<std::size_t>(-1);
+        runtime::RenderMeshBlendMode blend_mode = runtime::RenderMeshBlendMode::OpaqueCutout;
     };
 
     struct UploadedIsoActorGpu final

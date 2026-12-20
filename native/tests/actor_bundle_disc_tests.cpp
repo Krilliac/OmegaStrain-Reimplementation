@@ -250,7 +250,10 @@ struct MaterialCoverage
 {
     const auto base = service.LoadSkinnedActorBundle(
         level, {}, content::PackAgentVariant(body, 0U));
-    if (!base || !ValidateActorBundle(*base, true))
+    if (!base || !ValidateActorBundle(*base, true) || !base->creation_hair_slot ||
+        *base->creation_hair_slot >= base->part_textures.size() ||
+        std::count_if(base->part_ranges.begin(), base->part_ranges.end(),
+            [&](const auto& part) { return part.texture_index == *base->creation_hair_slot; }) != 1)
         return false;
     std::optional<std::size_t> changed_part;
     std::vector<content::OwnedRgba8Texture> faces;
@@ -260,7 +263,11 @@ struct MaterialCoverage
             level, {}, content::PackAgentVariant(body, head));
         if (!pick || !ValidateActorBundle(*pick, true) || base->model != pick->model ||
             base->part_uvs != pick->part_uvs || base->part_normals != pick->part_normals ||
-            base->part_ranges != pick->part_ranges)
+            base->part_ranges != pick->part_ranges ||
+            base->creation_hair_slot != pick->creation_hair_slot ||
+            *base->creation_hair_slot >= pick->part_textures.size() ||
+            base->part_textures[*base->creation_hair_slot] !=
+                pick->part_textures[*base->creation_hair_slot])
             return false;
         std::optional<std::size_t> difference;
         for (std::size_t i = 0; i < base->part_ranges.size(); ++i)

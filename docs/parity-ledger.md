@@ -167,6 +167,34 @@ vertex processor or a matched original draw.
   At that stage neither run bound weapons to textures, so that check could not establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Hair transparency on creation presets
+
+A hard 0.5 alpha cutoff exposed isolated patches of scalp. A rear
+orthographic probe of the first bind pose found the hair surface in
+front of the scalp for all 4,936 overlapping samples in the measured
+crown area. Of those, 1,167 sampled alpha from 64 through 127 after
+expansion. These are nearest samples in a diagnostic projection. They
+do not establish the original game's sampler or blending policy.
+
+Mark a dedicated hair texture only after validating the complete creation
+manifest, matching the mesh and material family and excluding shared
+slots or multiple declarations. Preserve that choice during pose changes.
+Use straight alpha on that group after the depth-writing surfaces, with
+the ordinary cutout policy on the face, clothing and unmatched materials.
+The turntable backdrop keeps its separate override. In the initial and
+updated sandbox and normal gameplay, defer blended actor groups until
+after opaque actors and props and order them far to near by projected
+actor origin. Individual transparent triangles and separately submitted
+environment and effect passes are not depth sorted together.
+
+The synthetic scene places the hair first in the input and an NPC behind
+the player. It checks the resulting player and turntable draw order and
+resource release. The mounted comparison checks that changing the face
+keeps the same dedicated hair slot and texture for both bodies. At
+1280×896, frame 5 of 6 with fixed steps, changed pixels stayed within
+the head region in MINSK, TORONTO1 and TRAINING. Both creation previews
+also changed only in the head region. Color and lighting remain uncalibrated.
+
 ### Handheld placement
 
 The earlier preview transform rotated each long axis to +Y, recentered
@@ -192,7 +220,7 @@ In 1280×896 enhanced PC fixed-step comparisons at frame 5 of 6, changes
 were confined to the right-hand region in MINSK and TRAINING (1,008
 pixels each) and TORONTO1 (1,363 pixels). Normal gameplay showed the
 grip between the fingers on both starting bodies. The first body's
-patchy hair remains under investigation.
+patchy hair was still visible at this stage.
 
 ### Held item material lookup
 
@@ -339,6 +367,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Hair transparency | Hard cutout exposed scalp. Review caught that a later opaque actor could overwrite blended hair even after reordering the model's own groups. | Defer hair across the live actor and prop interval. The ordering helper matched stable reference order on 87,381 synthetic sequences. Targeted recheck passed. |
 | 2026-12-20 | Grip alignment | Preview centering moved the grip across the wrist. The first distance probe assumed a common axis and the initial captures used variable timing. | Repeated with the runtime eligibility check and fixed steps. Preserved wrist coordinates for 52 eligible slots. Six targeted Release checks passed. |
 | 2026-12-20 | Held item texture | Two synthetic assertions failed. One fixture was below the ten-record minimum and used disallowed dotted part names. Corrected it and verified both declarations independently and together. The old resolver missed 54 unambiguous mounted references. | Resolve exact agreed bindings after selection. All six targeted Release checks passed after correction. The comparison reports 54 textured previews with no slot or geometry changes. |
 | 2026-12-20 | Creation preset toggle | A synthetic character-flow test failed because the Gender row had no handler. | Added a two-preset cycle and SDL Enter checks for both directions. |

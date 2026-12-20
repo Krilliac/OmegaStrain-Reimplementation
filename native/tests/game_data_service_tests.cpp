@@ -4694,6 +4694,35 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         }
     }
 
+    // A matching, dedicated hair slot can be blended. A shared atlas or
+    // mismatched material must keep the default depth-writing policy.
+    creation_parts.push_back({"1HAIR_SYN.SKM", build_quad_skm(14U, 0.0F, 1.6F, 2.10F)});
+    creation_parts.push_back({"1HAIR_A.TDX", MakeDirect24Tdx(0x40U)});
+    creation_parts.push_back({"2HAIR_A.TDX", MakeDirect24Tdx(0x60U)});
+    const auto check_hair = [&](std::string_view hair, std::string_view sleeve, bool dedicated) {
+        const auto manifest = build_skl_manifest("MALE.SKEL", {
+            {"1HAIR_SYN", hair}, {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+            {"SA_SHL", sleeve}, {"SA_SHR", "TEX1"}, {"SA_ARML", "TEX2"},
+            {"SA_ARMR", "TEX2"}, {"SA_LEGL", "TEX3"}, {"SA_LEGR", "TEX3"},
+            {"1HEAD_SYN", "1HEAD_SK1AB030"},
+        });
+        if (!WriteBytes(frontend / "MALE.SKL", manifest) ||
+            !WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts)))
+            return false;
+        auto catalog = omega::content::GameDataService::Open({.root = root});
+        if (!catalog)
+            return false;
+        const auto actor = catalog->LoadSkinnedActorBundle("MINSK");
+        if (!actor || actor->part_ranges.size() != 10U || actor->part_textures.size() != 6U)
+            return false;
+        return dedicated ? actor->creation_hair_slot == actor->part_ranges.front().texture_index
+                         : !actor->creation_hair_slot;
+    };
+    Check(check_hair("1HAIR_A", "TEX1", true), "dedicated matching hair slot survives assembly");
+    Check(check_hair("1HAIR_A", "1HAIR_A", false), "hair and sleeve sharing a slot stay opaque");
+    Check(check_hair("2HAIR_A", "TEX1", false), "mismatched hair material stays opaque");
+    Check(WriteBytes(frontend / "MALE.SKL", face_preset), "restore complete face fixture");
+
     // Omit a required part which is still available under the same shared name.
     std::erase_if(creation_parts, [](const auto& part) { return part.name == "SA_SHR.SKM"; });
     const bool incomplete = WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));

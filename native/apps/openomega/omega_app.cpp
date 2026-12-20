@@ -4069,6 +4069,32 @@ void PopulateNearestPopPointLights(runtime::RenderSceneAtmosphere& atmosphere,
 
 inline constexpr float kIsoActorNativeHeight = 5.26F;
 
+// Only the live actor/prop interval is passed here. The environment and
+// subsequent effects have independent ordering. Insert each blended group
+// into a far-to-near suffix without allocating frame scratch or changing
+// the relative order of opaque groups. Depth is estimated at actor origin.
+void OrderActorTransparency(std::span<runtime::RenderMeshDrawCommand> draws) noexcept
+{
+    const auto depth = [](const runtime::RenderMeshDrawCommand& draw) {
+        const auto& m = draw.object_to_clip.row_major;
+        const float z = m[15] > 1.0e-5F ? m[11] / m[15] : 1.0F;
+        return std::isfinite(z) ? z : 1.0F;
+    };
+    auto blended = draws.end();
+    for (auto it = draws.end(); it != draws.begin();)
+    {
+        --it;
+        if (it->blend_mode != runtime::RenderMeshBlendMode::AlphaBlend)
+            continue;
+        const float z = depth(*it);
+        auto end = blended;
+        while (end != draws.end() && depth(*end) > z)
+            ++end;
+        std::rotate(it, it + 1, end);
+        --blended;
+    }
+}
+
 struct EvaluatedIsoActorPartMesh
 {
     std::vector<asset::Float3IR> positions;
@@ -4876,6 +4902,15 @@ struct EvaluatedIsoActorBundleMesh
         }
         if (result.parts.empty())
             return std::nullopt;
+        // Alpha blending tests depth without writing it. Draw the single
+        // dedicated hair group after the actor's depth-writing surfaces.
+        if (bundle.creation_hair_slot && *bundle.creation_hair_slot < texture_slots.size())
+        {
+            const auto hair = std::find_if(result.parts.begin(), result.parts.end(),
+                [&](const auto& part) { return part.texture_index == *bundle.creation_hair_slot; });
+            if (hair != result.parts.end())
+                std::rotate(hair, hair + 1, result.parts.end());
+        }
         return result;
     }
     catch (...)
@@ -5004,6 +5039,9 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
             gpu.parts.push_back(OmegaApp::UploadedIsoActorPart{
                 .mesh = *uploaded_mesh,
                 .texture_index = has_tex ? part.texture_index : static_cast<std::size_t>(-1),
+                .blend_mode = has_tex && bundle.creation_hair_slot == part.texture_index
+                    ? runtime::RenderMeshBlendMode::AlphaBlend
+                    : runtime::RenderMeshBlendMode::OpaqueCutout,
             });
         }
         gpu.total_triangles = evaluated->total_triangles;
@@ -5297,6 +5335,9 @@ struct HeldWeaponDrawBinding final
             next_parts.push_back(OmegaApp::UploadedIsoActorPart{
                 .mesh = *uploaded_mesh,
                 .texture_index = has_tex ? part.texture_index : static_cast<std::size_t>(-1),
+                .blend_mode = has_tex && bundle.creation_hair_slot == part.texture_index
+                    ? runtime::RenderMeshBlendMode::AlphaBlend
+                    : runtime::RenderMeshBlendMode::OpaqueCutout,
             });
         }
         std::vector<OmegaApp::UploadedIsoActorPart> old_parts = std::move(gpu.parts);
@@ -10335,6 +10376,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
             .spherical_reflection_uv = sandbox.environment_spherical_reflection[i],
         });
     }
+    const auto actor_begin = commands.size();
     const auto emit_sandbox_iso_parts = [&](const UploadedIsoActorGpu& actor_gpu,
                                             const asset::Matrix4x4IR& clip,
                                             const runtime::RenderMeshColorRgba8 tint,
@@ -10368,6 +10410,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     : tint,
                 .raster_mode = runtime::RenderMeshRasterMode::Fill,
                 .texture = part_tex,
+                .blend_mode = has_part_tex ? part.blend_mode : runtime::RenderMeshBlendMode::OpaqueCutout,
                 .world_origin = SanitizeFloat3OrZero(origin),
                 .normal_yaw_radians = SanitizeFiniteOrZero(yaw_rad),
             });
@@ -10465,6 +10508,7 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
     }
 
+    OrderActorTransparency(std::span{commands}.subspan(actor_begin));
     auto created_draw_list = AssignValidatedRenderMeshDrawList(
         presentation->draw_list, commands,
         "3D sandbox draw-list creation failed: ");
@@ -20255,6 +20299,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             append_env_command(cmd_i);
     }
 
+    const auto actor_begin = mesh_commands.size();
     // Append live multi-part/multi-texture ISO player + up to 16 NPC actor draw
     // commands after environment draws while keeping environment_command_count exact.
     if (presentation.tactical_runtime != nullptr &&
@@ -20294,6 +20339,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     .color = has_tex ? textured_tint : untextured_tint,
                     .raster_mode = runtime::RenderMeshRasterMode::Fill,
                     .texture = tex_handle,
+                    .blend_mode = has_tex ? part.blend_mode : runtime::RenderMeshBlendMode::OpaqueCutout,
                     .world_origin = SanitizeFloat3OrZero(origin),
                     .normal_yaw_radians = SanitizeFiniteOrZero(yaw_rad),
                 });
@@ -20743,6 +20789,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             }
         }
     }
+
+    OrderActorTransparency(std::span{mesh_commands}.subspan(actor_begin));
 
     // Additive crossed-quad muzzle-flash star (Enhanced PC lazy upload on first shot).
     if (graphics_settings_.enhanced_lighting &&
@@ -27161,6 +27209,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
         }
     }
 
+    const auto actor_begin = commands.size();
     const auto emit_sandbox_iso_parts = [&](const UploadedIsoActorGpu& actor_gpu,
                                             const asset::Matrix4x4IR& clip,
                                             const runtime::RenderMeshColorRgba8 textured_tint,
@@ -27192,6 +27241,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 .color = has_part_tex ? textured_tint : untextured_tint,
                 .raster_mode = runtime::RenderMeshRasterMode::Fill,
                 .texture = part_tex,
+                .blend_mode = has_part_tex ? part.blend_mode : runtime::RenderMeshBlendMode::OpaqueCutout,
                 .world_origin = SanitizeFloat3OrZero(origin),
                 .normal_yaw_radians = SanitizeFiniteOrZero(yaw_rad),
             });
@@ -27604,6 +27654,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             ++emitted_proj_and_tracers;
         }
     }
+
+    OrderActorTransparency(std::span{commands}.subspan(actor_begin));
 
     // Additive crossed-quad muzzle-flash star (Enhanced PC lazy upload on first shot).
     if (graphics_settings_.enhanced_lighting &&
@@ -34154,6 +34206,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
                 .raster_mode = runtime::RenderMeshRasterMode::Fill,
                 .texture = has_tex ? slot->actor_gpu.textures[part.texture_index]
                                    : runtime::RenderTextureHandle{},
+                .blend_mode = has_tex ? part.blend_mode : runtime::RenderMeshBlendMode::OpaqueCutout,
                 .fog_enabled = false,
                 .world_origin = asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.0F},
                 .normal_yaw_radians = SanitizeFiniteOrZero(slot->yaw_radians),
