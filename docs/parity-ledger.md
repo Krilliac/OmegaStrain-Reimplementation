@@ -106,6 +106,34 @@ visible on `10:1`. The coat remained white. Feet on `10:1` changed from
 white to skin-colored. Neither the appropriate scale across all parts nor
 the starter mapping follows from these images. The trial was reversed.
 
+### SKM texture coordinates
+
+**Inferred, 2026-12-20.** The provisional decoder uses 256 fixed-point
+steps per repeat. This applies to SKM meshes only. It leaves positions,
+normals, sampler addressing, level geometry and save selections unchanged.
+The normalized coordinate scale has not been verified against the original
+vertex processor or a matched original draw.
+
+* Run `model_decode_disc_tests` with the owner's mounted data. Among 3,649
+  meshes in 19 scopes, the maximum indexed U or V ended at exactly 256
+  unbiased steps for 1,469 meshes and exactly 4,096 for zero. For 2,607
+  meshes the larger axis span was within 1/16 of one repeat at 256 steps.
+  The test reports original endpoints and normalized spans separately.
+* At Enhanced PC fixed step 5 of 6, 1280×896 MINSK, the fully bound
+  `0:0` coat now has a waist band aligned with both side attachments.
+  At x=[632,657), mean 8-bit grayscale in four-row strips beginning at
+  y=432,448,466 changed from 159,151,146 to 167,19,150. A previous
+  independent upload-stage color probe confirmed that the lower back
+  sampled an actual material. The `0:0`, `6:1`, and `10:1` frames matched
+  the earlier actor-only UV experiment byte for byte. This confirms the
+  native effect. The skin-colored feet on `10:1` still need comparison.
+* The default `actor_bundle_disc_tests` observations across 18 levels had
+  252 bound parts. The count spanning at most one texel on each axis
+  fell from 54 to zero. These counts include repeats. In an in-memory
+  comparison, all 54 weapon previews retained their geometry and selection.
+  Neither run bound weapons to textures, so the mounted check cannot establish
+  weapon material fidelity. Synthetic tests cover a textured multipart atlas.
+
 ### Automatic appearance selection
 
 **Original disc check, 2026-12-20.** PCSX2 v2.7.485 booted the mounted disc
@@ -175,6 +203,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | SKM scale | Two dedicated decoder assertions failed with the previous divisor. The first core-only run did not include that test. Review flagged that endpoint frequency alone could not verify retail units. | Ran the dedicated test, compared real bound renders and separated raw endpoint counts from normalized spans. The scale remains an inference. |
 | 2026-12-20 | UV trial | After the diagnostic source change was reversed, preflight stopped the normal Release rebuild at 1.8 GiB free RAM. | Waited for RAM recovery, rebuilt with the normal scale and verified the fixed-step default frame against the earlier build. |
 | 2026-12-20 | Sandbox actor fallback | The untextured pose draw assertion failed with the HUD atlas bound. The textured control passed. | Both draw paths now leave an unresolved actor material unbound. The standard Debug sandbox suite passed with the new checks and the existing procedural palette tests. |
 | 2026-12-20 | Release install check | For `b9787ac`, passing the CMake install prefix to the clean-machine verifier found no executable and ran zero checks. | Passed the versioned directory containing the executable to `--install-tree`. All six cases passed, including GPU smoke. This checks an unpacked install, without verifying a ZIP digest. |

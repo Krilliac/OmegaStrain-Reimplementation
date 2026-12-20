@@ -22,7 +22,10 @@ namespace omega::retail
 inline constexpr std::size_t kSkmVu1VertexCacheSlots = 38U;
 inline constexpr float kSkmPositionFixedScale = 1.0F / 256.0F;
 inline constexpr float kSkmNormalFixedScale = 1.0F / 256.0F;
-inline constexpr float kSkmUvFixedScale = 1.0F / 4096.0F;
+// Inferred from indexed UV endpoints and paired actor renders (see
+// docs/parity-ledger.md). The original sampler has not been calibrated.
+// Keep negative and tiled coordinates intact for the sampler.
+inline constexpr float kSkmUvFixedScale = 1.0F / 256.0F;
 
 struct SkmVisualMeshIR
 {

@@ -293,9 +293,9 @@ void TestSkmVisualMeshDecoder()
     // references cached slot 2 from chunk 0 + new slots 4, 5 to stitch 1 cross-chunk triangle!
     const std::vector<SynthVertex> c0_verts{
         {.x = 0, .y = 0, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 0, .v = 0},
-        {.x = 256, .y = 0, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 4096, .v = 0},
-        {.x = 0, .y = 256, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 0, .v = 4096},
-        {.x = 256, .y = 256, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 4096, .v = 4096},
+        {.x = 256, .y = 0, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 256, .v = 0},
+        {.x = 0, .y = 256, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 0, .v = 256},
+        {.x = 256, .y = 256, .z = 0, .nx = 0, .ny = 256, .nz = 0, .u = 256, .v = 256},
     };
     const std::vector<std::uint8_t> c0_strip{0x80U, 0x81U, 0x02U, 0x03U};
     const auto c0_payload = BuildSkmChunkPayload(
@@ -303,8 +303,8 @@ void TestSkmVisualMeshDecoder()
         c0_verts, {}, c0_strip);
 
     const std::vector<SynthVertex> c1_verts{
-        {.x = 512, .y = 0, .z = 0, .nx = 256, .ny = 0, .nz = 0, .u = 2048, .v = 0},
-        {.x = 512, .y = 256, .z = 0, .nx = 256, .ny = 0, .nz = 0, .u = 2048, .v = 4096},
+        {.x = 512, .y = 0, .z = 0, .nx = 256, .ny = 0, .nz = 0, .u = -128, .v = 64},
+        {.x = 512, .y = 256, .z = 0, .nx = 256, .ny = 0, .nz = 0, .u = 384, .v = 4096},
     };
     const std::vector<std::uint8_t> c1_strip{0x82U, 0x84U, 0x05U};
     // Retail V4-32 blend weights are stored in REVERSE sub-batch order (N-1..0), each padded
@@ -333,8 +333,15 @@ void TestSkmVisualMeshDecoder()
             "SKM decode produces exact vertex/triangle/header counts across cached chunks");
         Check(decoded->positions[1] == asset::Float3IR{1.0F, 0.0F, 0.0F} &&
                   decoded->positions[4] == asset::Float3IR{2.0F, 0.0F, 0.0F} &&
-                  decoded->uvs[3][0] == 1.0F && decoded->uvs[3][1] == 1.0F,
-            "SKM positions and UVs decode with exact fixed-point scaling");
+                  decoded->uvs.size() == 6U &&
+                  decoded->uvs[1] == std::array<float, 2>{1.0F, 0.0F} &&
+                  decoded->uvs[2] == std::array<float, 2>{0.0F, 1.0F} &&
+                  decoded->uvs[3] == std::array<float, 2>{1.0F, 1.0F},
+            "SKM positions and UVs span one unit at 256 fixed-point steps");
+        Check(decoded->uvs.size() == 6U &&
+                  decoded->uvs[4] == std::array<float, 2>{-0.5F, 0.25F} &&
+                  decoded->uvs[5] == std::array<float, 2>{1.5F, 16.0F},
+            "SKM preserves signed fractions and tiling across the next chunk");
         Check(decoded->skin_influences[4].used_influences == 2U &&
                   decoded->skin_influences[4].joint_indices[0] == 2U &&
                   decoded->skin_influences[4].joint_indices[1] == 1U &&

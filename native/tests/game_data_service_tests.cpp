@@ -3649,8 +3649,8 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1]) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2]) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + (pt[0] == pts[0][0] ? -128 : 256)));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + (pt[2] == pts[0][2] ? 0 : 256)));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
         }
@@ -3931,8 +3931,8 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(py)) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(pz)) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + ((i & 1U) != 0U ? 192 : 64)));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + ((i & 2U) != 0U ? 192 : 64)));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
         }
@@ -4040,6 +4040,11 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       v_0_0->model.mesh.positions.size() == 36U &&
                       v_0_1->model.mesh.positions.size() == 40U,
                 "PackAgentVariant(0, 1) swaps 1-part HEAD_A for 2-part HEAD_B cluster on Suit A");
+            Check(v_0_1->part_uvs.size() == 40U &&
+                      v_0_1->part_uvs.front() == std::array<float, 2>{-0.5F, 0.0F} &&
+                      v_0_1->part_uvs[35U] == std::array<float, 2>{1.0F, 1.0F} &&
+                      v_0_1->part_uvs[36U] == std::array<float, 2>{-0.5F, 0.0F},
+                "body and swapped head parts preserve signed UVs across part boundaries");
             const auto v_0_2 = svc->LoadSkinnedActorBundle(
                 "MINSK", {}, omega::content::PackAgentVariant(0U, 2U));
             Check(v_0_2 && v_0_2->model.mesh.positions == v_0_0->model.mesh.positions &&
@@ -4359,6 +4364,12 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                               (*skl_tx)[2].archetype ==
                                   omega::content::WeaponMeshArchetype::Carbine,
                         "LoadWeaponPreviewMeshes prioritizes Marksman/Carbine over SMG in Slot 0 and resolves .SKL-bound shared atlas .TDX");
+
+                    Check(skl_tx && skl_tx->size() == 3U && (*skl_tx)[1].texture &&
+                              (*skl_tx)[1].uvs.size() >= 32U &&
+                              (*skl_tx)[1].uvs[27U] == std::array<float, 2>{0.75F, 0.75F} &&
+                              (*skl_tx)[1].uvs[28U] == std::array<float, 2>{0.25F, 0.25F},
+                        "shared weapon atlas preserves fractional UVs across mesh parts");
 
                     const auto gun_over_prop = sort_svc->LoadWeaponPreviewMeshes("BELARUS2", 3U);
                     Check(gun_over_prop.has_value() && gun_over_prop->size() == 3U &&
