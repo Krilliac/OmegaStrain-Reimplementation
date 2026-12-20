@@ -1090,7 +1090,8 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                 blend_mode_flag = 1.0F;
             }
             const FragUniforms frag_uniforms{
-                .fog_color_and_cutout = {fog_r, fog_g, fog_b, cutout_threshold},
+                .fog_color_and_cutout = {
+                    fog_r, fog_g, fog_b, draw.disable_alpha_cutout ? 0.0F : cutout_threshold},
                 .fog_range_and_strength =
                     {fog_near, fog_far, fog_strength, draw.fog_enabled ? 1.0F : 0.0F},
                 .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},

@@ -607,14 +607,15 @@ struct OmegaAppTestAccess final
             mesh_count >= 2U &&
             mesh_cmds[0U].texture == *uploaded &&
             mesh_cmds[0U].object_to_clip == asset::kIdentityMatrix4x4IR &&
-            !mesh_cmds[0U].fog_enabled &&
+            !mesh_cmds[0U].fog_enabled && mesh_cmds[0U].disable_alpha_cutout &&
+            !mesh_cmds[1U].disable_alpha_cutout &&
             std::isfinite(mesh_cmds[1U].normal_yaw_radians);
         const auto atm = app.CurrentRenderAtmosphere();
         const bool atm_neutral =
             atm.enhanced_lighting_strength == 0.0F &&
             atm.filmic_tonemap_strength == 0.0F &&
             atm.point_light_count == 0U &&
-            atm.alpha_cutout_threshold == 0.0F;
+            atm.alpha_cutout_threshold == 0.50F;
         const bool clear_default =
             app.CurrentRenderClearColor() == runtime::kDefaultRenderClearColor;
 

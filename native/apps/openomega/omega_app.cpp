@@ -20920,7 +20920,7 @@ runtime::RenderSceneAtmosphere OmegaApp::CurrentRenderAtmosphere() const noexcep
     if (CreateAgentTurntableActive())
     {
         runtime::RenderSceneAtmosphere atm{};
-        atm.alpha_cutout_threshold = 0.0F;
+        atm.alpha_cutout_threshold = 0.50F;
         return atm;
     }
     if (!RetailPreviewActive() &&
@@ -34020,7 +34020,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
                 return;
             }
             auto actor_bundle = content_->game_data->LoadSkinnedActorBundle(
-                level_code, {}, active_agent_variant_index_);
+                level_code, {}, active_agent_variant_index_, content::ActorClipSource::CreationPreview);
             if (!actor_bundle)
             {
                 if (!slot->actor_gpu.valid())
@@ -34094,6 +34094,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
             .texture = retail_front_end_texture_,
             .address_mode = runtime::RenderMeshAddressMode::Clamp,
             .fog_enabled = false,
+            .disable_alpha_cutout = true,
         });
         for (const UploadedIsoActorPart& part : slot->actor_gpu.parts)
         {

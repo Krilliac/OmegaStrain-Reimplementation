@@ -1692,7 +1692,8 @@ struct GameDataService::Impl
 {
     [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError> LoadActorFromScopes(
         const std::string& level, std::string_view model_stem,
-        std::uint32_t variant, std::string_view creation_preset) const;
+        std::uint32_t variant, std::string_view creation_preset,
+        ActorClipSource clips = ActorClipSource::Gameplay) const;
 
     GameDataIdentity identity;
     vfs::VirtualFileSystem files;
@@ -5260,7 +5261,7 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::ScanLevelAudi
 
 std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkinnedActorBundle(
     const std::string_view level_code, const std::string_view model_stem,
-    const std::uint32_t agent_variant_index) const
+    const std::uint32_t agent_variant_index, const ActorClipSource clip_source) const
 {
     if (!impl_)
     {
@@ -5281,7 +5282,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     {
         const auto preset = body == 0U ? "MALE" : "FEMALE";
         auto actor = impl_->LoadActorFromScopes(
-            *normalized_level, model_stem, agent_variant_index, preset);
+            *normalized_level, model_stem, agent_variant_index, preset, clip_source);
         if (actor || actor.error().code != GameDataErrorCode::MissingRequiredFile)
             return actor;
     }
@@ -5290,7 +5291,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
 std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::LoadActorFromScopes(
     const std::string& level, const std::string_view model_stem,
-    const std::uint32_t agent_variant_index, const std::string_view creation_preset) const
+    const std::uint32_t agent_variant_index, const std::string_view creation_preset,
+    const ActorClipSource clip_source) const
 {
     constexpr std::uint32_t kMaxHogDepth = 3U;
     constexpr std::size_t kMaxScopeFiles = 8192U;
@@ -5380,9 +5382,12 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             return;
         if (!creation_preset.empty())
         {
-            // Use gameplay animations, but never fill missing clothing or
-            // skeleton bindings from a coincidentally named level member.
-            if (reading_creation ? ext == ".SKA" : ext != ".SKA")
+            // The turntable may use a dedicated idle. Keep it out of gameplay
+            // and never fill missing creation parts from a level member.
+            if (reading_creation && ext == ".SKA" &&
+                (clip_source != ActorClipSource::CreationPreview || !stem.ends_with("IDLE")))
+                return;
+            if (!reading_creation && ext != ".SKA")
                 return;
             if (ext == ".SKL" && (stem != creation_preset || vfs_path != member_name))
                 return;
@@ -5513,6 +5518,11 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                 return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
                     "no unique front-end preset and skeleton"));
         }
+        // Do not guess between ambiguous menu clips. Ordinary gameplay clips
+        // remain available if the unique idle is missing or incompatible.
+        if (ska_refs.size() > 1U)
+            ska_refs.clear();
+        const bool has_creation_idle = !ska_refs.empty();
         // Level scope first (highest precedence for explicit model_stem overrides), then shared
         // scopes (COMMON on retail disc, SHARED for synthetic fixtures).
         scan_scope("GAMEDATA/" + level, false);
@@ -5957,6 +5967,9 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                     ska->ToCookedAnimationClipIR(clip_name, clip_joint_count, true));
                 return true;
             };
+
+            if (has_creation_idle && try_load_ska_index(0U, false))
+                return bundle;
 
             // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim, downed).
             // Standing roles (0, 1, 3) require upright frame-0 FK posture first, falling back

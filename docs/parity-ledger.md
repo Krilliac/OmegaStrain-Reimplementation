@@ -167,6 +167,21 @@ vertex processor or a matched original draw.
   Neither run bound weapons to textures, so the mounted check cannot establish
   weapon material fidelity. Synthetic tests cover a textured multipart atlas.
 
+### Create Agent pose and transparency
+
+The turntable now requests the unique front-end idle for a creation preset.
+It rotates the model in the first frame of that pose. It does not advance
+the skeletal animation. Missing, ambiguous or undecodable idle data uses
+the prior clip selection. Ordinary gameplay still requests gameplay clips.
+Synthetic tests distinguish clips of the same name by duration.
+
+The preview uses a 0.50 cutout threshold on actor draws. Its precomposited
+backdrop explicitly disables this threshold. On both presets, a 1280×896
+frame-five comparison with the preceding build confined all changes to the
+character area. The first face now looks clean-shaven and the arms rest
+beside the body. Switching the first two face choices changed no pixels
+from row 300 downward. Exact lighting and animation parity remain open.
+
 ### New Agent appearance isolation
 
 After successful navigation from the title into Create Agent, begin with
@@ -253,6 +268,8 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Preview diagnostic | MSVC rejected the initial temporary environment lookup with C4996. Overlapping patch context rejected the first correction. | Combined the hunks and used a checked lookup for the trial. Removed diagnostic switches before the production build. |
+| 2026-12-20 | Preview layers | A gameplay pose produced a leaning preview. Disabling alpha cutout made transparent regions look like a beard. A scene-wide threshold removed much of the menu, and the neutral bind pose spread both arms. | Use the front-end idle and exempt the opaque backdrop from actor cutout. Verified both preset screenshots. |
 | 2026-12-20 | Face rotation | The previous selector routed all alternate heads to the shared outfit catalog. Initial test build stopped before compilation at 1.2 GiB free RAM. | After memory recovered, Debug core and mounted actor tests passed. All 24 choices across the two creation presets kept their respective model, UVs, normals and range bindings while changing only the selected face material. |
 | 2026-12-20 | Front-end preset | The first lookup assumed a loose skeleton and still selected the white coat. | Kept the loose manifest requirement and accepted its matching archived rig. Both presets rendered in Release. Debug core, textured-scene and actor checks passed. |
 | 2026-12-20 | New Agent selection | Two synthetic navigation assertions failed. A previous selection entered New Agent unchanged and an abandoned edit persisted after Back. | Save the previous selection only when navigation succeeds, restore it on cancellation and clear the snapshot on deployment. The same navigation and deployment tests passed. |

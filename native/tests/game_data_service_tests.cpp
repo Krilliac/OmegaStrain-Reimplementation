@@ -4502,7 +4502,27 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             member.name.ends_with(".TDX"))
             creation_parts.push_back(member);
     }
+    // Four synthetic frames with 21 identity rotations each. Use different
+    // sampling intervals to distinguish same-named menu and gameplay clips.
+    const auto make_idle = [&](float dt) {
+        std::vector<std::byte> bytes(112U, std::byte{0});
+        WriteU32(bytes, 0U, 3U);
+        WriteU32(bytes, 4U, 4U);
+        WriteU32(bytes, 8U, 88U);
+        WriteU32(bytes, 12U, std::bit_cast<std::uint32_t>(dt));
+        WriteU32(bytes, 16U, 1U);
+        WriteU32(bytes, 32U, 0x1FFFFFU);
+        for (unsigned frame = 0; frame < 4U; ++frame)
+        {
+            for (unsigned word = 0; word < 88U; ++word)
+                push_f32(bytes, word >= 4U && word % 4U == 3U ? 1.0F : 0.0F);
+        }
+        return bytes;
+    };
+    const auto idle_path = frontend / "MENU_IDLE.SKA";
     const bool creation_ready = !dir_error &&
+        WriteBytes(idle_path, make_idle(0.125F)) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "MENU_IDLE.SKA", make_idle(0.25F)) &&
         WriteBytes(frontend / "FEMALE.SKL", preset("FEMALE.SKEL", "ALT_TORSO")) &&
         WriteBytes(frontend / "MALE.SKL", preset("MALE.SKEL", "SA_TORSO1")) &&
         WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
@@ -4521,6 +4541,19 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       first->model.skeleton->joints[9].local_bind_transform.row_major[11] !=
                           second->model.skeleton->joints[9].local_bind_transform.row_major[11],
                 "both starting selections use the matching archived front-end rig and parts");
+            for (const auto selection : {0U, 1U})
+            {
+                const auto& game = selection == 0U ? first : second;
+                const auto menu = catalog->LoadSkinnedActorBundle("MINSK", {}, selection,
+                    omega::content::ActorClipSource::CreationPreview);
+                Check(game && menu && game->model == menu->model &&
+                          game->part_textures == menu->part_textures &&
+                          game->clips.size() == 1U && menu->clips.size() == 1U &&
+                          game->clips.front().duration_seconds == 0.75F &&
+                          menu->clips.front().duration_seconds == 0.375F &&
+                          menu->clips.front().joint_count == 21U,
+                    "creation pose uses the menu idle and preserves the gameplay clip set");
+            }
             const auto named = catalog->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
             const auto modular = catalog->LoadSkinnedActorBundle(
                 "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
@@ -4528,6 +4561,34 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       modular->model.mesh.positions.front().x == 0.0F &&
                       !catalog->LoadSkinnedActorBundle("MINSK", "ALT_TORSO"),
                 "named actors and alternate heads stay in level and shared scopes");
+        }
+    }
+    {
+        const bool corrupted = WriteText(idle_path, "bad test clip");
+        auto fallback = omega::content::GameDataService::Open({.root = root});
+        Check(corrupted && fallback, "invalid menu clip fixture mounts");
+        if (fallback)
+        {
+            const auto menu = fallback->LoadSkinnedActorBundle("MINSK", {}, 0U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(menu && menu->clips.size() == 1U &&
+                      menu->clips[0].duration_seconds == 0.75F &&
+                      menu->model.mesh.positions.front().x == 3.0F,
+                "bad menu idle retains the preset and falls back to gameplay idle");
+        }
+    }
+    {
+        const bool duplicate = WriteBytes(idle_path, make_idle(0.125F)) &&
+            WriteBytes(frontend / "SECOND_IDLE.SKA", make_idle(0.0625F));
+        auto ambiguous = omega::content::GameDataService::Open({.root = root});
+        Check(duplicate && ambiguous, "ambiguous menu clips fixture mounts");
+        if (ambiguous)
+        {
+            const auto menu = ambiguous->LoadSkinnedActorBundle("MINSK", {}, 1U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(menu && menu->clips.size() == 1U &&
+                      menu->clips.front().duration_seconds == 0.75F,
+                "multiple menu idles fall back without choosing by directory order");
         }
     }
     // A numbered front-end head binding uses alternatives from the same

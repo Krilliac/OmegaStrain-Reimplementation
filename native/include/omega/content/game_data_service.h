@@ -163,6 +163,13 @@ struct LoadedActorPartRange
     [[nodiscard]] constexpr bool operator==(const LoadedActorPartRange&) const noexcept = default;
 };
 
+// Only the creation turntable requests a dedicated menu idle.
+enum class ActorClipSource : std::uint8_t
+{
+    Gameplay,
+    CreationPreview,
+};
+
 // Owned skinned/animated actor bundle decoded dynamically from mounted retail archives
 // (.SKL -> .SKEL/.BON/.SKM/.TDX + bounded .SKA animation clips). Provisional diagnostic
 // reconstruction; makes zero retail gameplay or rendering parity claims.
@@ -529,7 +536,8 @@ public:
     [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
     LoadSkinnedActorBundle(std::string_view level_code,
                            std::string_view model_stem = {},
-                           std::uint32_t agent_variant_index = 0U) const;
+                           std::uint32_t agent_variant_index = 0U,
+                           ActorClipSource clips = ActorClipSource::Gameplay) const;
 
     // [any worker thread after Open(); thread-safe]
     // Discovers and decodes up to `max_weapons` compact non-humanoid standalone .SKM meshes
