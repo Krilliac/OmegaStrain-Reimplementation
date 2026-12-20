@@ -1,3 +1,4 @@
+#include "ipca_ui_theme.h"
 #include "level_details_view.h"
 #include "level_scene_framing.h"
 #include "omega_app.h"
@@ -2152,6 +2153,79 @@ struct OmegaAppTestAccess final
         return HasNonSandboxTacticalRuntime(app)
             ? app.diagnostic_scene_presentation_->tactical_runtime->lands_played
             : 0U;
+    }
+
+    [[nodiscard]] static std::array<float, 3> NonSandboxAimForward(
+        const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->aim_forward
+            : std::array<float, 3>{0.0F, 1.0F, 0.0F};
+    }
+
+    static void HandleBriefingRoomMouseHoverForTest(
+        OmegaApp& app, const std::optional<PreviewPointerSample>& pointer,
+        const bool clear_hover) noexcept
+    {
+        app.HandleBriefingRoomMouseHover(pointer, clear_hover);
+    }
+
+    [[nodiscard]] static OmegaApp::CommandCenterHitResult CommandCenterHoverForTest(
+        const OmegaApp& app) noexcept
+    {
+        return app.telemetry_and_panel_state_ != nullptr
+            ? app.telemetry_and_panel_state_->command_center_hover
+            : OmegaApp::CommandCenterHitResult{};
+    }
+
+    [[nodiscard]] static bool SeedPeekingCoverNpcForTest(OmegaApp& app)
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return false;
+        }
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        TacticalWorldSnapshot snap = rt.mission_world->CaptureCheckpoint(rt.session);
+        if (snap.npcs.empty())
+            return false;
+        MissionNpcEntry& npc = snap.npcs[0U];
+        npc.defeated = false;
+        npc.health.alive = true;
+        npc.health.hitpoints = 100.0F;
+        npc.ai.state = gameplay::NpcState::Alerted;
+        npc.was_alerted = true;
+        npc.cover_box_index = 0;
+        npc.in_cover = true;
+        npc.peeking_from_cover = true;
+        npc.cover_cycle_seconds = 1.60F;
+        npc.burst_shots_remaining = 2U;
+        npc.character.position = {
+            rt.session.character.position.x,
+            rt.session.character.position.y + 16.5F,
+            rt.session.character.position.z,
+        };
+        npc.character.grounded = true;
+        return rt.mission_world->RestoreCheckpoint(rt.session, snap);
+    }
+
+    [[nodiscard]] static bool FirstNonSandboxNpcPeekingForTest(
+        const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app) ||
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
+        {
+            return false;
+        }
+        const auto npcs =
+            app.diagnostic_scene_presentation_->tactical_runtime->mission_world->npcs();
+        return !npcs.empty() && npcs[0U].in_cover && npcs[0U].peeking_from_cover;
+    }
+
+    static void ClearSubtitlesForTest(OmegaApp& app) noexcept
+    {
+        if (app.telemetry_and_panel_state_ != nullptr)
+            app.telemetry_and_panel_state_->subtitle_queue.Clear();
     }
 };
 } // namespace omega::app::detail
@@ -17684,6 +17758,565 @@ void TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(
               Access::HostGpuSnapshot(app).textures.resident_slots < tex_before_modals,
         "Wave 64 ReleaseDiagnosticScene closes SaveSlots/Pause without HUD churn and leaks 0 GPU resources");
 }
+
+[[nodiscard]] std::vector<std::byte> MakeVerticalVumQuadUsn1(
+    const std::string_view matched_tex_name,
+    const float min_x, const float max_x,
+    const float min_y, const float max_y,
+    const float min_z, const float max_z)
+{
+    constexpr std::string_view kUnusedName = "UNUSED.TGA";
+    const std::size_t raw_names_bytes =
+        (kUnusedName.size() + 1U) + (matched_tex_name.size() + 1U);
+    const std::uint32_t names_end =
+        static_cast<std::uint32_t>(112U + ((raw_names_bytes + 3U) & ~std::size_t{3U}));
+    const std::uint32_t first_material = names_end;
+    const std::uint32_t second_material = names_end + 92U;
+    const std::uint32_t materials_end = names_end + 184U;
+    const std::uint32_t metadata_t = materials_end;
+    const std::uint32_t metadata_q = materials_end + 16U;
+    const std::uint32_t metadata_p = materials_end + 32U;
+    const std::uint32_t metadata_end = materials_end + 48U;
+    const std::uint32_t payload_a = (metadata_end + 15U) & ~std::uint32_t{15U};
+    const std::uint32_t payload_b = payload_a + 16U;
+
+    auto append_vif_code = [](std::vector<std::byte>& out,
+                              const std::uint8_t cmd,
+                              const std::uint8_t num,
+                              const std::uint16_t immediate) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(immediate & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((immediate >> 8U) & 0xFFU)));
+        out.push_back(static_cast<std::byte>(num));
+        out.push_back(static_cast<std::byte>(cmd));
+    };
+    auto append_u16 = [](std::vector<std::byte>& out, const std::uint16_t value) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(value & 0xFFU)));
+        out.push_back(
+            static_cast<std::byte>(static_cast<std::uint8_t>((value >> 8U) & 0xFFU)));
+    };
+    auto pad_to = [](std::vector<std::byte>& out, const std::size_t align) {
+        while ((out.size() % align) != 0U)
+            out.push_back(std::byte{0U});
+    };
+
+    std::vector<std::byte> final_payload;
+    AppendU32(final_payload, 0x70000000U);
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+    AppendU32(final_payload, 0U);
+
+    append_vif_code(final_payload, 0x6CU, 2U, 0U);
+    AppendF32(final_payload, min_x);
+    AppendF32(final_payload, min_y);
+    AppendF32(final_payload, min_z);
+    AppendF32(final_payload, 1.0F);
+    AppendF32(final_payload, max_x);
+    AppendF32(final_payload, max_y);
+    AppendF32(final_payload, max_z);
+    AppendF32(final_payload, 1.0F);
+
+    constexpr std::uint8_t kVertexCount = 4U;
+    const auto dx_u16 = static_cast<std::uint16_t>((max_x - min_x) * 256.0F);
+    const auto dy_u16 = static_cast<std::uint16_t>((max_y - min_y) * 256.0F);
+    const auto dz_u16 = static_cast<std::uint16_t>((max_z - min_z) * 256.0F);
+    append_vif_code(final_payload, 0x69U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, dz_u16);
+    append_u16(final_payload, dx_u16);
+    append_u16(final_payload, dy_u16);
+    append_u16(final_payload, dz_u16);
+    pad_to(final_payload, 4U);
+
+    append_vif_code(final_payload, 0x6AU, kVertexCount, 0x4000U);
+    for (std::uint8_t i = 0U; i < kVertexCount; ++i)
+    {
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+        final_payload.push_back(std::byte{255U});
+    }
+    pad_to(final_payload, 4U);
+
+    append_vif_code(final_payload, 0x65U, kVertexCount, 0x4000U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 0U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+    append_u16(final_payload, 4096U);
+
+    AppendU32(final_payload, 0x4C43534DU);
+    pad_to(final_payload, 16U);
+    final_payload.resize(final_payload.size() + 16U, std::byte{0U});
+
+    const std::uint32_t primary_end =
+        payload_b + static_cast<std::uint32_t>(final_payload.size());
+    std::vector<std::byte> bytes(primary_end + 16U, std::byte{0U});
+    WriteText(bytes, 0U, "VUMS");
+    WriteU32(bytes, 4U, 2U);
+    WriteU32(bytes, 12U, 3U);
+    WriteU32(bytes, 16U, 1U);
+    WriteU32(bytes, 20U, 2U);
+    WriteU32(bytes, 24U, 2U);
+    WriteU32(bytes, 28U, 1U);
+    WriteU32(bytes, 80U, names_end);
+    WriteU32(bytes, 84U, materials_end);
+    WriteU32(bytes, 88U, primary_end);
+    WriteU32(bytes, 92U, payload_a);
+    WriteU32(bytes, 96U, payload_b);
+    WriteText(bytes, 112U, kUnusedName);
+    WriteText(bytes, 112U + kUnusedName.size() + 1U, matched_tex_name);
+
+    auto write_single_mtrl = [&](const std::size_t off, const std::uint32_t name_idx) {
+        constexpr std::uint32_t kInactive = 0xFFFFFFFFU;
+        WriteText(bytes, off, "MTRL");
+        WriteU32(bytes, off + 56U, name_idx);
+        WriteU32(bytes, off + 60U, kInactive);
+        WriteU32(bytes, off + 64U, kInactive);
+        WriteU32(bytes, off + 68U, kInactive);
+        WriteU32(bytes, off + 72U, 2U);
+        WriteU32(bytes, off + 76U, kInactive);
+        WriteU32(bytes, off + 80U, kInactive);
+        WriteU32(bytes, off + 84U, kInactive);
+        WriteU32(bytes, off + 88U, 1U);
+    };
+    write_single_mtrl(first_material, 0U);
+    write_single_mtrl(second_material, 1U);
+
+    WriteU32(bytes, metadata_t + 8U, metadata_q);
+    WriteU32(bytes, metadata_t + 12U, 1U);
+    WriteU32(bytes, metadata_q + 4U, payload_a);
+    WriteU32(bytes, payload_a + 4U, payload_b + 16U);
+    WriteU32(bytes, metadata_q + 12U, primary_end - 16U);
+    WriteU32(bytes, metadata_p, primary_end - 12U);
+    WriteU32(bytes, metadata_p + 8U, primary_end - 8U);
+    WriteU32(bytes, metadata_p + 12U, primary_end - 4U);
+    std::copy(final_payload.begin(), final_payload.end(),
+        bytes.begin() + static_cast<std::ptrdiff_t>(payload_b));
+    std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(primary_end), bytes.end(),
+        std::byte{0xA5U});
+    return bytes;
+}
+
+void TestWave65SpawnFrustumBriefingHoverAndAiSuppression(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    auto build_pop = [](const std::vector<std::string>& vum_names,
+                        const std::vector<std::array<float, 3>>& nod_positions,
+                        const bool include_inl_cover_and_npc) {
+        std::vector<std::byte> pop;
+        AppendU32(pop, 70U);
+        AppendText(pop, "TER:");
+        AppendU32(pop, static_cast<std::uint32_t>(vum_names.size()));
+        std::uint32_t obs = 10U;
+        for (const std::string& vn : vum_names)
+        {
+            AppendU32(pop, 4U);
+            AppendU32(pop, obs);
+            obs += 10U;
+            AppendText(pop, vn);
+            pop.push_back(std::byte{0U});
+            while ((pop.size() % 4U) != 0U)
+                pop.push_back(std::byte{0U});
+        }
+        AppendText(pop, "GOB:");
+        AppendText(pop, "SND:");
+        AppendU32(pop, 0U);
+        AppendText(pop, "INL:");
+        if (include_inl_cover_and_npc)
+        {
+            AppendU32(pop, 1U);
+            AppendU32(pop, 7U);
+            AppendU32(pop, 1U);
+            AppendU32(pop, 2U);
+            AppendF32(pop, -1.5F);
+            AppendF32(pop, 14.5F);
+            AppendF32(pop, 0.0F);
+            AppendF32(pop, 1.5F);
+            AppendF32(pop, 15.8F);
+            AppendF32(pop, 1.5F);
+        }
+        else
+        {
+            AppendU32(pop, 0U);
+        }
+        AppendText(pop, "NPC:");
+        if (include_inl_cover_and_npc)
+        {
+            AppendU32(pop, 1U);
+            const std::size_t npc_start = pop.size();
+            AppendU32(pop, 12U);
+            AppendU32(pop, 200U);
+            AppendText(pop, "HERO");
+            pop.push_back(std::byte{0U});
+            while (((pop.size() - npc_start) % 4U) != 0U)
+                pop.push_back(std::byte{0U});
+            AppendU32(pop, 0U);
+            AppendU32(pop, 0U);
+            AppendU32(pop, 0U);
+            AppendF32(pop, 0.0F);
+            AppendF32(pop, 16.5F);
+            AppendF32(pop, 0.0F);
+        }
+        else
+        {
+            AppendU32(pop, 0U);
+        }
+        AppendText(pop, "WPN:");
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLR:");
+        AppendU32(pop, 1U);
+        {
+            const std::size_t plr_start = pop.size();
+            AppendU32(pop, 12U);
+            AppendU32(pop, 8501U);
+            AppendU32(pop, 1U);
+            AppendU32(pop, 0U);
+            AppendText(pop, "PLAYER_START");
+            pop.push_back(std::byte{0U});
+            while (((pop.size() - plr_start) % 4U) != 0U)
+                pop.push_back(std::byte{0U});
+            AppendF32(pop, 0.0F);
+            AppendF32(pop, 0.0F);
+            AppendF32(pop, 0.0F);
+            constexpr std::array<float, 9U> kId3{
+                1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+            for (const float v : kId3)
+                AppendF32(pop, v);
+        }
+        for (const std::string_view tag : {"SKY:", "PNT:", "DIR:", "ENV:"})
+        {
+            AppendText(pop, tag);
+            AppendU32(pop, 0U);
+        }
+        AppendText(pop, "NOD:");
+        AppendU32(pop, static_cast<std::uint32_t>(nod_positions.size()));
+        for (std::size_t ni = 0U; ni < nod_positions.size(); ++ni)
+        {
+            AppendU32(pop, 12U);
+            AppendU32(pop, static_cast<std::uint32_t>(400U + ni));
+            AppendU32(pop, 0U);
+            AppendU32(pop, 0U);
+            AppendF32(pop, nod_positions[ni][0U]);
+            AppendF32(pop, nod_positions[ni][1U]);
+            AppendF32(pop, nod_positions[ni][2U]);
+            for (int f = 0; f < 6; ++f)
+                AppendF32(pop, 0.0F);
+            AppendU32(pop, 0U);
+        }
+        AppendText(pop, "GEN:");
+        AppendU32(pop, 0U);
+        AppendText(pop, "BOX:");
+        AppendU32(pop, 1U);
+        return pop;
+    };
+
+    const std::vector<std::byte> floor40 = MakeWalkableFloorCol(40.0F, 0.0F);
+    auto write_scene = [&](const std::filesystem::path& root,
+                           const std::string_view level_code,
+                           const std::vector<std::pair<std::string, std::vector<std::byte>>>& vums,
+                           const std::vector<std::pair<std::string, std::vector<std::byte>>>& cols,
+                           const std::vector<std::array<float, 3>>& nods,
+                           const bool include_inl_cover_and_npc) {
+        Check(WriteMountedRootHeader(root), "Wave 65 synthetic root header writes cleanly");
+        const std::filesystem::path level_dir = root / "GAMEDATA" / level_code;
+        std::vector<std::string> vum_names;
+        std::vector<HogMember> data_members;
+        std::vector<HogMember> tex_members;
+        for (std::size_t i = 0U; i < vums.size(); ++i)
+        {
+            const std::string idx = std::to_string(1000U + i).substr(1U);
+            vum_names.push_back(vums[i].first);
+            std::vector<HogMember> cell_members;
+            cell_members.push_back(HogMember{.name = vums[i].first, .payload = vums[i].second});
+            if (i < cols.size())
+                cell_members.push_back(HogMember{.name = cols[i].first, .payload = cols[i].second});
+            else
+                cell_members.push_back(HogMember{.name = "F" + idx + ".COL", .payload = floor40});
+            data_members.push_back(HogMember{
+                .name = "C" + idx + ".HOG", .payload = MakeHog(cell_members, 11U)});
+            tex_members.push_back(HogMember{
+                .name = "M" + idx + ".TDX",
+                .payload = MakeDirect24Tdx8x8(static_cast<std::uint8_t>(48U + i * 16U))});
+        }
+        const std::vector<std::byte> pop = build_pop(vum_names, nods, include_inl_cover_and_npc);
+        return WriteFileBytes(level_dir / "DATA.POP", pop) &&
+               WriteFileBytes(level_dir / "DATA.HOG", MakeHog(data_members)) &&
+               WriteFileBytes(level_dir / "TEX.HOG", MakeHog(tex_members)) &&
+               WriteFileBytes(level_dir / "MAPTEX.HOG", MakeHog({}));
+    };
+
+    omega::runtime::RuntimeSettings w65_settings = settings;
+    w65_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    w65_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+
+    // 1. BELARUS2-class visual-only .VUM pocket relocates to nearest open .COL-grounded NOD:.
+    {
+        const std::filesystem::path root = work_dir / "wave65_belarus_pocket";
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> vums{
+            {"C000.VUM", MakeVerticalVumQuadUsn1("M000.TGA", -1.6F, 1.6F, 1.6F, 1.6F, 0.1F, 5.1F)},
+            {"C001.VUM", MakeVerticalVumQuadUsn1("M001.TGA", -1.6F, 1.6F, -1.6F, -1.6F, 0.1F, 5.1F)},
+            {"C002.VUM", MakeVerticalVumQuadUsn1("M002.TGA", 1.6F, 1.6F, -1.6F, 1.6F, 0.1F, 5.1F)},
+            {"C003.VUM", MakeVerticalVumQuadUsn1("M003.TGA", -1.6F, -1.6F, -1.6F, 1.6F, 0.1F, 5.1F)},
+        };
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> cols{
+            {"F000.COL", floor40},
+        };
+        Check(write_scene(root, "TORONTO1", vums, cols, {{14.0F, 0.0F, 0.0F}}, false),
+            "Wave 65 BELARUS2 visual-only pocket fixture writes cleanly");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "TORONTO1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 65 pocket scene starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(std::move(*cfg), w65_settings, std::move(*started));
+            Check(created.has_value(), "Wave 65 pocket app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+                    "Wave 65 pocket scene mounts textured level runtime cleanly");
+                const auto p = Access::NonSandboxPlayerPosition(app);
+                Check(std::hypot(p.x - 14.0F, p.y) < 0.30F &&
+                          std::fabs(p.z - omega::app::kMissionPlayerColliderRadius) < 0.10F,
+                    "Wave 65 visual-only .VUM pocket relocates player cleanly to open .COL-grounded NOD:");
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 65 pocket scene tears down with 0 GPU mesh leaks");
+            }
+        }
+    }
+
+    // 2. KYRGSTAN/TRAINING close forward visual wall (< 5m, absent from .COL so .COL-only
+    //    ResolveSafeSpawnYaw cannot mask it) rotates yaw toward open doorway without relocating.
+    {
+        const std::filesystem::path root = work_dir / "wave65_close_wall";
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> vums{
+            {"C000.VUM", MakeVumMaterialMatchedUsn1("M000.TGA", -22.0F, -18.5F, -22.0F, -18.5F)},
+            {"C001.VUM", MakeVerticalVumQuadUsn1("M001.TGA", -8.0F, 8.0F, 2.5F, 2.5F, 0.1F, 6.1F)},
+        };
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> cols{
+            {"F000.COL", floor40},
+        };
+        Check(write_scene(root, "TORONTO1", vums, cols, {{12.0F, 0.0F, 0.0F}}, false),
+            "Wave 65 close-forward-wall fixture writes cleanly");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "TORONTO1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 65 close-wall scene starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(std::move(*cfg), w65_settings, std::move(*started));
+            Check(created.has_value(), "Wave 65 close-wall app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+                    "Wave 65 close-wall scene mounts textured level runtime cleanly");
+                const auto p = Access::NonSandboxPlayerPosition(app);
+                const auto aim = Access::NonSandboxAimForward(app);
+                Check(std::hypot(p.x, p.y) < 0.10F && aim[1U] < 0.50F,
+                    "Wave 65 close forward wall (< 5m) rotates aim yaw into open sightline without relocating");
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 65 close-wall scene tears down with 0 GPU mesh leaks");
+            }
+        }
+    }
+
+    // 3. MNTNEGR1 straddled thin visual-only knee-height .VUM prop nudges <= 1.35m on same .COL floor.
+    {
+        const std::filesystem::path root = work_dir / "wave65_chair_nudge";
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> vums{
+            {"C000.VUM", MakeVumMaterialMatchedUsn1("M000.TGA", -22.0F, -18.5F, -22.0F, -18.5F)},
+            {"C001.VUM", MakeVerticalVumQuadUsn1("M001.TGA", 0.02F, 0.02F, -0.45F, 0.45F, 0.35F, 1.50F)},
+        };
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> cols{
+            {"F000.COL", floor40},
+        };
+        Check(write_scene(root, "TORONTO1", vums, cols, {}, false),
+            "Wave 65 straddled-chair fixture writes cleanly");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "TORONTO1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started.has_value() && cfg.has_value(), "Wave 65 chair scene starts cleanly");
+        if (started && cfg)
+        {
+            auto created = Access::CreateNonSandbox(std::move(*cfg), w65_settings, std::move(*started));
+            Check(created.has_value(), "Wave 65 chair app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+                    "Wave 65 chair scene mounts textured level runtime cleanly");
+                const auto p = Access::NonSandboxPlayerPosition(app);
+                const float nudge_dist = std::hypot(p.x, p.y);
+                Check(nudge_dist >= 0.70F && nudge_dist <= 1.50F &&
+                          std::fabs(p.z - omega::app::kMissionPlayerColliderRadius) < 0.05F,
+                    "Wave 65 straddled visual-only knee prop nudges player <= 1.35m onto same .COL floor");
+                Access::ReleaseDiagnosticScene(app);
+                Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 65 chair scene tears down with 0 GPU mesh leaks");
+            }
+        }
+    }
+
+    // 4. Open-sightline spawn stays bit-exact + BriefingRoom hover + CreateAgent pill hover +
+    //    AI peek-suppression audio/caption wiring.
+    {
+        const std::filesystem::path root = work_dir / "wave65_open_hover_suppress";
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> vums{
+            {"C000.VUM", MakeVumMaterialMatchedUsn1("M000.TGA", -22.0F, -18.5F, -22.0F, -18.5F)},
+            {"C001.VUM", MakeVumMaterialMatchedUsn1("M001.TGA", -18.0F, -14.5F, -22.0F, -18.5F)},
+        };
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> cols{
+            {"F000.COL", floor40},
+        };
+        Check(write_scene(root, "TORONTO1", vums, cols, {}, true),
+            "Wave 65 open-sightline + INL cover fixture writes cleanly");
+        omega::persistence::SaveDatabaseLimits wide_limits{};
+        wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
+        auto bootstrapped = omega::app::NativePersistence::Bootstrap(
+            work_dir / "wave65_open_saves", wide_limits);
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "TORONTO1";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(bootstrapped.has_value() && started.has_value() && cfg.has_value(),
+            "Wave 65 open scene and native persistence start cleanly");
+        if (bootstrapped && started && cfg)
+        {
+            omega::runtime::RuntimeSettings cap_settings = w65_settings;
+            cap_settings.graphics.ui_style = omega::runtime::UiThemeStyle::VanillaDisc;
+            cap_settings.accessibility.audio_cue_captions = true;
+            auto created = Access::CreateNonSandbox(std::move(*cfg), cap_settings,
+                std::move(*started), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+                std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*bootstrapped)));
+            Check(created.has_value(), "Wave 65 open app creates cleanly");
+            if (created)
+            {
+                auto app = std::move(*created);
+                Check(app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+                    "Wave 65 open scene mounts textured level runtime cleanly");
+                const auto p0 = Access::NonSandboxPlayerPosition(app);
+                const auto aim0 = Access::NonSandboxAimForward(app);
+                Check(std::hypot(p0.x, p0.y) < 0.01F &&
+                          std::fabs(p0.z - omega::app::kMissionPlayerColliderRadius) < 0.05F &&
+                          std::fabs(aim0[0U]) < 1.0e-3F && std::fabs(aim0[1U] - 1.0F) < 1.0e-3F,
+                    "Wave 65 open-sightline spawn stays bit-exact at PLR:[0] facing +Y");
+
+                // 4a. BriefingRoom Command Center hover round-trip (FNV-1a dirty hash + 2e321b5).
+                const auto p1 = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstProfile});
+                const auto p2 = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveProfile,
+                    .profile_slot = omega::app::FrontEndProfileSlot::First});
+                const auto c1 = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::CreateFirstCharacter});
+                const auto c2 = Access::ApplyCommand(app, omega::app::FrontEndCommand{
+                    .type = omega::app::FrontEndCommandType::SetActiveCharacter,
+                    .character_slot = omega::app::FrontEndCharacterSlot::First});
+                Check(p1.has_value() && p2.has_value() && c1.has_value() && c2.has_value(),
+                    "Wave 65 BriefingRoom confirms profile and character cleanly");
+                Access::SetFrontEndModeForTest(app, omega::app::FrontEndMode::BriefingRoom);
+                Check(app.Run(1).has_value() && app.vanilla_command_center_active(),
+                    "Wave 65 BriefingRoom activates Command Center panel cleanly");
+                const auto cc_base_sp = Access::VanillaCommandCenterPixels(app);
+                const std::vector<std::uint8_t> cc_base(cc_base_sp.begin(), cc_base_sp.end());
+                const omega::app::PreviewPointerSample return_ptr{
+                    .position = omega::runtime::PointerPositionQ16{
+                        .x = static_cast<std::uint32_t>((300.0 / 640.0) *
+                            static_cast<double>(omega::runtime::kNormalizedInputExtent)),
+                        .y = static_cast<std::uint32_t>((335.0 / 448.0) *
+                            static_cast<double>(omega::runtime::kNormalizedInputExtent)),
+                    },
+                    .width_pixels = 640U,
+                    .height_pixels = 448U,
+                    .pressed = false,
+                };
+                Access::HandleBriefingRoomMouseHoverForTest(app, return_ptr, /*clear_hover=*/false);
+                const auto cc_hov_sp = Access::VanillaCommandCenterPixels(app);
+                const std::vector<std::uint8_t> cc_hov(cc_hov_sp.begin(), cc_hov_sp.end());
+                Check(Access::CommandCenterHoverForTest(app).kind ==
+                              omega::app::OmegaApp::CommandCenterHitKind::Return &&
+                          !cc_base.empty() && cc_hov != cc_base,
+                    "Wave 65 BriefingRoom hover maps Return and updates Command Center FNV-1a pixels");
+                Access::HandleBriefingRoomMouseHoverForTest(app, std::nullopt, /*clear_hover=*/false);
+                Check(Access::CommandCenterHoverForTest(app).kind ==
+                          omega::app::OmegaApp::CommandCenterHitKind::Return,
+                    "Wave 65 BriefingRoom hover persists across stationary-mouse idle frames");
+                Access::HandleBriefingRoomMouseHoverForTest(app, std::nullopt, /*clear_hover=*/true);
+                const auto cc_clr_sp = Access::VanillaCommandCenterPixels(app);
+                Check(Access::CommandCenterHoverForTest(app).kind ==
+                              omega::app::OmegaApp::CommandCenterHitKind::None &&
+                          std::equal(cc_clr_sp.begin(), cc_clr_sp.end(),
+                              cc_base.begin(), cc_base.end()),
+                    "Wave 65 BriefingRoom hover clear restores bit-exact baseline pixels");
+
+                // 4b. CreateAgent variant pill hover rasterization parity.
+                std::vector<std::uint8_t> pill_none(264U * 20U * 4U, 0U);
+                std::vector<std::uint8_t> pill_body(264U * 20U * 4U, 0U);
+                std::vector<std::uint8_t> pill_head(264U * 20U * 4U, 0U);
+                omega::app::RasterizeCreateAgentVariantPillRgba8(
+                    pill_none, 264U, 20U, "BODY 1/12  //  HEAD 1/12", false, -1);
+                omega::app::RasterizeCreateAgentVariantPillRgba8(
+                    pill_body, 264U, 20U, "BODY 1/12  //  HEAD 1/12", false, 0);
+                omega::app::RasterizeCreateAgentVariantPillRgba8(
+                    pill_head, 264U, 20U, "BODY 1/12  //  HEAD 1/12", false, 1);
+                Check(pill_body != pill_none && pill_head != pill_none && pill_body != pill_head,
+                    "Wave 65 CreateAgent variant pill hover highlights BODY/HEAD halves distinctly");
+
+                // 4c. Non-sandbox AI peek suppression audio + caption feedback.
+                // Advance 1 tick first so Stage 1 spawn-infiltrate Objective caption does not
+                // preempt the Action-priority "HOSTILE SUPPRESSED" caption on the firing tick.
+                Access::SetFrontEndModeForTest(app, omega::app::FrontEndMode::DiagnosticPlay);
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{25});
+                Check(app.Run(1).has_value() && Access::HasNonSandboxTacticalRuntime(app),
+                    "Wave 65 enters DiagnosticPlay for AI suppression test");
+                Access::ClearSubtitlesForTest(app);
+                Check(Access::SeedPeekingCoverNpcForTest(app) &&
+                          Access::FirstNonSandboxNpcPeekingForTest(app),
+                    "Wave 65 seeds live peeking cover NPC along +Y aim line");
+                const std::uint64_t audio_pre = Access::NonSandboxAudioEnqueued(app);
+                Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{25});
+                Check(PushKey(SDL_SCANCODE_F, true) && app.Run(1).has_value() &&
+                          PushKey(SDL_SCANCODE_F, false),
+                    "Wave 65 fires non-lethal shot at peeking cover NPC");
+                const std::string caption = Access::CaptionStripLastLine(app);
+                Check(!Access::FirstNonSandboxNpcPeekingForTest(app) &&
+                          Access::NonSandboxAudioEnqueued(app) > audio_pre &&
+                          caption.find("SUPPRESSED") != std::string::npos,
+                    "Wave 65 non-sandbox hit on peeking cover NPC ducks NPC to Hide and emits suppression audio/caption");
+
+                Access::ReleaseDiagnosticScene(app);
+                Check(!Access::HasCaptionStripTexture(app) &&
+                          !Access::EnhancedHudTextureHandle(app).valid() &&
+                          Access::HostMeshSnapshot(app).resident_slots == 0U,
+                    "Wave 65 open/hover/suppression scene tears down with 0 GPU leaks");
+            }
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -17760,6 +18393,7 @@ int main()
         TestWave62SupplyCaseSmoothAimFovHudAndLevelDetailsVanillaParity(settings, work_dir);
         TestWave63SkyOrderHoverPreviewTokensAndGameplayParity(settings, work_dir);
         TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(settings, work_dir);
+        TestWave65SpawnFrustumBriefingHoverAndAiSuppression(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

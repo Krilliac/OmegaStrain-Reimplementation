@@ -953,7 +953,8 @@ void DrawChrome(DebugImage &image, const std::string_view section,
 }
 
 void DrawMenuRow(DebugImage &image, const std::string_view label, const int x,
-                 const int y, const int width, const bool selected) noexcept {
+                 const int y, const int width, const bool selected,
+                 const bool hovered = false) noexcept {
   constexpr int kRowH = 42;
   const float fx = static_cast<float>(x);
   const float fy = static_cast<float>(y);
@@ -971,6 +972,10 @@ void DrawMenuRow(DebugImage &image, const std::string_view label, const int x,
     DrawCornerBrackets(image, fx + 1.0F, fy + 1.0F, fw - 2.0F, fh - 2.0F, 11.0F,
                        kCyanBright, kElectricGlow, 1.7F);
     FillRect(image, x + 12, y + kRowH - 2, width - 24, 1, kAmberDim);
+  } else if (hovered) {
+    FillRoundedRect(image, fx, fy, fw, fh, 3.5F, Color{18U, 50U, 86U, 232U},
+                    kCyanBright, 1.4F);
+    FillRect(image, x + 2, y + 6, 3, kRowH - 12, kCyanBright);
   } else {
     FillRoundedRect(image, fx, fy, fw, fh, 3.5F, kRowBg,
                     WithAlpha(kPanelEdge, 155U), 1.0F);
@@ -1187,11 +1192,47 @@ void DrawLoadAgentScreen(DebugImage &image,
   DrawHelp(image, "ARROWS / W S  NAVIGATE     ENTER / CLICK  LOAD");
 }
 
+void DrawBriefingTabHoverSegment(DebugImage &image,
+                                 const TacticalBriefingHover hover,
+                                 const bool hc) noexcept {
+  if (hover < TacticalBriefingHover::Tab0 ||
+      hover > TacticalBriefingHover::Tab3) {
+    return;
+  }
+  const int idx = static_cast<int>(hover) -
+                  static_cast<int>(TacticalBriefingHover::Tab0);
+  const float qx = 524.0F + static_cast<float>(idx) * 90.0F;
+  FillRoundedRect(image, qx + 2.0F, 152.0F, 86.0F, 22.0F, 3.0F,
+                  hc ? Color{44U, 44U, 0U, 235U} : Color{22U, 68U, 114U, 175U},
+                  hc ? Color{255U, 255U, 0U, 255U} : kCyanBright, 1.2F);
+}
+
+void DrawBriefingSectorHoverPill(DebugImage &image,
+                                 const TacticalBriefingHover hover,
+                                 const bool hc) noexcept {
+  if (hover != TacticalBriefingHover::PrevSector &&
+      hover != TacticalBriefingHover::NextSector) {
+    return;
+  }
+  const bool is_prev = hover == TacticalBriefingHover::PrevSector;
+  const float px = is_prev ? 82.0F : 670.0F;
+  const Color bg = hc ? Color{36U, 36U, 0U, 255U} : Color{18U, 56U, 96U, 235U};
+  const Color fg = hc ? Color{255U, 255U, 0U, 255U} : kCyanBright;
+  FillRoundedRect(image, px, 250.0F, 28.0F, 36.0F, 3.5F, bg, fg, 1.4F);
+  DrawCenteredText(image, is_prev ? "<" : ">", px + 14.0F, 260.0F,
+                   TextStyle{.height = 16.0F,
+                             .stroke_radius = 0.85F,
+                             .tracking = 0.08F,
+                             .color = fg,
+                             .shadow = !hc});
+}
+
 void DrawBriefingScreen(DebugImage &image,
                         const TacticalMenuImageModel &model) noexcept {
   const bool has_sub_view =
       !model.sub_view_heading.empty() || model.sub_view_line_count > 0U;
   const bool hc = model.high_contrast;
+  const TacticalBriefingHover hover = model.briefing_hover;
 
   if (!hc && !has_sub_view) {
     DrawChrome(image, "OPERATIONS ROOM", "04 / 04");
@@ -1225,6 +1266,7 @@ void DrawBriefingScreen(DebugImage &image,
                        .tracking = 0.13F,
                        .color = has_mission ? kInk : kIceDim,
                        .shadow = has_mission});
+    DrawBriefingSectorHoverPill(image, hover, false);
     DrawText(image,
              has_mission ? "STATUS: BRIEFING READY // COMMS ENCRYPTED"
                          : "STATUS: AWAITING SECTOR SELECTION",
@@ -1237,14 +1279,19 @@ void DrawBriefingScreen(DebugImage &image,
     // Right-side tactical target radar reticle inside briefing card.
     DrawTacticalGlobeRadar(image, 792.0F, 271.0F, 52.0F, false);
 
-    DrawMenuRow(image, "ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
-    DrawMenuRow(image, "RETURN", 506, 382, 232, model.selected_row == 1U);
+    DrawMenuRow(image, "ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U,
+                hover == TacticalBriefingHover::Deploy);
+    DrawMenuRow(image, "RETURN", 506, 382, 232, model.selected_row == 1U,
+                hover == TacticalBriefingHover::Return);
     DrawHelp(image, "ENTER / CLICK  SELECT     ESC  RETURN");
 
     constexpr Color kTelemetryBg{6U, 13U, 24U, 242U};
     if (!model.agency_rank_label.empty()) {
-      FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F, kTelemetryBg,
-                      WithAlpha(kAmber, 225U), 1.2F);
+      const bool rank_hov = hover == TacticalBriefingHover::ToggleRanks;
+      FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F,
+                      rank_hov ? Color{26U, 54U, 88U, 246U} : kTelemetryBg,
+                      rank_hov ? kAmber : WithAlpha(kAmber, 225U),
+                      rank_hov ? 1.7F : 1.2F);
       DrawCenteredFittedText(image, model.agency_rank_label, 704.0F, 124.0F,
                              336.0F,
                              TextStyle{.height = 12.0F,
@@ -1256,6 +1303,7 @@ void DrawBriefingScreen(DebugImage &image,
     if (!model.sub_view_tab_hint.empty()) {
       FillRoundedRect(image, 524.0F, 150.0F, 360.0F, 26.0F, 4.0F, kTelemetryBg,
                       WithAlpha(kCyanBright, 220U), 1.1F);
+      DrawBriefingTabHoverSegment(image, hover, false);
       DrawCenteredFittedText(image, model.sub_view_tab_hint, 704.0F, 157.5F,
                              336.0F,
                              TextStyle{.height = 11.0F,
@@ -1346,8 +1394,14 @@ void DrawBriefingScreen(DebugImage &image,
 
   // Top-right Rank + Sub-View Tab Hint pills (y=116..176, strictly above y=186 card).
   if (!model.agency_rank_label.empty()) {
-    FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F, c_telem_bg,
-                    hc ? c_gold : WithAlpha(kAmber, 225U), hc ? 1.4F : 1.2F);
+    const bool rank_hov = hover == TacticalBriefingHover::ToggleRanks;
+    FillRoundedRect(image, 524.0F, 116.0F, 360.0F, 28.0F, 4.0F,
+                    rank_hov ? (hc ? Color{44U, 44U, 0U, 255U}
+                                   : Color{26U, 54U, 88U, 246U})
+                             : c_telem_bg,
+                    rank_hov ? (hc ? c_gold : kAmber)
+                             : (hc ? c_gold : WithAlpha(kAmber, 225U)),
+                    rank_hov ? 1.8F : (hc ? 1.4F : 1.2F));
     DrawCenteredFittedText(image, model.agency_rank_label, 704.0F, 124.0F,
                            336.0F,
                            TextStyle{.height = 12.0F,
@@ -1359,6 +1413,7 @@ void DrawBriefingScreen(DebugImage &image,
   if (!model.sub_view_tab_hint.empty()) {
     FillRoundedRect(image, 524.0F, 150.0F, 360.0F, 26.0F, 4.0F, c_telem_bg,
                     hc ? c_accent : WithAlpha(kCyanBright, 220U), hc ? 1.4F : 1.1F);
+    DrawBriefingTabHoverSegment(image, hover, hc);
     DrawCenteredFittedText(image, model.sub_view_tab_hint, 704.0F, 157.5F,
                            336.0F,
                            TextStyle{.height = 11.0F,
@@ -1490,6 +1545,7 @@ void DrawBriefingScreen(DebugImage &image,
                      .stroke_radius = 0.96F,
                      .tracking = 0.13F,
                      .color = has_mission ? c_ink : c_muted});
+  DrawBriefingSectorHoverPill(image, hover, true);
   DrawText(image,
            has_mission ? "STATUS: BRIEFING READY // COMMS ENCRYPTED"
                        : "STATUS: AWAITING SECTOR SELECTION",
@@ -1504,21 +1560,27 @@ void DrawBriefingScreen(DebugImage &image,
   DrawFilledCircle(image, 792.0F, 271.0F, 3.0F, c_gold);
 
   const auto draw_hc_btn = [&](const std::string_view label, const int bx,
-                               const int by, const int bw, const bool sel) {
+                               const int by, const int bw, const bool sel,
+                               const bool hov) {
     FillRoundedRect(image, static_cast<float>(bx), static_cast<float>(by),
                     static_cast<float>(bw), 42.0F, 3.5F,
-                    sel ? Color{36U, 36U, 0U, 255U} : c_inset, c_edge,
-                    sel ? 1.8F : 1.2F);
+                    sel ? Color{36U, 36U, 0U, 255U}
+                        : (hov ? Color{28U, 28U, 0U, 255U} : c_inset),
+                    c_edge, sel ? 1.8F : (hov ? 1.6F : 1.2F));
     if (sel)
       FillRect(image, bx + 2, by + 4, 4, 34, c_gold);
+    else if (hov)
+      FillRect(image, bx + 2, by + 6, 3, 30, c_gold);
     DrawText(image, label, static_cast<float>(bx + 22), static_cast<float>(by + 11),
              TextStyle{.height = 19.0F,
                        .stroke_radius = 0.92F,
                        .tracking = 0.12F,
                        .color = sel ? c_gold : c_ink});
   };
-  draw_hc_btn("ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U);
-  draw_hc_btn("RETURN", 506, 382, 232, model.selected_row == 1U);
+  draw_hc_btn("ENTER BRIEFING", 214, 382, 268, model.selected_row == 0U,
+              hover == TacticalBriefingHover::Deploy);
+  draw_hc_btn("RETURN", 506, 382, 232, model.selected_row == 1U,
+              hover == TacticalBriefingHover::Return);
 
   if (!model.campaign_stats_line.empty()) {
     FillRoundedRect(image, 332.0F, 208.0F, 372.0F, 24.0F, 3.5F, c_telem_bg,
@@ -1581,6 +1643,10 @@ ValidateLabel(const std::string_view label, const std::string_view field,
 
 [[nodiscard]] std::expected<void, std::string>
 ValidateModel(const TacticalMenuImageModel &model) {
+  if (static_cast<std::uint8_t>(model.briefing_hover) >
+      static_cast<std::uint8_t>(TacticalBriefingHover::ToggleRanks)) {
+    return std::unexpected("briefing hover target is invalid");
+  }
   switch (model.screen) {
   case TacticalMenuScreen::Title:
     if (model.selected_row > 2U)

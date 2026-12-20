@@ -6597,7 +6597,7 @@ GameDataService::LoadWeaponPreviewMeshes(
     if (!impl_)
     {
         return std::unexpected(
-            Error(GameDataErrorCode::InvalidConfiguration, "GameDataService is not open"));
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
     }
     const auto normalized_level = NormalizeLevelCode(level_code);
     if (!normalized_level)
@@ -7954,7 +7954,7 @@ GameDataService::LoadLevelSubtitles(
     if (!impl_)
     {
         return std::unexpected(
-            Error(GameDataErrorCode::InvalidConfiguration, "GameDataService is not open"));
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
     }
     const auto normalized_level = NormalizeLevelCode(level_code);
     if (!normalized_level)

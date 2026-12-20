@@ -757,6 +757,23 @@ inline void DrawVanillaBitmapTextRgba8(const ipca_ui::Rgba8Surface s,
     }
 }
 
+enum class VanillaCommandCenterHover : std::uint8_t
+{
+    None = 0U,
+    Tab0 = 1U,
+    Tab1 = 2U,
+    Tab2 = 3U,
+    Tab3 = 4U,
+    Row0 = 5U,
+    Row1 = 6U,
+    Row2 = 7U,
+    Row3 = 8U,
+    Row4 = 9U,
+    Row5 = 10U,
+    ToggleRanks = 11U,
+    ToggleTheme = 12U,
+};
+
 struct VanillaCommandCenterViewData
 {
     std::string_view active_zone_code;
@@ -779,6 +796,7 @@ struct VanillaCommandCenterViewData
     std::string_view sub_view_subheading{};
     std::array<std::string_view, 10U> sub_view_lines{};
     std::size_t sub_view_line_count = 0U;
+    VanillaCommandCenterHover hover = VanillaCommandCenterHover::None;
 };
 
 inline constexpr std::uint32_t kVanillaCommandCenterWidth = 640U;
@@ -931,6 +949,11 @@ inline void RasterizeVanillaCommandCenterRgba8(
 
         if (!data.active_zone_code.empty() && fw >= 420.0F)
         {
+            if (data.hover == VanillaCommandCenterHover::ToggleRanks)
+            {
+                FillRoundedRectAa(s, std::max(22.0F, fw - 220.0F), 56.0F, 200.0F, 26.0F, 2.5F,
+                    Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+            }
             StackText sec_txt;
             sec_txt.Append("SECTOR: ");
             sec_txt.Append(data.active_zone_code);
@@ -955,6 +978,15 @@ inline void RasterizeVanillaCommandCenterRgba8(
 
         if (!data.sub_view_tab_hint.empty())
         {
+            if (data.hover >= VanillaCommandCenterHover::Tab0 &&
+                data.hover <= VanillaCommandCenterHover::Tab3)
+            {
+                const std::size_t tidx = static_cast<std::size_t>(data.hover) -
+                    static_cast<std::size_t>(VanillaCommandCenterHover::Tab0);
+                const float qx = 20.0F + static_cast<float>(tidx) * 70.0F;
+                FillRoundedRectAa(s, qx, 89.0F, 68.0F, 18.0F, 2.0F,
+                    Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+            }
             const float max_th_w = std::max(80.0F, fw * 0.45F - 24.0F);
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, data.sub_view_tab_hint,
                 kLblX, 93.5F, 7.6F, ps2_ice, true, {0U, 0U, 0U, 0U}, max_th_w);
@@ -1069,6 +1101,10 @@ inline void RasterizeVanillaCommandCenterRgba8(
         for (std::size_t i = 0U; i < kMenuCount; ++i)
         {
             const bool is_sel = (static_cast<std::uint32_t>(i) == selected);
+            const bool is_hov = !is_sel &&
+                static_cast<std::uint32_t>(data.hover) ==
+                    static_cast<std::uint32_t>(VanillaCommandCenterHover::Row0) +
+                        static_cast<std::uint32_t>(i);
             const bool is_locked_row = (i == 0U && data.selected_zone_locked);
             const float row_h = is_sel ? 13.0F : 11.8F;
             const float row_y = 138.0F + static_cast<float>(i) * 38.0F;
@@ -1077,11 +1113,20 @@ inline void RasterizeVanillaCommandCenterRgba8(
             const float tx = cx - eff_w * 0.5F;
 
             if (is_sel)
+            {
                 vanilla_fnt_detail::DrawPs2SelectionBrackets(s, tx, row_y, eff_w, row_h);
+            }
+            else if (is_hov)
+            {
+                FillRoundedRectAa(s, std::max(24.0F, tx - 14.0F), row_y - 5.0F,
+                    std::min(fw - 48.0F, eff_w + 28.0F), row_h + 10.0F, 2.5F,
+                    Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+            }
 
             const Rgba8 text_col = is_sel
                 ? (is_locked_row ? ps2_amber : Rgba8{246U, 252U, 255U, 255U})
-                : (is_locked_row ? Rgba8{176U, 154U, 102U, 235U} : ps2_silver);
+                : (is_hov ? (is_locked_row ? ps2_amber : ps2_white)
+                          : (is_locked_row ? Rgba8{176U, 154U, 102U, 235U} : ps2_silver));
             const Rgba8 glow_col = is_sel ? ps2_glow : Rgba8{0U, 0U, 0U, 0U};
 
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, labels[i], tx, row_y, row_h,
@@ -1094,6 +1139,11 @@ inline void RasterizeVanillaCommandCenterRgba8(
     {
         if (fw > 28.0F)
             vanilla_fnt_detail::DrawPs2MetallicRule(s, 14.0F, fw - 14.0F, 396.0F);
+        if (data.hover == VanillaCommandCenterHover::ToggleTheme && fw >= 160.0F)
+        {
+            FillRoundedRectAa(s, 40.0F, 405.0F, fw - 80.0F, 24.0F, 2.5F,
+                Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+        }
         const std::string_view prompt = data.vanilla_style
             ? "[UP/DN] NAVIGATE    [ENTER] SELECT    [HOME] UI: VANILLA"
             : "[UP/DN] NAVIGATE    [ENTER] SELECT    [HOME] UI: CUSTOM";

@@ -321,6 +321,9 @@ struct TacticalWorldStepResult final
     float player_landing_speed = 0.0F;
     bool npc_alerted = false;
     bool npc_re_alerted = false;
+    bool npc_entered_cover = false;
+    bool npc_flanked_out_of_cover = false;
+    bool npc_suppressed = false;
     bool npc_fired = false;
     bool player_hit = false;
     bool cover_snapped = false;
@@ -3944,6 +3947,13 @@ private:
                     }
                     else
                     {
+                        if (target.in_cover && target.peeking_from_cover)
+                        {
+                            target.peeking_from_cover = false;
+                            target.cover_cycle_seconds = 0.0F;
+                            target.burst_shots_remaining = 0U;
+                            result.npc_suppressed = true;
+                        }
                         AlertNpcToPosition(target, session.character.position, result);
                     }
                 }
@@ -4234,6 +4244,7 @@ private:
                                 box_player_dist < kMissionNpcCoverCloseQuartersBreakDistance)
                             {
                                 ReleaseNpcCover(npc);
+                                result.npc_flanked_out_of_cover = true;
                                 released_this_step = true;
                             }
                             else
@@ -4248,6 +4259,7 @@ private:
                                     if (flank_dot > kMissionNpcCoverFlankDotThreshold)
                                     {
                                         ReleaseNpcCover(npc);
+                                        result.npc_flanked_out_of_cover = true;
                                         released_this_step = true;
                                     }
                                 }
@@ -4346,6 +4358,7 @@ private:
                         if (std::isfinite(d) && d <= kMissionNpcCoverArriveRadius)
                         {
                             InitializeNpcCoverCycleForIndex(npc, npc_idx, true);
+                            result.npc_entered_cover = true;
                         }
                     }
                 }
@@ -4436,6 +4449,7 @@ private:
                 if (std::isfinite(d) && d <= kMissionNpcCoverArriveRadius)
                 {
                     InitializeNpcCoverCycleForIndex(npc, npc_idx, true);
+                    result.npc_entered_cover = true;
                     const float dx = session.character.position.x - npc.character.position.x;
                     const float dy = session.character.position.y - npc.character.position.y;
                     const float len = std::hypot(dx, dy);

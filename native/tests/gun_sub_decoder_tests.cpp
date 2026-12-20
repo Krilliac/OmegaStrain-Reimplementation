@@ -665,6 +665,34 @@ void TestGameDataServiceSubtitleAndWeaponBoundary()
             Expect(!bad_level &&
                        bad_level.error().code == content::GameDataErrorCode::InvalidLevelCode,
                 "LoadLevelWeaponCurves rejects traversal level codes");
+
+            // Wave 65: moved-from GameDataService consistently reports ForeignService across all
+            // subtitle/weapon/audio loaders.
+            auto moved_svc = content::GameDataService::Open({.root = root});
+            Expect(moved_svc.has_value(), "open GameDataService for moved-from ForeignService check");
+            if (moved_svc)
+            {
+                const content::GameDataService sink(std::move(*moved_svc));
+                static_cast<void>(sink);
+                const auto moved_subs = moved_svc->LoadLevelSubtitles("TST0", 8U);
+                const auto moved_movie_subs = moved_svc->LoadMovieSubtitles("INTRO", 8U);
+                const auto moved_wpns = moved_svc->LoadWeaponPreviewMeshes("TST0", 3U);
+                const auto moved_curves = moved_svc->LoadLevelWeaponCurves("TST0", 8U);
+                const auto moved_bnk = moved_svc->LoadLevelSoundBankCues("TST0", 8U);
+                Expect(!moved_subs &&
+                           moved_subs.error().code == content::GameDataErrorCode::ForeignService &&
+                           !moved_movie_subs &&
+                           moved_movie_subs.error().code ==
+                               content::GameDataErrorCode::ForeignService &&
+                           !moved_wpns &&
+                           moved_wpns.error().code == content::GameDataErrorCode::ForeignService &&
+                           !moved_curves &&
+                           moved_curves.error().code ==
+                               content::GameDataErrorCode::ForeignService &&
+                           !moved_bnk &&
+                           moved_bnk.error().code == content::GameDataErrorCode::ForeignService,
+                    "moved-from GameDataService reports ForeignService across subtitle, weapon, and sound-bank loaders");
+            }
         }
     }
 }

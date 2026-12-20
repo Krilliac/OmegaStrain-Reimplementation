@@ -402,6 +402,49 @@ void TestGroundContactGuards()
         steep, high, high_step, moving, steep_params, steep.triangles()) == high_step,
         "steep nonwalkable slope cannot acquire ground contact");
 }
+
+void TestWave65DownhillStairRampRetention()
+{
+    // ~29 deg retail stair-ramp (gradient = 0.55, normal.z = 1/sqrt(1.3025) ~ 0.876 >= 0.85).
+    constexpr float kStairGrad = 0.55F;
+    const auto stair_bvh = MakeSlope(kStairGrad);
+    const auto params = GroundParams();
+    const omega::gameplay::CharacterInput moving{{0.0F, 1.0F, 0.0F}, false};
+    const float contact_offset = kRadius * std::sqrt(1.0F + kStairGrad * kStairGrad);
+    omega::gameplay::CharacterState state{{0.0F, 0.0F, contact_offset}, {}, true};
+    constexpr float dt = 1.0F / 60.0F;
+
+    for (int step = 0; step < 16; ++step)
+    {
+        const auto raw = omega::gameplay::StepCharacter(
+            state, moving, params, stair_bvh.triangles(), dt);
+        const auto corrected = omega::app::KeepMountedGroundContact(
+            stair_bvh, state, raw, moving, params, stair_bvh.triangles());
+        Check(corrected.grounded,
+            "Wave 65 ~29 deg downhill stair-ramp retains grounded contact on every step");
+        Check(Near(corrected.position.x, raw.position.x) &&
+                  Near(corrected.position.y, raw.position.y),
+            "Wave 65 stair-ramp contact preserves horizontal travel");
+        Check(std::fabs(corrected.position.z + kStairGrad * corrected.position.y -
+                        contact_offset) < 0.05F,
+            "Wave 65 stair-ramp sphere stays flush with analytic ~29 deg ramp surface");
+        Check(Near(corrected.velocity.z, 0.0F),
+            "Wave 65 stair-ramp contact cancels downward velocity");
+        state = corrected;
+    }
+
+    // ~35 deg steeper slope (gradient = 0.70, normal.z ~ 0.819 < 0.85) must be rejected.
+    constexpr float kTooSteepGrad = 0.70F;
+    const auto too_steep_bvh = MakeSlope(kTooSteepGrad);
+    const float steep_offset = kRadius * std::sqrt(1.0F + kTooSteepGrad * kTooSteepGrad);
+    omega::gameplay::CharacterState steep_before{{0.0F, 0.0F, steep_offset}, {}, true};
+    const auto steep_raw = omega::gameplay::StepCharacter(
+        steep_before, moving, params, too_steep_bvh.triangles(), dt);
+    Check(omega::app::KeepMountedGroundContact(
+              too_steep_bvh, steep_before, steep_raw, moving, params, too_steep_bvh.triangles()) ==
+              steep_raw,
+        "Wave 65 ~35 deg slope (normal.z < 0.85) does not acquire downhill ground follow");
+}
 } // namespace
 
 int main()
@@ -414,6 +457,7 @@ int main()
     TestFarSupportedCandidatesAreNotPickedUp();
     TestDownhillContactAndJump();
     TestGroundContactGuards();
+    TestWave65DownhillStairRampRetention();
     if (failures != 0)
     {
         std::cerr << failures << " mounted start test(s) failed\n";

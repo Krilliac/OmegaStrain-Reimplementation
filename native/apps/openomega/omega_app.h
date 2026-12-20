@@ -2115,6 +2115,8 @@ private:
         float anim_time = 0.0F;
         bool drag_active = false;
         double last_drag_x = 0.0;
+        int pill_hover_half = -1;
+        int pill_rendered_hover_half = -1;
         runtime::RenderTextureHandle pill_texture{};
         std::uint32_t pill_variant = 0xFFFFFFFFU;
         bool pill_high_contrast = false;
@@ -2138,6 +2140,7 @@ private:
         gameplay::CommandCenterSubViewTab command_center_sub_view_tab =
             gameplay::CommandCenterSubViewTab::Hub;
         bool command_center_show_ranks = false;
+        CommandCenterHitResult command_center_hover{};
         InteractiveControlsEditor controls_editor{};
         std::unique_ptr<PcControlsPanel> pc_controls;
         std::unique_ptr<PcMpLobbyPanel> pc_mp_lobby;
@@ -2610,6 +2613,8 @@ private:
         bool trigger_deploy = false;
         bool trigger_return = false;
     };
+    void HandleBriefingRoomMouseHover(
+        const std::optional<PreviewPointerSample>& pointer, bool clear_hover) noexcept;
     [[nodiscard]] BriefingRoomMouseOutcome HandleBriefingRoomMouseClick(
         const PreviewPointerSample& pointer) noexcept;
     void ReleasePcDebriefPanel() noexcept;

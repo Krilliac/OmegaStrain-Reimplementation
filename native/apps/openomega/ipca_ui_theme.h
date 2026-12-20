@@ -1008,3 +1008,66 @@ inline void TraceGlyphText(const std::string_view text, const std::size_t max_ch
     }
 }
 } // namespace omega::app::ipca_ui
+
+namespace omega::app
+{
+// [game/main/render thread; pure, allocation-free] Rasterizes the CreateAgent
+// BODY / HEAD variant selector pill (264x20) into `rgba8_out`. Trailing bytes untouched.
+// hover_half == -1 (default) is bit-exact with the unhovered pill; 0 highlights left BODY
+// half [2, width/2) and 1 highlights right HEAD half [width/2, width-2).
+inline void RasterizeCreateAgentVariantPillRgba8(
+    std::span<std::uint8_t> rgba8_out, const std::uint32_t width,
+    const std::uint32_t height, const std::string_view pill_label,
+    const bool high_contrast, const int hover_half = -1) noexcept
+{
+    const ipca_ui::Rgba8Surface surf = ipca_ui::MakeSurface(rgba8_out, width, height);
+    if (!surf.valid())
+        return;
+    const ipca_ui::IpcaPalette pal = ipca_ui::IpcaPalette::Make(high_contrast);
+    ipca_ui::ClearSurface(surf, ipca_ui::Rgba8{0U, 0U, 0U, 0U});
+    ipca_ui::FillRoundedRectAa(surf, 1.0F, 1.0F,
+        static_cast<float>(width) - 2.0F,
+        static_cast<float>(height) - 2.0F, 4.0F,
+        high_contrast ? ipca_ui::Rgba8{0U, 0U, 0U, 242U}
+                      : ipca_ui::Rgba8{8U, 20U, 38U, 212U},
+        high_contrast ? pal.gold : ipca_ui::WithAlpha(pal.electric_blue, 215U), 1.1F);
+    if ((hover_half == 0 || hover_half == 1) && width >= 16U && height >= 8U)
+    {
+        const float half_w = static_cast<float>(width) * 0.5F;
+        const float hx = (hover_half == 0) ? 2.0F : half_w;
+        const float hw = std::max(2.0F, half_w - 2.0F);
+        ipca_ui::FillRoundedRectAa(surf, hx, 2.0F, hw,
+            static_cast<float>(height) - 4.0F, 3.0F,
+            pal.row_hover, high_contrast ? pal.gold : pal.cyan_bright, 1.2F);
+    }
+    ipca_ui::DrawLineAa(surf, 7.0F, 4.5F, 7.0F, 15.5F, 2.0F, pal.cyan_bright);
+
+    const float text_w = ipca_ui::MeasureIpcaTextWidth(pill_label, 8.8F, 0.13F);
+    const float text_x = std::max(14.0F,
+        0.5F * (static_cast<float>(width) + 6.0F - text_w));
+    ipca_ui::DrawIpcaTextRgba8(surf, pill_label, text_x, 5.6F, 8.8F,
+        pal.ink, 0.13F, true, ipca_ui::WithAlpha(pal.electric_blue, 90U),
+        static_cast<float>(width) - 18.0F);
+}
+
+// Overload formatting "BODY X/Y  //  HEAD Z/W" without heap allocation.
+inline void RasterizeCreateAgentVariantPillRgba8(
+    std::span<std::uint8_t> rgba8_out, const std::uint32_t width,
+    const std::uint32_t height, const std::uint32_t body_1,
+    const std::uint32_t body_max, const std::uint32_t head_1,
+    const std::uint32_t head_max, const bool high_contrast,
+    const int hover_half = -1) noexcept
+{
+    ipca_ui::StackText label;
+    label.Append("BODY ");
+    label.AppendU32(body_1);
+    label.AppendChar('/');
+    label.AppendU32(body_max);
+    label.Append("  //  HEAD ");
+    label.AppendU32(head_1);
+    label.AppendChar('/');
+    label.AppendU32(head_max);
+    RasterizeCreateAgentVariantPillRgba8(
+        rgba8_out, width, height, label.View(), high_contrast, hover_half);
+}
+} // namespace omega::app

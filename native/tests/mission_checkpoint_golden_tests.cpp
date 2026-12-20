@@ -3910,6 +3910,172 @@ void TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak()
     Check(saw_re_alert && !saw_duplicate_first_alert,
         "Wave 64 re-detection after Patrol cooldown sets npc_re_alerted without re-firing npc_alerted");
 }
+
+void TestWave65StairRampGroundingAndAiSuppressionCoverTransitions()
+{
+    // 1. ~29 deg downhill stair-ramp (slope = 0.55, normal.z ~ 0.876 >= 0.85) retains ground
+    //    contact across downhill descent, then cleanly drops off a cliff edge, with bit-exact replay.
+    SpatialMeshIR stair_mesh{};
+    AppendQuadToSpatialMesh(
+        stair_mesh,
+        {.x = -20.0F, .y = -10.0F, .z = 22.0F},
+        {.x = 20.0F, .y = -10.0F, .z = 22.0F},
+        {.x = 20.0F, .y = 0.0F, .z = 22.0F},
+        {.x = -20.0F, .y = 0.0F, .z = 22.0F});
+    // Downhill stair-ramp: y in [0, 30], z descends 22.0 -> 5.5 (slope = 0.55, ~28.8 deg).
+    AppendQuadToSpatialMesh(
+        stair_mesh,
+        {.x = -20.0F, .y = 0.0F, .z = 22.0F},
+        {.x = 20.0F, .y = 0.0F, .z = 22.0F},
+        {.x = 20.0F, .y = 30.0F, .z = 5.5F},
+        {.x = -20.0F, .y = 30.0F, .z = 5.5F});
+    // Cliff drop at y = 30 onto lower floor at z = -20.0.
+    AppendQuadToSpatialMesh(
+        stair_mesh,
+        {.x = -20.0F, .y = 30.0F, .z = -20.0F},
+        {.x = 20.0F, .y = 30.0F, .z = -20.0F},
+        {.x = 20.0F, .y = 70.0F, .z = -20.0F},
+        {.x = -20.0F, .y = 70.0F, .z = -20.0F});
+    const std::array<SpatialMeshIR, 1U> stair_meshes{stair_mesh};
+
+    TacticalMissionWorld stair_world;
+    stair_world.BuildCollisionFromSpatialMeshes(stair_meshes);
+    TacticalGameplaySession stair_session;
+    stair_session.Initialize({0.0F, -2.0F, 22.0F + kMissionPlayerColliderRadius});
+
+    for (int i = 0; i < 3; ++i)
+    {
+        static_cast<void>(stair_world.StepWorld(
+            stair_session, TacticalStepInput{.step_ms = 16U}, {0.0F, 1.0F, 0.0F}, false));
+    }
+    const TacticalWorldSnapshot stair_chk = stair_world.CaptureCheckpoint(stair_session);
+
+    auto run_stair_descent =
+        [&](std::vector<TacticalWorldStepResult>& out, int& ramp_steps, int& ramp_grounded,
+            bool& saw_cliff_airborne) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        ramp_steps = 0;
+        ramp_grounded = 0;
+        saw_cliff_airborne = false;
+        for (int i = 0; i < 70; ++i)
+        {
+            const TacticalWorldStepResult r = stair_world.StepWorld(
+                stair_session,
+                TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
+                {0.0F, 1.0F, 0.0F},
+                false);
+            if (stair_session.character.position.y > 2.0F &&
+                stair_session.character.position.y < 27.0F)
+            {
+                ++ramp_steps;
+                if (stair_session.character.grounded)
+                    ++ramp_grounded;
+            }
+            if (stair_session.character.position.y > 31.5F &&
+                !stair_session.character.grounded)
+            {
+                saw_cliff_airborne = true;
+            }
+            out.push_back(r);
+        }
+        return stair_world.CaptureCheckpoint(stair_session);
+    };
+
+    std::vector<TacticalWorldStepResult> stair_run_a;
+    int ramp_steps_a = 0;
+    int ramp_grounded_a = 0;
+    bool cliff_airborne_a = false;
+    const TacticalWorldSnapshot stair_snap_a =
+        run_stair_descent(stair_run_a, ramp_steps_a, ramp_grounded_a, cliff_airborne_a);
+    Check(ramp_steps_a >= 15 && ramp_grounded_a == ramp_steps_a && cliff_airborne_a,
+        "Wave 65 ~29 deg stair-ramp keeps 100% grounded descent and drops cleanly at cliff edge");
+
+    Check(stair_world.RestoreCheckpoint(stair_session, stair_chk),
+        "Wave 65 RestoreCheckpoint succeeds before stair-ramp replay");
+    std::vector<TacticalWorldStepResult> stair_run_b;
+    int ramp_steps_b = 0;
+    int ramp_grounded_b = 0;
+    bool cliff_airborne_b = false;
+    const TacticalWorldSnapshot stair_snap_b =
+        run_stair_descent(stair_run_b, ramp_steps_b, ramp_grounded_b, cliff_airborne_b);
+    Check(stair_run_a == stair_run_b && stair_snap_a == stair_snap_b,
+        "Wave 65 stair-ramp descent replays bit-identically across checkpoint restore");
+
+    // 2. AI cover-transition & peek-suppression transient flags (outside TacticalWorldSnapshot).
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+    omega::retail::PopGameObjectsIR pop{};
+    omega::retail::PopPlayerSpawn plr{};
+    plr.id = 1U;
+    plr.position = Float3IR{.x = 22.0F, .y = 0.0F, .z = 2.0F};
+    pop.player_spawns.push_back(plr);
+    pop.plr_section_count = 1U;
+    omega::retail::PopInstanceLink cover_box{};
+    cover_box.id = 40U;
+    cover_box.aabb_min = Float3IR{.x = 10.0F, .y = -2.5F, .z = 0.0F};
+    cover_box.aabb_max = Float3IR{.x = 12.0F, .y = 2.5F, .z = 1.6F};
+    cover_box.position = cover_box.aabb_max;
+    pop.instance_links.push_back(cover_box);
+    pop.inl_section_count = 1U;
+
+    TacticalMissionWorld cover_world;
+    TacticalGameplaySession cover_session;
+    cover_world.InitializeFromPop(pop, floor_meshes, Float3IR{}, cover_session);
+    cover_world.ClearNpcs();
+    cover_world.AddPatrolNpc({4.0F, 0.0F, kMissionPlayerColliderRadius},
+        {5.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+    bool saw_entered_cover = false;
+    for (int i = 0; i < 16; ++i)
+    {
+        const TacticalWorldStepResult r = cover_world.StepWorld(
+            cover_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false);
+        if (r.npc_entered_cover)
+        {
+            saw_entered_cover = true;
+            break;
+        }
+    }
+    Check(saw_entered_cover && cover_world.npcs()[0U].in_cover,
+        "Wave 65 NPC arrival in cover sets transient npc_entered_cover");
+
+    // Advance until NPC enters Peek phase (1.35s).
+    bool reached_peek = false;
+    for (int i = 0; i < 35; ++i)
+    {
+        static_cast<void>(cover_world.StepWorld(
+            cover_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+        if (cover_world.npcs()[0U].peeking_from_cover)
+        {
+            reached_peek = true;
+            break;
+        }
+    }
+    Check(reached_peek, "Wave 65 cover NPC reaches Peek phase before suppression shot");
+
+    // Non-lethal shot hitting peeking NPC immediately ducks it back into Hide phase + npc_suppressed.
+    const std::array<float, 3> aim_peeking =
+        AimFromTo(cover_session.character.position, cover_world.npcs()[0U].character.position);
+    const TacticalWorldStepResult sup_step = cover_world.StepWorld(
+        cover_session,
+        TacticalStepInput{.fire_pressed = true, .step_ms = 50U},
+        aim_peeking,
+        false);
+    Check(sup_step.hit_npc && sup_step.npc_suppressed &&
+              cover_world.npcs()[0U].in_cover &&
+              !cover_world.npcs()[0U].peeking_from_cover &&
+              cover_world.npcs()[0U].cover_cycle_seconds < 0.1F &&
+              cover_world.npcs()[0U].burst_shots_remaining == 0U,
+        "Wave 65 non-lethal shot on peeking cover NPC sets npc_suppressed and ducks back to Hide");
+
+    // Flank past cover normal -> npc_flanked_out_of_cover fires.
+    cover_session.character.position = {.x = 3.0F, .y = 1.0F, .z = kMissionPlayerColliderRadius};
+    const TacticalWorldStepResult flank_step = cover_world.StepWorld(
+        cover_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false);
+    Check(flank_step.npc_flanked_out_of_cover && !cover_world.npcs()[0U].in_cover &&
+              cover_world.npcs()[0U].cover_box_index == -1,
+        "Wave 65 flanking cover NPC sets transient npc_flanked_out_of_cover");
+}
 } // namespace
 
 int main()
@@ -3937,6 +4103,7 @@ int main()
     TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity();
     TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance();
     TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak();
+    TestWave65StairRampGroundingAndAiSuppressionCoverTransitions();
 
     if (g_failures != 0)
     {

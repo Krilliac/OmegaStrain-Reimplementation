@@ -665,7 +665,7 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–64)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–65)
 
 In `--developer-diagnostics` mounted level play (both non-sandbox mounted level
 scenes and `--3d-sandbox`), the following overlays, progression views, and
@@ -840,19 +840,21 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   `PNT:` half-Lambert shading with highlight headroom, `.POP NPC:` Z-up
   floor-snap grounding plus bind-pose `.SKM` normalization, and beveled
   directionally-lit IPCA tactical supply cases.
-- **Interactive mouse hover highlights & Controls page preview tokens (Waves 63–64)**:
+- **Interactive mouse hover highlights & Controls page preview tokens (Waves 63–65)**:
   Interactive pointer hover highlights are active across `PcPauseMenu`,
   `PcSaveSlots`, `PcDebrief` (with gamepad and `.FNT`-accurate footer hitboxes),
   `LevelDetails` audio controls, `PcMovieBrowser` (including `VanillaDisc` row
   hover), `PcMpLobby` (including clickable/hoverable discovered server rows
-  `ServerRow0`–`ServerRow3`), and `PcControls` (including `VanillaDisc` keycap
-  hover and a lifted `VanillaDisc` bottom footer clear of PS2 glyph icons),
-  clearing cleanly on keyboard navigation or focus loss and staying inert during
+  `ServerRow0`–`ServerRow3`), `BriefingRoom` Command Center (tabs, action
+  buttons, sector arrows, and `VanillaDisc` Hub rows), `CreateAgent` `BODY`/`HEAD`
+  pill halves, and `PcControls` (including `VanillaDisc` keycap hover and a
+  lifted `VanillaDisc` bottom footer clear of PS2 glyph icons), clearing cleanly
+  on keyboard navigation or focus loss and staying inert during
   `--fixed-capture-step` and OS-pointer-isolated smokes.
   `OPENOMEGA_PREVIEW_IPCA_VIEW` also accepts `controls_page2` / `controls-p2`,
   `controls_page3` / `controls-p3`, and `controls_page4` / `controls-p4`
   alongside `controls` (Page 1).
-- **Non-sandbox & `--3d-sandbox` combat, camera, audio, HUD & co-op pose parity (Waves 63–64)**:
+- **Non-sandbox & `--3d-sandbox` combat, camera, audio, HUD & co-op pose parity (Waves 63–65)**:
   Both modes share stance-aware crouch/walk/sprint footstep cadence and gain,
   dedicated weapon-switch audio cues (triggered only on actual slot changes),
   jump/landing audio cues (with impact-speed-scaled landing gain in non-sandbox)
@@ -860,7 +862,10 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   and reload mixer audio parity, and crouch/aim-scaled recoil recovery rates
   with `view_target`-centered camera kick. Non-sandbox follow cameras add
   crouch/cover height drop, cover-peek lateral shoulder shift, low-ceiling
-  head-sightline beam ducking, and dual waist/chest `.VUM` pocket escape, while
+  head-sightline beam ducking, and unified spawn/frustum polish (full-span
+  lens-cone pocket escape, open-sightline framing, and straddled thin-prop
+  nudge), while downhill stair-ramp ground contact stays grounded smoothly,
+  peeking NPCs duck cleanly under non-lethal suppression with tactical cues,
   the Enhanced HUD adds `VanillaDisc` target-lock parity and a compact
   `[R] RELOAD` empty-magazine cue, and `OOPOSE01` co-op pose frames replicate
   remote peer aiming and reloading animations across both modes.

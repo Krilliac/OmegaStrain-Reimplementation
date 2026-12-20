@@ -12305,6 +12305,7 @@ void OmegaApp::ReleaseDiagnosticScenePresentation() noexcept
         telemetry_and_panel_state_->command_center_sub_view_tab =
             gameplay::CommandCenterSubViewTab::Hub;
         telemetry_and_panel_state_->command_center_show_ranks = false;
+        telemetry_and_panel_state_->command_center_hover = {};
     }
     ReleaseCaptionStrip();
     if (telemetry_and_panel_state_ != nullptr)
@@ -14316,6 +14317,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             }
         }
         BriefingRoomMouseOutcome briefing_mouse_outcome{};
+        if (front_end_state_.mode != FrontEndMode::BriefingRoom ||
+            events.window_focus_lost || fixed_capture_step || controls_modal ||
+            save_slots_consumed_input || pause_menu_consumed_input || title_panel_open)
+        {
+            HandleBriefingRoomMouseHover(std::nullopt, /*clear_hover=*/true);
+        }
         if (local_controls && !movie_was_active && !controls_modal && !title_panel_open &&
             !save_slots_consumed_input && !pause_menu_consumed_input &&
             !non_sandbox_details_consumed_input && !events.window_focus_lost &&
@@ -14325,6 +14332,29 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 ToggleUiThemeLive();
             if (front_end_state_.mode == FrontEndMode::BriefingRoom)
             {
+                const bool briefing_key_nav =
+                    input_snapshot.WasPressed(kSandboxBriefingPrevAction) ||
+                    input_snapshot.WasPressed(kSandboxPadPreviousLevelAction) ||
+                    input_snapshot.WasPressed(kSandboxBriefingNextAction) ||
+                    input_snapshot.WasPressed(kSandboxPadNextLevelAction) ||
+                    input_snapshot.WasPressed(kDebugMoveLeftAction) ||
+                    input_snapshot.WasPressed(kDebugMoveRightAction) ||
+                    input_snapshot.WasPressed(kSandboxToggleCameraAction) ||
+                    input_snapshot.WasPressed(kFrontEndPreviousAction) ||
+                    input_snapshot.WasPressed(kFrontEndNextAction) ||
+                    input_snapshot.WasPressed(kFrontEndPrimaryAction) ||
+                    input_snapshot.WasPressed(kFrontEndCancelAction) ||
+                    (command_center_sub_view_tab() ==
+                            gameplay::CommandCenterSubViewTab::Medals &&
+                        input_snapshot.WasPressed(kSandboxReloadAction));
+                if (briefing_key_nav)
+                {
+                    HandleBriefingRoomMouseHover(std::nullopt, /*clear_hover=*/true);
+                }
+                else if (briefing_mouse_input && !fixed_capture_step)
+                {
+                    HandleBriefingRoomMouseHover(events.preview_pointer, /*clear_hover=*/false);
+                }
                 if (briefing_mouse_input && events.preview_pointer &&
                     events.preview_pointer->pressed)
                 {
@@ -14785,9 +14815,14 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             frontend::presentation::kRetailFrontEndFrameWidth,
                             frontend::presentation::kRetailFrontEndFrameHeight))
                     {
+                        const int pill_hit = CreateAgentPillHitAt(mapped->x, mapped->y);
+                        if (CreateAgentTurntableActive())
+                        {
+                            telemetry_and_panel_state_->create_agent_turntable->pill_hover_half =
+                                pill_hit;
+                        }
                         if (pointer->pressed)
                         {
-                            const int pill_hit = CreateAgentPillHitAt(mapped->x, mapped->y);
                             if (pill_hit == 0)
                             {
                                 active_agent_variant_index_ =
@@ -14826,6 +14861,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             }
                         }
                     }
+                    else if (CreateAgentTurntableActive())
+                    {
+                        telemetry_and_panel_state_->create_agent_turntable->pill_hover_half = -1;
+                    }
                 }
                 else if (CreateAgentTurntableActive() && !input_snapshot.IsHeld(kDebugFireAction))
                 {
@@ -14835,6 +14874,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             else if (CreateAgentTurntableActive())
             {
                 telemetry_and_panel_state_->create_agent_turntable->drag_active = false;
+                telemetry_and_panel_state_->create_agent_turntable->pill_hover_half = -1;
             }
             bool load_agent_page_changed = false;
             if (retail_nav_.screen == content::FrontEndScreenKey::LoadAgent &&
@@ -14876,16 +14916,20 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 if (retail_nav_.screen == content::FrontEndScreenKey::CreateAgent &&
                     !controls_modal && !events.window_focus_lost)
                 {
+                    bool create_key_nav = command.previous || command.next ||
+                        command.accept || command.back;
                     if (input_snapshot.WasPressed(kSandboxCameraDownAction))
                     {
                         active_agent_variant_index_ =
                             StepPackedAgentBodyVariant(active_agent_variant_index_, -1);
+                        create_key_nav = true;
                     }
                     else if (input_snapshot.WasPressed(kSandboxCameraUpAction) ||
                              input_snapshot.WasPressed(kSandboxPadPreviousLevelAction))
                     {
                         active_agent_variant_index_ =
                             StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
+                        create_key_nav = true;
                     }
                     if (input_snapshot.WasPressed(kSandboxReloadAction) ||
                         input_snapshot.WasPressed(kToggleFlashlightAction) ||
@@ -14894,6 +14938,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         active_agent_variant_index_ =
                             StepPackedAgentHeadVariant(active_agent_variant_index_, 1);
+                        create_key_nav = true;
+                    }
+                    if (create_key_nav && CreateAgentTurntableActive())
+                    {
+                        telemetry_and_panel_state_->create_agent_turntable->pill_hover_half = -1;
                     }
                     if (input_snapshot.WasPressed(kSandboxBriefingDeployAction))
                     {
@@ -16072,6 +16121,22 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         else if (world_result.npc_re_alerted)
                         {
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Alert, 0.55F);
+                        }
+                        if (world_result.npc_suppressed)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Alert, 0.40F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "COMBAT", "HOSTILE SUPPRESSED");
+                        }
+                        else if (world_result.npc_flanked_out_of_cover)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Footstep, 0.38F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "TACTICAL", "HOSTILE FLANKED");
+                        }
+                        else if (world_result.npc_entered_cover)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Crouch, 0.26F);
                         }
                         if (world_result.player_jumped)
                         {
@@ -21324,10 +21389,15 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         };
                     }
                     initialized_from_pop = true;
-                    // Guard against visual-only opaque .VUM clutter pockets (absent from .COL,
-                    // e.g. BELARUS2) by checking presentation.camera_geometry waist+chest clearance
-                    // and visual-only follow-camera arm occlusion; clean .COL rear-wall spawns
-                    // (Wave 32) and already-clear spawns (TORONTO1) stay bit-exact.
+                    // Unified Wave 65 spawn/frustum polish for mounted .POP levels:
+                    // 1. BELARUS2: full-span lens cone + >= 3/16 open-yaw rule so single pinhole
+                    //    gaps in visual-only .VUM clutter fall through to nearest open NOD:.
+                    // 2. MNTNEGR1: 4 full diameter chords at knee/hip/chest heights detect
+                    //    straddled visual-only .VUM props and nudge <= 1.35m on same .COL floor.
+                    // 3. KYRGSTAN/TRAINING: yaw-only 24-angle + nearby NOD: open-sightline pass
+                    //    when immediate 3-ray forward clearance < 5.0m (never relocates).
+                    // Clean .COL rear-wall spawns (Wave 32) and open spawns (TORONTO1 P-05) stay
+                    // 100% bit-exact.
                     if (!presentation.camera_geometry.empty() &&
                         !world->collision_bvh().empty() &&
                         world->used_pop_player_spawn())
@@ -21335,6 +21405,47 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         constexpr float kPiLocal = 3.14159265358979323846F;
                         constexpr float kFollowArmDist = 8.0F;
                         constexpr float kRadialClearDist = 2.5F;
+                        constexpr float kFwdProbeDist = 14.0F;
+
+                        const auto segment_blocked_any =
+                            [&](const asset::Float3IR& a, const asset::Float3IR& b) noexcept -> bool {
+                            if (presentation.camera_geometry.Distance(a, b).has_value())
+                                return true;
+                            const float dx = b.x - a.x;
+                            const float dy = b.y - a.y;
+                            const float dz = b.z - a.z;
+                            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                            if (!std::isfinite(len) || len <= 0.15F)
+                                return false;
+                            const float inv_len = 1.0F / len;
+                            return world->collision_bvh()
+                                .Raycast(a, asset::Float3IR{dx * inv_len, dy * inv_len, dz * inv_len},
+                                    len - 0.10F)
+                                .has_value();
+                        };
+
+                        const auto clear_ray_dist_any =
+                            [&](const asset::Float3IR& origin, const asset::Float3IR& dir,
+                                const float max_dist) noexcept -> float {
+                            float best = max_dist;
+                            const asset::Float3IR end_pt{
+                                .x = origin.x + dir.x * max_dist,
+                                .y = origin.y + dir.y * max_dist,
+                                .z = origin.z + dir.z * max_dist,
+                            };
+                            if (const auto vh = presentation.camera_geometry.Distance(origin, end_pt);
+                                vh && std::isfinite(*vh))
+                            {
+                                best = std::min(best, *vh);
+                            }
+                            if (const auto ch = world->collision_bvh().Raycast(origin, dir, max_dist);
+                                ch && std::isfinite(ch->distance))
+                            {
+                                best = std::min(best, ch->distance);
+                            }
+                            return std::max(0.0F, best);
+                        };
+
                         const auto visual_open_radial_rays =
                             [&](const asset::Float3IR& center_pos) noexcept -> std::uint32_t {
                             const float feet_z = center_pos.z - kMissionPlayerColliderRadius;
@@ -21368,17 +21479,24 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             }
                             return open_count;
                         };
-                        const auto visual_arm_clear_dist =
+
+                        struct VisualViewMetrics final
+                        {
+                            float arm = 0.0F;
+                            bool lens_open = false;
+                        };
+                        const auto visual_lens_and_arm =
                             [&](const asset::Float3IR& center_pos,
-                                const float cand_yaw) noexcept -> float {
-                            const std::array<float, 3> cand_aim{
-                                std::sin(cand_yaw), std::cos(cand_yaw), 0.0F};
+                                const float cand_yaw) noexcept -> VisualViewMetrics {
+                            const float sx = std::sin(cand_yaw);
+                            const float cy = std::cos(cand_yaw);
+                            const std::array<float, 3> cand_aim{sx, cy, 0.0F};
                             const auto cand_cam = BuildNonSandboxThirdPersonFollowCamera(
                                 center_pos, cand_aim, false, presentation.level_scene_bounds,
                                 kLevelSceneAspectRatio, &world->collision_bvh(),
                                 &presentation.camera_geometry);
                             if (!cand_cam)
-                                return 0.0F;
+                                return {};
                             const asset::Float3IR cand_eye =
                                 ExtractCameraWorldPosition(*cand_cam);
                             const NonSandboxShoulderPivot shoulder =
@@ -21389,20 +21507,108 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                 presentation.camera_geometry.Distance(center_pos, cand_eye)
                                     .has_value())
                             {
-                                return 0.0F;
+                                return {};
                             }
-                            return std::hypot(
+                            const float arm = std::hypot(
                                 cand_eye.x - shoulder.position.x,
                                 cand_eye.y - shoulder.position.y,
                                 cand_eye.z - shoulder.position.z);
+                            // Full-span lens cone: 4 collar rays from eye offsets to shoulder
+                            // plus eye -> waist so close/midrange visual blades fail lens_open.
+                            const float rx = cy;
+                            const float ry = -sx;
+                            const float feet_z = center_pos.z - kMissionPlayerColliderRadius;
+                            const asset::Float3IR waist_pos{
+                                .x = center_pos.x, .y = center_pos.y, .z = feet_z + 1.3F};
+                            const std::array<asset::Float3IR, 4U> collar_origins{{
+                                asset::Float3IR{cand_eye.x - 0.80F * rx, cand_eye.y - 0.80F * ry, cand_eye.z},
+                                asset::Float3IR{cand_eye.x + 0.80F * rx, cand_eye.y + 0.80F * ry, cand_eye.z},
+                                asset::Float3IR{cand_eye.x, cand_eye.y, cand_eye.z - 0.50F},
+                                asset::Float3IR{cand_eye.x, cand_eye.y, cand_eye.z + 0.50F},
+                            }};
+                            bool lens_open = !segment_blocked_any(cand_eye, waist_pos);
+                            for (std::size_t ci = 0U; lens_open && ci < collar_origins.size(); ++ci)
+                            {
+                                if (segment_blocked_any(collar_origins[ci], shoulder.position))
+                                    lens_open = false;
+                            }
+                            return VisualViewMetrics{.arm = arm, .lens_open = lens_open};
                         };
+
+                        struct ForwardSightlineMetrics final
+                        {
+                            float center_fwd = 0.0F;
+                            float min_side_fwd = 0.0F;
+                            float min_3ray = 0.0F;
+                        };
+                        const auto forward_sightline =
+                            [&](const asset::Float3IR& center_pos,
+                                const float cand_yaw) noexcept -> ForwardSightlineMetrics {
+                            const float sx = std::sin(cand_yaw);
+                            const float cy = std::cos(cand_yaw);
+                            const float rx = cy;
+                            const float ry = -sx;
+                            const asset::Float3IR dir{.x = sx, .y = cy, .z = 0.0F};
+                            const float probe_z = (center_pos.z - kMissionPlayerColliderRadius) + 3.2F;
+                            const asset::Float3IR origin_c{center_pos.x, center_pos.y, probe_z};
+                            const asset::Float3IR origin_l{
+                                center_pos.x - 0.40F * rx, center_pos.y - 0.40F * ry, probe_z};
+                            const asset::Float3IR origin_r{
+                                center_pos.x + 0.40F * rx, center_pos.y + 0.40F * ry, probe_z};
+                            const float fc = clear_ray_dist_any(origin_c, dir, kFwdProbeDist);
+                            const float fl = clear_ray_dist_any(origin_l, dir, kFwdProbeDist);
+                            const float fr = clear_ray_dist_any(origin_r, dir, kFwdProbeDist);
+                            const float ms = std::min(fl, fr);
+                            return ForwardSightlineMetrics{
+                                .center_fwd = fc,
+                                .min_side_fwd = ms,
+                                .min_3ray = std::min(fc, ms),
+                            };
+                        };
+
+                        const auto has_straddled_visual_prop =
+                            [&](const asset::Float3IR& center_pos) noexcept -> bool {
+                            const float feet_z = center_pos.z - kMissionPlayerColliderRadius;
+                            constexpr std::array<float, 3U> kChordHeights{{0.55F, 1.05F, 1.55F}};
+                            constexpr float kChordHalf = 0.60F;
+                            constexpr float kChordLen = 2.0F * kChordHalf;
+                            for (const float h : kChordHeights)
+                            {
+                                const float z = feet_z + h;
+                                for (std::uint32_t ci = 0U; ci < 4U; ++ci)
+                                {
+                                    const float ang = (kPiLocal * static_cast<float>(ci)) / 4.0F;
+                                    const float dx = std::sin(ang);
+                                    const float dy = std::cos(ang);
+                                    const asset::Float3IR p0{
+                                        .x = center_pos.x - dx * kChordHalf,
+                                        .y = center_pos.y - dy * kChordHalf,
+                                        .z = z,
+                                    };
+                                    const asset::Float3IR p1{
+                                        .x = center_pos.x + dx * kChordHalf,
+                                        .y = center_pos.y + dy * kChordHalf,
+                                        .z = z,
+                                    };
+                                    if (presentation.camera_geometry.Distance(p0, p1).has_value() &&
+                                        !world->collision_bvh()
+                                             .Raycast(p0, asset::Float3IR{dx, dy, 0.0F}, kChordLen)
+                                             .has_value())
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        };
+
                         const float init_yaw = std::atan2(
                             runtime_state->aim_forward[0U], runtime_state->aim_forward[1U]);
                         const asset::Float3IR init_pos = runtime_state->session.character.position;
                         const std::uint32_t init_open = visual_open_radial_rays(init_pos);
-                        const float init_arm = visual_arm_clear_dist(init_pos, init_yaw);
+                        const VisualViewMetrics init_view = visual_lens_and_arm(init_pos, init_yaw);
                         bool init_col_arm_blocked = false;
-                        if (init_open >= 6U && init_arm <= 1.0e-3F)
+                        if (init_open >= 6U && (!init_view.lens_open || init_view.arm <= 1.0e-3F))
                         {
                             const std::array<float, 3> init_aim{
                                 std::sin(init_yaw), std::cos(init_yaw), 0.0F};
@@ -21436,25 +21642,39 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                     .has_value();
                             }
                         }
-                        if (init_open < 6U || (init_arm <= 1.0e-3F && !init_col_arm_blocked))
+
+                        bool relocated_to_nod = false;
+                        if (init_open < 6U ||
+                            ((!init_view.lens_open || init_view.arm <= 1.0e-3F) &&
+                                !init_col_arm_blocked))
                         {
                             bool resolved_visual_spawn = false;
                             if (init_open >= 6U)
                             {
+                                std::uint32_t open_yaw_count = 0U;
                                 float best_yaw = init_yaw;
-                                float best_arm = init_arm;
-                                for (std::uint32_t k = 1U; k < 16U; ++k)
+                                float best_score = -1.0F;
+                                for (std::uint32_t k = 0U; k < 16U; ++k)
                                 {
                                     const float cand_yaw = init_yaw +
                                         (2.0F * kPiLocal * static_cast<float>(k)) / 16.0F;
-                                    const float arm = visual_arm_clear_dist(init_pos, cand_yaw);
-                                    if (arm > best_arm)
+                                    const VisualViewMetrics vm =
+                                        visual_lens_and_arm(init_pos, cand_yaw);
+                                    if (vm.lens_open && vm.arm >= 0.50F * kFollowArmDist)
                                     {
-                                        best_arm = arm;
-                                        best_yaw = cand_yaw;
+                                        ++open_yaw_count;
+                                        const ForwardSightlineMetrics fs =
+                                            forward_sightline(init_pos, cand_yaw);
+                                        const float score = vm.arm +
+                                            0.65F * fs.center_fwd + 0.35F * fs.min_side_fwd;
+                                        if (score > best_score)
+                                        {
+                                            best_score = score;
+                                            best_yaw = cand_yaw;
+                                        }
                                     }
                                 }
-                                if (best_arm >= 0.50F * kFollowArmDist)
+                                if (open_yaw_count >= 3U)
                                 {
                                     runtime_state->aim_forward = {
                                         std::sin(best_yaw), std::cos(best_yaw), 0.0F};
@@ -21509,23 +21729,35 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                         .y = np.y,
                                         .z = floor_z + kMissionPlayerColliderRadius,
                                     };
-                                    if (visual_open_radial_rays(cand_pos) < 6U)
+                                    if (visual_open_radial_rays(cand_pos) < 6U ||
+                                        has_straddled_visual_prop(cand_pos))
+                                    {
                                         continue;
+                                    }
+                                    std::uint32_t cand_open_yaws = 0U;
                                     float best_yaw = init_yaw;
-                                    float best_arm = 0.0F;
+                                    float best_score = -1.0F;
                                     for (std::uint32_t k = 0U; k < 16U; ++k)
                                     {
                                         const float cand_yaw = init_yaw +
                                             (2.0F * kPiLocal * static_cast<float>(k)) / 16.0F;
-                                        const float arm =
-                                            visual_arm_clear_dist(cand_pos, cand_yaw);
-                                        if (arm > best_arm)
+                                        const VisualViewMetrics vm =
+                                            visual_lens_and_arm(cand_pos, cand_yaw);
+                                        if (vm.lens_open && vm.arm >= 0.55F * kFollowArmDist)
                                         {
-                                            best_arm = arm;
-                                            best_yaw = cand_yaw;
+                                            ++cand_open_yaws;
+                                            const ForwardSightlineMetrics fs =
+                                                forward_sightline(cand_pos, cand_yaw);
+                                            const float score =
+                                                0.65F * fs.center_fwd + 0.35F * fs.min_side_fwd;
+                                            if (score > best_score)
+                                            {
+                                                best_score = score;
+                                                best_yaw = cand_yaw;
+                                            }
                                         }
                                     }
-                                    if (best_arm >= 0.55F * kFollowArmDist)
+                                    if (cand_open_yaws >= 3U)
                                     {
                                         runtime_state->session.character.position = cand_pos;
                                         runtime_state->session.character.velocity = {};
@@ -21533,6 +21765,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                         runtime_state->aim_forward = {
                                             std::sin(best_yaw), std::cos(best_yaw), 0.0F};
                                         resolved_visual_spawn = true;
+                                        relocated_to_nod = true;
                                         break;
                                     }
                                 }
@@ -21540,15 +21773,19 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             if (!resolved_visual_spawn)
                             {
                                 float best_yaw = init_yaw;
-                                float best_arm = init_arm;
+                                float best_arm = init_view.arm;
+                                bool best_lens = init_view.lens_open;
                                 for (std::uint32_t k = 1U; k < 16U; ++k)
                                 {
                                     const float cand_yaw = init_yaw +
                                         (2.0F * kPiLocal * static_cast<float>(k)) / 16.0F;
-                                    const float arm = visual_arm_clear_dist(init_pos, cand_yaw);
-                                    if (arm > best_arm)
+                                    const VisualViewMetrics vm =
+                                        visual_lens_and_arm(init_pos, cand_yaw);
+                                    if ((vm.lens_open && !best_lens) ||
+                                        (vm.lens_open == best_lens && vm.arm > best_arm))
                                     {
-                                        best_arm = arm;
+                                        best_lens = vm.lens_open;
+                                        best_arm = vm.arm;
                                         best_yaw = cand_yaw;
                                     }
                                 }
@@ -21557,6 +21794,153 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                     runtime_state->aim_forward = {
                                         std::sin(best_yaw), std::cos(best_yaw), 0.0F};
                                 }
+                            }
+                        }
+
+                        // Step 2 (MNTNEGR1): if staying at PLR:[0] and straddling a thin
+                        // visual-only .VUM prop (chair/table absent from .COL), step <= 1.35m
+                        // onto the same walkable .COL floor where diameter chords clear.
+                        asset::Float3IR cur_pos = runtime_state->session.character.position;
+                        float cur_yaw = std::atan2(
+                            runtime_state->aim_forward[0U], runtime_state->aim_forward[1U]);
+                        if (!relocated_to_nod && has_straddled_visual_prop(cur_pos))
+                        {
+                            const float cur_floor_z = cur_pos.z - kMissionPlayerColliderRadius;
+                            constexpr std::array<float, 2U> kNudgeRadii{{0.85F, 1.35F}};
+                            bool nudged = false;
+                            for (const float radius : kNudgeRadii)
+                            {
+                                for (std::uint32_t di = 0U; di < 8U; ++di)
+                                {
+                                    const float ang =
+                                        (2.0F * kPiLocal * static_cast<float>(di)) / 8.0F;
+                                    const float dx = std::sin(ang);
+                                    const float dy = std::cos(ang);
+                                    const float cx = cur_pos.x + dx * radius;
+                                    const float cy = cur_pos.y + dy * radius;
+                                    if (world->collision_bvh()
+                                            .Raycast(
+                                                asset::Float3IR{
+                                                    cur_pos.x, cur_pos.y, cur_floor_z + 1.3F},
+                                                asset::Float3IR{dx, dy, 0.0F}, radius + 0.25F)
+                                            .has_value())
+                                    {
+                                        continue;
+                                    }
+                                    const auto fh = world->collision_bvh().Raycast(
+                                        asset::Float3IR{cx, cy, cur_floor_z + 2.5F},
+                                        asset::Float3IR{0.0F, 0.0F, -1.0F}, 6.0F);
+                                    if (!fh || !std::isfinite(fh->distance) ||
+                                        fh->normal.z < 0.70F)
+                                    {
+                                        continue;
+                                    }
+                                    const float fz = (cur_floor_z + 2.5F) - fh->distance;
+                                    if (std::fabs(fz - cur_floor_z) > 0.25F)
+                                        continue;
+                                    if (world->collision_bvh()
+                                            .Raycast(asset::Float3IR{cx, cy, fz + 0.5F},
+                                                asset::Float3IR{0.0F, 0.0F, 1.0F}, 4.5F)
+                                            .has_value())
+                                    {
+                                        continue;
+                                    }
+                                    const asset::Float3IR cand_pos{
+                                        .x = cx,
+                                        .y = cy,
+                                        .z = fz + kMissionPlayerColliderRadius,
+                                    };
+                                    if (has_straddled_visual_prop(cand_pos) ||
+                                        visual_open_radial_rays(cand_pos) < 6U)
+                                    {
+                                        continue;
+                                    }
+                                    const VisualViewMetrics vm =
+                                        visual_lens_and_arm(cand_pos, cur_yaw);
+                                    if (!vm.lens_open && init_view.lens_open)
+                                        continue;
+                                    runtime_state->session.character.position = cand_pos;
+                                    runtime_state->session.character.velocity = {};
+                                    runtime_state->session.character.grounded = true;
+                                    cur_pos = cand_pos;
+                                    nudged = true;
+                                    break;
+                                }
+                                if (nudged)
+                                    break;
+                            }
+                        }
+
+                        // Step 3 (KYRGSTAN / TRAINING): yaw-only open-sightline refinement when
+                        // standing in clear space staring at a close wall (< 5.0m 3-ray clear).
+                        // Fast-path skips Wave 32 (+Y open) and TORONTO1 (open street) bit-exact.
+                        const ForwardSightlineMetrics cur_fwd = forward_sightline(cur_pos, cur_yaw);
+                        if (cur_fwd.min_3ray < 5.0F && visual_open_radial_rays(cur_pos) >= 6U)
+                        {
+                            std::vector<float> candidate_yaws;
+                            candidate_yaws.reserve(56U);
+                            for (std::uint32_t k = 1U; k < 24U; ++k)
+                            {
+                                candidate_yaws.push_back(
+                                    cur_yaw + (2.0F * kPiLocal * static_cast<float>(k)) / 24.0F);
+                            }
+                            std::size_t added_nod_bearings = 0U;
+                            for (const auto& nod : pop->nav_nodes)
+                            {
+                                if (added_nod_bearings >= 32U)
+                                    break;
+                                const float dx = nod.position.x - cur_pos.x;
+                                const float dy = nod.position.y - cur_pos.y;
+                                const float dxy = std::hypot(dx, dy);
+                                if (std::isfinite(dxy) && dxy >= 1.0F && dxy <= 25.0F)
+                                {
+                                    candidate_yaws.push_back(std::atan2(dx, dy));
+                                    ++added_nod_bearings;
+                                }
+                            }
+                            const float cur_floor_z = cur_pos.z - kMissionPlayerColliderRadius;
+                            float best_yaw = cur_yaw;
+                            float best_score = -1.0F;
+                            for (const float cand_yaw : candidate_yaws)
+                            {
+                                const VisualViewMetrics vm = visual_lens_and_arm(cur_pos, cand_yaw);
+                                if (!vm.lens_open || vm.arm < 0.45F * kFollowArmDist)
+                                    continue;
+                                const float sx = std::sin(cand_yaw);
+                                const float cy = std::cos(cand_yaw);
+                                const auto ahead_floor = world->collision_bvh().Raycast(
+                                    asset::Float3IR{
+                                        cur_pos.x + sx * 2.5F,
+                                        cur_pos.y + cy * 2.5F,
+                                        cur_floor_z + 2.5F,
+                                    },
+                                    asset::Float3IR{0.0F, 0.0F, -1.0F}, 6.0F);
+                                if (!ahead_floor || !std::isfinite(ahead_floor->distance) ||
+                                    ahead_floor->normal.z < 0.70F)
+                                {
+                                    continue;
+                                }
+                                const float ahead_fz = (cur_floor_z + 2.5F) - ahead_floor->distance;
+                                if (std::fabs(ahead_fz - cur_floor_z) > 1.5F)
+                                    continue;
+                                const ForwardSightlineMetrics fs =
+                                    forward_sightline(cur_pos, cand_yaw);
+                                if (fs.center_fwd >= cur_fwd.center_fwd + 2.5F &&
+                                    fs.min_3ray >= 3.5F)
+                                {
+                                    const float score =
+                                        0.65F * fs.center_fwd + 0.35F * fs.min_side_fwd;
+                                    if (score > best_score)
+                                    {
+                                        best_score = score;
+                                        best_yaw = cand_yaw;
+                                    }
+                                }
+                            }
+                            if (best_score > 0.0F)
+                            {
+                                runtime_state->aim_forward = {
+                                    std::sin(best_yaw), std::cos(best_yaw), 0.0F};
                             }
                         }
                     }
@@ -32194,6 +32578,36 @@ std::optional<gameplay::CommandCenterSubViewTab> OmegaApp::CommandCenterTabHitAt
     }
 }
 
+void OmegaApp::HandleBriefingRoomMouseHover(
+    const std::optional<PreviewPointerSample>& pointer, const bool clear_hover) noexcept
+{
+    if (telemetry_and_panel_state_ == nullptr)
+        return;
+    if (!clear_hover && !pointer.has_value())
+        return;
+    CommandCenterHitResult hit{};
+    if (!clear_hover && pointer.has_value() &&
+        front_end_state_.mode == FrontEndMode::BriefingRoom && !RetailPreviewActive())
+    {
+        const bool vanilla_disc_layout =
+            graphics_settings_.ui_style == runtime::UiThemeStyle::VanillaDisc &&
+            !accessibility_settings_.high_contrast_hud;
+        const std::uint32_t panel_w = vanilla_disc_layout ? kVanillaCommandCenterWidth : 960U;
+        const std::uint32_t panel_h = vanilla_disc_layout ? kVanillaCommandCenterHeight : 540U;
+        if (const auto mapped = MapPanelPointer(*pointer, panel_w, panel_h))
+        {
+            hit = CommandCenterHitAt(
+                mapped->x, mapped->y, vanilla_disc_layout, command_center_sub_view_tab());
+        }
+    }
+    if (telemetry_and_panel_state_->command_center_hover != hit)
+    {
+        telemetry_and_panel_state_->command_center_hover = hit;
+        static_cast<void>(RefreshVanillaCommandCenterPanel());
+        static_cast<void>(RefreshIpcaPreviewPanel());
+    }
+}
+
 OmegaApp::BriefingRoomMouseOutcome OmegaApp::HandleBriefingRoomMouseClick(
     const PreviewPointerSample& pointer) noexcept
 {
@@ -32276,13 +32690,15 @@ void OmegaApp::ResetCommandCenterSubViewTab() noexcept
         return;
     if (telemetry_and_panel_state_->command_center_sub_view_tab ==
             gameplay::CommandCenterSubViewTab::Hub &&
-        !telemetry_and_panel_state_->command_center_show_ranks)
+        !telemetry_and_panel_state_->command_center_show_ranks &&
+        telemetry_and_panel_state_->command_center_hover == CommandCenterHitResult{})
     {
         return;
     }
     telemetry_and_panel_state_->command_center_sub_view_tab =
         gameplay::CommandCenterSubViewTab::Hub;
     telemetry_and_panel_state_->command_center_show_ranks = false;
+    telemetry_and_panel_state_->command_center_hover = {};
     static_cast<void>(RefreshVanillaCommandCenterPanel());
     static_cast<void>(RefreshIpcaPreviewPanel());
 }
@@ -33329,24 +33745,17 @@ void OmegaApp::UpdateCreateAgentTurntable(
         const std::uint32_t norm_variant =
             NormalizePackedAgentVariant(active_agent_variant_index_);
         const bool hc = accessibility_settings_.high_contrast_hud;
+        const int hover_half = (slot->pill_hover_half == 0 || slot->pill_hover_half == 1)
+            ? slot->pill_hover_half
+            : -1;
         if (!slot->pill_texture.valid() || slot->pill_variant != norm_variant ||
-            slot->pill_high_contrast != hc || slot->border_draw_list.empty())
+            slot->pill_high_contrast != hc ||
+            slot->pill_rendered_hover_half != hover_half ||
+            slot->border_draw_list.empty())
         {
             constexpr std::size_t kPillBytes =
                 static_cast<std::size_t>(kPillWidth) * kPillHeight * 4U;
             slot->pill_pixels.assign(kPillBytes, std::uint8_t{0U});
-            const ipca_ui::Rgba8Surface surf = ipca_ui::MakeSurface(
-                std::span<std::uint8_t>{slot->pill_pixels}, kPillWidth, kPillHeight);
-            const ipca_ui::IpcaPalette pal = ipca_ui::IpcaPalette::Make(hc);
-            ipca_ui::ClearSurface(surf, ipca_ui::Rgba8{0U, 0U, 0U, 0U});
-            ipca_ui::FillRoundedRectAa(surf, 1.0F, 1.0F,
-                static_cast<float>(kPillWidth) - 2.0F,
-                static_cast<float>(kPillHeight) - 2.0F, 4.0F,
-                hc ? ipca_ui::Rgba8{0U, 0U, 0U, 242U}
-                   : ipca_ui::Rgba8{8U, 20U, 38U, 212U},
-                hc ? pal.gold : ipca_ui::WithAlpha(pal.electric_blue, 215U), 1.1F);
-            ipca_ui::DrawLineAa(surf, 7.0F, 4.5F, 7.0F, 15.5F, 2.0F, pal.cyan_bright);
-
             const std::uint32_t body_1 =
                 content::UnpackAgentBodyVariant(norm_variant) + 1U;
             const std::uint32_t head_1 =
@@ -33355,12 +33764,9 @@ void OmegaApp::UpdateCreateAgentTurntable(
                 std::to_string(content::kMaxAgentBodyVariants) + "  //  HEAD " +
                 std::to_string(head_1) + "/" +
                 std::to_string(content::kMaxAgentHeadVariants);
-            const float text_w = ipca_ui::MeasureIpcaTextWidth(pill_label, 8.8F, 0.13F);
-            const float text_x = std::max(14.0F,
-                0.5F * (static_cast<float>(kPillWidth) + 6.0F - text_w));
-            ipca_ui::DrawIpcaTextRgba8(surf, pill_label, text_x, 5.6F, 8.8F,
-                pal.ink, 0.13F, true, ipca_ui::WithAlpha(pal.electric_blue, 90U),
-                static_cast<float>(kPillWidth) - 18.0F);
+            RasterizeCreateAgentVariantPillRgba8(
+                std::span<std::uint8_t>{slot->pill_pixels}, kPillWidth, kPillHeight,
+                pill_label, hc, hover_half);
 
             const runtime::Rgba8TextureUploadView pill_upload{
                 .width = kPillWidth,
@@ -33400,6 +33806,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
                     slot->border_draw_list = std::move(*pill_list);
                     slot->pill_variant = norm_variant;
                     slot->pill_high_contrast = hc;
+                    slot->pill_rendered_hover_half = hover_half;
                 }
                 else
                 {
@@ -34731,6 +35138,85 @@ void OmegaApp::LazyLoadVanillaCommandCenterSubViewBundle(
     }
 }
 
+namespace
+{
+[[nodiscard]] constexpr runtime::TacticalBriefingHover MapCommandCenterHitToTacticalBriefingHover(
+    const OmegaApp::CommandCenterHitResult hit) noexcept
+{
+    switch (hit.kind)
+    {
+    case OmegaApp::CommandCenterHitKind::None:
+    case OmegaApp::CommandCenterHitKind::OpenSaves:
+    case OmegaApp::CommandCenterHitKind::OpenOptions:
+    case OmegaApp::CommandCenterHitKind::ToggleTheme:
+        return runtime::TacticalBriefingHover::None;
+    case OmegaApp::CommandCenterHitKind::Tab:
+        switch (hit.tab)
+        {
+        case gameplay::CommandCenterSubViewTab::Hub:
+            return runtime::TacticalBriefingHover::Tab0;
+        case gameplay::CommandCenterSubViewTab::Briefing:
+            return runtime::TacticalBriefingHover::Tab1;
+        case gameplay::CommandCenterSubViewTab::Medals:
+            return runtime::TacticalBriefingHover::Tab2;
+        case gameplay::CommandCenterSubViewTab::Dossier:
+            return runtime::TacticalBriefingHover::Tab3;
+        }
+        return runtime::TacticalBriefingHover::None;
+    case OmegaApp::CommandCenterHitKind::Deploy:
+        return runtime::TacticalBriefingHover::Deploy;
+    case OmegaApp::CommandCenterHitKind::Return:
+        return runtime::TacticalBriefingHover::Return;
+    case OmegaApp::CommandCenterHitKind::PrevSector:
+        return runtime::TacticalBriefingHover::PrevSector;
+    case OmegaApp::CommandCenterHitKind::NextSector:
+        return runtime::TacticalBriefingHover::NextSector;
+    case OmegaApp::CommandCenterHitKind::ToggleRanks:
+        return runtime::TacticalBriefingHover::ToggleRanks;
+    }
+    return runtime::TacticalBriefingHover::None;
+}
+
+[[nodiscard]] constexpr VanillaCommandCenterHover MapCommandCenterHitToVanillaCommandCenterHover(
+    const OmegaApp::CommandCenterHitResult hit) noexcept
+{
+    switch (hit.kind)
+    {
+    case OmegaApp::CommandCenterHitKind::None:
+    case OmegaApp::CommandCenterHitKind::PrevSector:
+        return VanillaCommandCenterHover::None;
+    case OmegaApp::CommandCenterHitKind::Tab:
+        switch (hit.tab)
+        {
+        case gameplay::CommandCenterSubViewTab::Hub:
+            return VanillaCommandCenterHover::Tab0;
+        case gameplay::CommandCenterSubViewTab::Briefing:
+            return VanillaCommandCenterHover::Tab1;
+        case gameplay::CommandCenterSubViewTab::Medals:
+            return VanillaCommandCenterHover::Tab2;
+        case gameplay::CommandCenterSubViewTab::Dossier:
+            return VanillaCommandCenterHover::Tab3;
+        }
+        return VanillaCommandCenterHover::None;
+    case OmegaApp::CommandCenterHitKind::Deploy:
+        return VanillaCommandCenterHover::Row0;
+    case OmegaApp::CommandCenterHitKind::NextSector:
+        return VanillaCommandCenterHover::Row1;
+    case OmegaApp::CommandCenterHitKind::OpenSaves:
+        return VanillaCommandCenterHover::Row2;
+    case OmegaApp::CommandCenterHitKind::OpenOptions:
+        return VanillaCommandCenterHover::Row3;
+    case OmegaApp::CommandCenterHitKind::Return:
+        return VanillaCommandCenterHover::Row5;
+    case OmegaApp::CommandCenterHitKind::ToggleRanks:
+        return VanillaCommandCenterHover::ToggleRanks;
+    case OmegaApp::CommandCenterHitKind::ToggleTheme:
+        return VanillaCommandCenterHover::ToggleTheme;
+    }
+    return VanillaCommandCenterHover::None;
+}
+} // namespace
+
 VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
     const std::string_view fallback_level_code,
     const std::uint32_t selected_row,
@@ -34835,6 +35321,11 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
         data.sub_view_tab_hint = *out_tab_hint_storage;
     }
     data.completed_mission_mask = ComputeCommandCenterCompletedMissionMask(session);
+    if (telemetry_and_panel_state_ != nullptr)
+    {
+        data.hover = MapCommandCenterHitToVanillaCommandCenterHover(
+            telemetry_and_panel_state_->command_center_hover);
+    }
     return data;
 }
 
@@ -35284,6 +35775,8 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel(const bool allow_panel) noexcept
             mix(static_cast<std::uint8_t>(ch));
         mix(static_cast<std::uint64_t>(active_tab));
         mix(show_ranks ? 1U : 0U);
+        mix(static_cast<std::uint64_t>(telemetry_and_panel_state_->command_center_hover.kind));
+        mix(static_cast<std::uint64_t>(telemetry_and_panel_state_->command_center_hover.tab));
         for (const char ch : sub_content.heading)
             mix(static_cast<std::uint8_t>(ch));
         mix(0xFAU);
@@ -35402,6 +35895,8 @@ bool OmegaApp::RefreshVanillaCommandCenterPanel(const bool allow_panel) noexcept
             model.agency_medals_line = data.agency_medals_line;
             model.sub_view_tab_hint = data.sub_view_tab_hint;
             model.high_contrast = cur_high_contrast;
+            model.briefing_hover = MapCommandCenterHitToTacticalBriefingHover(
+                telemetry_and_panel_state_->command_center_hover);
             if (active_tab != gameplay::CommandCenterSubViewTab::Hub)
             {
                 model.sub_view_heading = sub_content.heading;
@@ -35690,6 +36185,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
             mix_preview(static_cast<std::uint8_t>(ch));
         mix_preview(static_cast<std::uint64_t>(cur_cc_tab));
         mix_preview(cur_cc_show_ranks ? 1U : 0U);
+        mix_preview(static_cast<std::uint64_t>(telemetry_and_panel_state_->command_center_hover.kind));
+        mix_preview(static_cast<std::uint64_t>(telemetry_and_panel_state_->command_center_hover.tab));
         for (const char ch : preview_sub_content.heading)
             mix_preview(static_cast<std::uint8_t>(ch));
         mix_preview(0xFCU);
@@ -35821,6 +36318,8 @@ bool OmegaApp::RefreshIpcaPreviewPanel() noexcept
                 model.campaign_stats_line = preview_stats_storage;
                 model.agency_medals_line = cur_medals_line;
                 model.sub_view_tab_hint = cur_tab_hint;
+                model.briefing_hover = MapCommandCenterHitToTacticalBriefingHover(
+                    telemetry_and_panel_state_->command_center_hover);
                 if (cur_cc_tab != gameplay::CommandCenterSubViewTab::Hub)
                 {
                     model.sub_view_heading = preview_sub_content.heading;

@@ -29,14 +29,14 @@ namespace omega::app
         stepped.position.y - before.position.y);
     if (!std::isfinite(travel) || travel <= 0.0F)
         return stepped;
-    const float drop = std::min(params.radius * 0.075F, travel * 0.30F);
+    const float drop = std::min(params.radius * 0.28F, travel * 0.62F);
     if (before.position.z - stepped.position.z > drop)
         return stepped;
 
     // Reject cliff edges even if the side of the sphere is near the old
     // floor. The ray is only a guard: validate the actual sphere against the
     // nearby triangles so sloped faces and their shared edges remain solid.
-    constexpr float min_normal = 0.90F;
+    constexpr float min_normal = 0.85F;
     const auto floor = bvh.Raycast(stepped.position, {0.0F, 0.0F, -1.0F},
         params.radius / min_normal + drop);
     if (!floor || !(floor->normal.z >= std::max(min_normal, params.walkable_normal_dot)))
@@ -44,7 +44,7 @@ namespace omega::app
 
     // Zero-time queries on copies never advance input, gravity or the live
     // simulation. Resolve only the first downward contact, with a bounded
-    // search across at most 7.5% of the radius.
+    // search across at most 28% of the radius.
     const auto probe = [&](const float amount) {
         auto trial = stepped;
         trial.position.z -= amount;

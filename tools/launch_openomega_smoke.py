@@ -28,7 +28,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
 
-SUPPORTED_MODES: tuple[str, ...] = ("menu", "sandbox", "cooked-sandbox", "native-level")
+SUPPORTED_MODES: tuple[str, ...] = (
+    "menu",
+    "sandbox",
+    "cooked-sandbox",
+    "native-level",
+    "native-play",
+)
+SUPPORTED_PRESETS: tuple[str, ...] = ("ps2-classic", "enhanced-pc")
+SUPPORTED_UI_STYLES: tuple[str, ...] = ("custom-ipca", "vanilla-disc")
 DEFAULT_FRAMES = 4
 DEFAULT_SCREENSHOT_FRAME = 3
 DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -465,6 +473,18 @@ def encode_rgba8_to_png(width: int, height: int, rgba: bytes) -> bytes:
     )
 
 
+def _validate_native_play_launch(stdout: bytes, frames: int) -> None:
+    """Validate non-sandbox native-play launch frame count without exposing raw logs."""
+    out_lines = stdout.decode("utf-8", errors="replace").splitlines()
+    rendered = [
+        line for line in out_lines
+        if line.startswith("OpenOmega native shell: rendered_frames=")
+    ]
+    expected = f"OpenOmega native shell: rendered_frames={frames}"
+    if len(rendered) != 1 or rendered[0].split(" ", 4)[:4] != expected.split(" "):
+        raise SmokeHarnessError("native-play rendered frame count mismatch")
+
+
 def build_mode_args(
     mode: str,
     *,
@@ -474,6 +494,8 @@ def build_mode_args(
     data_root: Path | None = None,
     level: str | None = None,
     fixed_capture_step: bool = False,
+    preset: str | None = None,
+    ui_style: str | None = None,
 ) -> list[str]:
     """Construct openomega CLI arguments for one smoke mode."""
     if mode not in SUPPORTED_MODES:
@@ -482,9 +504,20 @@ def build_mode_args(
         raise SmokeHarnessError("require 1 <= screenshot_frame <= frames")
     if fixed_capture_step and mode != "native-level":
         raise SmokeHarnessError("--fixed-capture-step requires native-level mode")
+    if preset is not None and preset not in SUPPORTED_PRESETS:
+        raise SmokeHarnessError(f"unsupported graphics preset: {preset!r}")
+    if ui_style is not None and ui_style not in SUPPORTED_UI_STYLES:
+        raise SmokeHarnessError(f"unsupported UI style: {ui_style!r}")
 
-    if mode != "native-level" and (data_root is not None or level is not None):
-        raise SmokeHarnessError("--data-root and --level require native-level mode")
+    extra_sets: list[str] = []
+    if preset is not None:
+        extra_sets.append(f"--set=graphics.preset={preset}")
+    if ui_style is not None:
+        extra_sets.append(f"--set=graphics.ui_style={ui_style}")
+
+    uses_native_root = mode in ("native-level", "native-play")
+    if not uses_native_root and (data_root is not None or level is not None):
+        raise SmokeHarnessError("--data-root and --level require native-level or native-play mode")
     if mode == "native-level":
         if cooked_package is not None:
             raise SmokeHarnessError("native-level conflicts with --cooked-package")
@@ -495,9 +528,21 @@ def build_mode_args(
             f"--data-root={safe_root}", f"--level={safe_level}",
             f"--frames={frames}", f"--screenshot-frame={screenshot_frame}",
             *(["--fixed-capture-step"] if fixed_capture_step else []),
+            *extra_sets,
+        ]
+    if mode == "native-play":
+        if cooked_package is not None:
+            raise SmokeHarnessError("native-play conflicts with --cooked-package")
+        safe_level = _checked_level(level)
+        safe_root = _checked_data_root(data_root)
+        return [
+            "--developer-diagnostics", "--start-diagnostic-play",
+            f"--data-root={safe_root}", f"--level={safe_level}",
+            f"--frames={frames}", f"--screenshot-frame={screenshot_frame}",
+            *extra_sets,
         ]
 
-    common = [f"--frames={frames}", f"--screenshot-frame={screenshot_frame}"]
+    common = [f"--frames={frames}", f"--screenshot-frame={screenshot_frame}", *extra_sets]
     if mode == "menu":
         return ["--developer-diagnostics", *common]
     if mode == "sandbox":
@@ -551,6 +596,9 @@ def run_mode_smoke(
     data_root: Path | None = None,
     level: str | None = None,
     fixed_capture_step: bool = False,
+    preset: str | None = None,
+    ui_style: str | None = None,
+    hires: bool = False,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     min_distinct_colors: int = 2,
     min_luma_stddev: float = 1.0,
@@ -559,6 +607,8 @@ def run_mode_smoke(
     errors: list[str] = []
     exit_code: int | None = None
     native = mode == "native-level"
+    native_play = mode == "native-play"
+    uses_native_root = native or native_play
     safe_level: str | None = None
     scene: dict[str, object] | None = None
     world: FrameMetrics | None = None
@@ -569,6 +619,8 @@ def run_mode_smoke(
             if values["ok"] and scene is not None and world is not None:
                 return NativeLevelEvidenceResult(**values, level=safe_level, scene=scene,
                     world_distinct_colors=world.distinct_colors, world_luma_stddev=world.luma_stddev)
+            return NativeLevelSmokeResult(**values, level=safe_level)
+        if native_play:
             return NativeLevelSmokeResult(**values, level=safe_level)
         return ModeSmokeResult(**values)
 
@@ -591,13 +643,15 @@ def run_mode_smoke(
             data_root=data_root,
             level=level,
             fixed_capture_step=fixed_capture_step,
+            preset=preset,
+            ui_style=ui_style,
         )
-        if native:
+        if uses_native_root:
             safe_level = _checked_level(level)
         safe_out_dir = ensure_no_symlink_in_chain(out_dir, require_exists=False)
-        png_name = f"native-level-{safe_level}.png" if native else f"{mode}.png"
+        png_name = f"{mode}-{safe_level}.png" if uses_native_root else f"{mode}.png"
         png_path = ensure_no_symlink_in_chain(safe_out_dir / png_name, require_exists=False)
-        if native and png_path.exists():
+        if uses_native_root and png_path.exists():
             raise SmokeHarnessError("native screenshot output already exists")
         safe_out_dir.mkdir(parents=True, exist_ok=True)
         ensure_no_symlink_in_chain(safe_out_dir, require_exists=True)
@@ -607,12 +661,14 @@ def run_mode_smoke(
             child_env = dict(os.environ)
             child_env["LOCALAPPDATA"] = str(tmp_root)
             child_env["XDG_DATA_HOME"] = str(tmp_root)
-            if native:
+            if uses_native_root:
                 child_env["APPDATA"] = str(tmp_root)
                 child_env["XDG_CONFIG_HOME"] = str(tmp_root)
                 child_env["HOME"] = str(tmp_root)
             child_env["SDL_AUDIO_DRIVER"] = "dummy"
             child_env["OPENOMEGA_DISABLE_STARTUP_DIALOG"] = "1"
+            if hires:
+                child_env["OPENOMEGA_HIRES_SCREENSHOT"] = "1"
 
             proc = subprocess.run(
                 [str(safe_exe), *cli_args],
@@ -644,6 +700,8 @@ def run_mode_smoke(
                 assert safe_level is not None
                 scene = _validate_native_launch(proc.stdout, proc.stderr, safe_level, frames,
                     fixed_capture_step=fixed_capture_step)
+            elif native_play:
+                _validate_native_play_launch(proc.stdout, frames)
 
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:
@@ -657,7 +715,7 @@ def run_mode_smoke(
                 min_distinct_colors=min_distinct_colors,
                 min_luma_stddev=min_luma_stddev,
             )
-            if native:
+            if uses_native_root:
                 # The diagnostic strip can make an otherwise blank world pass.
                 # Measure the world below the upper 1/16 of the frame as well.
                 first_world_row = max(1, height // 16)
@@ -673,7 +731,7 @@ def run_mode_smoke(
             png_bytes = encode_rgba8_to_png(width, height, rgba)
 
             ensure_no_symlink_in_chain(png_path, require_exists=False)
-            if native:
+            if uses_native_root:
                 with png_path.open("xb") as stream:
                     stream.write(png_bytes)
             else:
@@ -701,7 +759,7 @@ def run_mode_smoke(
     except subprocess.TimeoutExpired:
         errors.append(f"executable timed out after {timeout_seconds}s")
     except (OSError, SmokeHarnessError) as exc:
-        errors.append("native launch or capture validation failed" if native and isinstance(exc, OSError)
+        errors.append("native launch or capture validation failed" if uses_native_root and isinstance(exc, OSError)
                       else str(exc))
 
     return result(
@@ -758,6 +816,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fixed-capture-step", action="store_true",
                         help="Require one simulation step per captured frame (native-level only).")
     parser.add_argument(
+        "--preset",
+        choices=SUPPORTED_PRESETS,
+        default=None,
+        help="Optional graphics.preset override (ps2-classic or enhanced-pc).",
+    )
+    parser.add_argument(
+        "--ui-style",
+        choices=SUPPORTED_UI_STYLES,
+        default=None,
+        help="Optional graphics.ui_style override (custom-ipca or vanilla-disc).",
+    )
+    parser.add_argument(
+        "--hires",
+        action="store_true",
+        help="Capture 1280x896 HD screenshots (sets OPENOMEGA_HIRES_SCREENSHOT=1).",
+    )
+    parser.add_argument(
         "--frames",
         type=int,
         default=DEFAULT_FRAMES,
@@ -796,15 +871,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     modes = args.modes if args.modes else ["menu", "sandbox"]
     if args.fixed_capture_step and modes != ["native-level"]:
         parser.error("--fixed-capture-step requires only --mode native-level")
-    native = "native-level" in modes
+    native_modes = [m for m in modes if m in ("native-level", "native-play")]
     levels = args.levels or []
-    if native:
-        if modes.count("native-level") != 1:
-            parser.error("select native-level once and supply multiple --level values")
+    if native_modes:
+        if len(native_modes) != 1:
+            parser.error("select native-level or native-play once and supply multiple --level values")
+        native_mode = native_modes[0]
         if not levels or args.data_root is None:
-            parser.error("native-level requires --data-root and at least one --level")
+            parser.error(f"{native_mode} requires --data-root and at least one --level")
         if args.cooked_package is not None:
-            parser.error("native-level conflicts with --cooked-package")
+            parser.error(f"{native_mode} conflicts with --cooked-package")
         try:
             levels = [_checked_level(level) for level in levels]
             if len(set(levels)) != len(levels):
@@ -813,13 +889,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             safe_out = ensure_no_symlink_in_chain(args.out_dir, require_exists=False)
             for level in levels:
                 target = ensure_no_symlink_in_chain(
-                    safe_out / f"native-level-{level}.png", require_exists=False)
+                    safe_out / f"{native_mode}-{level}.png", require_exists=False)
                 if target.exists():
                     raise SmokeHarnessError("native screenshot output already exists")
         except (OSError, SmokeHarnessError):
             parser.error("invalid native input or output path, level code, or existing output")
     elif args.data_root is not None or levels:
-        parser.error("--data-root and --level require explicit --mode native-level")
+        parser.error("--data-root and --level require explicit --mode native-level or native-play")
 
     results = [
         run_mode_smoke(
@@ -829,15 +905,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             frames=args.frames,
             screenshot_frame=args.screenshot_frame,
             cooked_package=args.cooked_package,
-            data_root=args.data_root if mode == "native-level" else None,
+            data_root=args.data_root if mode in ("native-level", "native-play") else None,
             level=level,
             fixed_capture_step=args.fixed_capture_step,
+            preset=args.preset,
+            ui_style=args.ui_style,
+            hires=args.hires,
             timeout_seconds=args.timeout,
             min_distinct_colors=args.min_distinct_colors,
             min_luma_stddev=args.min_luma_stddev,
         )
         for mode in modes
-        for level in (levels if mode == "native-level" else [None])
+        for level in (levels if mode in ("native-level", "native-play") else [None])
     ]
     overall_ok = all(r.ok for r in results)
     summary = {

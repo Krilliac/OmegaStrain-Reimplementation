@@ -3099,6 +3099,333 @@ void TestWave64UiHoverHitAndHudParity() {
     check_empty_mag_mode(hud_disc, "VanillaDisc disc_composed_rgba8");
   }
 }
+
+void TestWave65BriefingRoomAndCreateAgentPillHovers() {
+  using namespace omega::app;
+  using omega::runtime::BuildTacticalMenuImage;
+  using omega::runtime::kTacticalMenuImageWidth;
+  using omega::runtime::TacticalBriefingHover;
+  using omega::runtime::TacticalMenuImageModel;
+  using omega::runtime::TacticalMenuScreen;
+
+  // 1. TacticalMenuImageModel BriefingRoom hover highlights (CustomIpca, WCAG HC, Sub-View).
+  {
+    const auto to_u8 = [](const omega::runtime::DebugImage &img) {
+      std::vector<std::uint8_t> out(img.rgba8_pixels.size(), 0U);
+      for (std::size_t i = 0U; i < img.rgba8_pixels.size(); ++i)
+        out[i] = static_cast<std::uint8_t>(img.rgba8_pixels[i]);
+      return out;
+    };
+
+    TacticalMenuImageModel base{};
+    base.screen = TacticalMenuScreen::Briefing;
+    base.selected_row = 0U;
+    base.mission_label = "TORONTO 1";
+    base.agency_rank_label = "RANK: R5 INTELLIGENCE OFFICER";
+    base.campaign_stats_line = "10/18 CLEARED  BEST 18:40";
+    base.sub_view_tab_hint = "[A/D | TAB] HUB / BRIEFING / MEDALS / DOSSIER";
+
+    // Out-of-range briefing_hover fails closed.
+    TacticalMenuImageModel oob = base;
+    oob.briefing_hover = static_cast<TacticalBriefingHover>(10U);
+    CheckRejected(oob, "Wave 65 Briefing rejects out-of-range TacticalBriefingHover (10)");
+    oob.briefing_hover = static_cast<TacticalBriefingHover>(255U);
+    CheckRejected(oob, "Wave 65 Briefing rejects out-of-range TacticalBriefingHover (255)");
+
+    const auto check_hub_mode = [&](TacticalMenuImageModel tmpl, const std::string_view label) {
+      TacticalMenuImageModel exp_none = tmpl;
+      exp_none.briefing_hover = TacticalBriefingHover::None;
+      const auto img_base = BuildTacticalMenuImage(tmpl);
+      const auto img_none = BuildTacticalMenuImage(exp_none);
+      Check(img_base && img_none && IsFullOpaqueFrame(*img_base) &&
+                img_base->rgba8_pixels == img_none->rgba8_pixels,
+            std::string("Wave 65 Briefing default hover is bit-exact in ") + std::string(label));
+      if (!img_base)
+        return;
+      const auto u8_base = to_u8(*img_base);
+
+      // Non-selected Return button hover (selected_row == 0U).
+      TacticalMenuImageModel m_ret = tmpl;
+      m_ret.briefing_hover = TacticalBriefingHover::Return;
+      const auto img_ret = BuildTacticalMenuImage(m_ret);
+      Check(img_ret && IsFullOpaqueFrame(*img_ret),
+            std::string("Wave 65 Briefing Return hover builds in ") + std::string(label));
+      if (img_ret) {
+        const auto u8_ret = to_u8(*img_ret);
+        const std::size_t ret_diff =
+            RegionDifferenceBytes(u8_base, u8_ret, kTacticalMenuImageWidth, 506U, 382U, 232U, 42U);
+        const std::size_t dep_bleed =
+            RegionDifferenceBytes(u8_base, u8_ret, kTacticalMenuImageWidth, 214U, 382U, 268U, 42U);
+        Check(ret_diff > 400U && dep_bleed == 0U,
+              std::string("Wave 65 Briefing Return hover highlights Return without Deploy bleed in ") +
+                  std::string(label));
+      }
+
+      // Non-selected Deploy button hover (selected_row == 1U).
+      TacticalMenuImageModel m_sel1 = tmpl;
+      m_sel1.selected_row = 1U;
+      TacticalMenuImageModel m_dep = m_sel1;
+      m_dep.briefing_hover = TacticalBriefingHover::Deploy;
+      const auto img_sel1 = BuildTacticalMenuImage(m_sel1);
+      const auto img_dep = BuildTacticalMenuImage(m_dep);
+      Check(img_sel1 && img_dep &&
+                RegionDifferenceBytes(to_u8(*img_sel1), to_u8(*img_dep), kTacticalMenuImageWidth,
+                                      214U, 382U, 268U, 42U) > 400U &&
+                RegionDifferenceBytes(to_u8(*img_sel1), to_u8(*img_dep), kTacticalMenuImageWidth,
+                                      506U, 382U, 232U, 42U) == 0U,
+            std::string("Wave 65 Briefing Deploy hover highlights Deploy without Return bleed in ") +
+                std::string(label));
+
+      // PrevSector & NextSector chevron hover pills without touching globe radar.
+      TacticalMenuImageModel m_prev = tmpl;
+      m_prev.briefing_hover = TacticalBriefingHover::PrevSector;
+      TacticalMenuImageModel m_next = tmpl;
+      m_next.briefing_hover = TacticalBriefingHover::NextSector;
+      const auto img_prev = BuildTacticalMenuImage(m_prev);
+      const auto img_next = BuildTacticalMenuImage(m_next);
+      Check(img_prev && img_next &&
+                RegionDifferenceBytes(u8_base, to_u8(*img_prev), kTacticalMenuImageWidth, 78U,
+                                      246U, 38U, 44U) > 250U &&
+                RegionDifferenceBytes(u8_base, to_u8(*img_next), kTacticalMenuImageWidth, 666U,
+                                      246U, 38U, 44U) > 250U &&
+                RegionDifferenceBytes(u8_base, to_u8(*img_next), kTacticalMenuImageWidth, 738U,
+                                      216U, 110U, 110U) == 0U,
+            std::string("Wave 65 Briefing Prev/NextSector hover pills render cleanly in ") +
+                std::string(label));
+
+      // Tab0..Tab3 pairwise distinct highlights + ToggleRanks highlight.
+      std::array<std::vector<std::uint8_t>, 4U> tab_u8{};
+      constexpr std::array<TacticalBriefingHover, 4U> kTabs{{
+          TacticalBriefingHover::Tab0,
+          TacticalBriefingHover::Tab1,
+          TacticalBriefingHover::Tab2,
+          TacticalBriefingHover::Tab3,
+      }};
+      bool tabs_ok = true;
+      for (std::size_t ti = 0U; ti < 4U; ++ti) {
+        TacticalMenuImageModel mt = tmpl;
+        mt.briefing_hover = kTabs[ti];
+        const auto im = BuildTacticalMenuImage(mt);
+        if (!im) {
+          tabs_ok = false;
+          continue;
+        }
+        tab_u8[ti] = to_u8(*im);
+        const std::uint32_t qx = 524U + static_cast<std::uint32_t>(ti) * 90U;
+        if (RegionDifferenceBytes(u8_base, tab_u8[ti], kTacticalMenuImageWidth, qx, 150U, 90U,
+                                  26U) <= 200U) {
+          tabs_ok = false;
+        }
+      }
+      for (std::size_t a = 0U; a < 4U; ++a) {
+        for (std::size_t b = a + 1U; b < 4U; ++b) {
+          if (tab_u8[a] == tab_u8[b])
+            tabs_ok = false;
+        }
+      }
+      TacticalMenuImageModel m_rank = tmpl;
+      m_rank.briefing_hover = TacticalBriefingHover::ToggleRanks;
+      const auto img_rank = BuildTacticalMenuImage(m_rank);
+      Check(tabs_ok && img_rank &&
+                RegionDifferenceBytes(u8_base, to_u8(*img_rank), kTacticalMenuImageWidth, 524U,
+                                      116U, 360U, 28U) > 400U,
+            std::string("Wave 65 Briefing Tab0..Tab3 and ToggleRanks hovers render distinctly in ") +
+                std::string(label));
+    };
+
+    check_hub_mode(base, "CustomIpca Hub");
+    TacticalMenuImageModel hc_hub = base;
+    hc_hub.high_contrast = true;
+    check_hub_mode(hc_hub, "WCAG HC Hub");
+
+    // Empty optional telemetry pills stay bit-exact under Tab/ToggleRanks hover.
+    TacticalMenuImageModel bare = base;
+    bare.agency_rank_label = {};
+    bare.sub_view_tab_hint = {};
+    TacticalMenuImageModel bare_tab = bare;
+    bare_tab.briefing_hover = TacticalBriefingHover::Tab2;
+    TacticalMenuImageModel bare_rank = bare;
+    bare_rank.briefing_hover = TacticalBriefingHover::ToggleRanks;
+    const auto img_bare = BuildTacticalMenuImage(bare);
+    const auto img_bare_tab = BuildTacticalMenuImage(bare_tab);
+    const auto img_bare_rank = BuildTacticalMenuImage(bare_rank);
+    Check(img_bare && img_bare_tab && img_bare_rank &&
+              img_bare->rgba8_pixels == img_bare_tab->rgba8_pixels &&
+              img_bare->rgba8_pixels == img_bare_rank->rgba8_pixels,
+          "Wave 65 Briefing empty rank/tab pills ignore hover bit-exact");
+
+    // Sub-view mode supports Tab0..Tab3 and ToggleRanks hovers too.
+    TacticalMenuImageModel sub = base;
+    sub.sub_view_heading = "SECTOR BRIEFING // TORONTO1";
+    sub.sub_view_lines = {{"STATUS: ACTIVE", "OBJECTIVES: 3"}};
+    sub.sub_view_line_count = 2U;
+    TacticalMenuImageModel sub_tab = sub;
+    sub_tab.briefing_hover = TacticalBriefingHover::Tab1;
+    TacticalMenuImageModel sub_rank = sub;
+    sub_rank.briefing_hover = TacticalBriefingHover::ToggleRanks;
+    const auto img_sub = BuildTacticalMenuImage(sub);
+    const auto img_sub_tab = BuildTacticalMenuImage(sub_tab);
+    const auto img_sub_rank = BuildTacticalMenuImage(sub_rank);
+    Check(img_sub && img_sub_tab && img_sub_rank &&
+              RegionDifferenceBytes(to_u8(*img_sub), to_u8(*img_sub_tab), kTacticalMenuImageWidth,
+                                    614U, 150U, 90U, 26U) > 200U &&
+              RegionDifferenceBytes(to_u8(*img_sub), to_u8(*img_sub_rank), kTacticalMenuImageWidth,
+                                    524U, 116U, 360U, 28U) > 400U,
+          "Wave 65 Briefing Sub-View renders Tab and ToggleRanks hovers");
+  }
+
+  // 2. VanillaCommandCenterViewData hover highlights (VanillaDisc, 640x448).
+  {
+    constexpr std::uint32_t kW = kVanillaCommandCenterWidth;
+    constexpr std::uint32_t kH = kVanillaCommandCenterHeight;
+    constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+    constexpr std::size_t kTrail = 16U;
+
+    const auto render_cc = [&](const VanillaCommandCenterViewData &d) {
+      std::vector<std::uint8_t> out(kBytes + kTrail, 0xA5U);
+      RasterizeVanillaCommandCenterRgba8(std::span<std::uint8_t>(out.data(), kBytes), kW, kH, d);
+      return out;
+    };
+
+    VanillaCommandCenterViewData cc{};
+    cc.active_zone_code = "TORONTO1";
+    cc.active_zone_label = "TORONTO SECTOR 1";
+    cc.selected_row = 0U;
+    cc.zones_completed = 6U;
+    cc.zones_total = 18U;
+    cc.agency_rank_label = "FIELD OFFICER";
+    cc.campaign_stats_line = "6/18 CLEARED";
+    cc.sub_view_tab_hint = "1:HUB  2:BRIEF  3:MEDALS  4:DOSSIER";
+
+    VanillaCommandCenterViewData cc_none = cc;
+    cc_none.hover = VanillaCommandCenterHover::None;
+    const auto f_base = render_cc(cc);
+    const auto f_none = render_cc(cc_none);
+
+    bool trail_ok = true;
+    for (std::size_t i = kBytes; i < kBytes + kTrail; ++i) {
+      if (f_base[i] != 0xA5U)
+        trail_ok = false;
+    }
+    Check(f_base == f_none && trail_ok,
+          "Wave 65 VanillaCommandCenter default hover is bit-exact with trailing sentinel intact");
+
+    const std::span<const std::uint8_t> s_base(f_base.data(), kBytes);
+
+    // Selected Row0 hover stays bit-exact; non-selected Row2 highlights cleanly.
+    VanillaCommandCenterViewData cc_r0 = cc;
+    cc_r0.hover = VanillaCommandCenterHover::Row0;
+    VanillaCommandCenterViewData cc_r2 = cc;
+    cc_r2.hover = VanillaCommandCenterHover::Row2;
+    const auto f_r0 = render_cc(cc_r0);
+    const auto f_r2 = render_cc(cc_r2);
+    const std::span<const std::uint8_t> s_r2(f_r2.data(), kBytes);
+    Check(f_r0 == f_base &&
+              RegionDifferenceBytes(s_base, s_r2, kW, 40U, 204U, 560U, 34U) > 300U &&
+              RegionDifferenceBytes(s_base, s_r2, kW, 40U, 130U, 560U, 30U) == 0U,
+          "Wave 65 VanillaCommandCenter Row2 hover highlights non-selected row cleanly");
+
+    // Tab0..Tab3 pairwise distinct highlights in [20, 300) x [88, 110).
+    std::array<std::vector<std::uint8_t>, 4U> vtabs{};
+    constexpr std::array<VanillaCommandCenterHover, 4U> kVTabs{{
+        VanillaCommandCenterHover::Tab0,
+        VanillaCommandCenterHover::Tab1,
+        VanillaCommandCenterHover::Tab2,
+        VanillaCommandCenterHover::Tab3,
+    }};
+    bool vtabs_ok = true;
+    for (std::size_t ti = 0U; ti < 4U; ++ti) {
+      VanillaCommandCenterViewData ct = cc;
+      ct.hover = kVTabs[ti];
+      vtabs[ti] = render_cc(ct);
+      const std::uint32_t qx = 20U + static_cast<std::uint32_t>(ti) * 70U;
+      if (RegionDifferenceBytes(s_base, std::span<const std::uint8_t>(vtabs[ti].data(), kBytes),
+                                kW, qx, 88U, 70U, 22U) <= 150U) {
+        vtabs_ok = false;
+      }
+    }
+    for (std::size_t a = 0U; a < 4U; ++a) {
+      for (std::size_t b = a + 1U; b < 4U; ++b) {
+        if (vtabs[a] == vtabs[b])
+          vtabs_ok = false;
+      }
+    }
+
+    // ToggleRanks ([420, 620) x [56, 82)) and ToggleTheme ([40, 600) x [404, 430)).
+    VanillaCommandCenterViewData cc_ranks = cc;
+    cc_ranks.hover = VanillaCommandCenterHover::ToggleRanks;
+    VanillaCommandCenterViewData cc_theme = cc;
+    cc_theme.hover = VanillaCommandCenterHover::ToggleTheme;
+    const auto f_ranks = render_cc(cc_ranks);
+    const auto f_theme = render_cc(cc_theme);
+    const std::span<const std::uint8_t> s_ranks(f_ranks.data(), kBytes);
+    const std::span<const std::uint8_t> s_theme(f_theme.data(), kBytes);
+    Check(vtabs_ok &&
+              RegionDifferenceBytes(s_base, s_ranks, kW, 420U, 56U, 200U, 26U) > 300U &&
+              RegionDifferenceBytes(s_base, s_theme, kW, 40U, 404U, 560U, 26U) > 400U &&
+              RegionDifferenceBytes(s_base, s_theme, kW, 0U, 0U, kW, 396U) == 0U,
+          "Wave 65 VanillaCommandCenter Tab0..Tab3, ToggleRanks, and ToggleTheme hovers render cleanly");
+  }
+
+  // 3. CreateAgent BODY / HEAD variant pill rasterizer & hover halves (264x20).
+  {
+    constexpr std::uint32_t kPW = 264U;
+    constexpr std::uint32_t kPH = 20U;
+    constexpr std::size_t kPBytes = static_cast<std::size_t>(kPW) * kPH * 4U;
+    constexpr std::size_t kTrail = 12U;
+
+    // Undersized buffer stays untouched.
+    std::vector<std::uint8_t> short_buf(kPBytes - 1U, 0x5AU);
+    RasterizeCreateAgentVariantPillRgba8(short_buf, kPW, kPH, "BODY 1/12  //  HEAD 1/12", false);
+    Check(std::all_of(short_buf.begin(), short_buf.end(),
+                      [](const std::uint8_t b) { return b == 0x5AU; }),
+          "Wave 65 CreateAgent variant pill leaves undersized buffer untouched");
+
+    const auto check_pill_mode = [&](const bool hc, const std::string_view label) {
+      std::vector<std::uint8_t> p_sv(kPBytes + kTrail, 0xC3U);
+      std::vector<std::uint8_t> p_num(kPBytes + kTrail, 0xC3U);
+      std::vector<std::uint8_t> p_oob(kPBytes + kTrail, 0xC3U);
+      std::vector<std::uint8_t> p_left(kPBytes + kTrail, 0xC3U);
+      std::vector<std::uint8_t> p_right(kPBytes + kTrail, 0xC3U);
+
+      RasterizeCreateAgentVariantPillRgba8(std::span<std::uint8_t>(p_sv.data(), kPBytes), kPW, kPH,
+                                           "BODY 3/12  //  HEAD 5/12", hc);
+      RasterizeCreateAgentVariantPillRgba8(std::span<std::uint8_t>(p_num.data(), kPBytes), kPW, kPH,
+                                           3U, 12U, 5U, 12U, hc, -1);
+      RasterizeCreateAgentVariantPillRgba8(std::span<std::uint8_t>(p_oob.data(), kPBytes), kPW, kPH,
+                                           3U, 12U, 5U, 12U, hc, 99);
+      RasterizeCreateAgentVariantPillRgba8(std::span<std::uint8_t>(p_left.data(), kPBytes), kPW,
+                                           kPH, 3U, 12U, 5U, 12U, hc, 0);
+      RasterizeCreateAgentVariantPillRgba8(std::span<std::uint8_t>(p_right.data(), kPBytes), kPW,
+                                           kPH, 3U, 12U, 5U, 12U, hc, 1);
+
+      bool trail_ok = true;
+      for (std::size_t i = kPBytes; i < kPBytes + kTrail; ++i) {
+        if (p_sv[i] != 0xC3U || p_left[i] != 0xC3U || p_right[i] != 0xC3U)
+          trail_ok = false;
+      }
+
+      const std::span<const std::uint8_t> s_base(p_sv.data(), kPBytes);
+      const std::span<const std::uint8_t> s_left(p_left.data(), kPBytes);
+      const std::span<const std::uint8_t> s_right(p_right.data(), kPBytes);
+      const std::size_t left_hit = RegionDifferenceBytes(s_base, s_left, kPW, 2U, 2U, 130U, 16U);
+      const std::size_t left_bleed =
+          RegionDifferenceBytes(s_base, s_left, kPW, 140U, 2U, 120U, 16U);
+      const std::size_t right_hit =
+          RegionDifferenceBytes(s_base, s_right, kPW, 132U, 2U, 130U, 16U);
+      const std::size_t right_bleed =
+          RegionDifferenceBytes(s_base, s_right, kPW, 10U, 2U, 114U, 16U);
+
+      Check(trail_ok && p_sv == p_num && p_sv == p_oob && left_hit > 300U && left_bleed == 0U &&
+                right_hit > 300U && right_bleed == 0U && p_left != p_right,
+            std::string("Wave 65 CreateAgent BODY/HEAD pill matches both overloads, ignores OOB "
+                        "hover_half, and highlights disjoint left/right halves in ") +
+                std::string(label));
+    };
+    check_pill_mode(false, "CustomIpca");
+    check_pill_mode(true, "WCAG high_contrast");
+  }
+}
 } // namespace
 
 int main() {
@@ -3398,6 +3725,7 @@ int main() {
   TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity();
   TestWave63ControlsPolishAndHoverHighlights();
   TestWave64UiHoverHitAndHudParity();
+  TestWave65BriefingRoomAndCreateAgentPillHovers();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";

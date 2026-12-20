@@ -980,6 +980,64 @@ class NativeLevelSmokeTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             run.assert_not_called()
 
+    def test_native_play_args_preset_ui_style_and_hires_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            out = root / "out"
+
+            args = smoke.build_mode_args(
+                "native-play",
+                frames=6,
+                screenshot_frame=5,
+                data_root=root,
+                level="italy",
+                preset="enhanced-pc",
+                ui_style="vanilla-disc",
+            )
+            self.assertIn("--developer-diagnostics", args)
+            self.assertIn("--start-diagnostic-play", args)
+            self.assertNotIn("--3d-sandbox", args)
+            self.assertIn("--level=ITALY", args)
+            self.assertIn("--set=graphics.preset=enhanced-pc", args)
+            self.assertIn("--set=graphics.ui_style=vanilla-disc", args)
+
+            with self.assertRaises(smoke.SmokeHarnessError):
+                smoke.build_mode_args("native-play", frames=6, screenshot_frame=5,
+                    data_root=root, level="ITALY", preset="ultra-fake")
+            with self.assertRaises(smoke.SmokeHarnessError):
+                smoke.build_mode_args("native-play", frames=6, screenshot_frame=5,
+                    data_root=root, level="ITALY", ui_style="retro-fake")
+            with self.assertRaises(smoke.SmokeHarnessError):
+                smoke.build_mode_args("native-play", frames=6, screenshot_frame=5,
+                    data_root=root, level="ITALY", fixed_capture_step=True)
+
+            calls: list[dict[str, object]] = []
+            stdout = "OpenOmega native shell: rendered_frames=6\n"
+            with mock.patch.object(smoke.subprocess, "run",
+                    side_effect=self._runner(calls, stdout=stdout, stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(out),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                    "--preset", "enhanced-pc", "--ui-style", "custom-ipca", "--hires",
+                ])
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(len(calls), 1)
+            cmd = calls[0]["argv"]
+            env = calls[0]["env"]
+            self.assertNotIn("--3d-sandbox", cmd)
+            self.assertIn("--set=graphics.preset=enhanced-pc", cmd)
+            self.assertIn("--set=graphics.ui_style=custom-ipca", cmd)
+            self.assertEqual(env.get("OPENOMEGA_HIRES_SCREENSHOT"), "1")
+            summary = json.loads(output)
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["modes"][0]["mode"], "native-play")
+            self.assertEqual(summary["modes"][0]["level"], "ITALY")
+            self.assertEqual(summary["modes"][0]["png_name"], "native-play-ITALY.png")
+            self.assertTrue((out / "native-play-ITALY.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

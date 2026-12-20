@@ -29,6 +29,19 @@ enum class CreateAgentPresentation : std::uint8_t {
   Confirmation,
 };
 
+enum class TacticalBriefingHover : std::uint8_t {
+  None = 0U,
+  Tab0 = 1U,
+  Tab1 = 2U,
+  Tab2 = 3U,
+  Tab3 = 4U,
+  Deploy = 5U,
+  Return = 6U,
+  PrevSector = 7U,
+  NextSector = 8U,
+  ToggleRanks = 9U,
+};
+
 // Renderer-only view data. The front end retains ownership of every string for
 // the duration of BuildTacticalMenuImage; the resulting DebugImage owns all of
 // its pixels.
@@ -52,6 +65,7 @@ struct TacticalMenuImageModel {
   std::array<std::string_view, kTacticalMenuMaximumSubViewLines>
       sub_view_lines{};
   std::size_t sub_view_line_count = 0U;
+  TacticalBriefingHover briefing_hover = TacticalBriefingHover::None;
 };
 
 // [any worker thread; reentrant] Builds one opaque, renderer-neutral RGBA8
