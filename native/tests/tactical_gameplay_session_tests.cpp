@@ -1567,7 +1567,9 @@ void TestWave63WeaponSwitchFootstepCadenceAndRecoilRecoveryHelpers()
 
     // 1. CombatAudioCueKind::WeaponSwitch spec, slot fallback, and independent cooldown gate.
     static_assert(static_cast<std::uint8_t>(CombatAudioCueKind::WeaponSwitch) == 11U);
-    static_assert(kCombatAudioCueCount == 12U);
+    static_assert(static_cast<std::uint8_t>(CombatAudioCueKind::Jump) == 12U);
+    static_assert(static_cast<std::uint8_t>(CombatAudioCueKind::Land) == 13U);
+    static_assert(kCombatAudioCueCount == 14U);
     constexpr CombatAudioSlotSpec ws_spec = GetCombatAudioSlotSpec(CombatAudioCueKind::WeaponSwitch);
     static_assert(ws_spec.primary_slot == 6U && ws_spec.fallback_slot == 3U &&
                   ws_spec.default_gain == 0.42F);
@@ -1656,6 +1658,74 @@ void TestWave63WeaponSwitchFootstepCadenceAndRecoilRecoveryHelpers()
               crouch_aim_recovered.pitch_radians > 0.0F,
         "Higher ComputeRecoilRecoveryRate decays recoil pitch faster in StepRecoilRecovery");
 }
+
+void TestWave64JumpLandCuesAndLandingGain()
+{
+    using omega::gameplay::CombatAudioCooldownGate;
+    using omega::gameplay::CombatAudioCueKind;
+    using omega::gameplay::CombatAudioSlotSpec;
+    using omega::gameplay::ComputeLandingAudioGain;
+    using omega::gameplay::DefaultCombatAudioCueCooldownSeconds;
+    using omega::gameplay::GetCombatAudioSlotSpec;
+    using omega::gameplay::kCombatAudioClipSlotCount;
+    using omega::gameplay::SelectCombatAudioSlot;
+
+    constexpr CombatAudioSlotSpec jump_spec = GetCombatAudioSlotSpec(CombatAudioCueKind::Jump);
+    constexpr CombatAudioSlotSpec land_spec = GetCombatAudioSlotSpec(CombatAudioCueKind::Land);
+    static_assert(jump_spec.primary_slot == 5U && jump_spec.fallback_slot == 6U &&
+                  jump_spec.default_gain == 0.26F);
+    static_assert(land_spec.primary_slot == 5U && land_spec.fallback_slot == 6U &&
+                  land_spec.default_gain == 0.36F);
+    static_assert(DefaultCombatAudioCueCooldownSeconds(CombatAudioCueKind::Jump) == 0.180F);
+    static_assert(DefaultCombatAudioCueCooldownSeconds(CombatAudioCueKind::Land) == 0.160F);
+
+    const std::array<bool, kCombatAudioClipSlotCount> primary_avail{
+        false, false, false, false, false, true, true};
+    const std::array<bool, kCombatAudioClipSlotCount> fallback_only{
+        false, false, false, false, false, false, true};
+    const std::array<bool, kCombatAudioClipSlotCount> none_avail{
+        true, true, true, true, true, false, false};
+    const auto jump_p = SelectCombatAudioSlot(CombatAudioCueKind::Jump, primary_avail);
+    const auto jump_f = SelectCombatAudioSlot(CombatAudioCueKind::Jump, fallback_only);
+    const auto land_p = SelectCombatAudioSlot(CombatAudioCueKind::Land, primary_avail);
+    const auto land_f = SelectCombatAudioSlot(CombatAudioCueKind::Land, fallback_only);
+    const auto land_n = SelectCombatAudioSlot(CombatAudioCueKind::Land, none_avail);
+    Check(jump_p.has_value() && *jump_p == 5U && jump_f.has_value() && *jump_f == 6U &&
+              land_p.has_value() && *land_p == 5U && land_f.has_value() && *land_f == 6U &&
+              !land_n.has_value(),
+        "SelectCombatAudioSlot resolves Jump/Land primary slot 5, fallback slot 6, or nullopt");
+
+    CombatAudioCooldownGate gate{};
+    Check(gate.TryTrigger(CombatAudioCueKind::Jump) &&
+              !gate.TryTrigger(CombatAudioCueKind::Jump) &&
+              gate.TryTrigger(CombatAudioCueKind::Land) &&
+              !gate.TryTrigger(CombatAudioCueKind::Land),
+        "Jump and Land cooldown gates operate independently");
+    gate.Step(0.165F);
+    Check(!gate.TryTrigger(CombatAudioCueKind::Jump) &&
+              gate.TryTrigger(CombatAudioCueKind::Land),
+        "Land cooldown (0.160s) clears before Jump cooldown (0.180s)");
+    gate.Step(0.020F);
+    Check(gate.TryTrigger(CombatAudioCueKind::Jump),
+        "Jump cooldown clears after 0.180s total elapsed");
+
+    static_assert(ComputeLandingAudioGain(-5.0F) == 0.22F);
+    static_assert(ComputeLandingAudioGain(0.0F) == 0.22F);
+    static_assert(ComputeLandingAudioGain(2.0F) == 0.22F);
+    static_assert(ComputeLandingAudioGain(12.0F) == 0.60F);
+    static_assert(ComputeLandingAudioGain(25.0F) == 0.60F);
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float mid = ComputeLandingAudioGain(7.0F);
+    Check(ComputeLandingAudioGain(nan) == 0.36F &&
+              ComputeLandingAudioGain(inf) == 0.36F &&
+              ComputeLandingAudioGain(-inf) == 0.36F &&
+              std::fabs(mid - 0.41F) <= 1.0e-5F &&
+              ComputeLandingAudioGain(2.0F) == 0.22F &&
+              ComputeLandingAudioGain(12.0F) == 0.60F,
+        "ComputeLandingAudioGain scales linearly across [2..12], clamps [0.22..0.60], and fails safe on non-finite");
+}
 } // namespace
 
 int main()
@@ -1677,6 +1747,7 @@ int main()
     TestLoadoutPreviewSlotSteppingAndLabels();
     TestWave59PoseSelectionOverheadPanAndGunTelemetryHelpers();
     TestWave63WeaponSwitchFootstepCadenceAndRecoilRecoveryHelpers();
+    TestWave64JumpLandCuesAndLandingGain();
 
     if (g_failures != 0)
     {

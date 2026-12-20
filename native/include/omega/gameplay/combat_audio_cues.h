@@ -31,9 +31,11 @@ enum class CombatAudioCueKind : std::uint8_t
     Throw = 9U,
     Detonate = 10U,
     WeaponSwitch = 11U,
+    Jump = 12U,
+    Land = 13U,
 };
 
-inline constexpr std::size_t kCombatAudioCueCount = 12U;
+inline constexpr std::size_t kCombatAudioCueCount = 14U;
 inline constexpr std::size_t kCombatAudioClipSlotCount = 7U;
 
 // Canonical slot indices matching runtime_state combat/UI clip handles:
@@ -77,6 +79,10 @@ struct CombatAudioSlotSpec final
         return CombatAudioSlotSpec{.primary_slot = 0U, .fallback_slot = 1U, .default_gain = 0.90F};
     case CombatAudioCueKind::WeaponSwitch:
         return CombatAudioSlotSpec{.primary_slot = 6U, .fallback_slot = 3U, .default_gain = 0.42F};
+    case CombatAudioCueKind::Jump:
+        return CombatAudioSlotSpec{.primary_slot = 5U, .fallback_slot = 6U, .default_gain = 0.26F};
+    case CombatAudioCueKind::Land:
+        return CombatAudioSlotSpec{.primary_slot = 5U, .fallback_slot = 6U, .default_gain = 0.36F};
     }
     return CombatAudioSlotSpec{};
 }
@@ -110,6 +116,10 @@ struct CombatAudioSlotSpec final
         return 0.120F;
     case CombatAudioCueKind::WeaponSwitch:
         return 0.100F;
+    case CombatAudioCueKind::Jump:
+        return 0.180F;
+    case CombatAudioCueKind::Land:
+        return 0.160F;
     }
     return 0.100F;
 }
@@ -576,5 +586,24 @@ struct FootstepCadenceSpec final
     const bool crouching, const bool aiming) noexcept
 {
     return 10.0F + (crouching ? 2.5F : 0.0F) + (aiming ? 1.5F : 0.0F);
+}
+
+// [any thread; reentrant; zero-alloc] Maps vertical landing impact speed to a
+// clamped audio gain in [0.22F, 0.60F] linearly across [2.0F, 12.0F].
+// Non-finite inputs fail safe to the default Land cue gain (0.36F).
+[[nodiscard]] constexpr float ComputeLandingAudioGain(
+    const float impact_speed) noexcept
+{
+    constexpr float kMaxFinite = std::numeric_limits<float>::max();
+    constexpr float kDefaultGain = 0.36F;
+    constexpr float kMinGain = 0.22F;
+    constexpr float kMaxGain = 0.60F;
+    constexpr float kMinSpeed = 2.0F;
+    constexpr float kMaxSpeed = 12.0F;
+    if (!(impact_speed >= -kMaxFinite && impact_speed <= kMaxFinite))
+        return kDefaultGain;
+    const float clamped = std::clamp(impact_speed, kMinSpeed, kMaxSpeed);
+    const float t = (clamped - kMinSpeed) / (kMaxSpeed - kMinSpeed);
+    return kMinGain + t * (kMaxGain - kMinGain);
 }
 } // namespace omega::gameplay

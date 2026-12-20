@@ -223,6 +223,7 @@ struct Sandbox3DSnapshot
     std::uint32_t audio_hit_cues_triggered = 0U;
     std::uint32_t audio_weapon_switch_cues_triggered = 0U;
     std::uint32_t audio_dry_fire_cues_triggered = 0U;
+    std::uint32_t audio_crouch_cues_triggered = 0U;
     bool uses_cooked_audio_clip = false;
     bool realtime_audio_attached = false;
     std::uint64_t realtime_audio_enqueued = 0U;
@@ -782,8 +783,33 @@ public:
     [[nodiscard]] bool vanilla_command_center_active() const noexcept;
     [[nodiscard]] bool command_center_panel_active() const noexcept;
     [[nodiscard]] gameplay::CommandCenterSubViewTab command_center_sub_view_tab() const noexcept;
+    enum class CommandCenterHitKind : std::uint8_t
+    {
+        None = 0U,
+        Tab,
+        Deploy,
+        Return,
+        PrevSector,
+        NextSector,
+        ToggleRanks,
+        OpenSaves,
+        OpenOptions,
+        ToggleTheme,
+    };
+    struct CommandCenterHitResult final
+    {
+        CommandCenterHitKind kind = CommandCenterHitKind::None;
+        gameplay::CommandCenterSubViewTab tab = gameplay::CommandCenterSubViewTab::Hub;
+
+        [[nodiscard]] constexpr bool operator==(const CommandCenterHitResult&) const = default;
+    };
+    [[nodiscard]] static CommandCenterHitResult CommandCenterHitAt(
+        double x, double y, bool vanilla_disc_layout,
+        gameplay::CommandCenterSubViewTab active_tab) noexcept;
     [[nodiscard]] static std::optional<gameplay::CommandCenterSubViewTab>
     CommandCenterTabHitAt(double x, double y, bool vanilla_disc_layout) noexcept;
+    [[nodiscard]] static int CreateAgentPillHitAt(double x, double y) noexcept;
+    [[nodiscard]] static bool CreateAgentTurntableRectContains(double x, double y) noexcept;
     [[nodiscard]] bool command_center_show_ranks() const noexcept;
     void StepCommandCenterSubViewTabLive(int delta) noexcept;
     void ToggleCommandCenterRanksViewLive() noexcept;
@@ -860,7 +886,7 @@ public:
     // --3d-sandbox, or direct API). Zero startup GPU allocation; fails closed in
     // RetailRequired or during boot movies.
     [[nodiscard]] bool OpenSaveSlotsPanel() noexcept;
-    void CloseSaveSlotsPanel() noexcept;
+    void CloseSaveSlotsPanel(bool refresh_hud = true) noexcept;
     [[nodiscard]] bool save_slots_panel_open() const noexcept;
     [[nodiscard]] std::expected<void, std::string> SaveToPcSlot(
         std::uint8_t slot_index, std::string_view label = {});
@@ -1342,6 +1368,8 @@ private:
         std::uint32_t audio_hit_cues_triggered = 0U;
         std::uint32_t audio_weapon_switch_cues_triggered = 0U;
         std::uint32_t audio_dry_fire_cues_triggered = 0U;
+        std::uint32_t audio_crouch_cues_triggered = 0U;
+        bool prev_player_crouching = false;
         float footstep_distance_accum = 0.0F;
         bool footstep_left_next = true;
         bool uses_cooked_audio_clip = false;
@@ -1778,6 +1806,8 @@ private:
             float footstep_cooldown_seconds = 0.0F;
             bool footstep_left_next = false;
             std::uint32_t footsteps_played = 0U;
+            std::uint32_t jumps_played = 0U;
+            std::uint32_t lands_played = 0U;
             bool audio_attached = false;
             std::uint64_t audio_enqueued = 0U;
             std::uint32_t mounted_audio_clips_loaded = 0U;
@@ -2083,6 +2113,8 @@ private:
         std::uint32_t loaded_variant = 0xFFFFFFFFU;
         float yaw_radians = 3.14159265F + 0.25F;
         float anim_time = 0.0F;
+        bool drag_active = false;
+        double last_drag_x = 0.0;
         runtime::RenderTextureHandle pill_texture{};
         std::uint32_t pill_variant = 0xFFFFFFFFU;
         bool pill_high_contrast = false;
@@ -2572,7 +2604,13 @@ private:
     void HandleNonSandboxDebriefMouseHover(
         const std::optional<PreviewPointerSample>& pointer, bool clear_hover) noexcept;
     void HandleNonSandboxDebriefMouseClick(const PreviewPointerSample& pointer) noexcept;
-    [[nodiscard]] bool HandleBriefingRoomMouseClick(
+    struct BriefingRoomMouseOutcome final
+    {
+        bool consumed = false;
+        bool trigger_deploy = false;
+        bool trigger_return = false;
+    };
+    [[nodiscard]] BriefingRoomMouseOutcome HandleBriefingRoomMouseClick(
         const PreviewPointerSample& pointer) noexcept;
     void ReleasePcDebriefPanel() noexcept;
     [[nodiscard]] bool RefreshIpcaPreviewPanel() noexcept;
@@ -2809,6 +2847,7 @@ private:
     std::optional<content::FrontEndScreenBundle> retail_load_agent_bundle_;
     bool pc_agents_enabled_ = false;
     bool pc_agent_has_played_ = false;
+    std::uint8_t load_agent_slot_page_ = 0U;
     PcAgentMenu pc_agent_menu_{};
     FrontEndStartupModel front_end_startup_model_{};
     FrontEndCharacterStartupModel front_end_character_startup_model_{};

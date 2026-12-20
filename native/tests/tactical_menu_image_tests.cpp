@@ -2782,6 +2782,323 @@ void TestWave63ControlsPolishAndHoverHighlights() {
     check_ld_mode(ld_van, "VanillaDisc");
   }
 }
+
+void TestWave64UiHoverHitAndHudParity() {
+  using namespace omega::app;
+  constexpr std::uint32_t kW = 640U;
+  constexpr std::uint32_t kH = 448U;
+  constexpr std::size_t kBytes = static_cast<std::size_t>(kW) * kH * 4U;
+
+  // Synthetic VanillaBitmapFontView with wide 12x8 glyph cells so .FNT width differs
+  // measurably from vector-font width (verifies .FNT-aware span measurement).
+  constexpr std::uint32_t kAtlasW = 192U;
+  constexpr std::uint32_t kAtlasH = 64U;
+  std::vector<std::uint8_t> atlas_rgba(kAtlasW * kAtlasH * 4U, 255U);
+  std::vector<VanillaGlyphUvRect> wide_glyphs(95U);
+  for (std::size_t i = 0U; i < wide_glyphs.size(); ++i) {
+    const std::uint32_t col = static_cast<std::uint32_t>(i % 16U);
+    const std::uint32_t row = static_cast<std::uint32_t>(i / 16U);
+    wide_glyphs[i] = {
+        .u_left = static_cast<float>(col * 12U) / static_cast<float>(kAtlasW),
+        .u_right = static_cast<float>(col * 12U + 12U) / static_cast<float>(kAtlasW),
+        .v_top = static_cast<float>(row * 8U) / static_cast<float>(kAtlasH),
+        .v_bottom = static_cast<float>(row * 8U + 8U) / static_cast<float>(kAtlasH),
+    };
+  }
+  const VanillaBitmapFontView wide_font{
+      .glyphs = wide_glyphs,
+      .space_advance_px = 6.0F,
+      .atlas_rgba8 = atlas_rgba,
+      .atlas_width = kAtlasW,
+      .atlas_height = kAtlasH,
+  };
+
+  std::vector<std::uint8_t> synth_disc_frame(kBytes, 0U);
+  for (std::size_t off = 0U; off < kBytes; off += 4U) {
+    synth_disc_frame[off + 0U] = 8U;
+    synth_disc_frame[off + 1U] = 18U;
+    synth_disc_frame[off + 2U] = 34U;
+    synth_disc_frame[off + 3U] = 232U;
+  }
+
+  const auto bytes_to_u8 = [](const std::vector<std::byte> &src) {
+    std::vector<std::uint8_t> out(src.size(), 0U);
+    for (std::size_t i = 0U; i < src.size(); ++i)
+      out[i] = static_cast<std::uint8_t>(src[i]);
+    return out;
+  };
+
+  // 1. PcDebriefHitAt gamepad & .FNT footer span parity (Wave 64 NON-BLOCKING-2).
+  {
+    // Backward-compatible 4-arg call matches explicit 6-arg keyboard/null-font default.
+    const auto sp_kb_vec =
+        pc_debrief_detail::ComputeVanillaDebriefFooterSpans(true, false, nullptr);
+    const auto sp_pad_fnt =
+        pc_debrief_detail::ComputeVanillaDebriefFooterSpans(true, true, &wide_font);
+    Check(sp_pad_fnt.w1 > sp_kb_vec.w1 + 10.0F && sp_pad_fnt.w2 > sp_kb_vec.w2 + 10.0F,
+          "Wave 64 ComputeVanillaDebriefFooterSpans measures .FNT glyph & gamepad label widths");
+
+    Check(PcDebriefHitAt(sp_kb_vec.x2 + sp_kb_vec.w2 * 0.5F, 395.0F, true, true).kind ==
+              PcDebriefHitKind::ReplayMission &&
+              PcDebriefHitAt(sp_kb_vec.x2 + sp_kb_vec.w2 * 0.5F, 395.0F, true, true, false,
+                             nullptr)
+                      .kind == PcDebriefHitKind::ReplayMission &&
+              PcDebriefHitAt(sp_pad_fnt.x1 + sp_pad_fnt.w1 * 0.5F, 395.0F, true, true, true,
+                             &wide_font)
+                      .kind == PcDebriefHitKind::NextMission &&
+              PcDebriefHitAt(sp_pad_fnt.x2 + sp_pad_fnt.w2 * 0.5F, 395.0F, true, true, true,
+                             &wide_font)
+                      .kind == PcDebriefHitKind::ReplayMission &&
+              PcDebriefHitAt(sp_pad_fnt.x3 + sp_pad_fnt.w3 * 0.5F, 395.0F, true, true, true,
+                             &wide_font)
+                      .kind == PcDebriefHitKind::ReturnBriefing,
+          "Wave 64 VanillaDisc PcDebriefHitAt aligns with .FNT & gamepad footer spans");
+
+    // CustomIpca/WCAG gamepad pill advance shifts Replay/ReturnBriefing rightward vs keyboard.
+    const auto pill_adv = [](const std::string_view key, const std::string_view act) {
+      constexpr float kKeyH = 8.5F;
+      constexpr float kTrack = 0.14F;
+      return (ipca_ui::MeasureIpcaTextWidth(key, kKeyH, kTrack) + 10.0F) + 5.0F +
+             ipca_ui::MeasureIpcaTextWidth(act, kKeyH, kTrack) + 12.0F;
+    };
+    const float kb_x1 = 50.0F + pill_adv("L/R", "TABS");
+    const float kb_x2 = kb_x1 + pill_adv("ENTER", "NEXT");
+    const float kb_x3 = kb_x2 + pill_adv("R", "REPLAY");
+    const float pad_x1 = 50.0F + pill_adv("L/R", "TABS");
+    const float pad_x2 = pad_x1 + pill_adv("SOUTH", "NEXT");
+    const float pad_x3 = pad_x2 + pill_adv("WEST", "REPLAY");
+    const float pad_x4 = pad_x3 + pill_adv("EAST", "BRIEFING");
+    Check(pad_x3 > kb_x3 + 12.0F &&
+              PcDebriefHitAt(kb_x3 + 6.0F, 390.0F, true, false, false).kind ==
+                  PcDebriefHitKind::ReturnBriefing &&
+              PcDebriefHitAt(kb_x3 + 6.0F, 390.0F, true, false, true).kind ==
+                  PcDebriefHitKind::ReplayMission &&
+              PcDebriefHitAt(pad_x1 + 10.0F, 390.0F, true, false, true).kind ==
+                  PcDebriefHitKind::NextMission &&
+              PcDebriefHitAt(pad_x2 + 10.0F, 390.0F, true, false, true).kind ==
+                  PcDebriefHitKind::ReplayMission &&
+              PcDebriefHitAt(std::min(600.0F, (pad_x3 + pad_x4) * 0.5F), 390.0F, true, false,
+                             true)
+                      .kind == PcDebriefHitKind::ReturnBriefing,
+          "Wave 64 CustomIpca PcDebriefHitAt accounts for wider SOUTH/WEST/EAST gamepad pills");
+
+    // VanillaDisc procedural + disc_composed footer hover draws inside .FNT gamepad span.
+    const auto render_deb = [&](const PcDebriefSummary &d) {
+      std::vector<std::uint8_t> out(kBytes, 0U);
+      RasterizePcDebriefRgba8(out, kW, kH, d, TestBitmapGlyph);
+      return out;
+    };
+    PcDebriefSummary deb_pad{};
+    deb_pad.level_code = "TORONTO2";
+    deb_pad.vanilla_style = true;
+    deb_pad.vanilla_font = wide_font;
+    deb_pad.gamepad_mode = true;
+    deb_pad.has_next_mission = true;
+    const auto f_deb_base = render_deb(deb_pad);
+    PcDebriefSummary deb_pad_hov = deb_pad;
+    deb_pad_hov.hover = {PcDebriefHitKind::ReplayMission};
+    const auto f_deb_hov = render_deb(deb_pad_hov);
+    const std::uint32_t rx = static_cast<std::uint32_t>(std::max(0.0F, sp_pad_fnt.x2 - 6.0F));
+    const std::uint32_t rw = static_cast<std::uint32_t>(sp_pad_fnt.w2 + 12.0F);
+    Check(RegionDifferenceBytes(f_deb_base, f_deb_hov, kW, rx, 384U, rw, 25U) > 100U,
+          "Wave 64 VanillaDisc Debrief footer hover aligns with .FNT gamepad ReplayMission span");
+
+    PcDebriefSummary deb_disc = deb_pad;
+    deb_disc.disc_composed_rgba8 = synth_disc_frame;
+    PcDebriefSummary deb_disc_hov = deb_disc;
+    deb_disc_hov.hover = {PcDebriefHitKind::ReplayMission};
+    Check(render_deb(deb_disc) == synth_disc_frame &&
+              RegionDifferenceBytes(synth_disc_frame, render_deb(deb_disc_hov), kW, rx, 382U, rw,
+                                    28U) > 100U,
+          "Wave 64 Debrief disc_composed stays bit-exact when None and overlays .FNT gamepad span");
+  }
+
+  // 2. PcMovieBrowser VanillaDisc row hover fill/border preserving (24, 104 + row * 28) bar.
+  {
+    const std::array<PcMovieRow, 3U> rows{{
+        {.label = "INTRO BRIEFING", .byte_size = 12'000'000U},
+        {.label = "TORONTO EXTRACTION", .byte_size = 24'500'000U},
+        {.label = "CREDITS SEQUENCE", .byte_size = 8'200'000U},
+    }};
+    const VanillaDiscPanelStyle van_style{
+        .vanilla_disc_style = true,
+        .vanilla_font = wide_font,
+    };
+    const auto render_movies = [&](const PcMovieHit hover) {
+      std::vector<std::byte> raw(kBytes, std::byte{0U});
+      RasterizePcMovies(raw, rows, rows.size(), 0U, "READY", TestBitmapGlyph, false, hover,
+                        false, van_style, false);
+      return bytes_to_u8(raw);
+    };
+    const auto f_none = render_movies({});
+    const auto f_explicit_none = render_movies({PcMovieRegion::None, 0U});
+    const auto f_hov_row1 = render_movies({PcMovieRegion::Row, 1U});
+    const auto f_hov_row0 = render_movies({PcMovieRegion::Row, 0U});
+
+    // Row 1 sits at y=132..156 (rect.x=24, width=592, height=24). Interior x=320..500 has no text
+    // for "TORONTO EXTRACTION" so hover fill+border strictly differentiates it from baseline.
+    const std::size_t row1_fill_diff =
+        RegionDifferenceBytes(f_none, f_hov_row1, kW, 320U, 132U, 180U, 24U);
+    const std::size_t row2_bleed =
+        RegionDifferenceBytes(f_none, f_hov_row1, kW, 24U, 160U, 592U, 24U);
+    const auto bar_row1_px = PixelAtRgba8(f_hov_row1, kW, 24U, 104U + 28U);
+    const auto bar_row0_px = PixelAtRgba8(f_hov_row1, kW, 24U, 104U);
+    Check(f_none == f_explicit_none && row1_fill_diff > 400U && row2_bleed == 0U &&
+              bar_row1_px == std::array<std::uint8_t, 4U>{74U, 154U, 224U, 255U} &&
+              bar_row0_px == std::array<std::uint8_t, 4U>{148U, 214U, 252U, 255U} &&
+              f_hov_row0 == f_none,
+          "Wave 64 PcMovieBrowser VanillaDisc renders row hover fill/border while preserving "
+          "(24, 104 + row * 28) 3px bar and focused-row brackets");
+  }
+
+  // 3. PcMpLobbyPanel ServerRow0..3 HitAt + VanillaDisc/CustomIpca/WCAG hover parity.
+  {
+    using omega::multiplayer::MpScreen;
+    // 4-arg default (discovered_server_count=0) stays backward-compatible.
+    Check(PcMpLobbyHitAt(100, 280, false, MpScreen::ServerList) == PcMpLobbyRegion::None &&
+              PcMpLobbyHitAt(100, 280, false, MpScreen::ServerList, 3U) ==
+                  PcMpLobbyRegion::ServerRow0 &&
+              PcMpLobbyHitAt(100, 304, false, MpScreen::ServerList, 3U) ==
+                  PcMpLobbyRegion::ServerRow1 &&
+              PcMpLobbyHitAt(100, 328, false, MpScreen::ServerList, 3U) ==
+                  PcMpLobbyRegion::ServerRow2 &&
+              PcMpLobbyHitAt(100, 352, false, MpScreen::ServerList, 3U) ==
+                  PcMpLobbyRegion::None &&
+              PcMpLobbyHitAt(100, 352, false, MpScreen::ServerList, 6U) ==
+                  PcMpLobbyRegion::ServerRow3 &&
+              PcMpLobbyHitAt(100, 280, false, MpScreen::Root, 4U) == PcMpLobbyRegion::Row3 &&
+              PcMpLobbyHitAt(100, 304, false, MpScreen::Root, 4U) == PcMpLobbyRegion::None &&
+              PcMpLobbyHitAt(100, 280, false, MpScreen::DirectConnect, 4U) ==
+                  PcMpLobbyRegion::None &&
+              PcMpLobbyHitAt(100, 280, true, MpScreen::ServerList, 4U) == PcMpLobbyRegion::None,
+          "Wave 64 PcMpLobbyHitAt resolves ServerRow0..3 on ServerList within count and keeps "
+          "4-arg default & non-ServerList screens backward-compatible");
+
+    const std::array<PcMpDiscoveredServerEntry, 2U> servers{{
+        {.name = "ALPHA SQUAD", .address = "127.0.0.1:27015", .players = 1U, .max_players = 4U},
+        {.name = "BRAVO CO-OP", .address = "127.0.0.1:27016", .players = 2U, .max_players = 4U},
+    }};
+    const auto render_lobby = [&](const PcMpLobbyRenderData &d) {
+      std::vector<std::byte> raw(kBytes, std::byte{0U});
+      RasterizePcMpLobby(raw, d, TestBitmapGlyph);
+      return bytes_to_u8(raw);
+    };
+
+    PcMpLobbyRenderData mp_base{};
+    mp_base.menu.screen = MpScreen::ServerList;
+    mp_base.menu.selection = 0U;
+    mp_base.discovered_servers = servers;
+    mp_base.selected_server_index = 0U;
+
+    const auto check_mp_mode = [&](PcMpLobbyRenderData tmpl, const std::string_view label) {
+      PcMpLobbyRenderData exp_none = tmpl;
+      exp_none.hovered = PcMpLobbyRegion::None;
+      const auto f_base = render_lobby(tmpl);
+      Check(f_base == render_lobby(exp_none),
+            std::string("Wave 64 PcMpLobby default hovered is bit-exact in ") + std::string(label));
+
+      PcMpLobbyRenderData d_row1 = tmpl;
+      d_row1.hovered = PcMpLobbyRegion::Row1;
+      const auto f_row1 = render_lobby(d_row1);
+      const std::size_t row1_diff = RegionDifferenceBytes(f_base, f_row1, kW, 24U, 160U, 592U, 38U);
+
+      PcMpLobbyRenderData d_srv1 = tmpl;
+      d_srv1.hovered = PcMpLobbyRegion::ServerRow1;
+      const auto f_srv1 = render_lobby(d_srv1);
+      const std::size_t srv1_diff = RegionDifferenceBytes(f_base, f_srv1, kW, 24U, 294U, 592U, 21U);
+      const std::size_t srv0_bleed = RegionDifferenceBytes(f_base, f_srv1, kW, 24U, 270U, 592U, 21U);
+
+      Check(row1_diff > 500U && srv1_diff > 300U && srv0_bleed == 0U,
+            std::string("Wave 64 PcMpLobby renders distinct Row1 and ServerRow1 hovers in ") +
+                std::string(label));
+    };
+    check_mp_mode(mp_base, "CustomIpca");
+    PcMpLobbyRenderData mp_hc = mp_base;
+    mp_hc.high_contrast = true;
+    check_mp_mode(mp_hc, "WCAG high_contrast");
+    PcMpLobbyRenderData mp_van = mp_base;
+    mp_van.vanilla_disc_style = true;
+    mp_van.vanilla_font = wide_font;
+    check_mp_mode(mp_van, "VanillaDisc");
+  }
+
+  // 4. EnhancedTacticalHudView: disc_composed target_locked overlay + empty-mag cue.
+  {
+    const auto render_hud = [&](const EnhancedTacticalHudData &d) {
+      std::vector<std::uint8_t> out(kBytes, 0U);
+      RasterizeEnhancedHudPanelRgba8(out, kW, kH, d, TestBitmapGlyph);
+      return out;
+    };
+
+    EnhancedTacticalHudData hud_base{};
+    hud_base.health_percent = 90U;
+    hud_base.armor_percent = 80U;
+    hud_base.ammo_in_mag = 18U;
+    hud_base.ammo_reserve = 90U;
+    hud_base.weapon_label = "M16A2";
+
+    // (a) VanillaDisc disc_composed_rgba8 stays bit-exact when target_locked == false,
+    //     and overlays green 4-arc target lock + HP bar when target_locked == true.
+    EnhancedTacticalHudData hud_disc = hud_base;
+    hud_disc.vanilla_style = true;
+    hud_disc.vanilla_font = wide_font;
+    hud_disc.disc_composed_rgba8 = synth_disc_frame;
+    const auto f_disc_idle = render_hud(hud_disc);
+    EnhancedTacticalHudData hud_disc_lock = hud_disc;
+    hud_disc_lock.target_locked = true;
+    hud_disc_lock.target_lock_x = 320U;
+    hud_disc_lock.target_lock_y = 224U;
+    hud_disc_lock.target_health_percent = 65U;
+    const auto f_disc_lock = render_hud(hud_disc_lock);
+    Check(f_disc_idle == synth_disc_frame &&
+              RegionDifferenceBytes(synth_disc_frame, f_disc_lock, kW, 290U, 194U, 60U, 70U) >
+                  400U &&
+              RegionDifferenceBytes(synth_disc_frame, f_disc_lock, kW, 0U, 300U, 160U, 148U) == 0U,
+          "Wave 64 EnhancedHud disc_composed_rgba8 stays bit-exact idle and overlays target_locked");
+
+    // (b) Empty-mag cue ([R] RELOAD vs EMPTY) in y=352..372 only when ammo_in_mag==0 && !reloading.
+    const auto check_empty_mag_mode = [&](EnhancedTacticalHudData tmpl,
+                                          const std::string_view label) {
+      const auto f_loaded = render_hud(tmpl);
+      EnhancedTacticalHudData d_reload_cue = tmpl;
+      d_reload_cue.ammo_in_mag = 0U;
+      d_reload_cue.ammo_reserve = 60U;
+      d_reload_cue.reloading = false;
+      const auto f_reload_cue = render_hud(d_reload_cue);
+
+      EnhancedTacticalHudData d_empty_cue = d_reload_cue;
+      d_empty_cue.ammo_reserve = 0U;
+      const auto f_empty_cue = render_hud(d_empty_cue);
+
+      EnhancedTacticalHudData d_reloading = d_reload_cue;
+      d_reloading.reloading = true;
+      d_reloading.reload_progress = 0.5F;
+      const auto f_reloading = render_hud(d_reloading);
+
+      const std::size_t cue_diff =
+          RegionDifferenceBytes(f_loaded, f_reload_cue, kW, 270U, 352U, 100U, 20U);
+      const std::size_t empty_vs_reload_diff =
+          RegionDifferenceBytes(f_reload_cue, f_empty_cue, kW, 270U, 352U, 100U, 20U);
+      const std::size_t reloading_precedence_diff =
+          RegionDifferenceBytes(f_reload_cue, f_reloading, kW, 260U, 350U, 120U, 24U);
+      const std::size_t stance_bleed =
+          RegionDifferenceBytes(f_loaded, f_reload_cue, kW, 270U, 375U, 100U, 18U);
+      Check(cue_diff > 200U && empty_vs_reload_diff > 100U && reloading_precedence_diff > 200U &&
+                stance_bleed == 0U,
+            std::string("Wave 64 EnhancedHud empty-mag [R] RELOAD / EMPTY cue renders cleanly in ") +
+                std::string(label));
+    };
+    check_empty_mag_mode(hud_base, "CustomIpca");
+    EnhancedTacticalHudData hud_hc = hud_base;
+    hud_hc.high_contrast = true;
+    check_empty_mag_mode(hud_hc, "WCAG high_contrast");
+    EnhancedTacticalHudData hud_van = hud_base;
+    hud_van.vanilla_style = true;
+    hud_van.vanilla_font = wide_font;
+    check_empty_mag_mode(hud_van, "VanillaDisc procedural");
+    check_empty_mag_mode(hud_disc, "VanillaDisc disc_composed_rgba8");
+  }
+}
 } // namespace
 
 int main() {
@@ -3080,6 +3397,7 @@ int main() {
   TestWave61PauseTab0HeaderBar();
   TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity();
   TestWave63ControlsPolishAndHoverHighlights();
+  TestWave64UiHoverHitAndHudParity();
 
   if (failures == 0)
     std::cout << "tactical menu image tests passed\n";

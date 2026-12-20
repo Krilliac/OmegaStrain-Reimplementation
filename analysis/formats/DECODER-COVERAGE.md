@@ -217,8 +217,9 @@ collection that would produce it.
    measure cohort size regularity, but it cannot promote any passive descriptor to a semantic IR.
    Size GCD is a divisor of sizes, never an address-alignment claim.
 3. **Optionally measure `.bnk/.gun`.** The same collector accepts these two suffixes only when
-   explicitly requested. They remain `aggregate_scanner_only` until a sanitized owner result is
-   tracked and still gain no audio, weapon, or menu semantics from their names.
+   explicitly requested. Both now have provisional bounded structural-envelope decoders
+   (`DecodeBnkSoundBank`, `DecodeGunRig`, classified as `structural envelope only` in §1), and still
+   gain no verified retail audio, weapon, or menu semantics beyond their bounded envelope contracts.
 4. **Treat sibling same-basename pairing only as aggregate topology.**
    `FRONTEND-TOPOLOGY.md`'s schema version 3 computes every unordered pair of approved suffixes that
    shares a normalized sibling basename. Its frozen vocabulary now includes `.gui` and `.ie`, so

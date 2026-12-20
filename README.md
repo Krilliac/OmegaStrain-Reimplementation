@@ -1577,7 +1577,7 @@ Architecture, completion criteria, and the compatibility-first engine/SDK direct
 [`ADR 0004`](docs/adr/0004-compatibility-first-engine-sdk.md). Research confidence is tracked in
 `analysis/evidence/ledger.jsonl`.
 
-## Developer-diagnostics mounted play & UI parity (Waves 36–63)
+## Developer-diagnostics mounted play & UI parity (Waves 36–64)
 
 When launched with `--developer-diagnostics` and an owner-supplied NTSC-U ISO or extracted disc
 root (`--data-root` / `content.data_root`), the native runtime composes the mounted tactical,
@@ -1639,40 +1639,45 @@ retail `.SO` modules remain passive structural descriptors that are never interp
   bit-exact **18/18** level checkpoint replay (including armor, danger level, `Gadget` slot, and
   `CreateAgent` modular body/head `1–12` variants) while clearing transient combat VFX and
   post-checkpoint captions on load.
-- **Non-Sandbox Camera/Ground Parity, Controller `R3` Prompt, `F1`/`F5` Inspector, Aim/HUD Feedback, 3D Visuals & Track B/C Parity (Waves 60–63)**:
+- **Non-Sandbox Camera/Ground Parity, Controller `R3` Prompt, `F1`/`F5` Inspector, Aim/HUD Feedback, 3D Visuals & Track B/C Parity (Waves 60–64)**:
   Non-sandbox mounted play unifies Codex-parity follow-camera visual-BVH occlusion and dynamic far
-  plane (`MountedCameraGeometry` + `MountedCameraGeometry::FarPlane`) with foreground cutout
-  dither-fading (`cutout_fade`), crouch/cover height drop, cover-peek lateral shoulder shift,
-  low-ceiling head-sightline beam ducking, smooth **Aim** FOV zoom (`0.92 -> 0.72 rad`, `0.58 rad`
-  on `Marksman`), and dynamic `.GUN`/recoil reticle expansion with stance/aim-scaled recoil
-  recovery (`ComputeRecoilRecoveryRate`) and `view_target`-centered camera kick. Shared combat
-  audio parity adds stance-aware crouch/walk/sprint footstep cadence (`ComputeFootstepCadence`),
-  dedicated `WeaponSwitch` cues on actual slot changes, and `--3d-sandbox` dry-fire/reload mixer
-  parity. Mounted play also adds shallow downhill ground-contact retention
-  (`KeepMountedGroundContact`), radial `.COL` clearance spawn scoring, the unbound controller
-  **R3** paused checkpoint prompt (**South** Save / **West** Load / **East** Cancel, with
-  HUD/caption confirmation and focus-loss/disconnect cancel), and **`F1` `LevelDetailsView` + `F5`
-  indexed `LevelAudioPreview`** (supporting both `CustomIpca` and `VanillaDisc` themes with
-  non-sandbox mode-accurate `F1`/`ESC`, `F3`, and `F5` key hints, **F3** LOCAL/SHARED toggle, and
-  up to 512 indexed `.VAG` short-clip audio previews with `<` / `PLAY (F5)` / `>`, pausing
-  simulation and hiding Enhanced HUD until **Esc**/**F1**). The Enhanced Tactical HUD refreshes
-  immediately on scene adopt and surfaces a live `CROUCH`/`COVER` stance badge and reload progress
-  indicator with `VanillaDisc` reticle/hit-marker parity, while mounted 3D visuals add directional
-  actor `PNT:` half-Lambert shading with highlight headroom, `.POP NPC:` Z-up floor-snap grounding
-  plus bind-pose `.SKM` normalization, beveled directionally-lit IPCA tactical supply cases, and
-  an unlit `scene_clear_color`-anchored `EnhancedPc` sky dome emitted before
+  plane (`1024K`-face `MountedCameraGeometry` + `MountedCameraGeometry::FarPlane`) with foreground
+  cutout dither-fading (`cutout_fade`), dual waist/chest `.VUM` pocket escape, crouch/cover height
+  drop, cover-peek lateral shoulder shift, low-ceiling head-sightline beam ducking, smooth **Aim**
+  FOV zoom (`0.92 -> 0.72 rad`, `0.58 rad` on `Marksman`), and dynamic `.GUN`/recoil reticle
+  expansion with stance/aim-scaled recoil recovery (`ComputeRecoilRecoveryRate`) and
+  `view_target`-centered camera kick. Shared combat audio parity adds stance-aware
+  crouch/walk/sprint footstep cadence (`ComputeFootstepCadence`), dedicated `WeaponSwitch` cues on
+  actual slot changes, `Jump`/`Land` (`ComputeLandingAudioGain`) and crouch-toggle cues,
+  spatialized throwable bounce panning, and `--3d-sandbox` dry-fire/reload mixer parity. Mounted
+  play also adds shallow downhill ground-contact retention (`KeepMountedGroundContact`), radial
+  `.COL` clearance spawn scoring, close-quarters NPC cover break with re-alert telemetry, clean-room
+  par-time mission rating/delta helpers (`EvaluateMissionParRating`, `FormatMissionParDelta`), the
+  unbound controller **R3** paused checkpoint prompt (**South** Save / **West** Load / **East**
+  Cancel, with HUD/caption confirmation and focus-loss/disconnect cancel), and **`F1`
+  `LevelDetailsView` + `F5` indexed `LevelAudioPreview`** (supporting both `CustomIpca` and
+  `VanillaDisc` themes with non-sandbox mode-accurate `F1`/`ESC`, `F3`, and `F5` key hints, **F3**
+  LOCAL/SHARED toggle, and up to 512 indexed `.VAG` short-clip audio previews with `<` / `PLAY
+  (F5)` / `>`, pausing simulation and hiding Enhanced HUD until **Esc**/**F1**). The Enhanced
+  Tactical HUD refreshes immediately on scene adopt and surfaces a live `CROUCH`/`COVER` stance
+  badge, reload progress / empty-mag `[R] RELOAD` cue, and `VanillaDisc`
+  reticle/hit-marker/target-lock parity, while mounted 3D visuals add directional actor `PNT:`
+  half-Lambert shading with highlight headroom, `.POP NPC:` walkable-floor Z-up grounding plus
+  bind-pose `.SKM` normalization, beveled directionally-lit IPCA tactical supply cases, and an unlit
+  `scene_clear_color`-anchored `EnhancedPc` sky dome emitted before
   `AlphaBlend`/`Additive`/`Subtractive` passes so feathery foliage cutouts and night skies render
-  cleanly. Full PC mouse click and zero-regression hover-highlight parity covers `PcPauseMenu`
-  (menu options, Mission Select rows, always-visible 4-tab bar on Tab `0` in `CustomIpca`/WCAG and
-  unmounted `VanillaDisc`), `PcSaveSlots` (`Slot 1–8` rows + `AGENT` badge), `PcDebrief`
-  (`Next`/`Replay`/`Briefing` buttons & summary/objectives tabs), `LevelDetails` audio controls,
-  and `PcControls` (with lifted `VanillaDisc` footer, keycap hover, and
-  `controls_page2`–`controls_page4` / `controls-p2`–`controls-p4` preview tokens), alongside smooth
-  held `CreateAgent` turntable rotation + gamepad `LB`/`RB` body/head cycling, `BriefingRoom`
-  Command Center 4-tab mouse clicking + gamepad `LB`/`RB` sector cycling, mouse-clickable
-  `PcMovieBrowser`, `PcMpLobby`, `LevelBrowser`, and `RetailFrontEndFrame`, while Title button
-  routing and `omega_tool` surveys share `kKnownFrontEndButtonIdentifiers` (`newagent`,
-  `loadagent`, `options`).
+  cleanly across all `18/18` retail levels. Full PC mouse click and zero-regression hover-highlight
+  parity covers `PcPauseMenu` (menu options, Mission Select rows, always-visible 4-tab bar on Tab
+  `0` in `CustomIpca`/WCAG and unmounted `VanillaDisc`), `PcSaveSlots` (`Slot 1–8` rows + `AGENT`
+  badge), `PcDebrief` (`Next`/`Replay`/`Briefing` buttons with gamepad/`.FNT` widths &
+  summary/objectives tabs), `LevelDetails` audio controls, `PcMovieBrowser` (including `VanillaDisc`
+  row hover), `PcMpLobby` (including `ServerRow0`–`ServerRow3` click/hover), and `PcControls` (with
+  lifted `VanillaDisc` footer, keycap hover, and `controls_page2`–`controls_page4` /
+  `controls-p2`–`controls-p4` preview tokens), alongside `CreateAgent` mouse-drag turntable rotation
+  + clickable `BODY`/`HEAD` pill halves + gamepad `LB`/`RB` cycling, non-sandbox `LoadAgent` 8-slot
+  paging, `BriefingRoom` Command Center full mouse click parity + gamepad `LB`/`RB` sector cycling,
+  `LevelBrowser`, and `RetailFrontEndFrame`, while Title button routing and `omega_tool` surveys
+  share `kKnownFrontEndButtonIdentifiers` (`newagent`, `loadagent`, `options`).
 - **Co-Op LAN Synchronization (`Shift+F2`) & Verification Baseline**: OpenOmega's clean-room UDP
   replacement protocols (`OOMP0001` lobby/session, `OOCOOP01` gameplay events, `OOPOSE01`
   upper-nibble `LoadoutSlot` + `kSandboxPoseFlagAiming` / `kSandboxPoseFlagReloading` sync,

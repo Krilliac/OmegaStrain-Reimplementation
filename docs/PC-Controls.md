@@ -665,7 +665,7 @@ honoring `accessibility.high_contrast_hud=true` whenever WCAG high-contrast mode
 is enabled). Pressing **Insert** to toggle `PS2 Classic` and `Enhanced PC`
 rendering presets preserves the active `graphics.ui_style`.
 
-## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–63)
+## Pause Menu, Save Slots, Co-Op LAN, Command Center, Debrief & Tactical Updates (Waves 36–64)
 
 In `--developer-diagnostics` mounted level play (both non-sandbox mounted level
 scenes and `--3d-sandbox`), the following overlays, progression views, and
@@ -725,7 +725,9 @@ Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
 - **`[` / `]`** (or gamepad **LB / RB**): cycle target mission sectors while
   preserving the active sub-view tab; **Enter** or **F4** deploys; **Home**
   toggles `Custom IPCA` <-> `Vanilla Disc` live. In interactive sessions, click
-  any of the 4 Command Center tabs directly with the mouse.
+  any of the 4 Command Center tabs, sector prev/next arrows, Deploy/Return
+  buttons, `RANKS` toggle on `3:MEDALS`, or `VanillaDisc` Hub rows directly
+  with the mouse.
 
 ### PC Save Slots (`F8`) & Quick Checkpoints (`F6` / `F7`)
 
@@ -777,11 +779,15 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
 
 ### `CreateAgent` Customization, Sandbox Audio/Subtitles & Live Tactical Features
 
-- **Modular agent appearance (`CreateAgent`)**: When the decoded `VanillaDisc`
-  `CreateAgent` preview is active, press **Q** / **E** (or gamepad **LB**) to
-  step body variants `1–12`, **R** / **H** / **F** (keyboard fire, or gamepad
-  **RB**) to step head variants `1–12`, hold **Left / Right** for smooth
-  turntable rotation, and press **F4** to create and deploy.
+- **Modular agent appearance (`CreateAgent`) & non-sandbox `LoadAgent` paging**:
+  When the decoded `VanillaDisc` `CreateAgent` preview is active, press **Q** /
+  **E** (or gamepad **LB**, or click the left `BODY` half of the top-right pill)
+  to step body variants `1–12`, **R** / **H** / **F** (keyboard fire, gamepad
+  **RB**, or click the right `HEAD` half of the pill) to step head variants
+  `1–12`, hold **Left / Right** or drag across the spotlight viewport with LMB
+  for smooth turntable rotation, and press **F4** to create and deploy. On
+  non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
+  across all 8 PC save slots (`1–3`, `4–6`, `7–8`).
 - **Arcing throwables (`G`) & bounce cues**: Pressing **G** in live mounted play
   and `--3d-sandbox` launches an arcing throwable with `.COL` wall-bounce
   distraction noise, non-detonating bounce audio cues and `"SFX"` /
@@ -834,22 +840,29 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   `PNT:` half-Lambert shading with highlight headroom, `.POP NPC:` Z-up
   floor-snap grounding plus bind-pose `.SKM` normalization, and beveled
   directionally-lit IPCA tactical supply cases.
-- **Interactive mouse hover highlights & Controls page preview tokens (Wave 63)**:
+- **Interactive mouse hover highlights & Controls page preview tokens (Waves 63–64)**:
   Interactive pointer hover highlights are active across `PcPauseMenu`,
-  `PcSaveSlots`, `PcDebrief`, `LevelDetails` audio controls, and `PcControls`
-  (including `VanillaDisc` keycap hover and a lifted `VanillaDisc` bottom footer
-  clear of PS2 glyph icons), clearing cleanly on keyboard navigation or focus
-  loss and staying inert during `--fixed-capture-step` and OS-pointer-isolated
-  smokes. `OPENOMEGA_PREVIEW_IPCA_VIEW` also accepts `controls_page2` /
-  `controls-p2`, `controls_page3` / `controls-p3`, and `controls_page4` /
-  `controls-p4` alongside `controls` (Page 1).
-- **Non-sandbox & `--3d-sandbox` combat, camera, audio & co-op pose parity (Wave 63)**:
+  `PcSaveSlots`, `PcDebrief` (with gamepad and `.FNT`-accurate footer hitboxes),
+  `LevelDetails` audio controls, `PcMovieBrowser` (including `VanillaDisc` row
+  hover), `PcMpLobby` (including clickable/hoverable discovered server rows
+  `ServerRow0`–`ServerRow3`), and `PcControls` (including `VanillaDisc` keycap
+  hover and a lifted `VanillaDisc` bottom footer clear of PS2 glyph icons),
+  clearing cleanly on keyboard navigation or focus loss and staying inert during
+  `--fixed-capture-step` and OS-pointer-isolated smokes.
+  `OPENOMEGA_PREVIEW_IPCA_VIEW` also accepts `controls_page2` / `controls-p2`,
+  `controls_page3` / `controls-p3`, and `controls_page4` / `controls-p4`
+  alongside `controls` (Page 1).
+- **Non-sandbox & `--3d-sandbox` combat, camera, audio, HUD & co-op pose parity (Waves 63–64)**:
   Both modes share stance-aware crouch/walk/sprint footstep cadence and gain,
   dedicated weapon-switch audio cues (triggered only on actual slot changes),
-  dry-fire and reload mixer audio parity, and crouch/aim-scaled recoil recovery
-  rates with `view_target`-centered camera kick. Non-sandbox follow cameras add
-  crouch/cover height drop, cover-peek lateral shoulder shift, and low-ceiling
-  head-sightline beam ducking, while `OOPOSE01` co-op pose frames replicate
+  jump/landing audio cues (with impact-speed-scaled landing gain in non-sandbox)
+  and crouch-toggle audio cues, spatialized throwable bounce panning, dry-fire
+  and reload mixer audio parity, and crouch/aim-scaled recoil recovery rates
+  with `view_target`-centered camera kick. Non-sandbox follow cameras add
+  crouch/cover height drop, cover-peek lateral shoulder shift, low-ceiling
+  head-sightline beam ducking, and dual waist/chest `.VUM` pocket escape, while
+  the Enhanced HUD adds `VanillaDisc` target-lock parity and a compact
+  `[R] RELOAD` empty-magazine cue, and `OOPOSE01` co-op pose frames replicate
   remote peer aiming and reloading animations across both modes.
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17

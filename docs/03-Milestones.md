@@ -1349,18 +1349,19 @@ emulator equivalence. It is not wired into level loading, effects, or the front 
   `retail_mission_ring`, policy-explicit provisional `omega::content::LevelRenderBridge` with
   multi-cell `BuildLevelVisualPreviewBatch` (`omega_level_render_bridge_tests`), and
   `omega_tool vum-visual-export-glb`.
-- Wave 12–63 (`E-0151`–`E-0157` + Waves 19–63) progress: direct ISO9660/extracted-root VFS mounting,
+- Wave 12–64 (`E-0151`–`E-0157` + Waves 19–64) progress: direct ISO9660/extracted-root VFS mounting,
   PS2 GS `PSMCT32`/`PSMT8`/`PSMT4` TDX unswizzling with mipmap residency, provisional VUM sub-strip
   geometry decoding with T-record material-to-texture binding, per-vertex lighting modulation,
   alpha-cutout shading, distance fog, directional actor `PNT:` half-Lambert shading with highlight
   headroom, `EnhancedPc` unlit `scene_clear_color`-anchored sky dome emitted between `OpaqueCutout`
   and `AlphaBlend`/`Additive`/`Subtractive` passes (preserving feathery canopy cutouts and authentic
-  night skies), non-sandbox visual-BVH follow-camera occlusion + `MountedCameraGeometry::FarPlane` +
-  foreground `cutout_fade`, and non-sandbox `textured_level_scene_active()` 3D rendering verified
-  across all 18/18 mounted retail levels (`--developer-diagnostics`, `--mode native-level`,
-  `omega_textured_level_scene_tests`). Remaining gaps: `M2 Gap B` `RetailRequired` fail-closed
-  promotion boundary, evidence-backed retail coordinate/winding/lighting/visibility rules, and
-  PCSX2 v2.0.2 savestate frame parity.
+  night skies), non-sandbox visual-BVH follow-camera occlusion (`1024K`-face `MountedCameraGeometry`
+  with non-fatal oversized alpha-mask skip + dual waist/chest `.VUM` pocket escape) +
+  `MountedCameraGeometry::FarPlane` + foreground `cutout_fade`, and non-sandbox
+  `textured_level_scene_active()` 3D rendering verified across all 18/18 mounted retail levels
+  (`--developer-diagnostics`, `--mode native-level`, `omega_textured_level_scene_tests`). Remaining
+  gaps: `M2 Gap B` `RetailRequired` fail-closed promotion boundary, evidence-backed retail
+  coordinate/winding/lighting/visibility rules, and PCSX2 v2.0.2 savestate frame parity.
 
 ## M4: Actors and controls
 
@@ -1406,22 +1407,24 @@ implementation.
   `SpatialBvh` collision/spawn/wall-safe camera pullback, box-projected UVs, dark-navy atmospheric
   clear color, 448x64 HUD/palette atlas, `input_bindings.cfg` / `--input-profile` auto-load, and
   `F5` transactional `CookedAssetCache` hot-reload (`omega_3d_sandbox_app_tests`).
-- Wave 12–63 (`E-0154`–`E-0157` + Waves 19–63) progress: multi-part ISO `.SKM`/`.SKL`/`.SKA`
+- Wave 12–64 (`E-0154`–`E-0157` + Waves 19–64) progress: multi-part ISO `.SKM`/`.SKL`/`.SKA`
   skeletal animation with `StepActorPoseBlend` slerp crossfades, 4-slot per-NPC pose buckets
-  (`PatrolA`/`PatrolB`/`CrouchCover`/`PeekAim`/`Downed`/`Reloading`) and visual reload pose cycles
-  in both non-sandbox mounted play and `--3d-sandbox`, `.POP NPC:` Z-up floor-snap grounding
-  (`SnapNpcFloorZ`) + bind-pose `.SKM` normalization + radial `.COL` clearance spawn scoring,
-  `.GUN` weapon curve/recoil/reload/spread telemetry, shared crouch/walk/sprint footstep cadence
-  (`ComputeFootstepCadence`), dedicated `WeaponSwitch` + dry-fire/reload audio cue parity, stance-
-  and aim-scaled recoil recovery (`ComputeRecoilRecoveryRate`) with `view_target`-centered camera
-  kick, BVH wall-occluded `.POP SND:` spatial audio emitters with smooth overhead panning, arcing
-  `G` throwables with `.COL` bounce cues, smooth mouse-look + over-the-shoulder Aim FOV zoom +
-  crouch/cover height drop and cover-peek lateral shoulder shift + low-ceiling head-sightline
-  ducking, shallow downhill ground-contact retention (`KeepMountedGroundContact`), grounded jump
-  physics, beveled IPCA supply cases, and the 4-page `F2` Controls/Accessibility/Graphics/UI-Style
-  editor (`input_bindings.cfg` + `openomega.cfg`). Remaining gaps: `M2 Gap B` `RetailRequired`
-  shipping composition, retail `.SO` bytecode/AI semantics, and evidence-backed retail
-  actor/camera/AI/combat/audio parity.
+  (`PatrolA`/`PatrolB`/`CrouchCover`/`PeekAim`/`Downed`/`Reloading`), close-quarters cover break
+  with re-alert telemetry, and visual reload pose cycles in both non-sandbox mounted play and
+  `--3d-sandbox`, `.POP NPC:` walkable-floor Z-up grounding (`SnapNpcFloorZ` via
+  `RaycastWalkableZFloorDown`) + bind-pose `.SKM` normalization + radial `.COL` clearance spawn
+  scoring, `.GUN` weapon curve/recoil/reload/spread telemetry, shared crouch/walk/sprint footstep
+  cadence (`ComputeFootstepCadence`), dedicated `WeaponSwitch` / `Jump` / `Land`
+  (`ComputeLandingAudioGain`) + crouch-toggle + dry-fire/reload audio cue parity, stance- and
+  aim-scaled recoil recovery (`ComputeRecoilRecoveryRate`) with `view_target`-centered camera kick,
+  BVH wall-occluded `.POP SND:` spatial audio emitters with smooth overhead panning, arcing `G`
+  throwables with spatialized `.COL` bounce cues, smooth mouse-look + over-the-shoulder Aim FOV
+  zoom + crouch/cover height drop and cover-peek lateral shoulder shift + low-ceiling
+  head-sightline ducking, shallow downhill ground-contact retention (`KeepMountedGroundContact`),
+  grounded jump physics, beveled IPCA supply cases, and the 4-page `F2`
+  Controls/Accessibility/Graphics/UI-Style editor (`input_bindings.cfg` + `openomega.cfg`).
+  Remaining gaps: `M2 Gap B` `RetailRequired` shipping composition, retail `.SO` bytecode/AI
+  semantics, and evidence-backed retail actor/camera/AI/combat/audio parity.
 
 ## M5: First mission loop
 
@@ -1450,16 +1453,16 @@ parity claim.
   `F6`/`F7` checkpoint capture/restore, HUD phase/checkpoint badges, and `CampaignProgressStore`
   checkpoint-mask persistence; `omega_3d_sandbox_app_tests`), plus expanded end-to-end synthetic
   mission-loop composition in `omega_engine_proof_sample`.
-- Wave 12–63 progress: live non-sandbox `TacticalGameplaySession` wires `InventoryLoadout`
+- Wave 12–64 progress: live non-sandbox `TacticalGameplaySession` wires `InventoryLoadout`
   (`PRIMARY`/`SIDEARM`/`GADGET`, armor, danger level, supply pickups, and objective stages),
-  immediate scene-adopt Enhanced Tactical HUD refresh (with live `CROUCH`/`COVER` stance badge and
-  reload progress indicator plus `VanillaDisc` reticle/hit-marker parity), `F1` `LevelDetailsView`
-  + `F5` indexed `.VAG` short-clip audio preview, `F6`/`F7` quick checkpoints, unbound controller
-  `R3` paused checkpoint prompt, and 8-slot `F8` `PcSaveSlotsPanel` (`OOSLOT02`/`OOTAC01`) across
-  mounted levels with verified `18/18` bit-exact checkpoint replay (`replay_matches=18`,
-  `mission_checkpoint_golden_tests`, `mission_checkpoint_disc_tests`). Remaining gaps: retail `.SO`
-  mission script bytecode behavior, `M2 Gap B` `RetailRequired` shipping gameplay promotion, and
-  PCSX2 v2.0.2 savestate golden checkpoint parity.
+  immediate scene-adopt Enhanced Tactical HUD refresh (with live `CROUCH`/`COVER` stance badge,
+  reload progress / empty-mag `[R] RELOAD` cue, and `VanillaDisc` reticle/hit-marker/target-lock
+  parity), `F1` `LevelDetailsView` + `F5` indexed `.VAG` short-clip audio preview, `F6`/`F7` quick
+  checkpoints, unbound controller `R3` paused checkpoint prompt, and 8-slot `F8` `PcSaveSlotsPanel`
+  (`OOSLOT02`/`OOTAC01`) across mounted levels with verified `18/18` bit-exact checkpoint replay
+  (`replay_matches=18`, `mission_checkpoint_golden_tests`, `mission_checkpoint_disc_tests`).
+  Remaining gaps: retail `.SO` mission script bytecode behavior, `M2 Gap B` `RetailRequired`
+  shipping gameplay promotion, and PCSX2 v2.0.2 savestate golden checkpoint parity.
 
 ## M6: Campaign coverage
 
@@ -1521,17 +1524,21 @@ asset lookup/binding, rendering, audio, or behavior.
   `OmegaApp` (`omega_briefing_controls_panel_tests`, `omega_front_end_tests`,
   `omega_3d_sandbox_app_tests`), and fail-soft objective/checkpoint persistence in `--3d-sandbox`
   (`E-0138`).
-- Wave 12–63 progress: `OOCAMP01` progression drives clean-room 8-tier Agency Ranks (`R1`–`R8`) and
-  6 Agency Medals (`0/6`–`6/6`), three-way UI presentation (`CustomIpca` default, `VanillaDisc` with
-  CPU `.FNT` glyph rasterization covering `17/17` verified disc UI screens, and WCAG
-  `accessibility.high_contrast_hud`), Command Center (`BriefingRoom`) 4-tab sub-views (`1:HUB`,
-  `2:BRIEFING` per-sector stats, `3:MEDALS`/`R` `RANKS`, `4:DOSSIER` career totals) with mouse tab
-  clicking and gamepad `LB`/`RB` sector cycling, 4-tab Pause Mission Dossier (`1:OBJ`, `2:BRIEF`,
-  `3:LOADOUT` with `Q`/`E` slot preview & `R` `EQMODIFY`, `4:AGENCY`) in both non-sandbox and
-  `--3d-sandbox`, post-mission Debrief with multi-row medal wrapping, full PC mouse click +
+- Wave 12–64 progress: `OOCAMP01` progression drives clean-room 8-tier Agency Ranks (`R1`–`R8`),
+  6 Agency Medals (`0/6`–`6/6`), and zero-schema-change par-time rating/delta helpers
+  (`EvaluateMissionParRating`, `FormatMissionParDelta`), three-way UI presentation (`CustomIpca`
+  default, `VanillaDisc` with CPU `.FNT` glyph rasterization covering `17/17` verified disc UI
+  screens, and WCAG `accessibility.high_contrast_hud`), Command Center (`BriefingRoom`) 4-tab
+  sub-views (`1:HUB`, `2:BRIEFING` per-sector stats, `3:MEDALS`/`R` `RANKS`, `4:DOSSIER` career
+  totals) with full `CommandCenterHitAt` mouse click parity and gamepad `LB`/`RB` sector cycling,
+  4-tab Pause Mission Dossier (`1:OBJ`, `2:BRIEF`, `3:LOADOUT` with `Q`/`E` slot preview & `R`
+  `EQMODIFY`, `4:AGENCY`) in both non-sandbox and `--3d-sandbox`, post-mission Debrief with
+  multi-row medal wrapping and gamepad/`.FNT`-accurate footer hitboxes, full PC mouse click +
   zero-regression hover-highlight parity (`PcPauseMenu`, `PcSaveSlots`, `PcDebrief`, `LevelDetails`,
-  `PcControls` with lifted `VanillaDisc` footer and keycap hover), `CreateAgent` modular body/head
-  `1–12` turntable customization (with smooth held rotation and gamepad `LB`/`RB` cycling), and
+  `PcMovieBrowser`, `PcMpLobby` including `ServerRow0`–`ServerRow3`, and `PcControls` with lifted
+  `VanillaDisc` footer and keycap hover), non-sandbox `LoadAgent` 8-slot paging, `CreateAgent`
+  modular body/head `1–12` turntable customization (with mouse-drag rotation, clickable
+  `BODY`/`HEAD` pill halves, smooth held rotation, and gamepad `LB`/`RB` cycling), and
   archive-backed `.SUB` movie subtitles (post-`AdoptLevelContent` startup movies +
   `PcMovieBrowser`). Remaining gaps: `M2 Gap B` `RetailRequired` shipping multi-level campaign
   promotion, retail `.SO` script/campaign semantics, and PS2 memory-card / retail save-byte
@@ -1560,12 +1567,12 @@ Status: in progress (clean-room protocol, lobby controller, real UDP transport, 
   `omega_gameplay`, `omega_content`) remain strictly isolated from multiplayer per
   `tools/check_native_dependencies.py` and
   [`ADR 0013`](adr/0013-cooked-asset-container-and-sdk-boundaries.md).
-- Wave 12–63 progress: in-app `Shift+F2` Co-Op LAN Lobby (`PcMpLobby` in `CustomIpca`/WCAG and
-  `VanillaDisc`), `OODISC01` LAN discovery, `OOCOOP01` combat/throwable/NPC/objective replication
-  and `OOPOSE01` upper-nibble `LoadoutSlot` + `kSandboxPoseFlagAiming` (`0x40`) /
-  `kSandboxPoseFlagReloading` (`0x80`) multi-clip `.SKA` peer animation sync across both
-  non-sandbox mounted play and `--3d-sandbox`, top-right HUD squad status strip (`P<N> <HP>%` /
-  `DOWN`), and Pause `4:AGENCY` live peer vitals.
+- Wave 12–64 progress: in-app `Shift+F2` Co-Op LAN Lobby (`PcMpLobby` in `CustomIpca`/WCAG and
+  `VanillaDisc` with hover highlights and `ServerRow0`–`ServerRow3` click/hover parity), `OODISC01`
+  LAN discovery, `OOCOOP01` combat/throwable/NPC/objective replication and `OOPOSE01` upper-nibble
+  `LoadoutSlot` + `kSandboxPoseFlagAiming` (`0x40`) / `kSandboxPoseFlagReloading` (`0x80`)
+  multi-clip `.SKA` peer animation sync across both non-sandbox mounted play and `--3d-sandbox`,
+  top-right HUD squad status strip (`P<N> <HP>%` / `DOWN`), and Pause `4:AGENCY` live peer vitals.
 - Remaining gaps: `M2 Gap B` `RetailRequired` shipping multiplayer promotion and lawful PS
   Rewired/DNAS behavioral capture documentation.
 - Document the original PS Rewired/DNAS-facing behavior from legal captures.
@@ -1596,15 +1603,17 @@ Status: in progress (`E-0134`, `E-0135`, `E-0148`, `E-0149`, `E-0150`).
   `probe-rsp`, `print-launch-plan`) backed by PCSX2-Omega + ReSymbol TCP loopback parity tests, and
   portable visual smoke harness `tools/launch_openomega_smoke.py` (verifying non-blank Direct3D12
   BMP->PNG captures across `menu`, `sandbox`, and `cooked-sandbox`).
-- Wave 12–63 progress: all 6 `accessibility.*` options (`ui_scale_percent` `100`–`200`,
+- Wave 12–64 progress: all 6 `accessibility.*` options (`ui_scale_percent` `100`–`200`,
   `high_contrast_hud`, `toggle_aim`, `toggle_crouch`, `toggle_sprint`, `audio_cue_captions`),
   4-page `F2` controls/accessibility/graphics editor (with `OPENOMEGA_PREVIEW_IPCA_VIEW` tokens
   `controls_page2`–`controls_page4` / `controls-p2`–`controls-p4` and `level_details` audio preview
   count wiring) and `openomega_launcher.exe` UI style/graphics persistence, `--mode native-level` +
-  `OPENOMEGA_HIRES_SCREENSHOT=1` `1280x896` HD smoke capture, Windows portable ZIP and install-tree
-  clean-machine verification (`tools/verify_clean_machine_release.py`), and the verified test
-  baseline (`202` CTest targets = `194` non-private + `8` opt-in retail disc tests, `18/18`
-  bit-exact checkpoint replay, `17/17` disc UI screens, `623` Python tests, and all repository
+  `OPENOMEGA_HIRES_SCREENSHOT=1` `1280x896` HD visual QA across all `18/18` canonical retail
+  levels, complete FNV-1a dirty-hash coverage and zero-churn teardown in
+  `ReleaseDiagnosticScenePresentation()`, Windows portable ZIP and install-tree clean-machine
+  verification (`tools/verify_clean_machine_release.py`), and the verified test baseline (`202`
+  CTest targets = `194` non-private + `8` opt-in retail disc tests, `18/18` bit-exact checkpoint
+  replay, `17/17` disc UI screens, `623` Python tests, and all repository
   policy/dependency/evidence/DCO gates).
 - Remaining gaps: `M2 Gap B` `RetailRequired` shipping promotion, cross-platform clean-machine
   release verification, and retail behavioral parity against PCSX2 v2.0.2 savestates.

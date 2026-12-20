@@ -65,12 +65,74 @@ struct PcDebriefSummary
     PcDebriefHitResult hover{};
 };
 
+namespace pc_debrief_detail
+{
+struct VanillaDebriefFooterSpans final
+{
+    float x1 = 0.0F, w1 = 0.0F;
+    float x2 = 0.0F, w2 = 0.0F;
+    float x3 = 0.0F, w3 = 0.0F;
+};
+
+[[nodiscard]] inline VanillaDebriefFooterSpans ComputeVanillaDebriefFooterSpans(
+    const bool has_next_mission, const bool gamepad_mode = false,
+    const VanillaBitmapFontView* const vanilla_font = nullptr) noexcept
+{
+    constexpr float kFootH = 9.2F;
+    constexpr float kMaxW = 560.0F;
+    const std::string_view p0 = "[L/R] TABS   ";
+    const std::string_view p1 = gamepad_mode
+        ? (has_next_mission ? "[SOUTH] NEXT" : "[SOUTH] BRIEFING")
+        : (has_next_mission ? "[ENTER] NEXT" : "[ENTER] BRIEFING");
+    const std::string_view sep = "   ";
+    const std::string_view p2 = gamepad_mode ? "[WEST] REPLAY" : "[R] REPLAY";
+    const std::string_view p3 = gamepad_mode ? "[EAST] BRIEFING" : "[ESC] BRIEFING";
+
+    const bool use_fnt = vanilla_font != nullptr && vanilla_font->valid();
+    const auto measure_seg = [&](const std::string_view sv, const float h,
+                                 const float track_px) noexcept -> float {
+        return use_fnt ? MeasureVanillaBitmapTextWidth(*vanilla_font, sv, h, track_px)
+                       : ipca_ui::MeasureIpcaTextWidth(sv, h, 0.14F);
+    };
+
+    const float raw_track = use_fnt ? 1.0F : (kFootH * 0.14F);
+    const float rw0 = measure_seg(p0, kFootH, raw_track);
+    const float rw1 = measure_seg(p1, kFootH, raw_track);
+    const float rwsep = measure_seg(sep, kFootH, raw_track);
+    const float rw2 = measure_seg(p2, kFootH, raw_track);
+    const float rw3 = measure_seg(p3, kFootH, raw_track);
+    const float raw_total = rw0 + rw1 + rwsep + rw2 + rwsep + rw3 + raw_track * 5.0F;
+
+    float eff_h = kFootH;
+    float eff_track = raw_track;
+    if (raw_total > kMaxW && raw_total > 1.0e-3F)
+    {
+        eff_h = std::max(5.5F, kFootH * (kMaxW / raw_total));
+        eff_track = use_fnt ? (1.0F * (eff_h / kFootH)) : (eff_h * 0.14F);
+    }
+
+    const bool scaled = eff_h != kFootH;
+    const float w0 = scaled ? measure_seg(p0, eff_h, eff_track) : rw0;
+    const float w1 = scaled ? measure_seg(p1, eff_h, eff_track) : rw1;
+    const float wsep = scaled ? measure_seg(sep, eff_h, eff_track) : rwsep;
+    const float w2 = scaled ? measure_seg(p2, eff_h, eff_track) : rw2;
+    const float w3 = scaled ? measure_seg(p3, eff_h, eff_track) : rw3;
+    const float total_w = std::min(kMaxW, w0 + w1 + wsep + w2 + wsep + w3 + eff_track * 5.0F);
+    const float start_x = 320.0F - total_w * 0.5F;
+    const float x1 = start_x + w0 + eff_track;
+    const float x2 = x1 + w1 + wsep + eff_track * 2.0F;
+    const float x3 = x2 + w2 + wsep + eff_track * 2.0F;
+    return {.x1 = x1, .w1 = w1, .x2 = x2, .w2 = w2, .x3 = x3, .w3 = w3};
+}
+} // namespace pc_debrief_detail
+
 // [any thread; pure, allocation-free] Half-open hit test over the 640x448 PC Debrief panel.
 // Matches the 01 COMPLETED / 02 FAILED tab pills and footer action zones in both
 // CustomIpca/WCAG and VanillaDisc layouts. Out-of-bounds and non-finite coordinates return None.
 [[nodiscard]] inline PcDebriefHitResult PcDebriefHitAt(
     const float x, const float y, const bool has_next_mission,
-    const bool vanilla_disc_layout) noexcept
+    const bool vanilla_disc_layout, const bool gamepad_mode = false,
+    const VanillaBitmapFontView* const vanilla_font = nullptr) noexcept
 {
     if (!(std::isfinite(x) && std::isfinite(y)) || x < 0.0F || y < 0.0F ||
         x >= static_cast<float>(kPcDebriefWidth) || y >= static_cast<float>(kPcDebriefHeight))
@@ -92,33 +154,17 @@ struct PcDebriefSummary
         // Centered footer prompt strip below y=368 rule (text at y=392, clickable y=374..418).
         if (y >= 374.0F && y < 418.0F)
         {
-            constexpr float kFootH = 9.2F;
-            constexpr float kTrack = 0.14F;
-            constexpr float kTrackPx = kFootH * kTrack;
-            const std::string_view p0 = "[L/R] TABS   ";
-            const std::string_view p1 = has_next_mission ? "[ENTER] NEXT" : "[ENTER] BRIEFING";
-            const std::string_view sep = "   ";
-            const std::string_view p2 = "[R] REPLAY";
-            const std::string_view p3 = "[ESC] BRIEFING";
-            const float w0 = ipca_ui::MeasureIpcaTextWidth(p0, kFootH, kTrack);
-            const float w1 = ipca_ui::MeasureIpcaTextWidth(p1, kFootH, kTrack);
-            const float wsep = ipca_ui::MeasureIpcaTextWidth(sep, kFootH, kTrack);
-            const float w2 = ipca_ui::MeasureIpcaTextWidth(p2, kFootH, kTrack);
-            const float w3 = ipca_ui::MeasureIpcaTextWidth(p3, kFootH, kTrack);
-            const float total_w = std::min(
-                560.0F, w0 + w1 + wsep + w2 + wsep + w3 + kTrackPx * 5.0F);
-            const float start_x = 320.0F - total_w * 0.5F;
-            const float x1 = start_x + w0 + kTrackPx;
-            const float x2 = x1 + w1 + wsep + kTrackPx * 2.0F;
-            const float x3 = x2 + w2 + wsep + kTrackPx * 2.0F;
-            if (x >= x1 && x < x1 + w1 + 4.0F)
+            const pc_debrief_detail::VanillaDebriefFooterSpans sp =
+                pc_debrief_detail::ComputeVanillaDebriefFooterSpans(
+                    has_next_mission, gamepad_mode, vanilla_font);
+            if (x >= sp.x1 && x < sp.x1 + sp.w1 + 4.0F)
             {
                 return {has_next_mission ? PcDebriefHitKind::NextMission
                                          : PcDebriefHitKind::ReturnBriefing};
             }
-            if (x >= x2 - 4.0F && x < x2 + w2 + 4.0F)
+            if (x >= sp.x2 - 4.0F && x < sp.x2 + sp.w2 + 4.0F)
                 return {PcDebriefHitKind::ReplayMission};
-            if (x >= x3 - 4.0F && x < x3 + w3 + 4.0F)
+            if (x >= sp.x3 - 4.0F && x < sp.x3 + sp.w3 + 4.0F)
                 return {PcDebriefHitKind::ReturnBriefing};
         }
         return {};
@@ -144,12 +190,15 @@ struct PcDebriefSummary
             const float aw = ipca_ui::MeasureIpcaTextWidth(act, kKeyH, kTrack);
             return (kw + 10.0F) + 5.0F + aw + 12.0F;
         };
+        const std::string_view primary_key = gamepad_mode ? "SOUTH" : "ENTER";
+        const std::string_view replay_key = gamepad_mode ? "WEST" : "R";
+        const std::string_view briefing_key = gamepad_mode ? "EAST" : "ESC";
         const std::string_view primary_act = has_next_mission ? "NEXT" : "BRIEFING";
         const float x0 = 50.0F;
         const float x1 = x0 + pill_advance("L/R", "TABS");
-        const float x2 = x1 + pill_advance("ENTER", primary_act);
-        const float x3 = x2 + pill_advance("R", "REPLAY");
-        const float x4 = x3 + pill_advance("ESC", "BRIEFING");
+        const float x2 = x1 + pill_advance(primary_key, primary_act);
+        const float x3 = x2 + pill_advance(replay_key, "REPLAY");
+        const float x4 = x3 + pill_advance(briefing_key, "BRIEFING");
         if (x >= x1 && x < x2 - 4.0F)
         {
             return {has_next_mission ? PcDebriefHitKind::NextMission
@@ -366,39 +415,9 @@ inline void DrawDebriefText(const ipca_ui::Rgba8Surface s, const std::string_vie
     return "FIELD AGENT";
 }
 
-struct VanillaDebriefFooterSpans final
-{
-    float x1 = 0.0F, w1 = 0.0F;
-    float x2 = 0.0F, w2 = 0.0F;
-    float x3 = 0.0F, w3 = 0.0F;
-};
-
-[[nodiscard]] inline VanillaDebriefFooterSpans ComputeVanillaDebriefFooterSpans(
-    const bool has_next_mission) noexcept
-{
-    constexpr float kFootH = 9.2F;
-    constexpr float kTrack = 0.14F;
-    constexpr float kTrackPx = kFootH * kTrack;
-    const std::string_view p0 = "[L/R] TABS   ";
-    const std::string_view p1 = has_next_mission ? "[ENTER] NEXT" : "[ENTER] BRIEFING";
-    const std::string_view sep = "   ";
-    const std::string_view p2 = "[R] REPLAY";
-    const std::string_view p3 = "[ESC] BRIEFING";
-    const float w0 = ipca_ui::MeasureIpcaTextWidth(p0, kFootH, kTrack);
-    const float w1 = ipca_ui::MeasureIpcaTextWidth(p1, kFootH, kTrack);
-    const float wsep = ipca_ui::MeasureIpcaTextWidth(sep, kFootH, kTrack);
-    const float w2 = ipca_ui::MeasureIpcaTextWidth(p2, kFootH, kTrack);
-    const float w3 = ipca_ui::MeasureIpcaTextWidth(p3, kFootH, kTrack);
-    const float total_w = std::min(560.0F, w0 + w1 + wsep + w2 + wsep + w3 + kTrackPx * 5.0F);
-    const float start_x = 320.0F - total_w * 0.5F;
-    const float x1 = start_x + w0 + kTrackPx;
-    const float x2 = x1 + w1 + wsep + kTrackPx * 2.0F;
-    const float x3 = x2 + w2 + wsep + kTrackPx * 2.0F;
-    return {.x1 = x1, .w1 = w1, .x2 = x2, .w2 = w2, .x3 = x3, .w3 = w3};
-}
-
 inline void DrawVanillaDebriefFooterHoverHighlight(const ipca_ui::Rgba8Surface s,
     const PcDebriefHitKind hover_kind, const bool has_next_mission,
+    const bool gamepad_mode, const VanillaBitmapFontView* const vanilla_font,
     const float y, const float h, const ipca_ui::Rgba8 fill, const ipca_ui::Rgba8 border,
     const float stroke) noexcept
 {
@@ -408,7 +427,8 @@ inline void DrawVanillaDebriefFooterHoverHighlight(const ipca_ui::Rgba8Surface s
     {
         return;
     }
-    const VanillaDebriefFooterSpans sp = ComputeVanillaDebriefFooterSpans(has_next_mission);
+    const VanillaDebriefFooterSpans sp =
+        ComputeVanillaDebriefFooterSpans(has_next_mission, gamepad_mode, vanilla_font);
     if ((hover_kind == PcDebriefHitKind::NextMission && has_next_mission) ||
         (hover_kind == PcDebriefHitKind::ReturnBriefing && !has_next_mission))
     {
@@ -832,7 +852,8 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
     // 6. Clean PS2 footer prompts below metallic rule (y=368).
     vanilla_fnt_detail::DrawPs2MetallicRule(s, 30.0F, 610.0F, 368.0F);
     DrawVanillaDebriefFooterHoverHighlight(s, data.hover.kind, data.has_next_mission,
-        385.5F, 21.0F, Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
+        data.gamepad_mode, &data.vanilla_font, 385.5F, 21.0F,
+        Rgba8{16U, 46U, 78U, 215U}, ps2_ice, 1.1F);
     StackText footer;
     if (data.gamepad_mode)
     {
@@ -893,7 +914,8 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
                 else
                 {
                     pc_debrief_detail::DrawVanillaDebriefFooterHoverHighlight(
-                        s, data.hover.kind, data.has_next_mission, 384.0F, 24.0F,
+                        s, data.hover.kind, data.has_next_mission, data.gamepad_mode,
+                        &data.vanilla_font, 384.0F, 24.0F,
                         kDiscHoverFill, kDiscHoverBorder, 1.4F);
                 }
             }

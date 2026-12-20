@@ -2790,6 +2790,8 @@ void TestCookedPackageBoot(const omega::runtime::RuntimeSettings& settings)
                       loaded_scene->total_package_chunks == 2U,
                 "LoadCookedSandboxSceneFromFile extracts spatial mesh and audio clip cleanly");
             auto config = omega::runtime::ParseConfigText("");
+            Check(loaded_scene.has_value() && config.has_value(),
+                "cooked sandbox scene and config are available for boot test");
             if (loaded_scene && config)
             {
                 auto created = Access::CreateSandbox(std::move(*config), settings,
@@ -4412,6 +4414,7 @@ void TestInputProfileFileAutoLoadAndFailSoft(
     }
     {
         auto config = omega::runtime::ParseConfigText("");
+        Check(config.has_value(), "empty config parses for corrupt input_bindings fail-soft test");
         if (config)
         {
             auto created = Access::CreateSandbox(std::move(*config), settings,
@@ -9223,6 +9226,8 @@ void TestWave14RawIsoDialogueAudioGuardAndVumMaterialRendering(
         mixed_opts.level_code = "MINSK";
         auto mixed_started = omega::runtime::StartContent(mixed_opts);
         auto mixed_cfg = omega::runtime::ParseConfigText("");
+        Check(mixed_started.has_value() && mixed_cfg.has_value(),
+            "W14-A mixed long+short VAG ISO startup and config parse succeed");
         if (mixed_started && mixed_cfg)
         {
             auto mixed_created = Access::CreateSandbox(std::move(*mixed_cfg), settings,
@@ -11331,29 +11336,37 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
     // Part 2b: All-invalid POP spawns (OOB / too-close) gracefully fall back to 1 synthetic NPC.
     {
         std::vector<std::byte> bad_pop;
+        AppendIsoU32(bad_pop, 70U);
         AppendIsoText(bad_pop, "TER:");
         AppendIsoU32(bad_pop, 1U);
-        AppendIsoU32(bad_pop, 0U);
+        AppendIsoU32(bad_pop, 4U);
+        AppendIsoU32(bad_pop, 10U);
         AppendIsoText(bad_pop, "CELLA.VUM");
         bad_pop.push_back(std::byte{0U});
         while ((bad_pop.size() % 4U) != 0U)
             bad_pop.push_back(std::byte{0U});
+        AppendIsoText(bad_pop, "GOB:");
         AppendIsoText(bad_pop, "NPC:");
         AppendIsoU32(bad_pop, 2U);
         auto append_bad_npc = [&](const std::uint32_t id, const std::string_view model,
                                   const float x, const float y) {
+            const std::size_t record_start = bad_pop.size();
             AppendIsoU32(bad_pop, 12U);
             AppendIsoU32(bad_pop, id);
             AppendIsoText(bad_pop, model);
             bad_pop.push_back(std::byte{0U});
-            while ((bad_pop.size() % 4U) != 0U)
+            while (((bad_pop.size() - record_start) % 4U) != 0U)
                 bad_pop.push_back(std::byte{0U});
-            AppendIsoU32(bad_pop, 0U);
-            AppendIsoU32(bad_pop, 0U);
-            AppendIsoU32(bad_pop, 0U);
+            AppendIsoU32(bad_pop, 0xFFFFFF00U);
+            AppendIsoU32(bad_pop, 200U);
+            AppendIsoU32(bad_pop, 100U);
             AppendIsoF32(bad_pop, x);
             AppendIsoF32(bad_pop, y);
             AppendIsoF32(bad_pop, 0.0F);
+            AppendIsoF32(bad_pop, 0.0F);
+            AppendIsoF32(bad_pop, 0.0F);
+            AppendIsoF32(bad_pop, 0.0F);
+            AppendIsoF32(bad_pop, 1.0F);
         };
         append_bad_npc(0x3001U, "too_close.mdl", 0.5F, 0.5F);
         append_bad_npc(0x3002U, "way_oob.mdl", 400.0F, 400.0F);
@@ -11364,7 +11377,7 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
         AppendIsoText(bad_pop, "GEN:");
         AppendIsoU32(bad_pop, 0U);
         AppendIsoText(bad_pop, "BOX:");
-        AppendIsoU32(bad_pop, 0U);
+        AppendIsoU32(bad_pop, 1U);
 
         const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
         const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
@@ -11422,6 +11435,8 @@ void TestWave16MouseLookPopNpcsAndGsAlpha(
         start_opts.level_code = "MINSK";
         auto started = omega::runtime::StartContent(start_opts);
         auto cfg = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && cfg.has_value(),
+            "W16-2b all-invalid POP ISO startup and config parse succeed");
         if (started && cfg)
         {
             auto created = Access::CreateSandbox(std::move(*cfg), settings,
@@ -15178,6 +15193,76 @@ void TestWave63SandboxWeaponAudioDryFireAndCoopPoseParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 63 --3d-sandbox tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave64SandboxCrouchCueAndExactClipBudget(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    constexpr float kDt = 1.0F / 60.0F;
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(cfg.has_value(), "Wave 64 sandbox config parses");
+    if (!cfg)
+        return;
+
+    omega::runtime::RuntimeSettings sb_settings = settings;
+    sb_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    auto created = Access::CreateSandbox(std::move(*cfg), sb_settings,
+        omega::runtime::ContentStartupState{}, false,
+        omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(created.has_value(), "Wave 64 --3d-sandbox boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    const auto gpu_initial = Access::HostGpuSnapshot(app);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "Wave 64 --3d-sandbox enters DiagnosticPlay cleanly");
+
+    // 1. Exact 6/9 sandbox mixer clip budget is strictly preserved.
+    const auto clip_counts = Access::SandboxAudioClipCounts(app);
+    Check(clip_counts.first == 6U && clip_counts.second == 9U,
+        "Wave 64 --3d-sandbox preserves exact 6/9 mixer/stream clip budget");
+
+    // 2. Crouch enter & stand-up each emit a crouch cue via resident footstep clip.
+    const auto s0 = app.sandbox_3d_snapshot();
+    Check(s0.has_value() && !s0->player_crouching && s0->audio_crouch_cues_triggered == 0U,
+        "Wave 64 --3d-sandbox starts standing with 0 crouch cues");
+    if (!s0)
+        return;
+
+    Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.crouch_held = true}, kDt).has_value(),
+        "Wave 64 --3d-sandbox crouch-enter step succeeds");
+    const auto s_crouch = app.sandbox_3d_snapshot();
+    Check(s_crouch && s_crouch->player_crouching &&
+              s_crouch->audio_crouch_cues_triggered == 1U &&
+              s_crouch->audio_voices_triggered > s0->audio_voices_triggered,
+        "Wave 64 --3d-sandbox emits crouch cue and AudioMixer voice on crouch enter");
+
+    // Holding crouch across another frame does NOT re-trigger the toggle cue.
+    Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.crouch_held = true}, kDt).has_value(),
+        "Wave 64 --3d-sandbox crouch-held steady step succeeds");
+    const auto s_hold = app.sandbox_3d_snapshot();
+    Check(s_hold && s_hold->player_crouching &&
+              s_hold->audio_crouch_cues_triggered == 1U,
+        "Wave 64 --3d-sandbox does not re-trigger crouch cue while stance is unchanged");
+
+    // Standing back up emits the second crouch-toggle cue.
+    Check(app.StepSandbox3D(omega::app::Sandbox3DInput{.crouch_held = false}, kDt).has_value(),
+        "Wave 64 --3d-sandbox stand-up step succeeds");
+    const auto s_stand = app.sandbox_3d_snapshot();
+    Check(s_stand && !s_stand->player_crouching &&
+              s_stand->audio_crouch_cues_triggered == 2U &&
+              s_stand->audio_voices_triggered > s_hold->audio_voices_triggered,
+        "Wave 64 --3d-sandbox emits crouch cue on stand-up toggle");
+
+    Access::ReleaseDiagnosticScene(app);
+    // MakeEnhancedPc allocates 3 sandbox-owned textures during CreateSandbox
+    // (environment + sandbox HUD + sky_dome_texture), all 3 released on teardown.
+    Check(!Access::SandboxHasCaptionStripTexture(app) &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(app).textures.resident_slots + 3U ==
+                  gpu_initial.textures.resident_slots,
+        "Wave 64 --3d-sandbox tears down with 0 GPU mesh/texture/caption leaks");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -15255,6 +15340,7 @@ int main(int argc, char** argv)
     TestWave59SandboxNpcPoseBucketsGunCurvesAndCameraSpatialParity(settings);
     TestWave62SandboxBindPoseCrouchGuardAndHudParity(settings);
     TestWave63SandboxWeaponAudioDryFireAndCoopPoseParity(settings);
+    TestWave64SandboxCrouchCueAndExactClipBudget(settings);
 
     if (failures != 0)
     {

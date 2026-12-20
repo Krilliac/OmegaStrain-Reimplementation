@@ -220,6 +220,19 @@ AgencyMedalDisplayName(AgencyMedalBit bit) noexcept;
 [[nodiscard]] std::string
 FormatAgencyMedalsSummaryLine(const AgencyMedalSummary &medals);
 
+// [any thread; reentrant] Evaluates a clean-room mission par-time grade
+// ('S', 'A', 'B', or 'C') from elapsed time, par time, and damage taken
+// without altering the OOCAMP01 v1 persistence schema. Returns 'C' when
+// `elapsed_ms == 0` or `par_ms == 0`.
+[[nodiscard]] char EvaluateMissionParRating(std::uint32_t elapsed_ms,
+                                            std::uint32_t par_ms,
+                                            std::uint32_t damage_taken) noexcept;
+
+// [any thread; reentrant] Formats a signed par-time delta ("-0:12" under/at
+// par, "+0:08" over par, or "--:--" when either `elapsed_ms` or `par_ms` is 0).
+[[nodiscard]] std::string FormatMissionParDelta(std::uint32_t elapsed_ms,
+                                                std::uint32_t par_ms);
+
 struct CampaignProgressSnapshot {
   ProfileId profile_id;
   CharacterId character_id;

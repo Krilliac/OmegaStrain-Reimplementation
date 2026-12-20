@@ -808,6 +808,36 @@ void TestCampaignSummaryUnlockQueriesAndBriefLine() {
                   "R8 DIRECTOR (18+) [CURRENT]",
           "total=6 reaches R8 DIRECTOR at 6+ while total=0 defaults to 18+");
   }
+
+  // 9. Clean-room mission par-time rating and signed delta formatting (Wave 64).
+  {
+    using omega::profiles::EvaluateMissionParRating;
+    using omega::profiles::FormatMissionParDelta;
+
+    Check(EvaluateMissionParRating(0U, 120000U, 0U) == 'C' &&
+              EvaluateMissionParRating(90000U, 0U, 0U) == 'C' &&
+              EvaluateMissionParRating(0U, 0U, 0U) == 'C',
+          "EvaluateMissionParRating fails safe to 'C' when elapsed_ms or par_ms is 0");
+    Check(EvaluateMissionParRating(108000U, 120000U, 0U) == 'S' &&
+              EvaluateMissionParRating(120000U, 120000U, 0U) == 'S',
+          "EvaluateMissionParRating awards 'S' at or under par with zero damage");
+    Check(EvaluateMissionParRating(120000U, 120000U, 10U) == 'A' &&
+              EvaluateMissionParRating(150000U, 120000U, 25U) == 'A' &&
+              EvaluateMissionParRating(150000U, 120000U, 26U) == 'B',
+          "EvaluateMissionParRating awards 'A' under par with damage or <=125% par with <=25 damage");
+    Check(EvaluateMissionParRating(192000U, 120000U, 80U) == 'B' &&
+              EvaluateMissionParRating(192001U, 120000U, 0U) == 'C',
+          "EvaluateMissionParRating transitions 'B' -> 'C' cleanly past 160% par");
+
+    Check(FormatMissionParDelta(0U, 120000U) == "--:--" &&
+              FormatMissionParDelta(120000U, 0U) == "--:--" &&
+              FormatMissionParDelta(108000U, 120000U) == "-0:12" &&
+              FormatMissionParDelta(128000U, 120000U) == "+0:08" &&
+              FormatMissionParDelta(120000U, 120000U) == "-0:00" &&
+              FormatMissionParDelta(120000U, 195000U) == "-1:15" &&
+              FormatMissionParDelta(255000U, 120000U) == "+2:15",
+          "FormatMissionParDelta formats signed M:SS deltas and '--:--' fail-safe");
+  }
 }
 } // namespace
 

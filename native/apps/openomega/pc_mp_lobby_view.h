@@ -28,6 +28,10 @@ enum class PcMpLobbyRegion : std::uint8_t
     StartButton,
     LeaveButton,
     CloseButton,
+    ServerRow0,
+    ServerRow1,
+    ServerRow2,
+    ServerRow3,
 };
 
 struct PcMpDiscoveredServerEntry
@@ -99,6 +103,28 @@ inline constexpr Rect kLeaveButton{432U, 332U, 184U, 30U};
         return PcMpLobbyRegion::Row2;
     case 3U:
         return PcMpLobbyRegion::Row3;
+    default:
+        return PcMpLobbyRegion::None;
+    }
+}
+
+[[nodiscard]] constexpr Rect ServerRowRect(const std::size_t index) noexcept
+{
+    return Rect{24U, 270U + static_cast<std::uint32_t>(index) * 24U, 592U, 21U};
+}
+
+[[nodiscard]] constexpr PcMpLobbyRegion ServerRowRegion(const std::size_t index) noexcept
+{
+    switch (index)
+    {
+    case 0U:
+        return PcMpLobbyRegion::ServerRow0;
+    case 1U:
+        return PcMpLobbyRegion::ServerRow1;
+    case 2U:
+        return PcMpLobbyRegion::ServerRow2;
+    case 3U:
+        return PcMpLobbyRegion::ServerRow3;
     default:
         return PcMpLobbyRegion::None;
     }
@@ -214,7 +240,8 @@ inline void DrawIpcaTextFittedLobby(const ipca_ui::Rgba8Surface s,
 // [any thread; reentrant] Half-open hit testing over the 640x448 MP lobby layout.
 [[nodiscard]] inline PcMpLobbyRegion PcMpLobbyHitAt(
     const int x, const int y, const bool in_session,
-    const multiplayer::MpScreen screen) noexcept
+    const multiplayer::MpScreen screen,
+    const std::size_t discovered_server_count = 0U) noexcept
 {
     using namespace pc_mp_lobby_detail;
     if (x < 0 || y < 0 || x >= static_cast<int>(kMpLobbyWidth) ||
@@ -245,6 +272,15 @@ inline void DrawIpcaTextFittedLobby(const ipca_ui::Rgba8Surface s,
     {
         if (RowRect(i).Contains(x, y))
             return RowRegion(i);
+    }
+    if (safe_screen == multiplayer::MpScreen::ServerList && discovered_server_count > 0U)
+    {
+        const std::size_t visible_servers = std::min<std::size_t>(discovered_server_count, 4U);
+        for (std::size_t si = 0U; si < visible_servers; ++si)
+        {
+            if (ServerRowRect(si).Contains(x, y))
+                return ServerRowRegion(si);
+        }
     }
     return PcMpLobbyRegion::None;
 }
@@ -327,6 +363,7 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
             {
                 const Rect rect = RowRect(i);
                 const bool focused = i == selected;
+                const bool hovered = data.hovered == RowRegion(i);
                 const bool is_text_row =
                     multiplayer::MpRowIsTextField(screen, static_cast<std::uint8_t>(i));
                 const bool editing_row = focused && is_text_row && data.menu.editing;
@@ -350,6 +387,12 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                     vanilla_fnt_detail::DrawPs2SelectionBrackets(s,
                         static_cast<float>(rect.x) + 8.0F, static_cast<float>(rect.y) + 11.0F,
                         static_cast<float>(rect.width) - 16.0F, 13.0F);
+                }
+                else if (hovered)
+                {
+                    FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                        static_cast<float>(rect.width), static_cast<float>(rect.height), 2.0F,
+                        Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
                 }
                 else
                 {
@@ -414,7 +457,9 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                     else label.Append("BACK");
                     break;
                 }
-                const Rgba8 txt_col = editing_row ? ps2_amber : (focused ? ps2_gold : ps2_silver);
+                const Rgba8 txt_col = editing_row
+                    ? ps2_amber
+                    : (focused ? ps2_gold : (hovered ? ps2_white : ps2_silver));
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label.View(),
                     static_cast<float>(rect.x) + 18.0F, static_cast<float>(rect.y) + 12.5F,
                     11.5F, txt_col, true, focused ? ps2_glow : Rgba8{0U, 0U, 0U, 0U}, 556.0F);
@@ -432,8 +477,16 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                     const auto& entry = data.discovered_servers[si];
                     const float sy = 270.0F + static_cast<float>(si) * 24.0F;
                     const bool is_sel = (si == sel);
+                    const bool is_hov = !is_sel && data.hovered == ServerRowRegion(si);
                     if (is_sel)
+                    {
                         vanilla_fnt_detail::DrawPs2SelectionBrackets(s, 30.0F, sy + 5.0F, 580.0F, 9.5F);
+                    }
+                    else if (is_hov)
+                    {
+                        FillRoundedRectAa(s, 24.0F, sy, 592.0F, 21.0F, 2.0F,
+                            Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+                    }
                     StackText line;
                     line.Append(entry.name.empty() ? "OPENOMEGA" : entry.name);
                     line.Append("  -  ");
@@ -444,7 +497,8 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                     line.AppendU32(entry.max_players);
                     line.Append(entry.in_match ? "  MATCH" : "  LOBBY");
                     DrawVanillaBitmapTextRgba8(s, data.vanilla_font, line.View(),
-                        34.0F, sy + 5.5F, 9.0F, is_sel ? ps2_gold : ps2_silver, true,
+                        34.0F, sy + 5.5F, 9.0F,
+                        is_sel ? ps2_gold : (is_hov ? ps2_white : ps2_silver), true,
                         {0U, 0U, 0U, 0U}, 572.0F);
                 }
             }
@@ -656,7 +710,9 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
             {
                 FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
                     static_cast<float>(rect.width), static_cast<float>(rect.height), 3.0F,
-                    hovered ? p.row_hover : p.row_bg, WithAlpha(p.border, 175U), 1.0F);
+                    hovered ? p.row_hover : p.row_bg,
+                    hovered ? (hc ? p.gold : p.cyan_bright) : WithAlpha(p.border, 175U),
+                    hovered ? 1.3F : 1.0F);
             }
 
             StackText label;
@@ -734,9 +790,12 @@ inline void RasterizePcMpLobby(const std::span<std::byte> rgba8,
                 const auto& entry = data.discovered_servers[si];
                 const float sy = 270.0F + static_cast<float>(si) * 24.0F;
                 const bool is_sel = (si == sel);
+                const bool is_hov = !is_sel && data.hovered == ServerRowRegion(si);
                 FillRoundedRectAa(s, 24.0F, sy, 592.0F, 21.0F, 2.5F,
-                    is_sel ? p.row_selected : p.row_bg,
-                    is_sel ? p.cyan_bright : WithAlpha(p.border, 150U), 1.0F);
+                    is_sel ? p.row_selected : (is_hov ? p.row_hover : p.row_bg),
+                    is_sel ? p.cyan_bright
+                           : (is_hov ? (hc ? p.gold : p.cyan_bright) : WithAlpha(p.border, 150U)),
+                    is_hov ? 1.3F : 1.0F);
                 StackText line;
                 line.Append(entry.name.empty() ? "OPENOMEGA" : entry.name);
                 line.Append("  //  ");

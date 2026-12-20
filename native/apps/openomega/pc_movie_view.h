@@ -174,6 +174,12 @@ void RasterizePcMovies(const std::span<std::byte> pixels,
             }
             else
             {
+                if (hovered)
+                {
+                    FillRoundedRectAa(s, static_cast<float>(rect.x), static_cast<float>(rect.y),
+                        static_cast<float>(rect.width), static_cast<float>(rect.height) - 1.0F,
+                        2.0F, Rgba8{14U, 42U, 72U, 155U}, Rgba8{120U, 194U, 248U, 195U}, 1.0F);
+                }
                 DrawLineAa(s, static_cast<float>(rect.x),
                     static_cast<float>(rect.y + rect.height),
                     static_cast<float>(rect.x + rect.width),

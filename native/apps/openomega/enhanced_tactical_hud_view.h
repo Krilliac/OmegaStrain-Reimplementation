@@ -497,7 +497,8 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
     const bool vanilla_mode) noexcept
 {
     using namespace ipca_ui;
-    if ((!data.crouching && !data.reloading) || width < 320U || height < 420U)
+    if ((!data.crouching && !data.reloading && data.ammo_in_mag > 0U) ||
+        width < 320U || height < 420U)
         return;
 
     const float cx = static_cast<float>(width) * 0.5F;
@@ -551,6 +552,37 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
                 std::max(2.0F, (track_w - 2.0F) * progress), 2.6F, 0.6F, fill_col);
         }
     }
+    else if (data.ammo_in_mag == 0U)
+    {
+        // Compact empty-magazine cue in the reload slot (y=354..369; zero diff when ammo_in_mag > 0U).
+        const bool has_reserve = data.ammo_reserve > 0U;
+        const std::string_view cue_lbl = has_reserve ? "[R] RELOAD" : "EMPTY";
+        const float kCueW = has_reserve ? 90.0F : 66.0F;
+        constexpr float kCueH = 15.0F;
+        const float px = cx - kCueW * 0.5F;
+        constexpr float kPy = 354.0F;
+        const Rgba8 bg = data.high_contrast
+            ? Rgba8{0U, 0U, 0U, 242U}
+            : (vanilla_mode ? Rgba8{4U, 13U, 24U, 224U} : Rgba8{10U, 24U, 42U, 216U});
+        const Rgba8 accent = data.high_contrast
+            ? p.gold
+            : (has_reserve ? (vanilla_mode ? ps2_gold : p.gold)
+                           : Rgba8{236U, 64U, 56U, 255U});
+        FillRoundedRectAa(s, px, kPy, kCueW, kCueH, 2.5F, bg, accent, 1.0F);
+        if (vanilla_mode)
+        {
+            const float tw = std::min(kCueW - 8.0F,
+                MeasureVanillaBitmapTextWidth(data.vanilla_font, cue_lbl, 8.0F, 0.9F));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, cue_lbl,
+                cx - tw * 0.5F, kPy + 3.2F, 8.0F, accent, false, {0U, 0U, 0U, 0U}, kCueW - 8.0F);
+        }
+        else
+        {
+            const float tw = MeasureIpcaTextWidth(cue_lbl, 7.8F, 0.13F);
+            DrawIpcaTextRgba8(s, cue_lbl, cx - tw * 0.5F, kPy + 3.6F, 7.8F,
+                accent, 0.13F, false, {0U, 0U, 0U, 0U}, kCueW - 8.0F);
+        }
+    }
 
     // Compact stance pill (COVER when crouching in cover, else CROUCH) centered at y=376..391
     // (strictly below reload bar y=370 and above VanillaDisc objective text y=398 & captions y>=412).
@@ -585,6 +617,84 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
         }
     }
 }
+
+inline void DrawEnhancedHudTargetLock(const ipca_ui::Rgba8Surface s,
+    const std::uint32_t width, const std::uint32_t height,
+    const EnhancedTacticalHudData& data, const ipca_ui::IpcaPalette& p,
+    const bool vanilla_mode) noexcept
+{
+    using namespace ipca_ui;
+    if (!data.target_locked)
+        return;
+
+    if (vanilla_mode)
+    {
+        // Authentic 2004 PS2 green 4-arc circular target lock + 4 outward ticks (psxdc_19_ss12.jpg).
+        const float tx = static_cast<float>(
+            std::clamp<std::uint32_t>(data.target_lock_x, 28U, width > 28U ? width - 28U : width));
+        const float ty = static_cast<float>(
+            std::clamp<std::uint32_t>(data.target_lock_y, 88U, height > 28U ? height - 28U : height));
+        constexpr float kLockR = 17.5F;
+        const Rgba8 green_core{46U, 214U, 68U, 245U};
+        const Rgba8 green_glow{26U, 168U, 46U, 130U};
+        const Rgba8 ps2_danger_red{214U, 28U, 28U, 242U};
+
+        // 4 green curved circle arcs (top, bottom, right, left) with diagonal gaps.
+        DrawGlowingArcAa(s, tx, ty, kLockR, -0.68F * kPi, -0.32F * kPi, 2.0F, green_core, green_glow, 2.2F);
+        DrawGlowingArcAa(s, tx, ty, kLockR, 0.32F * kPi, 0.68F * kPi, 2.0F, green_core, green_glow, 2.2F);
+        DrawGlowingArcAa(s, tx, ty, kLockR, -0.18F * kPi, 0.18F * kPi, 2.0F, green_core, green_glow, 2.2F);
+        DrawGlowingArcAa(s, tx, ty, kLockR, 0.82F * kPi, 1.18F * kPi, 2.0F, green_core, green_glow, 2.2F);
+
+        // 4 outward green cardinal ticks.
+        DrawLineAa(s, tx, ty - kLockR - 1.5F, tx, ty - kLockR - 6.5F, 1.8F, green_core, green_glow, 1.8F);
+        DrawLineAa(s, tx, ty + kLockR + 1.5F, tx, ty + kLockR + 6.5F, 1.8F, green_core, green_glow, 1.8F);
+        DrawLineAa(s, tx - kLockR - 1.5F, ty, tx - kLockR - 6.5F, ty, 1.8F, green_core, green_glow, 1.8F);
+        DrawLineAa(s, tx + kLockR + 1.5F, ty, tx + kLockR + 6.5F, ty, 1.8F, green_core, green_glow, 1.8F);
+
+        // Compact center pip + subtle target HP bar underneath.
+        DrawFilledCircleAa(s, tx, ty, 1.8F, green_core);
+        const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
+        FillRoundedRectAa(s, tx - 14.0F, ty + kLockR + 9.0F, 28.0F, 4.0F, 0.8F,
+            Rgba8{6U, 14U, 10U, 195U}, WithAlpha(green_core, 190U), 0.8F);
+        if (thp > 0.01F)
+        {
+            FillRoundedRectAa(s, tx - 13.0F, ty + kLockR + 10.0F, 26.0F * thp, 2.0F, 0.5F,
+                ps2_danger_red);
+        }
+        return;
+    }
+
+    const float tx = static_cast<float>(
+        std::clamp<std::uint32_t>(data.target_lock_x, 24U, width > 24U ? width - 24U : width));
+    const float ty = static_cast<float>(
+        std::clamp<std::uint32_t>(data.target_lock_y, 24U, height > 24U ? height - 24U : height));
+    constexpr float kHalf = 16.0F;
+    constexpr float kLeg = 6.5F;
+    const Rgba8 lock_col =
+        data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 96U, 64U, 255U};
+    const Rgba8 lock_glow = WithAlpha(lock_col, 140U);
+
+    // 4-corner Syphon Filter target-lock brackets.
+    DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf + kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf - kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf + kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf - kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
+    DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
+
+    // Inner lock diamond.
+    DrawLineAa(s, tx, ty - 6.0F, tx + 6.0F, ty, 1.2F, p.gold);
+    DrawLineAa(s, tx + 6.0F, ty, tx, ty + 6.0F, 1.2F, p.gold);
+    DrawLineAa(s, tx, ty + 6.0F, tx - 6.0F, ty, 1.2F, p.gold);
+    DrawLineAa(s, tx - 6.0F, ty, tx, ty - 6.0F, 1.2F, p.gold);
+
+    // Target HP strip underneath.
+    const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
+    DrawAngledParallelogramBarAa(s, tx - 16.0F, ty + kHalf + 4.0F, 32.0F, 4.5F, 2.0F, thp,
+        p.health_crimson, Rgba8{12U, 18U, 26U, 200U}, WithAlpha(lock_col, 200U));
+}
 } // namespace enhanced_tactical_hud_detail
 
 // [game/main/render thread; pure, allocation-free] Rasterizes the authentic transparent-exterior
@@ -613,6 +723,8 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         std::copy(data.disc_composed_rgba8.begin(), data.disc_composed_rgba8.end(), rgba8_out.begin());
         const IpcaPalette p_disc = IpcaPalette::Make(false);
         enhanced_tactical_hud_detail::DrawEnhancedHudReticle(s, width, height, data, p_disc);
+        enhanced_tactical_hud_detail::DrawEnhancedHudTargetLock(
+            s, width, height, data, p_disc, true);
         enhanced_tactical_hud_detail::DrawEnhancedHudHitMarker(s, width, height, data, p_disc);
         enhanced_tactical_hud_detail::DrawEnhancedHudStanceAndReload(
             s, width, height, data, p_disc, true);
@@ -1122,77 +1234,8 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
     // 4. Context-Sensitive Reticle & Target-Lock Overlay:
     // ZERO center '+' clutter while walking idle!
     enhanced_tactical_hud_detail::DrawEnhancedHudReticle(s, width, height, data, p);
-
-    if (data.target_locked)
-    {
-        if (vanilla_mode)
-        {
-            // Authentic 2004 PS2 green 4-arc circular target lock + 4 outward ticks (psxdc_19_ss12.jpg).
-            const float tx = static_cast<float>(
-                std::clamp<std::uint32_t>(data.target_lock_x, 28U, width > 28U ? width - 28U : width));
-            const float ty = static_cast<float>(
-                std::clamp<std::uint32_t>(data.target_lock_y, 88U, height > 28U ? height - 28U : height));
-            constexpr float kLockR = 17.5F;
-            const Rgba8 green_core{46U, 214U, 68U, 245U};
-            const Rgba8 green_glow{26U, 168U, 46U, 130U};
-
-            // 4 green curved circle arcs (top, bottom, right, left) with diagonal gaps.
-            DrawGlowingArcAa(s, tx, ty, kLockR, -0.68F * kPi, -0.32F * kPi, 2.0F, green_core, green_glow, 2.2F);
-            DrawGlowingArcAa(s, tx, ty, kLockR, 0.32F * kPi, 0.68F * kPi, 2.0F, green_core, green_glow, 2.2F);
-            DrawGlowingArcAa(s, tx, ty, kLockR, -0.18F * kPi, 0.18F * kPi, 2.0F, green_core, green_glow, 2.2F);
-            DrawGlowingArcAa(s, tx, ty, kLockR, 0.82F * kPi, 1.18F * kPi, 2.0F, green_core, green_glow, 2.2F);
-
-            // 4 outward green cardinal ticks.
-            DrawLineAa(s, tx, ty - kLockR - 1.5F, tx, ty - kLockR - 6.5F, 1.8F, green_core, green_glow, 1.8F);
-            DrawLineAa(s, tx, ty + kLockR + 1.5F, tx, ty + kLockR + 6.5F, 1.8F, green_core, green_glow, 1.8F);
-            DrawLineAa(s, tx - kLockR - 1.5F, ty, tx - kLockR - 6.5F, ty, 1.8F, green_core, green_glow, 1.8F);
-            DrawLineAa(s, tx + kLockR + 1.5F, ty, tx + kLockR + 6.5F, ty, 1.8F, green_core, green_glow, 1.8F);
-
-            // Compact center pip + subtle target HP bar underneath.
-            DrawFilledCircleAa(s, tx, ty, 1.8F, green_core);
-            const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
-            FillRoundedRectAa(s, tx - 14.0F, ty + kLockR + 9.0F, 28.0F, 4.0F, 0.8F,
-                Rgba8{6U, 14U, 10U, 195U}, WithAlpha(green_core, 190U), 0.8F);
-            if (thp > 0.01F)
-            {
-                FillRoundedRectAa(s, tx - 13.0F, ty + kLockR + 10.0F, 26.0F * thp, 2.0F, 0.5F,
-                    ps2_danger_red);
-            }
-        }
-        else
-        {
-            const float tx = static_cast<float>(
-                std::clamp<std::uint32_t>(data.target_lock_x, 24U, width > 24U ? width - 24U : width));
-            const float ty = static_cast<float>(
-                std::clamp<std::uint32_t>(data.target_lock_y, 24U, height > 24U ? height - 24U : height));
-            constexpr float kHalf = 16.0F;
-            constexpr float kLeg = 6.5F;
-            const Rgba8 lock_col =
-                data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 96U, 64U, 255U};
-            const Rgba8 lock_glow = WithAlpha(lock_col, 140U);
-
-            // 4-corner Syphon Filter target-lock brackets.
-            DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf + kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx - kHalf, ty - kHalf, tx - kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf - kLeg, ty - kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx + kHalf, ty - kHalf, tx + kHalf, ty - kHalf + kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf + kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx - kHalf, ty + kHalf, tx - kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf - kLeg, ty + kHalf, 1.8F, lock_col, lock_glow, 2.0F);
-            DrawLineAa(s, tx + kHalf, ty + kHalf, tx + kHalf, ty + kHalf - kLeg, 1.8F, lock_col, lock_glow, 2.0F);
-
-            // Inner lock diamond.
-            DrawLineAa(s, tx, ty - 6.0F, tx + 6.0F, ty, 1.2F, p.gold);
-            DrawLineAa(s, tx + 6.0F, ty, tx, ty + 6.0F, 1.2F, p.gold);
-            DrawLineAa(s, tx, ty + 6.0F, tx - 6.0F, ty, 1.2F, p.gold);
-            DrawLineAa(s, tx - 6.0F, ty, tx, ty - 6.0F, 1.2F, p.gold);
-
-            // Target HP strip underneath.
-            const float thp = static_cast<float>(std::min(data.target_health_percent, 100U)) / 100.0F;
-            DrawAngledParallelogramBarAa(s, tx - 16.0F, ty + kHalf + 4.0F, 32.0F, 4.5F, 2.0F, thp,
-                p.health_crimson, Rgba8{12U, 18U, 26U, 200U}, WithAlpha(lock_col, 200U));
-        }
-    }
+    enhanced_tactical_hud_detail::DrawEnhancedHudTargetLock(
+        s, width, height, data, p, vanilla_mode);
 
     enhanced_tactical_hud_detail::DrawEnhancedHudHitMarker(s, width, height, data, p);
     enhanced_tactical_hud_detail::DrawEnhancedHudStanceAndReload(

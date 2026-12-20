@@ -2139,6 +2139,20 @@ struct OmegaAppTestAccess final
         app.ReleasePcDebriefPanel();
         app.RefreshEnhancedTacticalHud();
     }
+
+    [[nodiscard]] static std::uint32_t NonSandboxJumpsPlayed(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->jumps_played
+            : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t NonSandboxLandsPlayed(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app)
+            ? app.diagnostic_scene_presentation_->tactical_runtime->lands_played
+            : 0U;
+    }
 };
 } // namespace omega::app::detail
 
@@ -3246,6 +3260,8 @@ void TestNonSandboxMultiTextureAndLocomotion(
     // Verify RetailRequired with the same mounted level still fails closed (after prior SDL teardown).
     auto retail_started = omega::runtime::StartContent(opts);
     auto retail_cfg = omega::runtime::ParseConfigText("");
+    Check(retail_started.has_value() && retail_cfg.has_value(),
+        "RetailRequired mounted level startup and config parse succeed");
     if (retail_started && retail_cfg)
     {
         auto retail_created = Access::CreateNonSandbox(std::move(*retail_cfg), settings,
@@ -3324,6 +3340,8 @@ void TestUntexturedFallbackAndTightPoolRollback(
         opts.level_code = "MINSK";
         auto started = omega::runtime::StartContent(opts);
         auto config = omega::runtime::ParseConfigText("");
+        Check(started.has_value() && config.has_value(),
+            "unmatched VUM mounted level startup and config parse succeed");
         if (started && config)
         {
             auto created = Access::CreateNonSandbox(
@@ -8788,6 +8806,8 @@ void TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(
             const ScopedProcessEnvVar sub_env("OPENOMEGA_PREVIEW_IPCA_VIEW", view_name);
             auto sub_started = omega::runtime::StartContent(opts);
             auto sub_cfg = omega::runtime::ParseConfigText("");
+            Check(sub_started.has_value() && sub_cfg.has_value(),
+                "IPCA 640x448 preview startup and config parse succeed");
             if (sub_started && sub_cfg)
             {
                 auto sub_created = Access::CreateNonSandbox(
@@ -11351,6 +11371,8 @@ void TestWave37HudTargetLockGadgetClearedRingAndNpcWeapons(
             opts.level_code = "YEMEN1";
             auto started = omega::runtime::StartContent(opts);
             auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(started.has_value() && cfg.has_value(),
+                "RetailRequired hud_gadget preview startup and config parse succeed");
             if (started && cfg)
             {
                 auto created = Access::CreateNonSandbox(
@@ -11822,6 +11844,8 @@ void TestWave38StageSubtitlesAndAudioCueCaptions(
             opts.level_code = "YEMEN1";
             auto started = omega::runtime::StartContent(opts);
             auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(started.has_value() && cfg.has_value(),
+                "Wave 38 RetailRequired hud_captions preview startup and config parse succeed");
             if (started && cfg)
             {
                 auto created = Access::CreateNonSandbox(
@@ -14006,6 +14030,8 @@ void TestWave51CoopNpcDamageObjectiveSyncAndSquadHudParity(
             opts.level_code = "YEMEN1";
             auto started = omega::runtime::StartContent(opts);
             auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+            Check(started.has_value() && cfg.has_value(),
+                "Wave 51 Part 2 YEMEN1 startup and config parse succeed");
             if (started && cfg)
             {
                 auto created = Access::CreateNonSandbox(
@@ -17516,6 +17542,148 @@ void TestWave63SkyOrderHoverPreviewTokensAndGameplayParity(
               Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 63 tears down with 0 GPU mesh or caption leaks");
 }
+
+void TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    using omega::app::OmegaApp;
+    using HitKind = OmegaApp::CommandCenterHitKind;
+    using Tab = omega::gameplay::CommandCenterSubViewTab;
+
+    // 1. Pure hit-test contracts: CreateAgent BODY/HEAD pill + turntable rect, and
+    //    CommandCenterHitAt across CustomIpca (960x540) and VanillaDisc (640x448).
+    Check(OmegaApp::CreateAgentPillHitAt(400.0, 64.0) == 0 &&
+              OmegaApp::CreateAgentPillHitAt(540.0, 64.0) == 1 &&
+              OmegaApp::CreateAgentPillHitAt(347.9, 64.0) == -1 &&
+              OmegaApp::CreateAgentPillHitAt(612.0, 64.0) == -1 &&
+              OmegaApp::CreateAgentPillHitAt(480.0, 55.9) == -1 &&
+              OmegaApp::CreateAgentPillHitAt(480.0, 76.0) == -1 &&
+              OmegaApp::CreateAgentPillHitAt(
+                  std::numeric_limits<double>::quiet_NaN(), 64.0) == -1,
+        "Wave 64 CreateAgentPillHitAt matches half-open BODY/HEAD pill bounds and rejects NaN");
+
+    Check(OmegaApp::CreateAgentTurntableRectContains(480.0, 200.0) &&
+              !OmegaApp::CreateAgentTurntableRectContains(347.9, 200.0) &&
+              !OmegaApp::CreateAgentTurntableRectContains(612.0, 200.0) &&
+              !OmegaApp::CreateAgentTurntableRectContains(480.0, 75.9) &&
+              !OmegaApp::CreateAgentTurntableRectContains(480.0, 390.0) &&
+              !OmegaApp::CreateAgentTurntableRectContains(
+                  std::numeric_limits<double>::infinity(), 200.0),
+        "Wave 64 CreateAgentTurntableRectContains matches half-open preview rect and rejects Inf");
+
+    // CustomIpca (960x540)
+    Check(OmegaApp::CommandCenterHitAt(320.0, 400.0, false, Tab::Hub).kind == HitKind::Deploy &&
+              OmegaApp::CommandCenterHitAt(600.0, 400.0, false, Tab::Hub).kind == HitKind::Return &&
+              OmegaApp::CommandCenterHitAt(100.0, 270.0, false, Tab::Hub).kind ==
+                  HitKind::PrevSector &&
+              OmegaApp::CommandCenterHitAt(680.0, 270.0, false, Tab::Hub).kind ==
+                  HitKind::NextSector &&
+              OmegaApp::CommandCenterHitAt(320.0, 400.0, false, Tab::Briefing).kind ==
+                  HitKind::None &&
+              OmegaApp::CommandCenterHitAt(600.0, 128.0, false, Tab::Medals).kind ==
+                  HitKind::ToggleRanks &&
+              OmegaApp::CommandCenterHitAt(600.0, 128.0, false, Tab::Hub).kind == HitKind::None &&
+              OmegaApp::CommandCenterHitAt(560.0, 160.0, false, Tab::Briefing).kind ==
+                  HitKind::Tab &&
+              OmegaApp::CommandCenterHitAt(560.0, 160.0, false, Tab::Briefing).tab == Tab::Hub &&
+              OmegaApp::CommandCenterHitAt(
+                  std::numeric_limits<double>::quiet_NaN(), 200.0, false, Tab::Hub).kind ==
+                  HitKind::None,
+        "Wave 64 CommandCenterHitAt covers CustomIpca Hub/Medals/Tab zones and rejects NaN");
+
+    // VanillaDisc (640x448)
+    Check(OmegaApp::CommandCenterHitAt(300.0, 145.0, true, Tab::Hub).kind == HitKind::Deploy &&
+              OmegaApp::CommandCenterHitAt(300.0, 185.0, true, Tab::Hub).kind ==
+                  HitKind::NextSector &&
+              OmegaApp::CommandCenterHitAt(300.0, 225.0, true, Tab::Hub).kind ==
+                  HitKind::OpenSaves &&
+              OmegaApp::CommandCenterHitAt(300.0, 260.0, true, Tab::Hub).kind ==
+                  HitKind::OpenOptions &&
+              OmegaApp::CommandCenterHitAt(300.0, 335.0, true, Tab::Hub).kind == HitKind::Return &&
+              OmegaApp::CommandCenterHitAt(500.0, 68.0, true, Tab::Medals).kind ==
+                  HitKind::ToggleRanks &&
+              OmegaApp::CommandCenterHitAt(200.0, 416.0, true, Tab::Hub).kind ==
+                  HitKind::ToggleTheme &&
+              OmegaApp::CommandCenterHitAt(40.0, 98.0, true, Tab::Medals).kind == HitKind::Tab &&
+              OmegaApp::CommandCenterHitAt(40.0, 98.0, true, Tab::Medals).tab == Tab::Hub,
+        "Wave 64 CommandCenterHitAt covers VanillaDisc 6-row Hub, Medals Ranks, Theme, and Tabs");
+
+    // 2. Non-sandbox Jump & Land audio parity + FNV-1a dirty hashes + zero-leak modal teardown.
+    const std::filesystem::path root = work_dir / "wave64_non_sandbox";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "TORONTO1", 2U, true, false),
+        "Wave 64 mounted level fixture writes cleanly");
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "TORONTO1";
+    auto started = omega::runtime::StartContent(opts);
+    auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 64 mounted level startup and config parse succeed");
+    if (!started || !cfg)
+        return;
+
+    omega::runtime::RuntimeSettings ns_settings = settings;
+    ns_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+    ns_settings.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+    auto created = Access::CreateNonSandbox(std::move(*cfg), ns_settings, std::move(*started));
+    Check(created.has_value(), "Wave 64 non-sandbox app creates cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value() &&
+              app.textured_level_scene_active() && Access::HasNonSandboxTacticalRuntime(app),
+        "Wave 64 non-sandbox enters DiagnosticPlay cleanly");
+
+    const auto step_ms = [&](const int ms) {
+        Access::SetNextRunElapsedOverride(app, std::chrono::milliseconds{ms});
+        return app.Run(1).has_value();
+    };
+
+    // Settle on ground, then trigger Jump (SDL_SCANCODE_SPACE) and step until Land.
+    for (int i = 0; i < 6; ++i)
+        Check(step_ms(25), "Wave 64 settles player on ground");
+    const std::uint64_t audio_before_jump = Access::NonSandboxAudioEnqueued(app);
+    const std::uint32_t jumps_before = Access::NonSandboxJumpsPlayed(app);
+    const std::uint32_t lands_before = Access::NonSandboxLandsPlayed(app);
+    Check(PushKey(SDL_SCANCODE_SPACE, true) && step_ms(25) &&
+              PushKey(SDL_SCANCODE_SPACE, false),
+        "Wave 64 triggers non-sandbox Space jump");
+    const std::uint32_t jumps_after = Access::NonSandboxJumpsPlayed(app);
+    for (int i = 0; i < 50 && Access::NonSandboxLandsPlayed(app) == lands_before; ++i)
+        Check(step_ms(25), "Wave 64 steps airborne jump arc toward landing");
+    const std::uint32_t lands_after = Access::NonSandboxLandsPlayed(app);
+    const std::uint64_t audio_after_land = Access::NonSandboxAudioEnqueued(app);
+    Check(jumps_after == jumps_before + 1U &&
+              lands_after == lands_before + 1U &&
+              audio_after_land >= audio_before_jump + 2U,
+        "Wave 64 non-sandbox emits Jump and Land combat audio cues across full jump arc");
+
+    // Verify Enhanced HUD FNV-1a dirty hash updates pixels on weapon switch.
+    Access::RefreshEnhancedHudDirect(app);
+    const auto hud_p_sp = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> hud_primary(hud_p_sp.begin(), hud_p_sp.end());
+    Check(PushKey(SDL_SCANCODE_2, true) && PushKey(SDL_SCANCODE_2, false) && step_ms(25),
+        "Wave 64 switches weapon slot to Sidearm");
+    Access::RefreshEnhancedHudDirect(app);
+    const auto hud_s_sp = Access::EnhancedHudPixels(app);
+    const std::vector<std::uint8_t> hud_sidearm(hud_s_sp.begin(), hud_s_sp.end());
+    Check(!hud_primary.empty() && hud_sidearm != hud_primary,
+        "Wave 64 Enhanced HUD FNV-1a dirty hash updates rendered pixels when weapon label changes");
+
+    // Verify ReleaseDiagnosticScene with SaveSlots + Pause open releases cleanly with 0 leaks.
+    const std::size_t tex_before_modals = Access::HostGpuSnapshot(app).textures.resident_slots;
+    Check(Access::OpenPauseMenuForTest(app), "Wave 64 opens Pause menu before teardown");
+    Check(Access::OpenSaveSlotsForTest(app), "Wave 64 opens SaveSlots overlay before teardown");
+    Access::ReleaseDiagnosticScene(app);
+    Check(!Access::HasCaptionStripTexture(app) &&
+              !Access::EnhancedHudTextureHandle(app).valid() &&
+              Access::HostMeshSnapshot(app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(app).textures.resident_slots < tex_before_modals,
+        "Wave 64 ReleaseDiagnosticScene closes SaveSlots/Pause without HUD churn and leaks 0 GPU resources");
+}
 } // namespace
 
 int main()
@@ -17591,6 +17759,7 @@ int main()
         TestWave61NonSandboxLevelDetailsAndIndexedAudioPreviewParity(settings, work_dir);
         TestWave62SupplyCaseSmoothAimFovHudAndLevelDetailsVanillaParity(settings, work_dir);
         TestWave63SkyOrderHoverPreviewTokensAndGameplayParity(settings, work_dir);
+        TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(settings, work_dir);
         std::filesystem::remove_all(work_dir, ec);
         Check(!ec, "textured level scene test temp directory cleans up");
     }

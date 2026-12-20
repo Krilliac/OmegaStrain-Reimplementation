@@ -115,6 +115,7 @@ inline constexpr float kMissionNpcCoverCycleDurationSeconds = 2.45F;
 inline constexpr float kMissionNpcCoverFlankDotThreshold = 0.65F;
 inline constexpr float kMissionNpcCoverStandOff = 0.85F;
 inline constexpr float kMissionNpcCoverMinPlayerSeparation = 3.5F;
+inline constexpr float kMissionNpcCoverCloseQuartersBreakDistance = 2.2F;
 inline constexpr float kMissionNpcCoverBurstCooldownSeconds = 0.30F;
 inline constexpr float kMissionNpcMuzzleHeightOffset = 1.45F;
 inline constexpr float kMissionPlayerStandingMuzzleHeightAboveFeet = 4.0F;
@@ -315,7 +316,11 @@ struct TacticalWorldStepResult final
     bool player_hit_enemy = false;
     bool player_eliminated_enemy = false;
     bool player_stepped_on_ground = false;
+    bool player_jumped = false;
+    bool player_landed = false;
+    float player_landing_speed = 0.0F;
     bool npc_alerted = false;
+    bool npc_re_alerted = false;
     bool npc_fired = false;
     bool player_hit = false;
     bool cover_snapped = false;
@@ -349,7 +354,9 @@ struct NonSandboxThrowableStepResult final
     asset::Float3IR launch_origin{};
     asset::Float3IR launch_velocity{};
     float fuse_seconds = 0.0F;
+    std::optional<asset::Float3IR> last_bounce_pos{};
     asset::Float3IR last_detonation_pos{};
+    bool alerted_npc = false;
     std::array<NonSandboxThrowableSplashHit, 4U> hit_npcs{};
     std::size_t hit_npc_count = 0U;
 
@@ -1052,6 +1059,16 @@ public:
         result.player_stepped_on_ground =
             session.character.grounded && std::isfinite(player_horiz_speed) &&
             player_horiz_speed > kMissionGroundStepMinSpeed;
+        result.player_jumped =
+            pre_step_character.grounded && !session.character.grounded &&
+            input.jump_pressed && !session.crouching;
+        result.player_landed =
+            !pre_step_character.grounded && session.character.grounded;
+        if (result.player_landed && std::isfinite(pre_step_character.velocity.z) &&
+            pre_step_character.velocity.z < 0.0F)
+        {
+            result.player_landing_speed = -pre_step_character.velocity.z;
+        }
 
         // 2b. Collect nearby INV: world pickups (bounded heal + reserve ammo).
         UpdatePickups(session, result);
@@ -1328,6 +1345,7 @@ public:
                         npc.ai.state = gameplay::NpcState::Alerted;
                         npc.ai.timer = 0.0F;
                         npc.was_alerted = true;
+                        result.alerted_npc = true;
                     }
                     else if (npc.ai.state == gameplay::NpcState::Searching)
                     {
@@ -1348,6 +1366,7 @@ public:
                 if (is_local)
                 {
                     ++result.bounce_count;
+                    result.last_bounce_pos = ev.position;
                     if (throwable_bounces_ < std::numeric_limits<std::uint32_t>::max())
                         ++throwable_bounces_;
                     propagate_noise(gameplay::StealthNoiseEvent{
@@ -2911,8 +2930,10 @@ private:
     // [simulation thread; reentrant; zero-alloc] Snaps a .POP NPC spawn or
     // patrol waypoint authored at Z-up floor surface height onto `floor_z +
     // kMissionPlayerColliderRadius` so sphere-centered NPC feet rest flush on
-    // the .COL floor. Leaves Y-up fixtures (normal.z <= 0.5) and empty/missed
-    // BVH queries untouched.
+    // the .COL floor. Caps the downward probe below any overhead arch/beam
+    // (>= 0.5m above `pos[2]`) and filters for walkable-Z triangles so steep
+    // props/overhangs are ignored, while leaving Y-up fixtures (normal.z == 0)
+    // and empty/missed BVH queries untouched.
     [[nodiscard]] std::array<float, 3> SnapNpcFloorZ(
         const std::array<float, 3>& pos) const noexcept
     {
@@ -2921,11 +2942,29 @@ private:
         {
             return pos;
         }
+        float probe_z = pos[2] + 3.0F;
+        if (const auto up_hit = bvh_.Raycast(
+                {.x = pos[0], .y = pos[1], .z = pos[2] + 0.25F},
+                {.x = 0.0F, .y = 0.0F, .z = 1.0F},
+                2.75F))
+        {
+            const float below_ceiling_z = (pos[2] + 0.25F) + up_hit->distance - 0.15F;
+            if (std::isfinite(below_ceiling_z) && below_ceiling_z > pos[2] + 0.35F)
+            {
+                if (const auto under_hit = RaycastWalkableZFloorDown(
+                        {.x = pos[0], .y = pos[1], .z = below_ceiling_z}, 16.0F);
+                    under_hit.has_value())
+                {
+                    const float floor_z = below_ceiling_z - under_hit->distance;
+                    if (std::isfinite(floor_z))
+                        return {pos[0], pos[1], floor_z + kMissionPlayerColliderRadius};
+                }
+            }
+        }
         const asset::Float3IR z_origin{
-            .x = pos[0], .y = pos[1], .z = pos[2] + 3.0F};
-        if (const auto hit =
-                bvh_.Raycast(z_origin, {.x = 0.0F, .y = 0.0F, .z = -1.0F}, 16.0F);
-            hit.has_value() && hit->normal.z > 0.5F)
+            .x = pos[0], .y = pos[1], .z = probe_z};
+        if (const auto hit = RaycastWalkableZFloorDown(z_origin, 16.0F);
+            hit.has_value())
         {
             const float floor_z = z_origin.z - hit->distance;
             if (std::isfinite(floor_z))
@@ -4136,6 +4175,10 @@ private:
                     npc.was_alerted = true;
                     result.npc_alerted = true;
                 }
+                else
+                {
+                    result.npc_re_alerted = true;
+                }
             }
 
             const bool suspicious_or_alert =
@@ -4185,16 +4228,28 @@ private:
                         const float plen = std::hypot(px, py);
                         if (npc.in_cover)
                         {
-                            const asset::Float3IR hide_normal =
-                                BoxFaceNormalAtPoint(box, npc.character.position);
-                            if (std::isfinite(plen) && plen > 1.0e-4F)
+                            const float box_player_dist =
+                                HorizontalDistanceToBox(session.character.position, box);
+                            if (std::isfinite(box_player_dist) &&
+                                box_player_dist < kMissionNpcCoverCloseQuartersBreakDistance)
                             {
-                                const float flank_dot =
-                                    (px / plen) * hide_normal.x + (py / plen) * hide_normal.y;
-                                if (flank_dot > kMissionNpcCoverFlankDotThreshold)
+                                ReleaseNpcCover(npc);
+                                released_this_step = true;
+                            }
+                            else
+                            {
+                                const asset::Float3IR hide_normal =
+                                    BoxFaceNormalAtPoint(box, npc.character.position);
+                                if (std::isfinite(plen) && plen > 1.0e-4F)
                                 {
-                                    ReleaseNpcCover(npc);
-                                    released_this_step = true;
+                                    const float flank_dot =
+                                        (px / plen) * hide_normal.x +
+                                        (py / plen) * hide_normal.y;
+                                    if (flank_dot > kMissionNpcCoverFlankDotThreshold)
+                                    {
+                                        ReleaseNpcCover(npc);
+                                        released_this_step = true;
+                                    }
                                 }
                             }
                         }

@@ -3669,6 +3669,247 @@ void TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance()
               std::fabs(box_session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
         "Wave 63 penalizes PLR: overlapping INL: cover box and picks open-air PLR:[1]");
 }
+
+void TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak()
+{
+    // 1. Jump / land / landing_speed transient events + bit-exact checkpoint replay.
+    const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
+    TacticalMissionWorld jump_world;
+    jump_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    TacticalGameplaySession jump_session;
+    jump_session.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    // Crouching blocks jump.
+    const TacticalWorldStepResult crouch_jump = jump_world.StepWorld(
+        jump_session,
+        TacticalStepInput{.jump_pressed = true, .crouch_held = true, .step_ms = 32U},
+        {0.0F, 1.0F, 0.0F},
+        false);
+    Check(!crouch_jump.player_jumped && !crouch_jump.player_landed &&
+              crouch_jump.player_landing_speed == 0.0F,
+        "Wave 64 crouching suppresses player_jumped");
+
+    const TacticalWorldSnapshot pre_jump_chk = jump_world.CaptureCheckpoint(jump_session);
+    auto run_jump_arc = [&](std::vector<TacticalWorldStepResult>& out,
+                            bool& saw_jump,
+                            bool& saw_land,
+                            float& land_speed) -> TacticalWorldSnapshot
+    {
+        out.clear();
+        saw_jump = false;
+        saw_land = false;
+        land_speed = 0.0F;
+        for (int i = 0; i < 40; ++i)
+        {
+            const TacticalWorldStepResult r = jump_world.StepWorld(
+                jump_session,
+                TacticalStepInput{.jump_pressed = (i == 0), .step_ms = 32U},
+                {0.0F, 1.0F, 0.0F},
+                false);
+            if (r.player_jumped)
+                saw_jump = true;
+            if (r.player_landed)
+            {
+                saw_land = true;
+                land_speed = r.player_landing_speed;
+            }
+            out.push_back(r);
+        }
+        return jump_world.CaptureCheckpoint(jump_session);
+    };
+
+    std::vector<TacticalWorldStepResult> jump_run_a;
+    bool saw_jump_a = false;
+    bool saw_land_a = false;
+    float land_speed_a = 0.0F;
+    const TacticalWorldSnapshot jump_snap_a =
+        run_jump_arc(jump_run_a, saw_jump_a, saw_land_a, land_speed_a);
+    Check(saw_jump_a && saw_land_a && std::isfinite(land_speed_a) && land_speed_a > 5.0F,
+        "Wave 64 jump/land sets player_jumped, player_landed, and positive player_landing_speed");
+
+    Check(jump_world.RestoreCheckpoint(jump_session, pre_jump_chk),
+        "Wave 64 RestoreCheckpoint succeeds before jump arc replay");
+    std::vector<TacticalWorldStepResult> jump_run_b;
+    bool saw_jump_b = false;
+    bool saw_land_b = false;
+    float land_speed_b = 0.0F;
+    const TacticalWorldSnapshot jump_snap_b =
+        run_jump_arc(jump_run_b, saw_jump_b, saw_land_b, land_speed_b);
+    Check(jump_run_a == jump_run_b && jump_snap_a == jump_snap_b,
+        "Wave 64 jump/land transient fields replay bit-identically across checkpoint restore");
+
+    // 2. SnapNpcFloorZ skips steep angled overhang and retries under downward horizontal arch.
+    SpatialMeshIR overhang_mesh{};
+    AppendQuadToSpatialMesh(
+        overhang_mesh,
+        {.x = -60.0F, .y = -60.0F, .z = 0.0F},
+        {.x = 60.0F, .y = -60.0F, .z = 0.0F},
+        {.x = 60.0F, .y = 60.0F, .z = 0.0F},
+        {.x = -60.0F, .y = 60.0F, .z = 0.0F});
+    // Steep angled beam above (12, 0, 0) at z in [1.0, 2.8] (normal.z ~ 0.24 < 0.55).
+    AppendQuadToSpatialMesh(
+        overhang_mesh,
+        {.x = 11.5F, .y = -2.0F, .z = 1.0F},
+        {.x = 12.5F, .y = -2.0F, .z = 2.8F},
+        {.x = 12.5F, .y = 2.0F, .z = 2.8F},
+        {.x = 11.5F, .y = 2.0F, .z = 1.0F});
+    // Downward-facing horizontal arch above (24, 0, 0) at z = 2.0 (normal.z == -1.0).
+    AppendQuadToSpatialMesh(
+        overhang_mesh,
+        {.x = 22.0F, .y = 2.0F, .z = 2.0F},
+        {.x = 26.0F, .y = 2.0F, .z = 2.0F},
+        {.x = 26.0F, .y = -2.0F, .z = 2.0F},
+        {.x = 22.0F, .y = -2.0F, .z = 2.0F});
+    const std::array<SpatialMeshIR, 1U> overhang_meshes{overhang_mesh};
+
+    omega::retail::PopGameObjectsIR overhang_pop{};
+    omega::retail::PopPlayerSpawn o_plr{};
+    o_plr.id = 1U;
+    o_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.2F};
+    overhang_pop.player_spawns.push_back(o_plr);
+    overhang_pop.plr_section_count = 1U;
+    overhang_pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 10U,
+        .model = "steep_overhang_guard.skl",
+        .position = Float3IR{.x = 12.0F, .y = 0.0F, .z = 0.0F},
+    });
+    overhang_pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+        .id = 11U,
+        .model = "arch_guard.skl",
+        .position = Float3IR{.x = 24.0F, .y = 0.0F, .z = 0.0F},
+    });
+    overhang_pop.npc_section_count = 2U;
+
+    TacticalMissionWorld overhang_world;
+    TacticalGameplaySession overhang_session;
+    overhang_world.InitializeFromPop(overhang_pop, overhang_meshes, Float3IR{}, overhang_session);
+    Check(overhang_world.npcs().size() == 2U &&
+              std::fabs(overhang_world.npcs()[0U].character.position.z -
+                        kMissionPlayerColliderRadius) <= 0.05F &&
+              std::fabs(overhang_world.npcs()[1U].character.position.z -
+                        kMissionPlayerColliderRadius) <= 0.05F,
+        "Wave 64 SnapNpcFloorZ ignores steep overhang and retries under horizontal arch");
+
+    // 3. Throwable bounce reports last_bounce_pos and sets alerted_npc on patrolling NPC.
+    TacticalMissionWorld throw_world;
+    throw_world.BuildCollisionFromSpatialMeshes(floor_meshes);
+    throw_world.AddPatrolNpc({14.0F, 0.0F, kMissionPlayerColliderRadius},
+        {18.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+    TacticalGameplaySession throw_session;
+    throw_session.Initialize({0.0F, 0.0F, kMissionPlayerColliderRadius});
+
+    bool saw_bounce_pos = false;
+    bool saw_throw_alert = false;
+    for (int i = 0; i < 40; ++i)
+    {
+        const omega::app::NonSandboxThrowableStepResult tr = throw_world.StepThrowables(
+            throw_session, 0.05F, (i == 0), {1.0F, 0.0F, 0.0F});
+        if (tr.bounce_count > 0U && tr.last_bounce_pos.has_value() &&
+            std::isfinite(tr.last_bounce_pos->x) && std::isfinite(tr.last_bounce_pos->y) &&
+            std::isfinite(tr.last_bounce_pos->z))
+        {
+            saw_bounce_pos = true;
+        }
+        if (tr.alerted_npc)
+            saw_throw_alert = true;
+    }
+    Check(saw_bounce_pos && saw_throw_alert,
+        "Wave 64 throwable bounce reports finite last_bounce_pos and alerted_npc");
+
+    // 4. AI close-quarters cover break (< 2.2F) when player approaches front of cover box.
+    omega::retail::PopGameObjectsIR cqb_pop{};
+    omega::retail::PopPlayerSpawn cqb_plr{};
+    cqb_plr.id = 1U;
+    cqb_plr.position = Float3IR{.x = 22.0F, .y = 0.0F, .z = 2.0F};
+    cqb_pop.player_spawns.push_back(cqb_plr);
+    cqb_pop.plr_section_count = 1U;
+    omega::retail::PopInstanceLink cqb_box{};
+    cqb_box.id = 30U;
+    cqb_box.aabb_min = Float3IR{.x = 10.0F, .y = -2.5F, .z = 0.0F};
+    cqb_box.aabb_max = Float3IR{.x = 12.0F, .y = 2.5F, .z = 1.6F};
+    cqb_box.position = cqb_box.aabb_max;
+    cqb_pop.instance_links.push_back(cqb_box);
+    cqb_pop.inl_section_count = 1U;
+
+    TacticalMissionWorld cqb_world;
+    TacticalGameplaySession cqb_session;
+    cqb_world.InitializeFromPop(cqb_pop, floor_meshes, Float3IR{}, cqb_session);
+    cqb_world.ClearNpcs();
+    cqb_world.AddPatrolNpc({4.0F, 0.0F, kMissionPlayerColliderRadius},
+        {5.0F, 0.0F, kMissionPlayerColliderRadius}, 100.0F);
+
+    bool cqb_in_cover = false;
+    for (int i = 0; i < 16; ++i)
+    {
+        static_cast<void>(cqb_world.StepWorld(
+            cqb_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+        if (cqb_world.npcs()[0U].in_cover)
+        {
+            cqb_in_cover = true;
+            break;
+        }
+    }
+    Check(cqb_in_cover, "Wave 64 CQB setup: NPC enters cover on opposite side of box");
+    // Rush straight up to front face (x = 13.5 -> dist 1.5 < 2.2F, NOT flanked).
+    cqb_session.character.position = {.x = 13.5F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    static_cast<void>(cqb_world.StepWorld(
+        cqb_session, TacticalStepInput{.step_ms = 50U}, {-1.0F, 0.0F, 0.0F}, false));
+    Check(!cqb_world.npcs()[0U].in_cover && cqb_world.npcs()[0U].cover_box_index == -1,
+        "Wave 64 NPC breaks cover at close quarters (< 2.2F) even from front face");
+
+    // 5. AI npc_re_alerted fires on second Patrol -> Alerted/Chasing transition.
+    const std::array<SpatialMeshIR, 1U> wall_meshes{MakeArenaSpatialMesh(true, false)};
+    TacticalMissionWorld realert_world;
+    realert_world.BuildCollisionFromSpatialMeshes(wall_meshes);
+    realert_world.AddPatrolNpc({45.0F, 24.0F, kMissionPlayerColliderRadius},
+        {35.0F, 24.0F, kMissionPlayerColliderRadius}, 100.0F);
+    TacticalGameplaySession realert_session;
+    realert_session.Initialize({30.0F, 24.0F, kMissionPlayerColliderRadius});
+
+    const TacticalWorldStepResult first_spot = realert_world.StepWorld(
+        realert_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false);
+    Check(first_spot.npc_alerted && !first_spot.npc_re_alerted,
+        "Wave 64 first detection sets npc_alerted and leaves npc_re_alerted false");
+
+    // Hide behind solid wall (x=25) until NPC cools down to Patrol.
+    realert_session.character.position = {.x = 10.0F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    bool cooled_to_patrol = false;
+    for (int i = 0; i < 160; ++i)
+    {
+        static_cast<void>(realert_world.StepWorld(
+            realert_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false));
+        if (realert_world.npcs()[0U].ai.state == NpcState::Patrol)
+        {
+            cooled_to_patrol = true;
+            break;
+        }
+    }
+    Check(cooled_to_patrol, "Wave 64 NPC returns to Patrol after losing LOS behind wall");
+
+    // Step back into direct LOS right in front of the NPC's current facing -> npc_re_alerted fires.
+    const auto& cooled_npc = realert_world.npcs()[0U];
+    realert_session.character.position = {
+        .x = cooled_npc.character.position.x + cooled_npc.facing.x * 8.0F,
+        .y = cooled_npc.character.position.y + cooled_npc.facing.y * 8.0F,
+        .z = kMissionPlayerColliderRadius,
+    };
+    bool saw_re_alert = false;
+    bool saw_duplicate_first_alert = false;
+    for (int i = 0; i < 20; ++i)
+    {
+        const TacticalWorldStepResult r = realert_world.StepWorld(
+            realert_session, TacticalStepInput{.step_ms = 50U}, {1.0F, 0.0F, 0.0F}, false);
+        if (r.npc_alerted)
+            saw_duplicate_first_alert = true;
+        if (r.npc_re_alerted)
+        {
+            saw_re_alert = true;
+            break;
+        }
+    }
+    Check(saw_re_alert && !saw_duplicate_first_alert,
+        "Wave 64 re-detection after Patrol cooldown sets npc_re_alerted without re-firing npc_alerted");
+}
 } // namespace
 
 int main()
@@ -3695,6 +3936,7 @@ int main()
     TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay();
     TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity();
     TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance();
+    TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak();
 
     if (g_failures != 0)
     {

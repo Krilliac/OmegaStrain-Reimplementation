@@ -824,6 +824,49 @@ std::string FormatAgencyMedalsSummaryLine(const AgencyMedalSummary &medals) {
   return out;
 }
 
+char EvaluateMissionParRating(const std::uint32_t elapsed_ms,
+                              const std::uint32_t par_ms,
+                              const std::uint32_t damage_taken) noexcept {
+  if (elapsed_ms == 0U || par_ms == 0U) {
+    return 'C';
+  }
+  const std::uint64_t elapsed = static_cast<std::uint64_t>(elapsed_ms);
+  const std::uint64_t par = static_cast<std::uint64_t>(par_ms);
+  if (elapsed <= par && damage_taken == 0U) {
+    return 'S';
+  }
+  if (elapsed <= par ||
+      (elapsed * 100ULL <= par * 125ULL && damage_taken <= 25U)) {
+    return 'A';
+  }
+  if (elapsed * 100ULL <= par * 160ULL) {
+    return 'B';
+  }
+  return 'C';
+}
+
+std::string FormatMissionParDelta(const std::uint32_t elapsed_ms,
+                                  const std::uint32_t par_ms) {
+  if (elapsed_ms == 0U || par_ms == 0U) {
+    return "--:--";
+  }
+  const bool under_or_equal = (elapsed_ms <= par_ms);
+  const std::uint32_t diff_ms =
+      under_or_equal ? (par_ms - elapsed_ms) : (elapsed_ms - par_ms);
+  const std::uint32_t total_seconds = diff_ms / 1000U;
+  const std::uint32_t minutes = total_seconds / 60U;
+  const std::uint32_t seconds = total_seconds % 60U;
+
+  std::string out;
+  out.reserve(12U);
+  out.push_back(under_or_equal ? '-' : '+');
+  out += std::to_string(minutes);
+  out.push_back(':');
+  out.push_back(static_cast<char>('0' + (seconds / 10U) % 10U));
+  out.push_back(static_cast<char>('0' + (seconds % 10U)));
+  return out;
+}
+
 std::string_view
 MissionProgressStatusName(const MissionProgressStatus status) noexcept {
   switch (status) {
