@@ -541,6 +541,29 @@ The four Toronto pistol views matched the prior screenshots byte for
 byte. This does not establish finger contact or prevent all clipping.
 Shared vertices use weighted pose corrections after skinning.
 
+### Crouched support wrist and stance label
+
+Side views of the crouched rifle showed the fingers pointing along the
+barrel despite the palm reaching its target. Both measured 21-joint
+player rigs end at the wrists. A crouched rifle pose now turns the
+support hand across the fore-end, preserving finger spacing. The elbow
+solver compensates for the arc of the palm and retains a partial shift
+when the full correction would overextend the arm. The trigger hand
+continues to drive the weapon.
+
+The local evaluation sampled 41 blend weights from each of five clips
+into crouched aim, for both starting presets in Toronto and Training.
+All 820 samples preserved the trigger-wrist transform. Four temporary
+losses of an already active elbow solution in an intermediate build
+were absent in the final sweep. The largest step in the magnitude of
+the wrist correction fell from 1.81 to 0.45 radians. This does not
+measure every animation time or guarantee continuous finger contact.
+
+At 640 by 448 the stance label now sits beside the weapon cluster at
+x=404 instead of over the hands at x=320. It stays below the reload
+bar and above the objective and caption areas. Smaller surfaces keep
+the previous centered placement.
+
 ### Native callsign entry
 
 Accepting Name previously left the editor unchanged. The native overlay
@@ -835,6 +858,8 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Crouched support wrist | The crouched hand pointed along the rifle. First attempts could drop the wrist turn or elbow shift during transitions. | Improved with independent wrist blending and bounded partial reach. The fingers are rigid and close-ups can still show gaps. |
+| 2026-12-20 | Stance text | The CROUCH label covered the hands during aimed fire. | Moved CROUCH and COVER to the right on the standard HUD. Added checks for the center and both corner clusters. |
 | 2026-12-20 | Mounted V shortcut | The mounted input upgrade omitted the V binding available in the sandbox. Both replayed shots behaved like hip fire. | Resolved by adding the non-conflicting binding. Both trigger states and endpoints matched aimed fire. |
 | 2026-12-20 | Firing-frame threshold | The two standing Training captures still exceeded the local 20-pixel check after recoil. | Measured separately at trigger time and in the firing frame. Pre-kick wall contacts are within five pixels. The post-kick threshold remains unmet. |
 | 2026-12-20 | Close-range reticle | Training wall contacts projected 150 and 188 pixels from the fixed aiming dot. The visible tracer length is capped, so distant tracer endpoints alone cannot establish impacts. | Improved for aimed single-player follow shots. The later firing frames retain camera recoil. |

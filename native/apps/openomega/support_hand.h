@@ -79,6 +79,42 @@ struct Bend
     }
 };
 
+// In the player rig, -X runs from the support wrist to the fingertips
+// and +Y across the knuckles. Bring the fingers under the barrel toward
+// weapon +Z with the knuckles along the fore-end (+X). The palm then
+// faces weapon +Y. Rotate the whole hand, preserving finger spacing.
+[[nodiscard]] inline std::optional<Bend> Cradle(
+    const asset::Matrix4x4IR& hand, const asset::Matrix4x4IR& weapon, float weight) noexcept
+{
+    if (!(weight > 0.0F && weight <= 1.0F))
+        return {};
+    const auto axis = [](const asset::Matrix4x4IR& m, std::size_t col) {
+        return Point{m.row_major[col], m.row_major[col + 4U], m.row_major[col + 8U]};
+    };
+    Point spin{};
+    float trace = 0;
+    for (std::size_t col = 0; col < 3; ++col)
+    {
+        const auto from = axis(hand, col);
+        const auto to = Scale(axis(weapon, (col + 2U) % 3U), col == 1 ? 1.0F : -1.0F);
+        const float scale = Length(from) * Length(to);
+        if (!(scale > 1.0e-6F && std::isfinite(scale)))
+            return {};
+        spin = Add(spin, Scale(Cross(from, to), 1.0F / scale));
+        trace += Dot(from, to) / scale;
+    }
+    // The skew part of the relative rotation is 2 sin(angle) times
+    // its axis. Reject ambiguous half turns and negligible corrections.
+    const float length = Length(spin);
+    if (!(length > 1.0e-5F && std::isfinite(length) && std::isfinite(trace)))
+        return {};
+    // Fade before the shortest arc can reverse at a half turn.
+    const float stable = std::clamp((trace + 1.0F) / 0.25F, 0.0F, 1.0F);
+    const float angle = weight * stable * std::atan2(length, trace - 1.0F);
+    const float cosine = std::cos(angle);
+    return Bend{Scale(spin, std::sin(angle) / length), 1.0F / (1.0F + cosine)};
+}
+
 // Swivel the right elbow toward gravity around the shoulder-to-wrist
 // line. This leaves both endpoints fixed and preserves the forearm length.
 [[nodiscard]] inline std::optional<Bend> TuckElbow(
@@ -235,6 +271,30 @@ struct Solution
     if (!(Dot(a, Sub(next, shoulder)) > 0.0F && Dot(b, Sub(target, next)) > 0.0F))
         return {};
     return Solution{next, shift, bend(a, Sub(next, shoulder), l1), bend(b, Sub(target, next), l2)};
+}
+
+// During a transition the full palm displacement can temporarily
+// overextend an otherwise valid arm. Approach the reachable boundary
+// instead of dropping the entire shift for one or two frames.
+[[nodiscard]] inline std::optional<Solution> Approach(
+    Point shoulder, Point elbow, Point wrist, Point shift) noexcept
+{
+    if (auto full = Solve(shoulder, elbow, wrist, shift))
+        return full;
+    float lo = 0.0F, hi = 1.0F;
+    std::optional<Solution> best;
+    for (int i = 0; i < 8; ++i)
+    {
+        const float mid = (lo + hi) * 0.5F;
+        if (auto partial = Solve(shoulder, elbow, wrist, Scale(shift, mid)))
+        {
+            lo = mid;
+            best = partial;
+        }
+        else
+            hi = mid;
+    }
+    return best;
 }
 
 struct Arm

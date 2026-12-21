@@ -2169,16 +2169,19 @@ void TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity() {
     const auto f_crouch = render_hud(d_crouch);
     const auto f_cover = render_hud(d_cover);
     const std::size_t stance_diff_base =
-        RegionDifferenceBytes(f_base, f_crouch, kW, 280U, 374U, 80U, 20U);
+        RegionDifferenceBytes(f_base, f_crouch, kW, 364U, 374U, 80U, 20U);
     const std::size_t stance_diff_cover =
-        RegionDifferenceBytes(f_crouch, f_cover, kW, 280U, 374U, 80U, 20U);
+        RegionDifferenceBytes(f_crouch, f_cover, kW, 364U, 374U, 80U, 20U);
     const std::size_t stance_bottom_bleed =
         RegionDifferenceBytes(f_base, f_crouch, kW, 0U, 398U, kW, kH - 398U);
     const std::size_t stance_radar_bleed =
         RegionDifferenceBytes(f_base, f_crouch, kW, 0U, 300U, 140U, 148U);
     const std::size_t stance_weapon_bleed =
         RegionDifferenceBytes(f_base, f_crouch, kW, 450U, 300U, 190U, 148U);
-    Check(stance_diff_base > 300U && stance_diff_cover > 80U &&
+    const bool hand_area_clear =
+        RegionDifferenceBytes(f_base, f_crouch, kW, 280U, 374U, 80U, 20U) == 0U &&
+        RegionDifferenceBytes(f_base, f_cover, kW, 280U, 374U, 80U, 20U) == 0U;
+    Check(hand_area_clear && stance_diff_base > 300U && stance_diff_cover > 80U &&
               stance_bottom_bleed == 0U && stance_radar_bleed == 0U &&
               stance_weapon_bleed == 0U,
           std::string("Wave 62 HUD CROUCH/COVER stance pill renders cleanly above y=398 in ") +

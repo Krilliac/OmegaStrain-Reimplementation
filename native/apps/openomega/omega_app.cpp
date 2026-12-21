@@ -4752,19 +4752,38 @@ struct EvaluatedIsoActorBundleMesh
                         palm = Scale(palm, 1.0F / static_cast<float>(count));
                         const auto local = TransformPointMat4(
                             InvertAffineMat4OrIdentity(*raw_hand_grip), palm);
-                        // Retain the animation's reach along the fore-end.
+                        // Turn the wrist throughout the crouch blend, even before
+                        // the elbow can reach. Otherwise the hand snaps as the
+                        // solver enters or leaves its reachable interval.
+                        const auto role = content::PlayerClipRole::CrouchAim;
+                        const float cradle = player_rig ? BlendWeight(
+                            use_crossfade && matches(from_clip, role), matches(clip, role),
+                            use_crossfade ? blend_alpha : 1.0F) : 0.0F;
+                        const auto wrist = ExtractTranslationOrZero(anim_global[19]);
                         const Point delta{0.0F, fore_end->y - local.y, fore_end->z - local.z};
-                        const float fade = std::clamp((0.50F - Length(delta)) / 0.10F, 0.0F, 1.0F);
+                        Point correction = TransformVectorMat4(*raw_hand_grip, delta);
+                        if (const auto bend = Cradle(anim_global[19], *raw_hand_grip, cradle))
+                        {
+                            const Point offset = Sub(palm, wrist);
+                            correction = Add(correction, Sub(offset, bend->Rotate(offset)));
+                            rotate_joint(19, wrist, *bend);
+                        }
+                        // Approach the contact gradually when the arm starts
+                        // outside the fore-end. Preserve standing reach limits.
                         const float reach = std::clamp(
-                            (0.25F - std::fabs(local.x - fore_end->x)) / 0.06F, 0.0F, 1.0F);
+                            1.0F - (std::fabs(local.x - fore_end->x) - 0.19F) /
+                                (0.06F + 0.30F * cradle), 0.0F, 1.0F);
+                        const float fade = std::clamp(
+                            1.0F - (Length(delta) - 0.40F) / (0.10F + 0.50F * cradle), 0.0F, 1.0F);
                         if (reach > 0.0F && fade > 0.0F)
                         {
-                            const auto shift = TransformVectorMat4(*raw_hand_grip,
-                                Scale(delta, fade * reach * weight));
                             const auto shoulder = ExtractTranslationOrZero(anim_global[13]);
                             const auto elbow = ExtractTranslationOrZero(anim_global[17]);
-                            const auto wrist = ExtractTranslationOrZero(anim_global[19]);
-                            if (auto sol = Solve(shoulder, elbow, wrist, shift))
+                            const Point shift = Scale(correction, fade * reach * weight);
+                            const auto sol = cradle > 0.0F
+                                ? Approach(shoulder, elbow, wrist, shift)
+                                : Solve(shoulder, elbow, wrist, shift);
+                            if (sol)
                                 support = Arm{shoulder, elbow, *sol};
                         }
                     }

@@ -598,14 +598,16 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
         }
     }
 
-    // Compact stance pill (COVER when crouching in cover, else CROUCH) centered at y=376..391
-    // (strictly below reload bar y=370 and above VanillaDisc objective text y=398 & captions y>=412).
+    // Put stance beside the weapon cluster, clear of the crouched hands.
+    // Keep the same vertical band between reload and the objective text.
     if (data.crouching)
     {
         const std::string_view label = data.in_cover ? "COVER" : "CROUCH";
         constexpr float kPillW = 66.0F;
         constexpr float kPillH = 15.0F;
-        const float px = cx - kPillW * 0.5F;
+        const float stance_x = width >= kEnhancedHudWidth
+            ? static_cast<float>(width) - 236.0F : cx;
+        const float px = stance_x - kPillW * 0.5F;
         constexpr float kPy = 376.0F;
         const Rgba8 bg = data.high_contrast
             ? Rgba8{0U, 0U, 0U, 242U}
@@ -620,13 +622,13 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
             const float tw = std::min(kPillW - 8.0F,
                 MeasureVanillaBitmapTextWidth(data.vanilla_font, label, 8.0F, 0.9F));
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label,
-                cx - tw * 0.5F, kPy + 3.2F, 8.0F,
+                stance_x - tw * 0.5F, kPy + 3.2F, 8.0F,
                 data.in_cover ? ps2_gold : ps2_white, false, {0U, 0U, 0U, 0U}, kPillW - 8.0F);
         }
         else
         {
             const float tw = MeasureIpcaTextWidth(label, 7.8F, 0.14F);
-            DrawIpcaTextRgba8(s, label, cx - tw * 0.5F, kPy + 3.6F, 7.8F,
+            DrawIpcaTextRgba8(s, label, stance_x - tw * 0.5F, kPy + 3.6F, 7.8F,
                 accent, 0.14F, false, {0U, 0U, 0U, 0U}, kPillW - 8.0F);
         }
     }

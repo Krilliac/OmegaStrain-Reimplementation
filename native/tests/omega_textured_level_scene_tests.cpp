@@ -9622,6 +9622,32 @@ void TestSupportHand()
               BlendWeight(true, false, 1.0F) == 0.0F &&
               BlendWeight(false, false, 0.5F) == 0.0F,
         "support follows aim entry, stance changes and aim release");
+    {
+        const auto hand = omega::asset::kIdentityMatrix4x4IR;
+        auto weapon = hand;
+        weapon.row_major[3] = -2.0F;
+        const omega::asset::Matrix4x4IR turned{
+            .row_major = {0, -1, 0, 2, 1, 0, 0, 3, 0, 0, 1, -1, 0, 0, 0, 1}};
+        const auto yawed = Cradle(turned, turned, 1.0F);
+        Check(yawed && Length(Sub(yawed->Rotate({0, -1, 0}), {0, 0, 1})) < 0.0001F &&
+                  Length(Sub(yawed->Rotate({-1, 0, 0}), {0, 1, 0})) < 0.0001F,
+            "support orientation follows rotated weapon axes instead of world axes");
+        const auto full = Cradle(hand, weapon, 1.0F);
+        const auto partial = Cradle(hand, weapon, 0.5F);
+        Check(full && partial && !Cradle(hand, weapon, 0.0F) &&
+                  !Cradle(hand, weapon, NAN) && !Cradle({}, weapon, 1.0F),
+            "support wrist rotation requires two frames and positive crouch weight");
+        if (full && partial)
+        {
+            const Point fingers{-1, 0, 0}, across{0, 1, 0};
+            Check(Length(Sub(full->Rotate(fingers), {0, 0, 1})) < 0.0001F &&
+                      Length(Sub(full->Rotate(across), {1, 0, 0})) < 0.0001F &&
+                      Length(Sub(partial->Rotate(partial->Rotate(fingers)), full->Rotate(fingers))) < 0.0001F &&
+                      std::fabs(Length(full->Rotate(Sub(fingers, across))) -
+                          Length(Sub(fingers, across))) < 0.0001F,
+                "crouch turns the fingers across the fore-end without distorting the hand");
+        }
+    }
     std::array<Point, 4> barrel{{
         {2.0F, 0.1F, 0.2F}, {2.0F, 0.3F, -0.2F},
         {1.95F, 0.2F, 0.1F}, {0.0F, -1.0F, -2.0F}}};
@@ -9758,6 +9784,10 @@ void TestSupportHand()
 
     const Point shoulder{0, 0, 0}, elbow{1, 0, 0}, wrist{1, 1, 0};
     const Point shift{0, 0.12F, -0.21F};
+    const auto limited = Approach(shoulder, elbow, wrist, {0.7F, 0, 0});
+    Check(limited && limited->shift.x > 0.48F && limited->shift.x <= 0.5F &&
+              !Approach(shoulder, shoulder, wrist, shift),
+        "a transition retains reachable displacement and rejects degenerate arms");
     const auto result = Solve(shoulder, elbow, wrist, shift);
     Check(result.has_value(), "reachable support pose solves");
     if (result)
