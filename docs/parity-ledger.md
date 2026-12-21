@@ -537,7 +537,7 @@ the muzzle could lie inside the sphere and the exit point could fall
 behind the wall, shielding an exposed guard. The shared hit resolver now
 uses the point of closest approach when the muzzle is inside a forward
 target. Mounted play also checks the line from the muzzle to the selected
-torso. If the level blocks that segment, the resolver skips the guard
+hit volume centre. If the level blocks that segment, the resolver skips the guard
 and considers the next candidate. Review also identified an oblique wall
 case in the shared triangle-based resolver used by the sandbox. Both
 the impact point and the target centre must have a clear line of sight.
@@ -546,7 +546,35 @@ In the controlled shot test, a wall at x=4 protected the targets at x=9
 and x=11. The exposed target at x=3 took 22 damage. With the wall removed
 all three took 22 damage. A second test put a hidden guard at x=8 and a
 visible one at x=3. Only the visible guard took damage. The mounted check
-uses torso visibility, so it does not model hits on individual exposed limbs.
+does not model hits on individual exposed limbs.
+
+### Manual aimed fire
+
+Seven unlocked Training shots from the same PC checkpoint produced five
+hits with the six-unit sphere. One shot aimed at the crate beside the
+guard reduced health from 100 to 77. The extended shot line passed 3.82
+units from the torso centre. The corresponding pre-fire frames matched
+pixel for pixel after the change. The centred shot still took 23 HP.
+All six other shots missed, including the crate shot.
+
+Offline follow-camera shots with a valid forward sight point and no
+target action use an upright capsule. Its radius is the movement collider
+radius of 1.6. Its height is the actor reference height of 5.26, scaled by
+0.68 while hiding in cover. Peeking restores standing height. The shot
+intersects a sphere on the capsule axis at the height of entry into its
+cylinder, clamped to the rounded ends. The cover test checks the actual
+shot segment in three dimensions before exempting an exposed upper-cap
+hit from cover mitigation. These are native approximations. The original
+console hit volumes and aim tolerance remain unverified.
+
+Target lock, hip fire and shots without a valid sight point retain the
+broader sphere. A separate offset shot retained its previous result with
+lock, aim plus lock and hip fire. The shared resolver measures the lateral
+offset directly to avoid losing precision when subtracting squared ranges.
+A local deterministic sweep compared 12,000 unobstructed standing-guard
+shots against the minimum distance from the ray segment to the capsule
+axis. Four borderline cases differed before that precision change and
+none differed afterward.
 
 ### Mounted rifle fire
 
@@ -956,7 +984,9 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
-| 2026-12-20 | Unlocked aimed fire | In Training a shot aimed at the crate beside the guard took 23 HP. The projected tracer line passed 3.82 units from the torso centre. | Open. Seven sight angles reproduced five hits and two misses. The first scratch measurement build had a duplicate local name, corrected before capture. |
+| 2026-12-20 | Unlocked aimed fire | In Training a shot aimed at the crate beside the guard took 23 HP. The projected tracer line passed 3.82 units from the torso centre. | Fixed for manual follow-camera aim. Four regression assertions reproduced the old issue. Seven angles now yield one centred hit. The duplicate variable in the original measurement probe was fixed before capture. |
+| 2026-12-20 | Aimed cover damage | Review and a failing low-cover test caught a head threshold above the new crouched hit area. | Fixed the threshold and height check. Exposed and covered shots deal 22 and 11 damage in the test. A shot above the guard misses. |
+| 2026-12-20 | Long-range grazing shots | Four of 12,000 comparisons disagreed near the edge of the hit area. | Resolved with a direct perpendicular offset and a two-target regression at 300 units. |
 | 2026-12-20 | Crowded radar | Spawn order excluded the nearest guard. The objective diamond also obscured a numbered badge on the MINSK corner. | Fixed selection and added alternate diamond positions. A completely crowded bearing can still overlap. |
 | 2026-12-20 | Near-wall shot | With a wall at x=4 a target at x=9 took 22 damage while one at x=3 took none. Without the wall both took 22. | Fixed. Six controlled shots, the two-guard case and three Release test suites passed. |
 | 2026-12-20 | NPC checkpoint continuity | Three guards diverged between F7 and a restart from the same Training checkpoint. | Fixed in mounted v3. Nine NPCs matched at all three replay times. |

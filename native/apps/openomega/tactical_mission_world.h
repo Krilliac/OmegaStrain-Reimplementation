@@ -80,6 +80,10 @@ inline constexpr float kMissionSpawnAheadFloorProbeDist = 5.0F;
 inline constexpr float kMissionNpcCoverPhaseStaggerStepSeconds = 0.67F;
 inline constexpr float kMissionHitscanMaxRange = 400.0F;
 inline constexpr float kMissionNpcHitRadius = 6.0F;
+inline constexpr float kMissionActorHeight = 5.26F;
+inline constexpr float kMissionNpcCoverHeightScale = 0.68F;
+static_assert(kMissionActorHeight * kMissionNpcCoverHeightScale >=
+              2.0F * kMissionPlayerColliderRadius);
 inline constexpr float kMissionNpcMoveSpeed = 24.0F;
 inline constexpr float kMissionNpcArriveRadius = 4.0F;
 inline constexpr float kMissionCoverSnapMaxDistance = 14.0F;
@@ -124,6 +128,12 @@ inline constexpr float kMissionActorTorsoTargetHeightAboveFeet = 3.2F;
 inline constexpr float kMissionActorLosTargetHeightAboveFeet = 3.6F;
 inline constexpr std::uint8_t kMissionNpcCoverBurstShots = 2U;
 inline constexpr std::size_t kMaxNpcsPerPopCoverBox = 2U;
+
+enum class MissionSightMode : std::uint8_t
+{
+    Manual,
+    TargetLock,
+};
 
 enum class MissionNpcAwareness : std::uint8_t
 {
@@ -215,6 +225,13 @@ struct MissionNpcEntry final
     [[nodiscard]] bool hiding_in_cover() const noexcept
     {
         return is_alive() && in_cover && !peeking_from_cover;
+    }
+
+    [[nodiscard]] float upper_cap_centre_z() const noexcept
+    {
+        const float height = kMissionActorHeight *
+            (hiding_in_cover() ? kMissionNpcCoverHeightScale : 1.0F);
+        return character.position.z + (height - 2.0F * kMissionPlayerColliderRadius);
     }
 
     [[nodiscard]] bool firing() const noexcept
@@ -1083,7 +1100,8 @@ public:
         const TacticalStepInput& input,
         const std::array<float, 3>& aim_forward,
         const bool toggle_cover_pressed,
-        std::optional<asset::Float3IR> sight_point = std::nullopt)
+        std::optional<asset::Float3IR> sight_point = std::nullopt,
+        const MissionSightMode sight_mode = MissionSightMode::Manual)
     {
         bound_session_.ptr = &session;
         if (pending_weapon_specs_.has_value())
@@ -1164,7 +1182,7 @@ public:
         // 3. Player hitscan fire (BVH wall-occluded) + auditory alert propagation.
         if (result.player_result.fired)
         {
-            ResolvePlayerShot(session, aim_forward, sight_point, result);
+            ResolvePlayerShot(session, aim_forward, sight_point, sight_mode, result);
         }
 
         // 4. Advance live NPC vision, awareness, pursuit/patrol, and movement.
@@ -3712,7 +3730,8 @@ private:
     [[nodiscard]] static bool IsSegmentBlockedByPopCoverBox(
         const asset::Float3IR& from,
         const asset::Float3IR& to,
-        const PopCoverBox& box) noexcept
+        const PopCoverBox& box,
+        const bool check_height = false) noexcept
     {
         if (!IsFiniteFloat3(from) || !IsFiniteFloat3(to))
             return false;
@@ -3735,6 +3754,8 @@ private:
         if (!slab(from.x, dx, box.min.x, box.max.x))
             return false;
         if (!slab(from.y, dy, box.min.y, box.max.y))
+            return false;
+        if (check_height && !slab(from.z, to.z - from.z, box.min.z, box.max.z))
             return false;
         return tmax > 0.0F && tmin < 1.0F;
     }
@@ -3898,10 +3919,40 @@ private:
         }
     }
 
+    // An upright capsule is the union of equal spheres along its axis.
+    // At entry into its infinite cylinder, the ray height picks the first
+    // sphere touched. Clamp to the end caps for steep shots. This lets the
+    // shared hitscan resolver order contacts and clip them to the wall range.
+    [[nodiscard]] static asset::Float3IR ManualAimSphereCentre(const MissionNpcEntry& npc,
+        const asset::Float3IR& origin, const asset::Float3IR& direction) noexcept
+    {
+        constexpr double radius = kMissionPlayerColliderRadius;
+        const auto& base = npc.character.position;
+        const double x = static_cast<double>(base.x) - origin.x;
+        const double y = static_cast<double>(base.y) - origin.y;
+        const double dx = direction.x;
+        const double dy = direction.y;
+        const double a = dx * dx + dy * dy;
+        const double b = x * dx + y * dy;
+        const double c = x * x + y * y - radius * radius;
+        double entry = 0.0;
+        if (c > 0.0 && a > 0.0 && b > 0.0)
+        {
+            // A horizontal miss is rejected by the sphere test as well.
+            const double discriminant = std::max(0.0, b * b - a * c);
+            entry = c / (b + std::sqrt(discriminant));
+        }
+        const double low = base.z;
+        const double high = npc.upper_cap_centre_z();
+        return {base.x, base.y,
+            static_cast<float>(std::clamp(origin.z + entry * direction.z, low, high))};
+    }
+
     void ResolvePlayerShot(
         const TacticalGameplaySession& session,
         const std::array<float, 3>& aim_forward,
         std::optional<asset::Float3IR> sight_point,
+        const MissionSightMode sight_mode,
         TacticalWorldStepResult& result) noexcept
     {
         asset::Float3IR aim_dir = NormalizeDirectionOrDefault(aim_forward);
@@ -3938,6 +3989,7 @@ private:
             .y = session.character.position.y,
             .z = player_feet_z + muzzle_height,
         };
+        bool manual_aim = false;
         if (sight_point)
         {
             // A camera collision behind the muzzle must never turn a shot
@@ -3947,7 +3999,10 @@ private:
             const float ahead = delta[0] * aim_dir.x + delta[1] * aim_dir.y + delta[2] * aim_dir.z;
             const float length = std::hypot(delta[0], delta[1], delta[2]);
             if (std::isfinite(length) && std::isfinite(ahead) && ahead > 0.001F && length > 0.001F)
+            {
                 aim_dir = {delta[0] / length, delta[1] / length, delta[2] / length};
+                manual_aim = sight_mode == MissionSightMode::Manual;
+            }
         }
 
         if (weapon_spread_radians > 0.0F)
@@ -4011,16 +4066,21 @@ private:
             const std::size_t count = std::min(npcs_.size(), kMaxMissionNpcs);
             for (std::size_t i = 0U; i < count; ++i)
             {
-                positions[i] = asset::Float3IR{
-                    .x = npcs_[i].character.position.x,
-                    .y = npcs_[i].character.position.y,
-                    .z = npcs_[i].character.position.z + npc_torso_offset,
-                };
-                alive[i] = !npcs_[i].defeated && npcs_[i].health.alive;
+                if (!npcs_[i].is_alive())
+                    continue;
+                alive[i] = true;
+                if (manual_aim)
+                    positions[i] = ManualAimSphereCentre(npcs_[i], shot_origin, aim_dir);
+                else
+                {
+                    positions[i] = npcs_[i].character.position;
+                    positions[i].z += npc_torso_offset;
+                }
             }
 
-            // A broad hit sphere can protrude through a thin wall. Check
-            // the selected torso and retry without it if a wall hides it.
+            const float hit_radius = manual_aim ? kMissionPlayerColliderRadius : kMissionNpcHitRadius;
+            // A hit volume can protrude through a thin wall. Check the
+            // selected centre and retry without it if the level hides it.
             gameplay::HitscanResult hit{};
             for (;;)
             {
@@ -4029,7 +4089,7 @@ private:
                     aim_dir,
                     std::span<const asset::Float3IR>(positions.data(), count),
                     std::span<const bool>(alive.data(), count),
-                    kMissionNpcHitRadius,
+                    hit_radius,
                     effective_max_range,
                     {});
                 if (!hit.hit || hit.target >= count ||
@@ -4051,14 +4111,23 @@ private:
                     {
                         const PopCoverBox& npc_box =
                             pop_cover_boxes_[static_cast<std::size_t>(target.cover_box_index)];
-                        const bool hits_cover_box = IsSegmentBlockedByPopCoverBox(
-                            session.character.position, target.character.position, npc_box);
-                        const float impact_z = shot_origin.z + aim_dir.z * hit.distance;
-                        const float target_torso_z =
-                            target.character.position.z + npc_torso_offset;
+                        const asset::Float3IR impact{
+                            shot_origin.x + aim_dir.x * hit.distance,
+                            shot_origin.y + aim_dir.y * hit.distance,
+                            shot_origin.z + aim_dir.z * hit.distance};
+                        // Manual fire can clear low cover. Apply the same upper
+                        // cap fraction to the crouched body instead of the
+                        // much taller assisted sphere.
+                        const bool hits_cover_box = manual_aim
+                            ? IsSegmentBlockedByPopCoverBox(shot_origin, impact, npc_box,
+                                  /*check_height=*/true)
+                            : IsSegmentBlockedByPopCoverBox(
+                                  session.character.position, target.character.position, npc_box);
+                        const float top_centre = manual_aim
+                            ? target.upper_cap_centre_z()
+                            : target.character.position.z + npc_torso_offset;
                         const bool is_exposed_head =
-                            !hits_cover_box &&
-                            (impact_z > target_torso_z + (kMissionNpcHitRadius * 0.65F));
+                            !hits_cover_box && impact.z > top_centre + hit_radius * 0.65F;
                         if (!is_exposed_head)
                             applied_damage *= kMissionNpcCoverDamageScale;
                     }

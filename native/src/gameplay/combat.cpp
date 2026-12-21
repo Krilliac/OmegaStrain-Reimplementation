@@ -140,7 +140,13 @@ HitscanResult ResolveHitscan(const asset::Float3IR& origin,
         // shot kill an enemy standing at the shooter's back.
         if (!(along > 0.0F))
             continue;
-        const float perp2 = Dot(to_centre, to_centre) - along * along;
+        // Measure the small lateral offset directly. Subtracting squared
+        // ranges loses enough precision to flip grazing hits at long range.
+        const asset::Float3IR perpendicular{
+            to_centre.x - along * ray.x,
+            to_centre.y - along * ray.y,
+            to_centre.z - along * ray.z};
+        const float perp2 = Dot(perpendicular, perpendicular);
         if (!(perp2 <= radius2))
             continue; // the ray passes outside the sphere (or arithmetic overflowed to NaN)
         const float half_chord = std::sqrt(std::max(0.0F, radius2 - perp2));

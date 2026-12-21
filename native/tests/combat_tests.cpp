@@ -215,6 +215,17 @@ int main()
                 "hitscan normalises the direction before measuring distance");
         }
 
+        // At 300 units, subtracting two squared ranges can round a small
+        // miss to a tangent and select it instead of the actual target.
+        {
+            const std::array<Float3IR, 2> grazing{
+                Float3IR{300.0F, 1.0001F, 0}, Float3IR{305.0F, 0.9999F, 0}};
+            const auto shot = ResolveHitscan(origin, forward, grazing, both_alive,
+                radius, 320.0F, no_walls);
+            Check(shot.hit && shot.target == 1U && shot.distance < 305.0F,
+                "long-range hitscan distinguishes the inside and outside of the hit radius");
+        }
+
         // max_range is inclusive at the impact distance and excludes beyond it.
         {
             const HitscanResult on_edge = ResolveHitscan(origin, forward,

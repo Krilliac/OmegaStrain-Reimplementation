@@ -4091,7 +4091,7 @@ void PopulateNearestPopPointLights(runtime::RenderSceneAtmosphere& atmosphere,
     return state_bucket % clips.size();
 }
 
-inline constexpr float kIsoActorNativeHeight = 5.26F;
+inline constexpr float kIsoActorNativeHeight = kMissionActorHeight;
 
 // Only the live actor/prop interval is passed here. The environment and
 // subsequent effects have independent ordering. Insert each blended group
@@ -16690,7 +16690,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                         const TacticalWorldStepResult world_result =
                             rt.mission_world->StepWorld(rt.session, tactical_input,
-                                rt.aim_forward, toggle_cover_pressed, sight_point);
+                                rt.aim_forward, toggle_cover_pressed, sight_point,
+                                debug_target_held_ ? MissionSightMode::TargetLock :
+                                                     MissionSightMode::Manual);
                         fired_this_step = world_result.player_result.fired;
                         hit_npc_this_step = world_result.hit_npc || world_result.player_hit_enemy;
                         defeated_npc_this_step =
@@ -21267,7 +21269,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     npc.in_cover && !npc.peeking_from_cover && !npc_gpu->active_clip_is_crouch;
                 const float z_scale = !npc.health.alive
                     ? 0.35F
-                    : (apply_crouch_squash ? 0.68F : 1.0F);
+                    : (apply_crouch_squash ? kMissionNpcCoverHeightScale : 1.0F);
                 const bool npc_alert =
                     npc.health.alive && (npc.ai.state == gameplay::NpcState::Alerted ||
                                          npc.ai.state == gameplay::NpcState::Chasing);

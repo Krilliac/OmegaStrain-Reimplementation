@@ -604,12 +604,13 @@ void TestMountedSightConvergence()
         mesh.triangles.push_back({{0, 2, 3}});
         world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1));
     };
-    const auto fire = [](TacticalMissionWorld& world, Float3IR point, bool crouch = false) {
+    const auto fire = [](TacticalMissionWorld& world, Float3IR point, bool crouch = false,
+                          MissionSightMode mode = MissionSightMode::Manual) {
         TacticalGameplaySession session;
         session.Initialize({0, 0, kMissionPlayerColliderRadius});
         TacticalStepInput input{.fire_pressed = true, .step_ms = 16U};
         input.crouch_held = crouch;
-        return world.StepWorld(session, input, {1, 0, 0}, false, point);
+        return world.StepWorld(session, input, {1, 0, 0}, false, point, mode);
     };
     for (bool crouch : {false, true})
     {
@@ -638,27 +639,87 @@ void TestMountedSightConvergence()
                   world.npcs()[0].health.hitpoints < 100.0F,
             "the converged player ray still resolves the first NPC in front of the sight point");
     }
-    for (const float x : {3.0F, 9.0F, 11.0F})
+    for (const auto mode : {MissionSightMode::Manual, MissionSightMode::TargetLock})
     {
-        TacticalMissionWorld world;
-        wall(world, 4.0F);
-        world.AddPatrolNpc({x, 0, 2.4F}, {x, 0, 2.4F});
-        const auto shot = fire(world, {x, 0, 4});
-        const bool visible = x < 4.0F;
-        Check(shot.hit_npc == visible && shot.player_shot &&
-                  near(shot.player_shot->end.x, visible ? x : 4.0F) &&
-                  (world.npcs()[0].health.hitpoints < 100.0F) == visible,
-            "a wall protects a torso behind it even when the hit sphere crosses the wall");
+        for (const float x : {3.0F, 9.0F, 11.0F})
+        {
+            TacticalMissionWorld world;
+            wall(world, 4.0F);
+            world.AddPatrolNpc({x, 0, 2.4F}, {x, 0, 2.4F});
+            const auto shot = fire(world, {x, 0, 4}, false, mode);
+            const bool visible = x < 4.0F;
+            const float contact = mode == MissionSightMode::Manual ?
+                x - kMissionPlayerColliderRadius : x;
+            Check(shot.hit_npc == visible && shot.player_shot &&
+                      near(shot.player_shot->end.x, visible ? contact : 4.0F) &&
+                      (world.npcs()[0].health.hitpoints < 100.0F) == visible,
+                "a wall protects a torso behind it even when the hit sphere crosses the wall");
+        }
     }
+    for (const auto mode : {MissionSightMode::Manual, MissionSightMode::TargetLock})
     {
         TacticalMissionWorld world;
         wall(world, 4.0F);
         world.AddPatrolNpc({8, 0, 2.4F}, {8, 0, 2.4F});
         world.AddPatrolNpc({3, 0, 2.4F}, {3, 0, 2.4F});
-        const auto shot = fire(world, {8, 0, 4});
+        const auto shot = fire(world, {8, 0, 4}, false, mode);
         Check(shot.hit_npc && near(world.npcs()[0].health.hitpoints, 100.0F) &&
                   world.npcs()[1].health.hitpoints < 100.0F,
             "a hidden sphere protruding toward the muzzle cannot mask a visible guard");
+    }
+    // These unlocked shots supply the camera sight point directly. No
+    // spread or lock-on can turn a lateral near miss into a centered hit.
+    for (const float side : {-4.0F, 4.0F})
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, side, 4});
+        Check(shot.player_result.fired && shot.player_shot && !shot.hit_npc &&
+                  !shot.player_hit_enemy && near(world.npcs()[0].health.hitpoints, 100.0F),
+            "unlocked aim four units beside a visible torso misses despite the old broad hit sphere");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, 1.5F, 4});
+        Check(shot.player_result.fired && shot.player_shot && shot.hit_npc &&
+                  shot.player_hit_enemy && world.npcs()[0].health.hitpoints < 100.0F,
+            "unlocked aim within the physical torso radius still damages a visible guard");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, 0, 10});
+        Check(shot.player_result.fired && shot.player_shot && !shot.hit_npc &&
+                  !shot.player_hit_enemy && near(world.npcs()[0].health.hitpoints, 100.0F),
+            "aiming well above a guard cannot hit the upper extent of an oversized sphere");
+    }
+    {
+        TacticalMissionWorld world;
+        // Slot zero is closer but four units to the side. Its old radius-six
+        // sphere was selected ahead of the guard actually under the sight.
+        world.AddPatrolNpc({12, 4, 2.4F}, {12, 4, 2.4F});
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, 0, 4});
+        Check(shot.player_result.fired && shot.player_shot && shot.hit_npc &&
+                  shot.player_hit_enemy && near(world.npcs()[0].health.hitpoints, 100.0F) &&
+                  world.npcs()[1].health.hitpoints < 100.0F,
+            "a nearby side guard cannot absorb or hide a shot aimed at the visible centered guard");
+    }
+    // Steep vertical shots must reach the appropriate rounded end cap.
+    for (const float z : {-8.0F, 14.0F})
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({0, 0, z}, {0, 0, z});
+        TacticalGameplaySession vertical;
+        vertical.Initialize({0, 0, kMissionPlayerColliderRadius});
+        const float direction = z < 0 ? -1.0F : 1.0F;
+        const auto shot = world.StepWorld(vertical, {.fire_pressed = true, .step_ms = 16U},
+            {0, 0, direction}, false, Float3IR{0, 0, z});
+        const float feet = z - kMissionPlayerColliderRadius;
+        Check(shot.hit_npc && shot.player_shot &&
+                  near(shot.player_shot->end.z, z < 0 ? feet + kMissionActorHeight : feet),
+            "vertical aim reaches the first end cap without dividing by horizontal speed");
     }
     for (const auto point : {Float3IR{-1, 3, 4},
              Float3IR{0, 0, 4}, Float3IR{2, std::numeric_limits<float>::quiet_NaN(), 0}})

@@ -1634,6 +1634,23 @@ void TestInlNpcCoverClaimHideMitigationPeekBurstAndFlankRelease()
               world.npcs()[0].character.position.x < 10.0F,
         "alerted NPC claims nearby INL: cover box on opposite side from player and enters Hide phase on arrival");
 
+    // Manual aim uses the crouched body height. The head clears this low
+    // box, a lower hit is mitigated, and the air above the guard is clear.
+    const auto hidden = world.CaptureCheckpoint(session);
+    for (const auto& [height, hp] :
+        std::array<std::pair<float, float>, 3>{{{3.3F, 78.0F}, {2.0F, 89.0F}, {4.5F, 100.0F}}})
+    {
+        auto point = world.npcs()[0].character.position;
+        point.z += height - kMissionPlayerColliderRadius;
+        const auto aimed = world.StepWorld(session,
+            TacticalStepInput{.fire_pressed = true, .step_ms = 16U},
+            {-1.0F, 0.0F, 0.0F}, false, point);
+        Check(aimed.player_result.fired && aimed.hit_npc == (hp < 100.0F) &&
+                  std::fabs(world.npcs()[0].health.hitpoints - hp) < 1.0e-3F,
+            "manual aim distinguishes the exposed head, covered torso and clear air over low cover");
+        Check(world.RestoreCheckpoint(session, hidden), "reset the same hidden guard between shots");
+    }
+
     // Player shot hitting NPC during Hide phase across active PopCoverBox is mitigated by 50% (22 -> 11 dmg).
     const std::array<float, 3> aim_at_hidden =
         AimFromTo(session.character.position, world.npcs()[0].character.position);

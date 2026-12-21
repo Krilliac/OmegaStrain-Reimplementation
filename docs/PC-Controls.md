@@ -44,8 +44,11 @@ flashlight direction. Throwables keep their existing arc.
 In mounted single-player follow view, hold V to aim without target lock.
 While aiming, the camera center selects a point on the level. Shots travel
 from the player toward that point, so nearby cover can still block them.
-Weapon spread and recoil still apply. Hip fire, preset camera views and
-live multiplayer retain their previous firing directions.
+Manual aimed fire uses a narrower hit area that follows the guard's
+standing or crouched height. A shot over low cover can hit an exposed
+head. Weapon spread and recoil still apply. Holding the target action
+keeps the broader hit area, even when V is held. Hip fire, preset camera
+views and live multiplayer also keep the broader hit area.
 
 In the sandbox, hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
