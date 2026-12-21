@@ -512,6 +512,46 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Keeping patrols on the level
+
+The first floor search starts three units above the authored NPC position.
+Two Training guards started below the deck and fell while still counting
+toward NEUTRALIZE. An empty local collision query then marked them grounded
+without cancelling the downward velocity. A synthetic buried-start case
+reproduced the missed floor before the change.
+
+The ordinary floor search still wins. Only a miss on a short patrol can
+use a higher deck. The new start needs headroom, walkable support around
+the collider and a midpoint on the same level as the endpoint. If the
+patrol starts just off a ledge, a supported point up to a quarter of the
+way along the route, capped at four units, can replace the start. This
+fallback needs an independently grounded endpoint at the authored height.
+
+The mounted world remembers which starts it repaired. A living guard on
+one of those routes can recover to its supported start during play or
+checkpoint restoration if the entire collider is below that floor and
+there is no walkable landing below. This resets movement and releases
+stale cover. It preserves health, weapon timers, alert state and the
+remaining objective count. The save format is unchanged.
+
+A local idle replay of 1,800 steps at 16 ms each after startup compared
+57 guards. The two affected guards per level stayed over supported floors.
+The other 51 guards had matching sampled positions and movement state.
+The values below are guard centre heights in local world coordinates.
+
+| Level | Guard IDs | Before at final step | After at final step |
+| --- | --- | --- | --- |
+| Training | 5, 6 | -693.63, -544.45 | 25.28, 25.32 |
+| MINSK | 11, 12 | -1705.25, -784.47 | -13.26, -6.65 |
+| TORONTO1 | 21, 24 | -407.22, -509.77 | 2.44, 6.49 |
+
+Isolated Training slots with tactical payload versions 1, 2 and 3
+recovered guards 5 and 6. One five-hit replay switched to guard 6 at
+80 m with eight survivors. All nine guards matched between F7 and
+reopening at three equal mission timestamps. The earlier 118 m result
+below describes the route before patrol recovery. Full mission completion
+and navigation on other levels remain unverified.
+
 ### Tracking a guard in the enhanced HUD
 
 The Training waypoint covered a guard's head when the player panned past
@@ -1018,7 +1058,7 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-20 | Guard tilt | The bottom cue switched abruptly. The first fade could leave two labels when the camera stopped. | A timed single marker fades through the fixed arrow. The held-camera replay settled at both anchors. |
-| 2026-12-20 | Training patrols | In a fresh native Training run two guards fell below the collision surface while remaining alive. After 1,800 steps guard 5 was at Z -693.63 and guard 6 at -544.45. Both were marked grounded despite negative vertical velocity. | Open. Investigate initial floor selection, support loss and recovery of affected saves. |
+| 2026-12-20 | Training patrols | In a fresh native Training run two guards fell below the collision surface while remaining alive. After 1,800 steps guard 5 was at Z -693.63 and guard 6 at -544.45. Both were marked grounded despite negative vertical velocity. | Fixed on three measured levels. A buried-start regression failed before the repair and passed afterward. Verified Training save versions 1 through 3. |
 | 2026-12-20 | Guard waypoint | The distance label obscured the target during a pan. The first fix introduced a 269-pixel change at the left edge and the next placed the diamond over the reticle at steep pitch. | Separated the edge cue from the label and limited the gradual release to lateral movement. The original install folder was occupied, so verification used a fresh directory. |
 | 2026-12-20 | Unlocked aimed fire | In Training a shot aimed at the crate beside the guard took 23 HP. The projected tracer line passed 3.82 units from the torso centre. | Fixed for manual follow-camera aim. Four regression assertions reproduced the old issue. Seven angles now yield one centred hit. The duplicate variable in the original measurement probe was fixed before capture. |
 | 2026-12-20 | Aimed cover damage | Review and a failing low-cover test caught a head threshold above the new crouched hit area. | Fixed the threshold and height check. Exposed and covered shots deal 22 and 11 damage in the test. A shot above the guard misses. |

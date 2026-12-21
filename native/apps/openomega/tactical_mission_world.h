@@ -442,6 +442,7 @@ public:
     void BuildCollisionFromSpatialMeshes(const std::span<const asset::SpatialMeshIR> meshes)
     {
         bvh_ = {};
+        repaired_starts_ = {};
         cover_segments_.clear();
         in_cover_ = false;
         active_cover_segment_index_.reset();
@@ -508,7 +509,11 @@ public:
         return true;
     }
 
-    void ClearNpcs() noexcept { npcs_.clear(); }
+    void ClearNpcs() noexcept
+    {
+        npcs_.clear();
+        repaired_starts_ = {};
+    }
 
     [[nodiscard]] static asset::Float3IR PatrolFacing(
         const std::array<float, 3>& start, const std::array<float, 3>& end) noexcept
@@ -988,10 +993,17 @@ public:
                 }
             }
 
-            const std::array<float, 3> snapped_start = SnapNpcFloorZ(start);
-            const std::array<float, 3> snapped_patrol_end =
-                (patrol_end == start) ? snapped_start : SnapNpcFloorZ(patrol_end);
-            AddPatrolNpc(snapped_start, snapped_patrol_end, 100.0F);
+            auto snapped_start = start;
+            auto snapped_end = patrol_end;
+            const auto start_z = SnapNpcFloorZ(start);
+            const auto end_z = patrol_end == start ? start_z : SnapNpcFloorZ(patrol_end);
+            if (start_z)
+                snapped_start[2] = *start_z;
+            if (end_z)
+                snapped_end[2] = *end_z;
+            if (!start_z && RepairPatrolStart(snapped_start, snapped_end, end_z.has_value()))
+                repaired_starts_[npcs_.size()] = snapped_start;
+            AddPatrolNpc(snapped_start, snapped_end, 100.0F);
         }
 
         const bool has_pop_npcs = !npcs_.empty();
@@ -1784,6 +1796,8 @@ public:
 
         // Stage vector copies before mutating live state for strong exception safety.
         std::vector<MissionNpcEntry> npcs_copy = snapshot.npcs;
+        for (std::size_t i = 0U; i < npcs_copy.size(); ++i)
+            RecoverFallenPatrol(i, npcs_copy[i]);
         std::vector<MissionTriggerEntry> triggers_copy = snapshot.triggers;
         std::vector<MissionPickupState> pickups_copy = snapshot.pickups;
 
@@ -3076,15 +3090,15 @@ private:
     // (>= 0.5m above `pos[2]`) and filters for walkable-Z triangles so steep
     // props/overhangs are ignored, while leaving Y-up fixtures (normal.z == 0)
     // and empty/missed BVH queries untouched.
-    [[nodiscard]] std::array<float, 3> SnapNpcFloorZ(
+    [[nodiscard]] std::optional<float> SnapNpcFloorZ(
         const std::array<float, 3>& pos) const noexcept
     {
         if (bvh_.empty() || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) ||
             !std::isfinite(pos[2]))
         {
-            return pos;
+            return std::nullopt;
         }
-        float probe_z = pos[2] + 3.0F;
+        const float probe_z = pos[2] + kMissionSpawnFloorProbeUp;
         if (const auto up_hit = bvh_.Raycast(
                 {.x = pos[0], .y = pos[1], .z = pos[2] + 0.25F},
                 {.x = 0.0F, .y = 0.0F, .z = 1.0F},
@@ -3099,7 +3113,7 @@ private:
                 {
                     const float floor_z = below_ceiling_z - under_hit->distance;
                     if (std::isfinite(floor_z))
-                        return {pos[0], pos[1], floor_z + kMissionPlayerColliderRadius};
+                        return floor_z + kMissionPlayerColliderRadius;
                 }
             }
         }
@@ -3110,9 +3124,89 @@ private:
         {
             const float floor_z = z_origin.z - hit->distance;
             if (std::isfinite(floor_z))
-                return {pos[0], pos[1], floor_z + kMissionPlayerColliderRadius};
+                return floor_z + kMissionPlayerColliderRadius;
         }
-        return pos;
+        return std::nullopt;
+    }
+
+    // A missed probe is not evidence of a floor. Require clearance and
+    // support distributed around the collider before accepting a higher deck.
+    [[nodiscard]] std::optional<float> SupportedPatrolZ(
+        float x, float y, float top, float range) const noexcept
+    {
+        const auto hit = RaycastWalkableZFloorDown({x, y, top}, range);
+        if (!hit)
+            return std::nullopt;
+        const float floor = top - hit->distance;
+        if (!HasClearFloorHeadroom(x, y, floor) ||
+            CountSameLevelFloorSupport(x, y, floor, kMissionPlayerColliderRadius) < 6U)
+            return std::nullopt;
+        return floor + kMissionPlayerColliderRadius;
+    }
+
+    [[nodiscard]] bool RepairPatrolStart(std::array<float, 3>& start,
+        std::array<float, 3>& end, bool end_snapped) const noexcept
+    {
+        const float dx = end[0] - start[0], dy = end[1] - start[1];
+        const float distance = std::hypot(dx, dy);
+        if (bvh_.empty() || !(distance > 0.0F && distance <= 24.0F))
+            return false;
+        const auto higher = [&](const std::array<float, 3>& p) {
+            return SupportedPatrolZ(p[0], p[1], p[2] + kMissionSpawnFloorPreferredMaxDeltaZ,
+                kMissionSpawnFloorPreferredMaxDeltaZ - kMissionSpawnFloorProbeUp);
+        };
+        const auto end_z = end_snapped ? std::optional<float>{end[2]} : higher(end);
+        if (!end_z)
+            return false;
+        const auto same_floor = [&](float x, float y) {
+            constexpr float tolerance = kMissionSpawnSameLevelMaxStepZ;
+            return SupportedPatrolZ(x, y, *end_z - kMissionPlayerColliderRadius + tolerance,
+                2.0F * tolerance);
+        };
+        if (const auto z = higher(start);
+            z && std::fabs(*z - *end_z) <= kMissionSpawnSameLevelMaxStepZ &&
+            same_floor(start[0] + 0.5F * dx, start[1] + 0.5F * dy))
+        {
+            start[2] = *z;
+            end[2] = *end_z;
+            return true;
+        }
+        // A patrol can begin just beyond the edge of its intended deck.
+        // Only move inward along that short segment at the authored height.
+        if (end_snapped && std::fabs(start[2] - *end_z) <= kMissionPlayerColliderRadius)
+        {
+            const float fraction = std::min(0.25F, kMissionNpcArriveRadius / distance);
+            const float x = start[0] + fraction * dx;
+            const float y = start[1] + fraction * dy;
+            if (const auto z = same_floor(x, y))
+            {
+                start = {x, y, *z};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Old slots can contain a live guard underneath a newly repaired patrol.
+    // Preserve supported lower storeys, ordinary falls and defeated guards.
+    void RecoverFallenPatrol(std::size_t i, MissionNpcEntry& npc) const noexcept
+    {
+        if (!repaired_starts_[i] || !npc.is_alive() || npc.id != i + 1U ||
+            npc.patrol_a != *repaired_starts_[i] || npc.character.velocity.z > 0.0F)
+            return;
+        const auto& p = npc.character.position;
+        const float probe_z = p.z + kMissionPlayerColliderRadius;
+        if (probe_z >= npc.patrol_a[2] - kMissionPlayerColliderRadius)
+            return;
+        const auto bounds = bvh_.bounds();
+        if (!bounds || (probe_z >= bounds->minimum.z &&
+                RaycastWalkableZFloorDown({p.x, p.y, probe_z}, probe_z - bounds->minimum.z + 1.0F)))
+            return;
+        npc.character.position = ToFloat3(npc.patrol_a);
+        npc.character.velocity = {};
+        npc.character.grounded = true;
+        npc.patrol_to_b = true;
+        ReleaseNpcCover(npc);
     }
 
     [[nodiscard]] std::optional<asset::Float3IR> SnapAnchorToFloor(
@@ -4667,7 +4761,8 @@ private:
             npc.character = StepCharacterSubstepped(
                 npc.character, npc_input, npc_params, nearby_triangles_, dt);
             if (nearby_triangles_.empty())
-                npc.character.grounded = true;
+                npc.character.grounded = bvh_.empty() && npc.character.velocity.z == 0.0F;
+            RecoverFallenPatrol(npc_idx, npc);
 
             if (npc.cover_box_index >= 0 && !npc.in_cover && active_cover_spot.has_value())
             {
@@ -4967,6 +5062,7 @@ private:
     std::vector<gameplay::CoverSegment> cover_segments_;
     std::vector<PopCoverBox> pop_cover_boxes_;
     std::vector<MissionNpcEntry> npcs_;
+    std::array<std::optional<std::array<float, 3>>, kMaxMissionNpcs> repaired_starts_{};
     std::vector<MissionTriggerEntry> triggers_;
     std::vector<MissionPickupState> pickups_;
     std::optional<gameplay::MissionGraphRuntime> mission_graph_{};
