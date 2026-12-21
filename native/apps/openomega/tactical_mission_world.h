@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mounted_ground.h"
+#include "pop_door_names.h"
 #include "tactical_gameplay_session.h"
 
 #include "omega/gameplay/character_controller.h"
@@ -5556,22 +5557,6 @@ private:
         return self->exempt_triangle_flags_[triangle_index] == 0U;
     }
 
-    static bool IsGlassMallDoorGobName(const std::string_view name) noexcept
-    {
-        constexpr std::string_view kTarget = "glass_malldoor.vum";
-        if (name.size() != kTarget.size())
-            return false;
-        for (std::size_t i = 0U; i < kTarget.size(); ++i)
-        {
-            char ch = name[i];
-            if (ch >= 'A' && ch <= 'Z')
-                ch = static_cast<char>(ch - 'A' + 'a');
-            if (ch != kTarget[i])
-                return false;
-        }
-        return true;
-    }
-
     struct NonDoorWallFilterContext final
     {
         const TacticalMissionWorld* world = nullptr;
@@ -5678,7 +5663,8 @@ private:
             {
                 if (leaves.size() >= 2U * kMaxMissionDoors)
                     break;
-                if (!IsGlassMallDoorGobName(gob.name) || !IsFiniteFloat3(gob.position))
+                if (!pop_objects::IsInteractiveGlassMallDoorName(gob.name) ||
+                    !IsFiniteFloat3(gob.position))
                     continue;
                 leaves.push_back(LeafRef{
                     .object_id = gob.object_id,

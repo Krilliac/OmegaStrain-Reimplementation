@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mounted_draw_budget.h"
+#include "pop_door_names.h"
 
 #include <algorithm>
 #include <array>
@@ -124,23 +125,6 @@ struct PopBundleMeshCandidate final
     return out;
 }
 
-[[nodiscard]] inline bool IsInteractiveGlassMallDoorName(
-    const std::string_view name) noexcept
-{
-    constexpr std::string_view kTarget = "glass_malldoor.vum";
-    if (name.size() != kTarget.size())
-        return false;
-    for (std::size_t i = 0U; i < kTarget.size(); ++i)
-    {
-        char ch = name[i];
-        if (ch >= 'A' && ch <= 'Z')
-            ch = static_cast<char>(ch - 'A' + 'a');
-        if (ch != kTarget[i])
-            return false;
-    }
-    return true;
-}
-
 [[nodiscard]] inline PopAclPvsIndex BuildPopAclPvsIndex(
     const std::span<const PopAclPvsBox> inl_boxes,
     std::vector<std::vector<PopAclZoneRef>> acl_zones)
@@ -221,7 +205,7 @@ inline void QueryVisibleZonesInto(
                 camera_pos.y >= box.aabb_min.y && camera_pos.y <= box.aabb_max.y &&
                 camera_pos.z >= box.aabb_min.z && camera_pos.z <= box.aabb_max.z)
             {
-                // index.complete guarantees every valid box has acl_index < index.acl_zones.size().
+                // Guarded below against acl_index >= index.acl_zones.size() in case callers mutate index directly.
                 scratch.containing_boxes.push_back(i);
                 scratch.active_acl_indices.push_back(box.acl_index);
             }

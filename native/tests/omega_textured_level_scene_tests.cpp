@@ -20602,9 +20602,11 @@ void TestNonSandboxDestructibleMallDoor()
         "Locked MallDoor physically blocks kMissionPlayerColliderRadius=1.6F passage");
 
     // No double-hit check: position player at y = -4.0 and place an unoccluded NPC just in front
-    // of the door glass (y = -0.05, x = 1.50) so its manual-aim sphere enters at distance ~3.51m
-    // (strictly behind padlock front face at 3.30m, unoccluded by the y=0 door slab). Only
-    // `consumed_by_door` prevents the padlock-breaking shot from also damaging this NPC.
+    // of the door glass (y = -0.05, x = 1.50) so ManualAimSphereCentre picks 2D XY entry
+    // 3.95 - sqrt(1.60^2 - 1.50^2) ~= 3.39m and clamps z from 4.45 down to upper_cap_centre_z=4.11
+    // (dz=-0.34m), yielding actual ResolveHitscan 3D sphere entry 3.95 - sqrt(1.60^2 - 1.50^2 -
+    // 0.34^2) ~= 3.51m (strictly behind padlock front face at 3.30m, unoccluded by the y=0 door
+    // slab). Only `consumed_by_door` prevents the padlock-breaking shot from also damaging this NPC.
     session.character.position = {0.0F, -4.0F, 2.05F};
     world.AddPatrolNpc({1.50F, -0.05F, 2.05F}, {1.50F, -0.05F, 2.05F}, 100.0F);
     const std::size_t npc_behind_idx = world.npcs().size() - 1U;
