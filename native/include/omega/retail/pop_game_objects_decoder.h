@@ -4,10 +4,12 @@
 #include "omega/asset/geometry_ir.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace omega::retail
@@ -17,16 +19,44 @@ namespace omega::retail
 // the byte stream; they are not proven retail behavior, and the result carries no gameplay
 // semantics. It is deliberately outside the canonical omega::asset IR.
 
+// Structural handle id identifying the mission-start player actor record in an NPC: section.
+inline constexpr std::uint32_t kPopPlayerStartNpcId = 0x0801U;
+
 // One decoded spawn candidate from the NPC: section: the source handle id, the model/type name,
-// and the world position. Carries no behavior -- only placement + type.
+// the world position, optional 3x3 orientation basis matrix (9 floats), and whether the record
+// carries the structural player-start handle id. Carries no behavior -- only placement + type.
 struct PopNpcSpawn
 {
     std::uint32_t id = 0U;
     std::string model;
-    asset::Float3IR position;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    bool has_basis_3x3 = false;
+    bool is_player_start = false;
 
     bool operator==(const PopNpcSpawn&) const = default;
 };
+
+// [any thread; reentrant; zero-alloc] Returns true iff `npc` represents a structural player-start
+// NPC: record (`is_player_start` or handle id `kPopPlayerStartNpcId`).
+[[nodiscard]] constexpr bool IsPopPlayerStartNpc(const PopNpcSpawn& npc) noexcept
+{
+    return npc.is_player_start || npc.id == kPopPlayerStartNpcId;
+}
+
+// [any thread; reentrant; zero-alloc] Returns true iff `name` ends with the `.par` particle
+// emitter extension suffix (ASCII case-insensitive).
+[[nodiscard]] constexpr bool IsPopParticleEmitterName(const std::string_view name) noexcept
+{
+    if (name.size() < 4U)
+        return false;
+    const auto ascii_lower = [](const char ch) constexpr noexcept -> char {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    };
+    const std::size_t n = name.size();
+    return name[n - 4U] == '.' && ascii_lower(name[n - 3U]) == 'p' &&
+           ascii_lower(name[n - 2U]) == 'a' && ascii_lower(name[n - 1U]) == 'r';
+}
 
 // One adjacency edge of a nav node: the neighbor node index and its edge weight.
 struct PopNavLink
@@ -291,6 +321,23 @@ struct PopGameObjectsIR
 
     bool operator==(const PopGameObjectsIR&) const = default;
 };
+
+// [any thread; reentrant; zero-alloc] Returns a non-owning pointer to the first finite NPC:
+// record matching `IsPopPlayerStartNpc` (handle id `kPopPlayerStartNpcId`), or nullptr if none.
+// Lifetime is tied to `pop.npc_spawns`.
+[[nodiscard]] inline const PopNpcSpawn* FindPrimaryPlayerStartNpc(
+    const PopGameObjectsIR& pop) noexcept
+{
+    for (const PopNpcSpawn& npc : pop.npc_spawns)
+    {
+        if (IsPopPlayerStartNpc(npc) && std::isfinite(npc.position.x) &&
+            std::isfinite(npc.position.y) && std::isfinite(npc.position.z))
+        {
+            return &npc;
+        }
+    }
+    return nullptr;
+}
 
 // [any worker thread; reentrant] Decodes the POP file's post-TER GOB game-object sections.
 // Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts GOB: objects,

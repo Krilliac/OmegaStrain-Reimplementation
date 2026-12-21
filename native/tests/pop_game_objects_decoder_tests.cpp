@@ -1,5 +1,6 @@
 #include "omega/retail/pop_game_objects_decoder.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -80,6 +81,31 @@ void AppendNpcRecord(std::vector<std::byte>& body, const std::uint32_t id,
     const std::string_view model, const float x, const float y, const float z)
 {
     AppendNpcRecord(body, 12U, id, model, x, y, z);
+}
+
+// Appends one full-length NPC record carrying a 36-byte (9-float) 3x3 basis matrix
+// immediately after pos[3], followed by three trailing u32 words.
+void AppendNpcRecordWithBasis(std::vector<std::byte>& body, const std::uint32_t record_tag,
+    const std::uint32_t id, const std::string_view model, const float x, const float y,
+    const float z, const std::array<float, 9U>& basis_3x3)
+{
+    const std::size_t record_start = body.size();
+    AppendU32(body, record_tag);
+    AppendU32(body, id);
+    AppendCStr(body, model);
+    while (((body.size() - record_start) % 4U) != 0U)
+        body.push_back(std::byte{0});
+    AppendU32(body, 0xFFFFFF00U); // flags
+    AppendU32(body, 200U);        // param
+    AppendU32(body, 100U);        // param
+    AppendF32(body, x);
+    AppendF32(body, y);
+    AppendF32(body, z);
+    for (const float v : basis_3x3)
+        AppendF32(body, v);
+    AppendU32(body, 0xFFFFFFFFU);
+    AppendU32(body, 0xFFFFFFFFU);
+    AppendU32(body, 0xFFFFFFFFU);
 }
 
 [[nodiscard]] std::vector<std::byte> BuildSyntheticPop(
@@ -1274,6 +1300,87 @@ int main()
         tight_items.maximum_items = 4U;
         CheckLimitExceeded(DecodePopGameObjects(pop, tight_items),
                            "tight maximum_items rejects GOB:/ACL: records fail-closed");
+    }
+
+    // Structural player-start NPC (0x0801U) basis_3x3 decoding, compact NPC backwards compatibility,
+    // garbage-tail rejection, FindPrimaryPlayerStartNpc, and IsPopParticleEmitterName.
+    {
+        using omega::retail::FindPrimaryPlayerStartNpc;
+        using omega::retail::IsPopParticleEmitterName;
+        using omega::retail::IsPopPlayerStartNpc;
+        using omega::retail::kPopPlayerStartNpcId;
+
+        Check(IsPopParticleEmitterName("vent_steam.par"),
+              "IsPopParticleEmitterName matches lowercase .par");
+        Check(IsPopParticleEmitterName("SMOKE_PLUME.PAR"),
+              "IsPopParticleEmitterName matches uppercase .PAR");
+        Check(IsPopParticleEmitterName("mist_riser.PaR"),
+              "IsPopParticleEmitterName matches mixed-case .PaR");
+        Check(!IsPopParticleEmitterName("OPERATIVE_START"),
+              "IsPopParticleEmitterName rejects OPERATIVE_START");
+        Check(!IsPopParticleEmitterName("") && !IsPopParticleEmitterName(".pa") &&
+                  !IsPopParticleEmitterName("par") && !IsPopParticleEmitterName("vent.par2") &&
+                  !IsPopParticleEmitterName("vent_par"),
+              "IsPopParticleEmitterName rejects short and non-suffix names");
+
+        const std::array<float, 9U> player_basis{
+            0.5F, 0.8660254F, 0.0F, -0.8660254F, 0.5F, 0.0F, 0.0F, 0.0F, 1.0F};
+        const std::array<float, 9U> scaled_basis{
+            -12.0F, 0.0F, 0.0F, 0.0F, -12.0F, 0.0F, 0.0F, 0.0F, 12.0F};
+        const std::array<float, 9U> garbage_basis{
+            1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+
+        std::vector<std::byte> npc_body;
+        AppendNpcRecordWithBasis(npc_body, 12U, kPopPlayerStartNpcId, "operative_start.skl",
+                                 12.5F, -7.25F, 1.0F, player_basis);
+        AppendNpcRecordWithBasis(npc_body, 12U, 0x0802U, "scaled_guard.skl", -4.0F, 9.0F, 0.5F,
+                                 scaled_basis);
+        AppendNpcRecord(npc_body, 12U, 0x0803U, "compact_guard.skl", 3.0F, 4.0F, 5.0F);
+        AppendNpcRecordWithBasis(npc_body, 12U, 0x0804U, "garbage_tail.skl", 6.0F, 7.0F, 8.0F,
+                                 garbage_basis);
+
+        const auto pop = BuildSyntheticPop(npc_body, 4U, 0U, 0U);
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value() && decoded->npc_spawns.size() == 4U,
+              "NPC records with and without valid basis_3x3 decode cleanly");
+        if (decoded && decoded->npc_spawns.size() == 4U)
+        {
+            const auto& p0 = decoded->npc_spawns[0];
+            Check(p0.id == kPopPlayerStartNpcId && p0.is_player_start && IsPopPlayerStartNpc(p0) &&
+                      p0.has_basis_3x3 && p0.basis_3x3 == player_basis &&
+                      p0.position == omega::asset::Float3IR{12.5F, -7.25F, 1.0F},
+                  "0x0801U player-start NPC sets is_player_start, has_basis_3x3, and preserves 9 floats");
+
+            const auto* primary = FindPrimaryPlayerStartNpc(*decoded);
+            Check(primary == &decoded->npc_spawns[0],
+                  "FindPrimaryPlayerStartNpc returns pointer to first finite 0x0801U NPC");
+
+            const auto& g1 = decoded->npc_spawns[1];
+            Check(g1.id == 0x0802U && !g1.is_player_start && !IsPopPlayerStartNpc(g1) &&
+                      g1.has_basis_3x3 && g1.basis_3x3 == scaled_basis,
+                  "scaled-orthogonal NPC basis_3x3 decodes with has_basis_3x3=true");
+
+            const auto& g2 = decoded->npc_spawns[2];
+            Check(g2.id == 0x0803U && !g2.is_player_start && !g2.has_basis_3x3 &&
+                      g2.basis_3x3 == std::array<float, 9U>{},
+                  "compact NPC record without 36-byte basis tail decodes with has_basis_3x3=false");
+
+            const auto& g3 = decoded->npc_spawns[3];
+            Check(g3.id == 0x0804U && !g3.is_player_start && !g3.has_basis_3x3 &&
+                      g3.basis_3x3 == std::array<float, 9U>{} &&
+                      g3.position == omega::asset::Float3IR{6.0F, 7.0F, 8.0F},
+                  "non-orthogonal garbage tail fails soft with has_basis_3x3=false");
+        }
+
+        // Absent 0x0801U returns nullptr from FindPrimaryPlayerStartNpc.
+        omega::retail::PopGameObjectsIR no_player_pop{};
+        no_player_pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = 0x0802U,
+            .model = "patrol_guard.skl",
+            .position = {1.0F, 2.0F, 3.0F},
+        });
+        Check(FindPrimaryPlayerStartNpc(no_player_pop) == nullptr,
+              "FindPrimaryPlayerStartNpc returns nullptr when no 0x0801U record is present");
     }
 
     if (failures != 0)

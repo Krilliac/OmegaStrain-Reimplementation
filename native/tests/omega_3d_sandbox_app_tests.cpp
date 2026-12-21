@@ -333,6 +333,16 @@ struct OmegaAppTestAccess final
             : 0U;
     }
 
+    [[nodiscard]] static std::string SandboxCombatPrimaryFireCueName(const OmegaApp& app)
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return {};
+        }
+        return app.diagnostic_scene_presentation_->sandbox->combat_primary_fire_cue_name;
+    }
+
     static void LoadSandboxMovieSubtitlesForStem(
         OmegaApp& app, const std::string_view stem) noexcept
     {
@@ -1547,6 +1557,23 @@ struct OmegaAppTestAccess final
             return 999U;
         return app.diagnostic_scene_presentation_->sandbox->mp_remote_peer_pose_slots[0U]
             .active_clip_index;
+    }
+
+    [[nodiscard]] static std::optional<content::AgentAppearanceSpec>
+    SandboxIsoPlayerCustomAppearanceForTest(const OmegaApp& app) noexcept
+    {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->sandbox)
+            return std::nullopt;
+        const auto& gpu = app.diagnostic_scene_presentation_->sandbox->iso_player_gpu;
+        if (!gpu.player_custom_appearance)
+            return std::nullopt;
+        return gpu.player_appearance;
+    }
+
+    static void CommitCustomAgentAppearanceForTest(
+        OmegaApp& app, const content::AgentAppearanceSpec& spec) noexcept
+    {
+        app.CommitCustomAgentAppearance(spec);
     }
 };
 } // namespace omega::app::detail
@@ -3802,12 +3829,13 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
         Check(after_npc1_step &&
                   after_npc1_step->npc_count == 2U &&
                   after_npc1_step->alive_npc_count == 1U &&
-                  live_handle != npc_handle_before &&
+                  npc_handle_before.valid() &&
+                  live_handle.valid() &&
                   neut_handle.valid() &&
                   saw_distinct_npc_meshes &&
                   after_npc1_step->actor_skin_uploads >= uploads_before + 2U &&
                   Access::HostMeshSnapshot(app).resident_slots == expected_slots,
-            "neutralizing NPC 0 gives it a distinct Band-3 slate mesh while living NPC 1 keeps animating Band-1/2 mesh with 0 leaks");
+            "neutralizing NPC 0 gives it a distinct Band-3 slate mesh while living NPC 1 keeps animating Band-1/2 mesh in-place with 0 leaks");
     }
 
     Access::ReleaseDiagnosticScene(app);
@@ -15326,6 +15354,646 @@ void TestWave64SandboxCrouchCueAndExactClipBudget(
                   gpu_initial.textures.resident_slots,
         "Wave 64 --3d-sandbox tears down with 0 GPU mesh/texture/caption leaks");
 }
+
+struct SyntheticSandboxSblkCueDef final
+{
+    std::string_view name;
+    std::size_t block_count = 5U;
+    std::uint8_t predictor = 1U;
+    std::uint8_t shift = 3U;
+    std::uint8_t nibble_pair = 0x5AU;
+};
+
+[[nodiscard]] std::vector<std::byte> MakeSyntheticSandboxSblkV3Bnk(
+    const std::span<const SyntheticSandboxSblkCueDef> cues)
+{
+    std::vector<std::byte> payload;
+    std::vector<std::uint32_t> adpcm_offsets(cues.size(), 0U);
+    for (std::size_t i = 0U; i < cues.size(); ++i)
+    {
+        adpcm_offsets[i] = static_cast<std::uint32_t>(payload.size());
+        const auto& c = cues[i];
+        const auto header_byte =
+            static_cast<std::byte>(((c.predictor & 0x0FU) << 4U) | (c.shift & 0x0FU));
+        for (std::size_t b = 0U; b < c.block_count; ++b)
+        {
+            payload.push_back(header_byte);
+            payload.push_back(static_cast<std::byte>((b + 1U == c.block_count) ? 0x01U : 0x00U));
+            for (std::size_t k = 0U; k < 14U; ++k)
+                payload.push_back(static_cast<std::byte>(c.nibble_pair));
+        }
+    }
+
+    std::vector<std::byte> sblk(0x40U, std::byte{0U});
+    sblk[0U] = std::byte{'S'};
+    sblk[1U] = std::byte{'B'};
+    sblk[2U] = std::byte{'l'};
+    sblk[3U] = std::byte{'k'};
+    WriteFixtureU32(sblk, 4U, 3U);
+    WriteFixtureU32(sblk, 8U, 0x40U);
+    WriteFixtureU16(sblk, 0x16U, static_cast<std::uint16_t>(cues.size()));
+
+    const auto sound_table_off = static_cast<std::uint32_t>(sblk.size());
+    sblk.resize(sblk.size() + cues.size() * 12U, std::byte{0U});
+
+    const auto grain_table_off = static_cast<std::uint32_t>(sblk.size());
+    std::vector<std::byte> grain_bytes;
+    std::vector<std::byte> tone_bytes;
+    for (std::size_t i = 0U; i < cues.size(); ++i)
+    {
+        const auto g_off = static_cast<std::uint32_t>(grain_bytes.size());
+        const auto tone_rel = static_cast<std::uint32_t>(tone_bytes.size());
+        const std::size_t tbase = tone_bytes.size();
+        tone_bytes.resize(tbase + 24U, std::byte{0U});
+        WriteFixtureU32(tone_bytes, tbase + 16U, adpcm_offsets[i]);
+        AppendIsoU32(grain_bytes, (1U << 24U) | (tone_rel & 0x00FFFFFFU));
+        AppendIsoU32(grain_bytes, 0U);
+        const std::size_t snd_pos = sound_table_off + i * 12U;
+        WriteFixtureU32(sblk, snd_pos + 4U, 1U);
+        WriteFixtureU32(sblk, snd_pos + 8U, g_off);
+    }
+
+    sblk.insert(sblk.end(), grain_bytes.begin(), grain_bytes.end());
+    const auto samp_table_off = static_cast<std::uint32_t>(sblk.size());
+    sblk.insert(sblk.end(), tone_bytes.begin(), tone_bytes.end());
+
+    const auto name_tbl_off = static_cast<std::uint32_t>(sblk.size());
+    AppendIsoU32(sblk, 0U);
+    AppendIsoU32(sblk, 0U);
+    AppendIsoU32(sblk, 16U);
+    AppendIsoU32(sblk, 0U);
+    for (std::size_t i = 0U; i < cues.size(); ++i)
+    {
+        const std::size_t rec_pos = sblk.size();
+        sblk.resize(rec_pos + 20U, std::byte{0U});
+        const std::size_t copy_len = std::min<std::size_t>(cues[i].name.size(), 16U);
+        for (std::size_t k = 0U; k < copy_len; ++k)
+            sblk[rec_pos + k] = static_cast<std::byte>(cues[i].name[k]);
+        WriteFixtureU32(sblk, rec_pos + 16U, static_cast<std::uint32_t>(i));
+    }
+    const auto name_tbl_end = static_cast<std::uint32_t>(sblk.size());
+
+    WriteFixtureU32(sblk, 0x1CU, sound_table_off);
+    WriteFixtureU32(sblk, 0x20U, grain_table_off);
+    WriteFixtureU32(sblk, 0x34U, samp_table_off);
+    WriteFixtureU32(sblk, 0x38U, name_tbl_off);
+    WriteFixtureU32(sblk, 0x3CU, name_tbl_end);
+
+    const auto table_bytes = static_cast<std::uint32_t>(sblk.size());
+    const auto payload_bytes = static_cast<std::uint32_t>(payload.size());
+    std::vector<std::byte> bnk;
+    bnk.reserve(24U + table_bytes + payload_bytes + 32U);
+    AppendIsoU32(bnk, 3U);
+    AppendIsoU32(bnk, 2U);
+    AppendIsoU32(bnk, 24U);
+    AppendIsoU32(bnk, table_bytes);
+    AppendIsoU32(bnk, 24U + table_bytes);
+    AppendIsoU32(bnk, payload_bytes);
+    bnk.insert(bnk.end(), sblk.begin(), sblk.end());
+    bnk.insert(bnk.end(), payload.begin(), payload.end());
+    bnk.resize(bnk.size() + 32U, std::byte{0U});
+    return bnk;
+}
+
+void TestWave66SandboxSblkCombatBnkAudioAndBvhNpcLos(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w66-sandbox-bnk-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "Wave 66 sandbox SBlk .BNK temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+    const std::array<IsoHogMember, 2U> cell_members{
+        IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+        IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+    };
+    const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+    const std::array<IsoHogMember, 1U> data_members{
+        IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+    };
+    const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+
+    // POP with 2 NPC records: 0x0801 player start (must be skipped from hostile NPCs) + 1 hostile guard.
+    std::vector<std::byte> pop_bytes;
+    AppendIsoU32(pop_bytes, 70U);
+    AppendIsoText(pop_bytes, "TER:");
+    AppendIsoU32(pop_bytes, 1U);
+    AppendIsoU32(pop_bytes, 4U);
+    AppendIsoU32(pop_bytes, 10U);
+    AppendIsoText(pop_bytes, "CELLA.VUM");
+    pop_bytes.push_back(std::byte{0U});
+    while ((pop_bytes.size() % 4U) != 0U)
+        pop_bytes.push_back(std::byte{0U});
+    AppendIsoText(pop_bytes, "GOB:");
+    AppendIsoText(pop_bytes, "NPC:");
+    AppendIsoU32(pop_bytes, 2U);
+    auto append_pop_npc = [&](const std::uint32_t id, const std::string_view model,
+                              const float x, const float y) {
+        const std::size_t rec_start = pop_bytes.size();
+        AppendIsoU32(pop_bytes, 12U);
+        AppendIsoU32(pop_bytes, id);
+        AppendIsoText(pop_bytes, model);
+        pop_bytes.push_back(std::byte{0U});
+        while (((pop_bytes.size() - rec_start) % 4U) != 0U)
+            pop_bytes.push_back(std::byte{0U});
+        AppendIsoU32(pop_bytes, 0xFFFFFF00U);
+        AppendIsoU32(pop_bytes, 200U);
+        AppendIsoU32(pop_bytes, 100U);
+        AppendIsoF32(pop_bytes, x);
+        AppendIsoF32(pop_bytes, y);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 1.0F);
+    };
+    append_pop_npc(0x0801U, "pc_start.mdl", 10.0F, 10.0F);
+    append_pop_npc(0x1001U, "guard_a.mdl", 12.0F, 24.0F);
+    AppendIsoText(pop_bytes, "WPN:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "NOD:");
+    AppendIsoU32(pop_bytes, 2U);
+    auto append_nod = [&](const std::uint32_t id, const float x, const float y,
+                          const std::uint32_t neighbor, const std::uint32_t weight) {
+        AppendIsoU32(pop_bytes, 12U);
+        AppendIsoU32(pop_bytes, id);
+        AppendIsoU32(pop_bytes, 0U);
+        AppendIsoU32(pop_bytes, 0U);
+        AppendIsoF32(pop_bytes, x);
+        AppendIsoF32(pop_bytes, y);
+        AppendIsoF32(pop_bytes, 0.0F);
+        for (int i = 0; i < 6; ++i)
+            AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoU32(pop_bytes, 1U);
+        AppendIsoU32(pop_bytes, neighbor);
+        AppendIsoU32(pop_bytes, weight);
+    };
+    append_nod(100U, 1.0F, 2.0F, 1U, 50U);
+    append_nod(101U, 10.0F, 20.0F, 0U, 75U);
+    AppendIsoText(pop_bytes, "GEN:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "BOX:");
+    AppendIsoU32(pop_bytes, 1U);
+
+    const std::vector<std::byte> tdx_8x8 = MakeIsoDirect24Tdx8x8();
+    const std::array<IsoHogMember, 1U> tex_members{
+        IsoHogMember{.name = "WALL.TDX", .payload = tdx_8x8},
+    };
+    const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+    const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+    const std::array<SyntheticSandboxSblkCueDef, 4U> sblk_cues{{
+        {.name = "G_RIFLE_TEST", .block_count = 5U, .predictor = 1U, .shift = 3U, .nibble_pair = 0x5AU},
+        {.name = "G_PISTOL_TEST", .block_count = 6U, .predictor = 2U, .shift = 3U, .nibble_pair = 0x3CU},
+        {.name = "G_RIFLE_RELOAD", .block_count = 7U, .predictor = 1U, .shift = 4U, .nibble_pair = 0x69U},
+        {.name = "T_FLESH_HIT", .block_count = 5U, .predictor = 3U, .shift = 3U, .nibble_pair = 0x73U},
+    }};
+    const std::vector<std::byte> weps_bnk = MakeSyntheticSandboxSblkV3Bnk(sblk_cues);
+
+    const std::array<IsoHogMember, 2U> sfx_members{
+        IsoHogMember{.name = "VOICE01.VAG", .payload = MakeIsoSyntheticVag(0x00U, 0x31U)},
+        IsoHogMember{.name = "VOICE02.VAG", .payload = MakeIsoSyntheticVag(0x02U, 0x52U)},
+    };
+    const std::vector<std::byte> sfx_hog = MakeIsoMultiMemberHog(sfx_members);
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files = {
+            SyntheticIsoFile{
+                .name = "SYSTEM.CNF",
+                .payload = IsoBytes(
+                    "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+            },
+            SyntheticIsoFile{
+                .name = "SCUS_972.64",
+                .payload = IsoBytes("synthetic boot placeholder"),
+            },
+        },
+        .subdirs = {
+            SyntheticIsoDir{
+                .name = "GAMEDATA",
+                .files = {},
+                .subdirs = {
+                    SyntheticIsoDir{
+                        .name = "SYNSBX01",
+                        .files = {
+                            SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                            SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                            SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                            SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            SyntheticIsoFile{.name = "SFX.HOG", .payload = sfx_hog},
+                            SyntheticIsoFile{.name = "WEPS.BNK", .payload = weps_bnk},
+                        },
+                        .subdirs = {},
+                    },
+                },
+            },
+        },
+    };
+
+    const std::filesystem::path iso_path = work_dir / "synthetic_synsbx01.iso";
+    const std::vector<std::byte> iso_bytes = BuildSyntheticIso9660Image(iso_root);
+    Check(WriteFixtureBytes(iso_path, iso_bytes),
+        "Wave 66 synthetic ISO9660 with WEPS.BNK + SFX.HOG writes cleanly");
+
+    omega::runtime::LaunchOptions start_opts{};
+    start_opts.data_root = iso_path;
+    start_opts.level_code = "SYNSBX01";
+    auto started = omega::runtime::StartContent(start_opts);
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 66 synthetic ISO mounts SYNSBX01 and config parses cleanly");
+    if (started && cfg)
+    {
+        auto created = Access::CreateSandbox(std::move(*cfg), settings,
+            std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+        Check(created.has_value(),
+            "Wave 66 --3d-sandbox boots live from synthetic ISO with SBlk v3 WEPS.BNK");
+        if (created)
+        {
+            auto app = std::move(*created);
+            const auto gpu_before = Access::HostGpuSnapshot(app);
+            const auto snap = app.sandbox_3d_snapshot();
+            const auto clip_counts = Access::SandboxAudioClipCounts(app);
+            Check(snap.has_value() &&
+                      snap->uses_loaded_level_geometry &&
+                      snap->uses_loaded_level_audio &&
+                      snap->loaded_level_audio_clip_count == 3U &&
+                      Access::SandboxCombatPrimaryFireCueName(app) == "G_RIFLE_TEST" &&
+                      clip_counts.first == 6U &&
+                      clip_counts.second == 9U,
+                "Wave 66 --3d-sandbox prefers SBlk v3 WEPS.BNK gunfire/reload/hit over .VAG while preserving exact 6/9 clip budget");
+            Check(snap.has_value() &&
+                      snap->provisional_pop_npc_spawn_count == 2U &&
+                      snap->active_pop_npc_count == 1U,
+                "Wave 66 --3d-sandbox excludes 0x0801 player-start NPC from hostile POP NPC spawning");
+
+            constexpr float kDt = 1.0F / 60.0F;
+            Check(app.StepSandbox3D({.fire_held = true}, kDt).has_value() &&
+                      app.StepSandbox3D({}, kDt).has_value() &&
+                      app.StepSandbox3D({}, kDt).has_value(),
+                "Wave 66 --3d-sandbox fires WEPS.BNK cue and steps BVH NPC LOS cleanly");
+            const auto after_fire = app.sandbox_3d_snapshot();
+            Check(after_fire.has_value() && snap.has_value() &&
+                      after_fire->player_shots_fired >= 1U &&
+                      after_fire->audio_voices_triggered > snap->audio_voices_triggered &&
+                      after_fire->audio_nonzero_samples > 0U,
+                "Wave 66 --3d-sandbox mixes nonzero audio from SBlk v3 primary fire cue");
+
+            Access::ReleaseDiagnosticScene(app);
+            const auto gpu_after = Access::HostGpuSnapshot(app);
+            Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                      Access::HostMeshSnapshot(app).reserved_slots == 0U &&
+                      gpu_after.textures.resident_slots + 2U ==
+                          gpu_before.textures.resident_slots,
+                "Wave 66 --3d-sandbox tears down with 0 GPU mesh or texture leaks");
+        }
+    }
+
+    std::filesystem::remove_all(work_dir, dir_ec);
+    Check(!dir_ec, "Wave 66 sandbox SBlk .BNK temp directory cleans up");
+}
+
+void TestPhaseBSandboxStringsBriefingAndCustomAgent(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-phaseb-sandbox-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "Phase B sandbox temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+    const std::array<IsoHogMember, 2U> cell_members{
+        IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+        IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+    };
+    const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+    const std::array<IsoHogMember, 1U> data_members{
+        IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+    };
+    const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+
+    std::vector<std::byte> pop_bytes;
+    AppendIsoU32(pop_bytes, 70U);
+    AppendIsoText(pop_bytes, "TER:");
+    AppendIsoU32(pop_bytes, 1U);
+    AppendIsoU32(pop_bytes, 4U);
+    AppendIsoU32(pop_bytes, 10U);
+    AppendIsoText(pop_bytes, "CELLA.VUM");
+    pop_bytes.push_back(std::byte{0U});
+    while ((pop_bytes.size() % 4U) != 0U)
+        pop_bytes.push_back(std::byte{0U});
+    AppendIsoText(pop_bytes, "GOB:");
+    AppendIsoText(pop_bytes, "NPC:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "WPN:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "NOD:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "GEN:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "BOX:");
+    AppendIsoU32(pop_bytes, 1U);
+
+    const std::vector<std::byte> tdx_8x8 = MakeIsoDirect24Tdx8x8();
+    const std::array<IsoHogMember, 1U> tex_members{
+        IsoHogMember{.name = "WALL.TDX", .payload = tdx_8x8},
+    };
+    const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+    const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+    auto make_strings_dat =
+        [](const std::initializer_list<std::pair<std::string_view, std::string_view>> entries) {
+            std::vector<std::byte> out;
+            AppendIsoU32(out, static_cast<std::uint32_t>(entries.size()));
+            for (const auto& [key, val] : entries)
+            {
+                const std::size_t key_start = out.size();
+                out.resize(key_start + 16U, std::byte{0U});
+                const std::size_t klen = std::min<std::size_t>(key.size(), 15U);
+                for (std::size_t i = 0U; i < klen; ++i)
+                    out[key_start + i] = static_cast<std::byte>(static_cast<unsigned char>(key[i]));
+                AppendIsoU32(out, static_cast<std::uint32_t>(val.size() + 1U));
+                AppendIsoText(out, val);
+                out.push_back(std::byte{0U});
+                while ((out.size() % 4U) != 0U)
+                    out.push_back(std::byte{0U});
+            }
+            return out;
+        };
+
+    auto push_u8 = [](std::vector<std::byte>& out, const std::uint8_t v) {
+        out.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& out, const std::uint16_t v) {
+        push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto push_vif = [&](std::vector<std::byte>& out, const std::uint8_t cmd,
+                        const std::uint8_t num, const std::uint16_t imm) {
+        AppendIsoU32(out, static_cast<std::uint32_t>(imm) |
+                              (static_cast<std::uint32_t>(num) << 16U) |
+                              (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+    auto build_skel21 = [&]() {
+        std::vector<std::byte> out;
+        AppendIsoU32(out, 21U);
+        AppendIsoU32(out, 0U);
+        AppendIsoU32(out, 0U);
+        AppendIsoU32(out, 0U);
+        for (std::uint32_t i = 0U; i < 21U; ++i)
+        {
+            const std::int8_t parent =
+                (i == 0U) ? static_cast<std::int8_t>(-1) : static_cast<std::int8_t>(i - 1U);
+            push_u8(out, static_cast<std::uint8_t>(parent));
+            push_u8(out, static_cast<std::uint8_t>(i));
+            push_u8(out, 0U);
+            push_u8(out, 0U);
+            AppendIsoU32(out, 0U);
+            AppendIsoF32(out, 0.0F);
+            AppendIsoF32(out, 0.0F);
+            AppendIsoF32(out, i == 0U ? 0.0F : 0.12F);
+            AppendIsoF32(out, 0.0F);
+            AppendIsoF32(out, 0.0F);
+            AppendIsoF32(out, 0.0F);
+        }
+        return out;
+    };
+    auto build_bon = [&](const float scale_xyz) {
+        std::vector<std::byte> out;
+        out.reserve(21U * 16U);
+        for (std::uint32_t i = 0U; i < 21U; ++i)
+        {
+            AppendIsoF32(out, scale_xyz);
+            AppendIsoF32(out, scale_xyz);
+            AppendIsoF32(out, scale_xyz);
+            AppendIsoF32(out, 1.0F);
+        }
+        return out;
+    };
+    auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
+                              const float z0, const float z1) {
+        const auto to_fp = [](const float v) -> std::int16_t {
+            return static_cast<std::int16_t>(std::lround(v * 256.0F));
+        };
+        const std::array<std::array<std::int16_t, 3U>, 4U> pts{{
+            {to_fp(x0), 0, to_fp(z0)},
+            {to_fp(x0 + 0.4F), 0, to_fp(z0)},
+            {to_fp(x0), 0, to_fp(z1)},
+            {to_fp(x0 + 0.4F), 0, to_fp(z1)},
+        }};
+        const auto vu1_reg = static_cast<std::uint16_t>(133U + bone_index * 7U);
+        std::vector<std::byte> chunk;
+        push_vif(chunk, 0x6CU, 1U, 117U);
+        AppendIsoF32(chunk, 0.0F);
+        AppendIsoF32(chunk, 1.0F);
+        AppendIsoF32(chunk, -1.0F);
+        AppendIsoF32(chunk, 16.0F);
+        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, vu1_reg);
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(chunk, 0x05U, 0U, 1U);
+        push_vif(chunk, 0x6DU, 8U, 0x4004U);
+        for (const auto& pt : pts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[0U]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1U]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2U]) + 32768));
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U + 256U);
+        }
+        push_vif(chunk, 0x05U, 0U, 0U);
+        push_vif(chunk, 0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+        push_vif(chunk, 0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            AppendIsoU32(chunk, 0U);
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, 4U);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+
+    const std::vector<std::byte> male_skl = IsoBytes(
+        "BONENOSCALE\r\nSHAPE_PCBASE\r\n1HARD_DEF_V99-0\r\nMALE.SKEL\r\n"
+        "1BOOT_COM_B01-0\r\n_BOOT_COM_BLAC0\r\n"
+        "1LEGS_PAN_L01-0\r\n_LEGS_PAN_BROW0\r\n"
+        "1HAND1BAR_NONE0\r\n1HAND_BAR1----0\r\n"
+        "1HAND2BAR_NONE0\r\n1HAND_BAR1----0\r\n"
+        "1NECK_PLA_DEFA0\r\n1NECK_PLA1----0\r\n"
+        "1EYE-_PLA_DEFA0\r\n1EYE-_PLA_DEFA0\r\n"
+        "1HEAD_PLA_DEFA0\r\n1HEAD_PLA1PC010\r\n"
+        "1HAIR_A01_HAIR0\r\n1HAIR_A01_BLAC0\r\n"
+        "1SHIR_CRE_U03-0\r\n_SHIR_CRE_BLAC0\r\n\r\n_MAKE_BLA_NONE0\r\n");
+
+    const std::array<IsoHogMember, 1U> skel_members{{
+        IsoHogMember{.name = "MALE.SKEL", .payload = build_skel21()},
+    }};
+    const std::array<IsoHogMember, 10U> manskm_members{{
+        IsoHogMember{.name = "PC_JACKED.BON", .payload = build_bon(1.4F)},
+        IsoHogMember{.name = "1BOOT_COM_B01-0.SKM", .payload = build_quad_skm(12U, 0.0F, -2.9F, -2.2F)},
+        IsoHogMember{.name = "1LEGS_PAN_L01-0.SKM", .payload = build_quad_skm(1U, 0.0F, -2.2F, 0.0F)},
+        IsoHogMember{.name = "1HAND1BAR_NONE0.SKM", .payload = build_quad_skm(17U, -0.5F, 0.2F, 0.6F)},
+        IsoHogMember{.name = "1HAND2BAR_NONE0.SKM", .payload = build_quad_skm(18U, 0.5F, 0.2F, 0.6F)},
+        IsoHogMember{.name = "1NECK_PLA_DEFA0.SKM", .payload = build_quad_skm(9U, 0.0F, 1.5F, 1.8F)},
+        IsoHogMember{.name = "1EYE-_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.0F, 2.1F)},
+        IsoHogMember{.name = "1HEAD_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 1.8F, 2.3F)},
+        IsoHogMember{.name = "1HAIR_A01_HAIR0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.2F, 2.85F)},
+        IsoHogMember{.name = "1SHIR_CRE_U03-0.SKM", .payload = build_quad_skm(5U, 0.0F, 0.0F, 1.5F)},
+    }};
+    const std::array<IsoHogMember, 12U> mantex_members{{
+        IsoHogMember{.name = "1HEAD_PLA1PC010.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "1HEAD_PLA1PC020.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "1NECK_PLA1----0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "1HAND_BAR1----0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "1HAIR_A01_BLAC0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "1EYE-_PLA_DEFA0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "_EYE-_PLA_BLUE0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "_MAKE_BLA_NONE0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "_SHIR_CRE_BLAC0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "_LEGS_PAN_BROW0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "_BOOT_COM_BLAC0.TDX", .payload = tdx_8x8},
+        IsoHogMember{.name = "1HAIR_A01_BROW0.TDX", .payload = tdx_8x8},
+    }};
+    const std::vector<std::byte> level_strings = make_strings_dat({
+        {"level_name", "Sandbox Proving Grounds"},
+        {"level_techname1", "Test Wing Bravo"},
+        {"level_techname2", "Lower Hangar"},
+        {"level_briefing", "Complete the synthetic tactical traversal drill inside the proving grounds."},
+    });
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files = {
+            SyntheticIsoFile{
+                .name = "SYSTEM.CNF",
+                .payload = IsoBytes(
+                    "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+            },
+            SyntheticIsoFile{
+                .name = "SCUS_972.64",
+                .payload = IsoBytes("synthetic boot placeholder"),
+            },
+        },
+        .subdirs = {
+            SyntheticIsoDir{
+                .name = "GAMEDATA",
+                .files = {},
+                .subdirs = {
+                    SyntheticIsoDir{
+                        .name = "FRONTEND",
+                        .files = {
+                            SyntheticIsoFile{.name = "MALE.SKL", .payload = male_skl},
+                            SyntheticIsoFile{.name = "SKEL.HOG", .payload = MakeIsoMultiMemberHog(skel_members)},
+                            SyntheticIsoFile{.name = "MANSKM.HOG", .payload = MakeIsoMultiMemberHog(manskm_members)},
+                            SyntheticIsoFile{.name = "MANTEX.HOG", .payload = MakeIsoMultiMemberHog(mantex_members)},
+                        },
+                        .subdirs = {},
+                    },
+                    SyntheticIsoDir{
+                        .name = "SYNSBX02",
+                        .files = {
+                            SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                            SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                            SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                            SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            SyntheticIsoFile{.name = "STRINGS.DAT", .payload = level_strings},
+                        },
+                        .subdirs = {},
+                    },
+                },
+            },
+        },
+    };
+
+    const std::filesystem::path iso_path = work_dir / "synthetic_phaseb_synsbx02.iso";
+    Check(WriteFixtureBytes(iso_path, BuildSyntheticIso9660Image(iso_root)),
+        "Phase B synthetic sandbox ISO with FRONTEND + STRINGS.DAT writes cleanly");
+
+    omega::runtime::LaunchOptions start_opts{};
+    start_opts.data_root = iso_path;
+    start_opts.level_code = "SYNSBX02";
+    auto started = omega::runtime::StartContent(start_opts);
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && cfg.has_value(),
+        "Phase B synthetic sandbox ISO mounts SYNSBX02 cleanly");
+    if (started && cfg)
+    {
+        auto created = Access::CreateSandbox(std::move(*cfg), settings,
+            std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+        Check(created.has_value(),
+            "Phase B --3d-sandbox boots with custom modular agent + STRINGS.DAT briefing");
+        if (created)
+        {
+            auto app = std::move(*created);
+            const auto* selected = app.briefing_room_session().selected_scene();
+            const auto wrapped = app.briefing_room_session().FormatSelectedSceneBriefingLines(40U, 6U);
+            Check(selected != nullptr &&
+                      selected->display_label == "Sandbox Proving Grounds" &&
+                      selected->location_line == "Test Wing Bravo" &&
+                      selected->sublocation_line == "Lower Hangar" &&
+                      !wrapped.empty(),
+                "Phase B --3d-sandbox enriches BriefingRoomSession from mounted STRINGS.DAT");
+
+            const auto initial_custom = Access::SandboxIsoPlayerCustomAppearanceForTest(app);
+            Check(initial_custom.has_value(),
+                "Phase B --3d-sandbox boots player actor via LoadCustomAgentBundle");
+
+            omega::content::AgentAppearanceSpec updated{};
+            updated.body_shape = omega::content::AgentBodyShape::Muscular;
+            updated.face_index = 1U;
+            updated.hair_color = 1U;
+            updated.eye_color = 1U;
+            Access::CommitCustomAgentAppearanceForTest(app, updated);
+            Check(app.ApplyPlayerAgentVariantLive(app.active_agent_variant_index()) &&
+                      Access::SandboxIsoPlayerCustomAppearanceForTest(app) ==
+                          app.active_agent_appearance(),
+                "Phase B --3d-sandbox ApplyPlayerAgentVariantLive swaps custom agent appearance cleanly");
+
+            Access::ReleaseDiagnosticScene(app);
+            Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                      Access::HostMeshSnapshot(app).reserved_slots == 0U,
+                "Phase B --3d-sandbox tears down with 0 GPU mesh leaks");
+        }
+    }
+
+    std::filesystem::remove_all(work_dir, dir_ec);
+    Check(!dir_ec, "Phase B sandbox temp directory cleans up");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -15404,6 +16072,8 @@ int main(int argc, char** argv)
     TestWave62SandboxBindPoseCrouchGuardAndHudParity(settings);
     TestWave63SandboxWeaponAudioDryFireAndCoopPoseParity(settings);
     TestWave64SandboxCrouchCueAndExactClipBudget(settings);
+    TestWave66SandboxSblkCombatBnkAudioAndBvhNpcLos(settings);
+    TestPhaseBSandboxStringsBriefingAndCustomAgent(settings);
 
     if (failures != 0)
     {

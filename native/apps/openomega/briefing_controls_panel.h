@@ -17,6 +17,9 @@ namespace omega::app
 {
 inline constexpr std::size_t kMaxBriefingScenes = 32U;
 inline constexpr std::size_t kMaxBriefingScenePrereqs = 4U;
+inline constexpr std::size_t kMaxBriefingDisplayLabelBytes = 80U;
+inline constexpr std::size_t kMaxBriefingMetadataLineBytes = 80U;
+inline constexpr std::size_t kMaxBriefingTextBytes = 2048U;
 
 // Project-owned clean-room briefing scene metadata entry. Asserts no retail
 // mission identifier, roster order, or host filesystem layout.
@@ -28,6 +31,11 @@ struct BriefingSceneEntry final
     std::string relative_package_path;
     std::array<std::uint16_t, kMaxBriefingScenePrereqs> prereq_slots{};
     std::uint8_t prereq_count = 0U;
+    // Optional mounted-level metadata supplied from user-owned disc strings
+    // (empty when unavailable or on synthetic project scenes).
+    std::string location_line{};
+    std::string sublocation_line{};
+    std::string briefing_text{};
 
     [[nodiscard]] std::span<const std::uint16_t> prereq_span() const noexcept
     {
@@ -38,6 +46,19 @@ struct BriefingSceneEntry final
     }
 
     [[nodiscard]] bool operator==(const BriefingSceneEntry &) const = default;
+};
+
+// Project-owned metadata patch applied to mounted briefing scene entries from
+// user-supplied level string tables. Asserts no retail mission names or layout.
+struct MountedBriefingMetadataPatch final
+{
+    std::string scene_id{};
+    std::string display_label{};
+    std::string location_line{};
+    std::string sublocation_line{};
+    std::string briefing_text{};
+
+    [[nodiscard]] bool operator==(const MountedBriefingMetadataPatch &) const = default;
 };
 
 enum class BriefingSceneErrorCode : std::uint8_t
@@ -79,6 +100,18 @@ struct BriefingSceneError final
 // retail mission names, campaign order, or host filesystem layout.
 [[nodiscard]] std::vector<BriefingSceneEntry> BuildMountedLevelBriefingScenes(
     std::span<const std::string> level_codes);
+
+// [any thread; reentrant on disjoint scene vectors] Applies sanitized optional
+// metadata patches to matching entries in `scenes` (ASCII case-insensitive
+// match on `scene_id`). Non-empty `display_label`, `location_line`, and
+// `sublocation_line` values are trimmed, validated as printable ASCII, and
+// bounded to 80 bytes; invalid or empty `display_label` patches are skipped so
+// existing fallback labels (e.g. "LEVEL CODE") are preserved. `briefing_text`
+// collapses CR/LF to `\n`, strips non-printable control bytes, and bounds to
+// 2048 bytes.
+void ApplyMountedBriefingMetadata(
+    std::vector<BriefingSceneEntry> &scenes,
+    std::span<const MountedBriefingMetadataPatch> patches);
 
 // Owned UI/application session model for the Briefing Room campaign summary and
 // clean-room scene selector. Externally serialized on the owning game/UI thread;
@@ -132,6 +165,8 @@ public:
         return brief_line_;
     }
     [[nodiscard]] std::string FormatSelectedSceneHudLine() const;
+    [[nodiscard]] std::vector<std::string> FormatSelectedSceneBriefingLines(
+        std::size_t max_columns = 56U, std::size_t max_lines = 8U) const;
 
 private:
     std::vector<BriefingSceneEntry> scenes_{};

@@ -4857,6 +4857,239 @@ void TestLadderRungStackLedgeMantleAndShortPortalInteract()
     Check(hash_world.ladders().size() == 1U && hash_world.ladders()[0U].rung_count == 6U,
         "spatial-hash clustering tracks cell boundary drift and caps disjoint clusters cleanly");
 }
+
+void TestPlayerStartNpcPriorityAlleyPreservationAndParExclusion()
+{
+    // 1. Alley geometry around (0, 0): walkable floor at z = 0, side walls at y = +/-1.35
+    //    (1.35 / sqrt(0.5) ~= 1.91 < kMissionSpawnRadialClearanceDist = 2.0 so 7/8 radial rays
+    //    are blocked -> is_enclosed_clutter == true, while shoulder sightline rays at +/-0.55
+    //    stay clear down the open -X alley), back wall at x = +1.35.
+    SpatialMeshIR alley_mesh{};
+    AppendQuadToSpatialMesh(
+        alley_mesh,
+        {.x = -100.0F, .y = -100.0F, .z = 0.0F},
+        {.x = 100.0F, .y = -100.0F, .z = 0.0F},
+        {.x = 100.0F, .y = 100.0F, .z = 0.0F},
+        {.x = -100.0F, .y = 100.0F, .z = 0.0F});
+    // +Y side wall (y = +1.35)
+    AppendQuadToSpatialMesh(
+        alley_mesh,
+        {.x = -18.0F, .y = 1.35F, .z = 0.0F},
+        {.x = 1.35F, .y = 1.35F, .z = 0.0F},
+        {.x = 1.35F, .y = 1.35F, .z = 10.0F},
+        {.x = -18.0F, .y = 1.35F, .z = 10.0F});
+    // -Y side wall (y = -1.35)
+    AppendQuadToSpatialMesh(
+        alley_mesh,
+        {.x = 1.35F, .y = -1.35F, .z = 0.0F},
+        {.x = -18.0F, .y = -1.35F, .z = 0.0F},
+        {.x = -18.0F, .y = -1.35F, .z = 10.0F},
+        {.x = 1.35F, .y = -1.35F, .z = 10.0F});
+    // +X back wall (x = +1.35)
+    AppendQuadToSpatialMesh(
+        alley_mesh,
+        {.x = 1.35F, .y = -1.35F, .z = 0.0F},
+        {.x = 1.35F, .y = 1.35F, .z = 0.0F},
+        {.x = 1.35F, .y = 1.35F, .z = 10.0F},
+        {.x = 1.35F, .y = -1.35F, .z = 10.0F});
+    const std::array<SpatialMeshIR, 1U> alley_meshes{alley_mesh};
+
+    {
+        // Control: verify that a plain PLR: at (0, 0) in this alley triggers is_enclosed_clutter
+        // and relocates to the open NOD: anchor (-40, 0), proving the alley test is non-vacuous.
+        omega::retail::PopGameObjectsIR control_pop{};
+        omega::retail::PopPlayerSpawn alley_plr{};
+        alley_plr.id = 1U;
+        alley_plr.name = "CONTROL_PLR";
+        alley_plr.position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.9F};
+        alley_plr.basis_3x3 = {0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        control_pop.player_spawns.push_back(alley_plr);
+        control_pop.plr_section_count = 1U;
+        control_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = -40.0F, .y = 0.0F, .z = 0.2F},
+        });
+        control_pop.nav_node_count = 1U;
+
+        TacticalMissionWorld control_world;
+        TacticalGameplaySession control_session;
+        control_world.InitializeFromPop(control_pop, alley_meshes, Float3IR{}, control_session);
+        Check(std::fabs(control_session.character.position.x - (-40.0F)) <= 1.0e-3F,
+            "control: enclosed alley triggers is_enclosed_clutter relocation for plain PLR:");
+
+        omega::retail::PopGameObjectsIR pop{};
+        // Distractor .par particle emitter in open air.
+        omega::retail::PopPlayerSpawn par_plr{};
+        par_plr.id = 500U;
+        par_plr.name = "vent_steam.par";
+        par_plr.position = Float3IR{.x = 45.0F, .y = 35.0F, .z = 1.0F};
+        par_plr.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        pop.player_spawns.push_back(par_plr);
+        pop.plr_section_count = 1U;
+
+        // Authoritative 0x0801U player-start NPC inside the alley facing -X (yaw = -pi/2).
+        pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = omega::retail::kPopPlayerStartNpcId,
+            .model = "operative.skl",
+            .position = Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.9F},
+            .basis_3x3 = {0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F},
+            .has_basis_3x3 = true,
+            .is_player_start = true,
+        });
+        // Two genuine hostile NPCs downrange.
+        pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = 0x0802U,
+            .model = "patrol_a.skl",
+            .position = Float3IR{.x = -30.0F, .y = 0.0F, .z = 0.2F},
+        });
+        pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = 0x0803U,
+            .model = "patrol_b.skl",
+            .position = Float3IR{.x = -45.0F, .y = 10.0F, .z = 0.2F},
+        });
+        pop.npc_section_count = 3U;
+
+        // Distant open-air NOD: nodes that would attract an enclosed-clutter relocation if buggy.
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = -40.0F, .y = 0.0F, .z = 0.2F},
+        });
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 2U,
+            .position = Float3IR{.x = -60.0F, .y = 0.0F, .z = 0.2F},
+        });
+        pop.nav_node_count = 2U;
+
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(
+            pop, alley_meshes, Float3IR{.x = 80.0F, .y = 80.0F, .z = 5.0F}, session);
+
+        Check(world.used_pop_player_spawn(),
+            "InitializeFromPop adopts 0x0801U player-start NPC over .par PLR: emitter");
+        Check(std::fabs(session.character.position.x) <= 1.0e-3F &&
+                  std::fabs(session.character.position.y) <= 1.0e-3F &&
+                  std::fabs(session.character.position.z - kMissionPlayerColliderRadius) <= 0.05F,
+            "0x0801U player-start NPC preserves alley (x, y) without relocating to distant NOD: and snaps Z to local floor");
+        Check(std::fabs(world.resolved_initial_yaw_radians() - (-1.5707963F)) <= 1.0e-3F,
+            "0x0801U player-start NPC extracts facing yaw from basis_3x3 down the open alley");
+        Check(world.npcs().size() == 2U,
+            "0x0801U player-start NPC is excluded from hostile npcs_ roster");
+        bool any_npc_at_player_start = false;
+        for (const auto& npc : world.npcs())
+        {
+            if (std::hypot(npc.character.position.x, npc.character.position.y) < 5.0F)
+                any_npc_at_player_start = true;
+        }
+        Check(!any_npc_at_player_start,
+            "no hostile NPC is spawned at the 0x0801U player-start coordinates");
+    }
+
+    const std::array<SpatialMeshIR, 1U> open_meshes{MakeArenaSpatialMesh(false, false)};
+
+    // 2. POP containing ONLY .par PLR: entries and no 0x0801U NPC ignores all .par entries.
+    {
+        omega::retail::PopGameObjectsIR par_only_nod_pop{};
+        omega::retail::PopPlayerSpawn p0{};
+        p0.id = 10U;
+        p0.name = "steam_jet.par";
+        p0.position = Float3IR{.x = 35.0F, .y = 25.0F, .z = 0.5F};
+        p0.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        par_only_nod_pop.player_spawns.push_back(p0);
+
+        omega::retail::PopPlayerSpawn p1{};
+        p1.id = 11U;
+        p1.name = "SMOKE_VENT.PAR";
+        p1.position = Float3IR{.x = 40.0F, .y = -20.0F, .z = 0.5F};
+        p1.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        par_only_nod_pop.player_spawns.push_back(p1);
+        par_only_nod_pop.plr_section_count = 2U;
+
+        par_only_nod_pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 1U,
+            .position = Float3IR{.x = -22.0F, .y = 14.0F, .z = 0.5F},
+        });
+        par_only_nod_pop.nav_node_count = 1U;
+
+        TacticalMissionWorld nod_world;
+        TacticalGameplaySession nod_session;
+        nod_world.InitializeFromPop(
+            par_only_nod_pop, open_meshes, Float3IR{.x = -10.0F, .y = -12.0F, .z = 0.5F},
+            nod_session);
+        Check(!nod_world.used_pop_player_spawn() &&
+                  std::fabs(nod_session.character.position.x - (-22.0F)) <= 1.0e-3F &&
+                  std::fabs(nod_session.character.position.y - 14.0F) <= 1.0e-3F &&
+                  std::fabs(nod_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "POP with only .par PLR: entries ignores emitters and falls back to walkable NOD: anchor");
+
+        omega::retail::PopGameObjectsIR par_only_fb_pop{};
+        par_only_fb_pop.player_spawns = par_only_nod_pop.player_spawns;
+        par_only_fb_pop.plr_section_count = 2U;
+
+        TacticalMissionWorld fb_world;
+        TacticalGameplaySession fb_session;
+        fb_world.InitializeFromPop(
+            par_only_fb_pop, open_meshes, Float3IR{.x = -10.0F, .y = -12.0F, .z = 0.5F},
+            fb_session);
+        Check(!fb_world.used_pop_player_spawn() &&
+                  std::fabs(fb_session.character.position.x - (-10.0F)) <= 1.0e-3F &&
+                  std::fabs(fb_session.character.position.y - (-12.0F)) <= 1.0e-3F &&
+                  std::fabs(fb_session.character.position.z - kMissionPlayerColliderRadius) <=
+                      0.05F,
+            "POP with only .par PLR: entries and no anchors falls back to floor-snapped fallback_spawn");
+    }
+
+    // 3. Synthetic non-.par PLR: ("OPERATIVE_START") still works alongside a leading .par entry,
+    //    and a 12x scaled-orthogonal 0x0801U NPC basis extracts exact yaw.
+    {
+        omega::retail::PopGameObjectsIR mixed_plr_pop{};
+        omega::retail::PopPlayerSpawn par_first{};
+        par_first.id = 1U;
+        par_first.name = "smoke_emitter.par";
+        par_first.position = Float3IR{.x = 50.0F, .y = 50.0F, .z = 0.5F};
+        par_first.basis_3x3 = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        mixed_plr_pop.player_spawns.push_back(par_first);
+
+        omega::retail::PopPlayerSpawn op_start{};
+        op_start.id = 2U;
+        op_start.name = "OPERATIVE_START";
+        op_start.position = Float3IR{.x = 6.0F, .y = -4.0F, .z = 0.5F};
+        op_start.basis_3x3 = {0.0F, -1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        mixed_plr_pop.player_spawns.push_back(op_start);
+        mixed_plr_pop.plr_section_count = 2U;
+
+        TacticalMissionWorld op_world;
+        TacticalGameplaySession op_session;
+        op_world.InitializeFromPop(mixed_plr_pop, open_meshes, Float3IR{}, op_session);
+        Check(op_world.used_pop_player_spawn() &&
+                  std::fabs(op_session.character.position.x - 6.0F) <= 1.0e-3F &&
+                  std::fabs(op_session.character.position.y - (-4.0F)) <= 1.0e-3F &&
+                  std::fabs(op_world.resolved_initial_yaw_radians() - 1.5707963F) <= 1.0e-3F,
+            "synthetic OPERATIVE_START PLR: is adopted after skipping leading .par emitter");
+
+        omega::retail::PopGameObjectsIR scaled_npc_pop{};
+        scaled_npc_pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = omega::retail::kPopPlayerStartNpcId,
+            .model = "operative.skl",
+            .position = Float3IR{.x = -8.0F, .y = 12.0F, .z = 0.5F},
+            .basis_3x3 = {6.0F, 10.392304F, 0.0F, -10.392304F, 6.0F, 0.0F, 0.0F, 0.0F, 12.0F},
+            .has_basis_3x3 = true,
+            .is_player_start = true,
+        });
+        scaled_npc_pop.npc_section_count = 1U;
+
+        TacticalMissionWorld scaled_world;
+        TacticalGameplaySession scaled_session;
+        scaled_world.InitializeFromPop(scaled_npc_pop, open_meshes, Float3IR{}, scaled_session);
+        Check(scaled_world.used_pop_player_spawn() &&
+                  std::fabs(scaled_session.character.position.x - (-8.0F)) <= 1.0e-3F &&
+                  std::fabs(scaled_session.character.position.y - 12.0F) <= 1.0e-3F &&
+                  std::fabs(scaled_world.resolved_initial_yaw_radians() - (-1.0471976F)) <=
+                      1.0e-3F,
+            "scaled-orthogonal 0x0801U NPC basis extracts scale-invariant yaw cleanly");
+    }
+}
 } // namespace
 
 int main()
@@ -4891,6 +5124,7 @@ int main()
     TestPlayerFallAcrossSparseCollision();
     TestWave65StairRampGroundingAndAiSuppressionCoverTransitions();
     TestLadderRungStackLedgeMantleAndShortPortalInteract();
+    TestPlayerStartNpcPriorityAlleyPreservationAndParExclusion();
 
     if (g_failures != 0)
     {

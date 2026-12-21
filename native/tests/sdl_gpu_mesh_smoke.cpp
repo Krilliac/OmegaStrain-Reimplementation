@@ -2439,6 +2439,1292 @@ enum class CheckerSwatch
               << static_cast<unsigned>(enh_px.blue) << ")\n";
     return 0;
 }
+
+// In-place dynamic vertex stream update proof (single + batch + transactional validation).
+//
+// Proves:
+// 1. UpdateRenderMeshVertices and UpdateRenderMeshVerticesBatch move resident geometry in place
+//    without changing RenderMeshHandle, successful_mesh_uploads, or successful_mesh_releases.
+// 2. Empty batch succeeds as a no-op.
+// 3. Invalid batch entries (default handle, stale released handle, wrong position/normal/color
+//    counts, NaN/Inf components) fail transactionally BEFORE mutating any mesh in the batch.
+// 4. On D3D12 textured meshes (even when initially uploaded with empty normals & vertex_colors),
+//    in-place updates to normals and vertex_colors visibly change shading/tint while preserving
+//    streams left empty.
+[[nodiscard]] int RunInPlaceVertexUpdateCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    constexpr std::uint64_t kMaxQuadLogicalBytes =
+        4U * 12U + 6U * 4U + 4U * 8U + 4U * 12U + 4U * 12U;
+    static_assert(kMaxQuadLogicalBytes == 200U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_logical_bytes = kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 3U,
+            .maximum_resident_positions = 3U * kQuadPositions,
+            .maximum_resident_triangle_indices = 3U * kQuadIndices,
+            .maximum_resident_logical_bytes = 3U * kMaxQuadLogicalBytes,
+        });
+    if (!created_host)
+        return Fail("in-place vertex update host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> tl_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = 0.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.5F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> tr_positions{
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 1.0F, .z = 0.5F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> bl_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 0.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 0.0F, .z = 0.5F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> br_positions{
+        omega::asset::Float3IR{.x = 0.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 0.5F},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> full_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.2F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    auto mesh_a = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = tl_positions,
+        .triangle_indices = quad_indices,
+    });
+    auto mesh_b = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = tr_positions,
+        .triangle_indices = quad_indices,
+    });
+    auto mesh_stale = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = bl_positions,
+        .triangle_indices = quad_indices,
+    });
+    if (!mesh_a || !mesh_b || !mesh_stale)
+        return Fail("in-place vertex update initial mesh upload failed");
+    if (auto released = host.ReleaseRenderMesh(*mesh_stale); !released)
+        return Fail("in-place vertex update stale mesh release failed", released.error());
+
+    const omega::app::GpuHostSnapshot baseline_snapshot = host.Snapshot();
+    if (baseline_snapshot.successful_mesh_uploads != 3U ||
+        baseline_snapshot.successful_mesh_releases != 1U ||
+        baseline_snapshot.meshes.resident_slots != 2U)
+    {
+        return Fail("in-place vertex update initial snapshot mismatch");
+    }
+
+    // Empty batch must succeed as a no-op.
+    if (auto empty_ok = host.UpdateRenderMeshVerticesBatch({}); !empty_ok)
+        return Fail("empty UpdateRenderMeshVerticesBatch failed", empty_ok.error());
+    if (host.Snapshot() != baseline_snapshot)
+        return Fail("empty UpdateRenderMeshVerticesBatch mutated host snapshot");
+
+    constexpr omega::runtime::RenderClearColorRgba8 kBlack{0U, 0U, 0U, 255U};
+    constexpr omega::runtime::RenderClearColorRgba8 kRed{255U, 0U, 0U, 255U};
+    constexpr omega::runtime::RenderClearColorRgba8 kGreen{0U, 255U, 0U, 255U};
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = kBlack;
+
+    const std::array pair_cmds{
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *mesh_a,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 0U, .blue = 0U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        },
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *mesh_b,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 0U, .green = 255U, .blue = 0U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        },
+    };
+    const auto readback_pair = [&]() {
+        if (!packet.mesh_draw_list.Assign(pair_cmds))
+        {
+            return std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>,
+                std::string>(std::unexpected(std::string{"pair draw-list assign failed"}));
+        }
+        return omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    };
+    constexpr auto px_at = [](const auto& pixels, const std::size_t col,
+                               const std::size_t row) noexcept {
+        return pixels[row * 8U + col];
+    };
+
+    // Initial layout: mesh_a=TL(red), mesh_b=TR(green).
+    auto rb_init = readback_pair();
+    if (!rb_init)
+        return Fail("in-place vertex update initial readback failed", rb_init.error());
+    if (px_at(*rb_init, 1U, 1U) != kRed || px_at(*rb_init, 5U, 1U) != kGreen ||
+        px_at(*rb_init, 1U, 5U) != kBlack || px_at(*rb_init, 5U, 5U) != kBlack)
+    {
+        return Fail("in-place vertex update initial quadrant pixels did not match");
+    }
+
+    // Single update: move mesh_a from TL to BL in place.
+    if (auto updated = host.UpdateRenderMeshVertices(omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_a,
+            .positions = bl_positions,
+        });
+        !updated)
+    {
+        return Fail("UpdateRenderMeshVertices failed", updated.error());
+    }
+    if (host.Snapshot() != baseline_snapshot)
+        return Fail("UpdateRenderMeshVertices mutated upload/release/residency counters");
+    auto rb_single = readback_pair();
+    if (!rb_single)
+        return Fail("post-single vertex update readback failed", rb_single.error());
+    if (px_at(*rb_single, 1U, 1U) != kBlack || px_at(*rb_single, 5U, 1U) != kGreen ||
+        px_at(*rb_single, 1U, 5U) != kRed || px_at(*rb_single, 5U, 5U) != kBlack)
+    {
+        return Fail("UpdateRenderMeshVertices did not visibly move mesh_a from TL to BL");
+    }
+
+    // Batch update: move mesh_a to BR and mesh_b to TL in one copy pass.
+    const std::array batch_updates{
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_a,
+            .positions = br_positions,
+        },
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = tl_positions,
+        },
+    };
+    if (auto batch_ok = host.UpdateRenderMeshVerticesBatch(batch_updates); !batch_ok)
+        return Fail("UpdateRenderMeshVerticesBatch failed", batch_ok.error());
+    if (host.Snapshot() != baseline_snapshot)
+        return Fail("UpdateRenderMeshVerticesBatch mutated upload/release/residency counters");
+    auto rb_batch = readback_pair();
+    if (!rb_batch)
+        return Fail("post-batch vertex update readback failed", rb_batch.error());
+    if (px_at(*rb_batch, 1U, 1U) != kGreen || px_at(*rb_batch, 5U, 1U) != kBlack ||
+        px_at(*rb_batch, 1U, 5U) != kBlack || px_at(*rb_batch, 5U, 5U) != kRed)
+    {
+        return Fail("UpdateRenderMeshVerticesBatch did not move both meshes in place");
+    }
+
+    // Transactional validation failures: entry 0 tries to move mesh_a into TR (currently black),
+    // while entry 1 is invalid. Every batch must fail WITHOUT mutating mesh_a on the GPU.
+    omega::app::GpuHostSnapshot expected_snapshot = baseline_snapshot;
+    const omega::app::RenderMeshVertexUpdate valid_move_a_to_tr{
+        .handle = *mesh_a,
+        .positions = tr_positions,
+    };
+
+    // 1. Default handle must fail without incrementing rejected_nondefault_mesh_handles.
+    const std::array bad_default{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = omega::runtime::RenderMeshHandle{},
+            .positions = bl_positions,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_default) || host.Snapshot() != expected_snapshot)
+        return Fail("default handle in vertex update batch was accepted or mutated counters");
+
+    // 2. Stale non-default handle must fail and increment rejected_nondefault_mesh_handles by 1.
+    const std::array bad_stale{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_stale,
+            .positions = bl_positions,
+        },
+    };
+    ++expected_snapshot.rejected_nondefault_mesh_handles;
+    if (host.UpdateRenderMeshVerticesBatch(bad_stale) || host.Snapshot() != expected_snapshot)
+        return Fail("stale handle in vertex update batch was accepted or missed rejection count");
+
+    // 3. Wrong position count.
+    const std::array<omega::asset::Float3IR, 3U> short_positions{
+        bl_positions[0U], bl_positions[1U], bl_positions[2U]};
+    const std::array bad_pos_count{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = short_positions,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_pos_count) || host.Snapshot() != expected_snapshot)
+        return Fail("wrong position count in vertex update batch was accepted");
+
+    // 4. Wrong normal count.
+    constexpr std::array<omega::asset::Float3IR, 2U> short_stream{
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+    };
+    const std::array bad_norm_count{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = bl_positions,
+            .normals = short_stream,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_norm_count) || host.Snapshot() != expected_snapshot)
+        return Fail("wrong normal count in vertex update batch was accepted");
+
+    // 5. Wrong vertex_color count.
+    const std::array bad_vc_count{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = bl_positions,
+            .vertex_colors = short_stream,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_vc_count) || host.Snapshot() != expected_snapshot)
+        return Fail("wrong vertex_color count in vertex update batch was accepted");
+
+    // 6. NaN position.
+    auto nan_positions = bl_positions;
+    nan_positions[2U].x = std::numeric_limits<float>::quiet_NaN();
+    const std::array bad_nan_pos{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = nan_positions,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_nan_pos) || host.Snapshot() != expected_snapshot)
+        return Fail("NaN position in vertex update batch was accepted");
+
+    // 7. Infinite normal.
+    std::array<omega::asset::Float3IR, 4U> inf_normals{
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 0.0F, .y = std::numeric_limits<float>::infinity(), .z = 1.0F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+    };
+    const std::array bad_inf_norm{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = bl_positions,
+            .normals = inf_normals,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_inf_norm) || host.Snapshot() != expected_snapshot)
+        return Fail("infinite normal in vertex update batch was accepted");
+
+    // 8. NaN vertex color.
+    std::array<omega::asset::Float3IR, 4U> nan_colors{
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = std::numeric_limits<float>::quiet_NaN(), .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+    };
+    const std::array bad_nan_vc{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = bl_positions,
+            .vertex_colors = nan_colors,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_nan_vc) || host.Snapshot() != expected_snapshot)
+        return Fail("NaN vertex_color in vertex update batch was accepted");
+
+    // 9. Duplicate handle in one batch (must reject so cycle=true never hits same buffer twice).
+    const std::array dup_handle_batch{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_a,
+            .positions = bl_positions,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(dup_handle_batch) || host.Snapshot() != expected_snapshot)
+        return Fail("duplicate handle in vertex update batch was accepted");
+
+    // 10. Wrong UV count and NaN UV.
+    constexpr std::array<std::array<float, 2U>, 2U> short_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+    };
+    const std::array bad_uv_count{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = bl_positions,
+            .uvs = short_uvs,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_uv_count) || host.Snapshot() != expected_snapshot)
+        return Fail("wrong uv count in vertex update batch was accepted");
+
+    std::array<std::array<float, 2U>, 4U> nan_uvs = quad_uvs;
+    nan_uvs[1U][0U] = std::numeric_limits<float>::quiet_NaN();
+    const std::array bad_nan_uv{
+        valid_move_a_to_tr,
+        omega::app::RenderMeshVertexUpdate{
+            .handle = *mesh_b,
+            .positions = bl_positions,
+            .uvs = nan_uvs,
+        },
+    };
+    if (host.UpdateRenderMeshVerticesBatch(bad_nan_uv) || host.Snapshot() != expected_snapshot)
+        return Fail("NaN uv in vertex update batch was accepted");
+
+    // Confirm transactional safety on GPU: mesh_a is STILL in BR, TR is STILL black, mesh_b in TL.
+    auto rb_after_rejects = readback_pair();
+    if (!rb_after_rejects)
+        return Fail("post-rejection readback failed", rb_after_rejects.error());
+    if (px_at(*rb_after_rejects, 1U, 1U) != kGreen || px_at(*rb_after_rejects, 5U, 1U) != kBlack ||
+        px_at(*rb_after_rejects, 1U, 5U) != kBlack || px_at(*rb_after_rejects, 5U, 5U) != kRed)
+    {
+        return Fail("a rejected vertex update batch partially mutated an earlier mesh on GPU");
+    }
+
+    // D3D12 textured stream test: upload with EMPTY normals and EMPTY vertex_colors, then update
+    // normals and vertex_colors in place and confirm GPU readback reflects each stream cleanly.
+    if (driver == "direct3d12")
+    {
+        std::array<std::byte, kTextureBytes> white_pixels{};
+        white_pixels.fill(std::byte{255U});
+        auto white_tex = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+            .width = kTextureExtent,
+            .height = kTextureExtent,
+            .pixels = white_pixels,
+        });
+        if (!white_tex)
+            return Fail("in-place vertex update white texture upload failed", white_tex.error());
+
+        auto tex_quad = host.UploadRenderMesh(
+            omega::runtime::RenderMeshUploadView{
+                .positions = full_positions,
+                .triangle_indices = quad_indices,
+                .uvs = quad_uvs,
+            },
+            omega::app::TexturedMeshLighting::Directional);
+        if (!tex_quad)
+            return Fail("in-place vertex update textured quad upload failed", tex_quad.error());
+
+        const omega::app::GpuHostSnapshot before_tex_updates = host.Snapshot();
+        packet.clear_color = kBlack;
+        packet.atmosphere = {};
+        packet.atmosphere.fog_max_strength = 0.0F;
+        packet.atmosphere.key_light_direction = {.x = 1.0F, .y = 0.0F, .z = 0.0F};
+        const std::array tex_cmd{omega::runtime::RenderMeshDrawCommand{
+            .mesh = *tex_quad,
+            .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+            .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            .texture = *white_tex,
+        }};
+        const auto readback_tex = [&]() {
+            if (!packet.mesh_draw_list.Assign(tex_cmd))
+            {
+                return std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>,
+                    std::string>(std::unexpected(std::string{"tex draw-list assign failed"}));
+            }
+            return omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        };
+
+        constexpr float kDiag = 0.70710678F;
+        constexpr std::array<omega::asset::Float3IR, 4U> toward_light_normals{
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = kDiag, .y = 0.0F, .z = kDiag},
+        };
+        constexpr std::array<omega::asset::Float3IR, 4U> away_light_normals{
+            omega::asset::Float3IR{.x = -kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = -kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = -kDiag, .y = 0.0F, .z = kDiag},
+            omega::asset::Float3IR{.x = -kDiag, .y = 0.0F, .z = kDiag},
+        };
+        constexpr std::array<omega::asset::Float3IR, 4U> red_vc{
+            omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+            omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+            omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+            omega::asset::Float3IR{.x = 1.0F, .y = 0.0F, .z = 0.0F},
+        };
+        constexpr std::array<omega::asset::Float3IR, 4U> blue_vc{
+            omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+            omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+            omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+            omega::asset::Float3IR{.x = 0.0F, .y = 0.0F, .z = 1.0F},
+        };
+
+        // Step A: update normals (toward light) on mesh uploaded with empty normals.
+        if (auto ok = host.UpdateRenderMeshVertices({
+                .handle = *tex_quad,
+                .positions = full_positions,
+                .normals = toward_light_normals,
+            });
+            !ok)
+            return Fail("in-place toward-light normal update failed", ok.error());
+        auto rb_lit = readback_tex();
+        if (!rb_lit)
+            return Fail("in-place toward-light readback failed", rb_lit.error());
+        const auto lit_px = px_at(*rb_lit, 1U, 1U);
+
+        // Step B: update normals (away from light), leaving vertex_colors empty (still white).
+        if (auto ok = host.UpdateRenderMeshVertices({
+                .handle = *tex_quad,
+                .positions = full_positions,
+                .normals = away_light_normals,
+            });
+            !ok)
+            return Fail("in-place away-light normal update failed", ok.error());
+        auto rb_dark = readback_tex();
+        if (!rb_dark)
+            return Fail("in-place away-light readback failed", rb_dark.error());
+        const auto dark_px = px_at(*rb_dark, 1U, 1U);
+        if (lit_px.red < 215U || dark_px.red > 170U || lit_px.red <= dark_px.red + 55U)
+            return Fail("in-place normal updates did not change directional shading");
+
+        // Step C: update positions (moved to TL) + vertex_colors (red), leaving normals empty
+        // so the previously uploaded away-facing normals remain intact.
+        if (auto ok = host.UpdateRenderMeshVertices({
+                .handle = *tex_quad,
+                .positions = tl_positions,
+                .vertex_colors = red_vc,
+            });
+            !ok)
+            return Fail("in-place position + vertex_color update failed", ok.error());
+        auto rb_tl_red = readback_tex();
+        if (!rb_tl_red)
+            return Fail("in-place TL red readback failed", rb_tl_red.error());
+        const auto tl_px = px_at(*rb_tl_red, 1U, 1U);
+        const auto br_px = px_at(*rb_tl_red, 5U, 5U);
+        if (tl_px.red < 120U || tl_px.red > 170U || tl_px.green > 4U || tl_px.blue > 4U ||
+            br_px != kBlack)
+        {
+            return Fail(
+                "in-place position+vertex_color update did not tint red, move to TL, or preserve normals");
+        }
+
+        // Step D: update positions + normals (toward light) + vertex_colors (blue) together.
+        if (auto ok = host.UpdateRenderMeshVertices({
+                .handle = *tex_quad,
+                .positions = full_positions,
+                .normals = toward_light_normals,
+                .vertex_colors = blue_vc,
+            });
+            !ok)
+            return Fail("in-place combined pos+norm+vc update failed", ok.error());
+        auto rb_full_blue = readback_tex();
+        if (!rb_full_blue)
+            return Fail("in-place combined readback failed", rb_full_blue.error());
+        const auto blue_px = px_at(*rb_full_blue, 5U, 5U);
+        if (blue_px.blue < 215U || blue_px.red > 4U || blue_px.green > 4U)
+            return Fail("in-place combined pos+norm+vc update did not render bright blue");
+
+        if (host.Snapshot() != before_tex_updates)
+            return Fail("textured in-place vertex updates mutated upload/release/residency state");
+
+        // Step E: in-place UV stream update (split left-red / right-green texture).
+        std::array<std::byte, kTextureBytes> split_pixels{};
+        for (std::uint32_t y = 0U; y < kTextureExtent; ++y)
+        {
+            for (std::uint32_t x = 0U; x < kTextureExtent; ++x)
+            {
+                const std::size_t o = (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
+                split_pixels[o + 0U] = (x < kTextureExtent / 2U) ? std::byte{255U} : std::byte{0U};
+                split_pixels[o + 1U] = (x < kTextureExtent / 2U) ? std::byte{0U} : std::byte{255U};
+                split_pixels[o + 2U] = std::byte{0U};
+                split_pixels[o + 3U] = std::byte{255U};
+            }
+        }
+        if (auto ok = host.UpdateRgba8Texture(*white_tex, omega::runtime::Rgba8TextureUploadView{
+                .width = kTextureExtent,
+                .height = kTextureExtent,
+                .pixels = split_pixels,
+            });
+            !ok)
+            return Fail("in-place UV test split texture update failed", ok.error());
+        constexpr std::array<omega::asset::Float3IR, 4U> white_vc{
+            omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+            omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        };
+        constexpr std::array<std::array<float, 2U>, 4U> left_uvs{
+            std::array<float, 2U>{{0.25F, 0.5F}},
+            std::array<float, 2U>{{0.25F, 0.5F}},
+            std::array<float, 2U>{{0.25F, 0.5F}},
+            std::array<float, 2U>{{0.25F, 0.5F}},
+        };
+        constexpr std::array<std::array<float, 2U>, 4U> right_uvs{
+            std::array<float, 2U>{{0.75F, 0.5F}},
+            std::array<float, 2U>{{0.75F, 0.5F}},
+            std::array<float, 2U>{{0.75F, 0.5F}},
+            std::array<float, 2U>{{0.75F, 0.5F}},
+        };
+        if (auto ok = host.UpdateRenderMeshVertices({
+                .handle = *tex_quad,
+                .positions = full_positions,
+                .uvs = left_uvs,
+                .vertex_colors = white_vc,
+            });
+            !ok)
+            return Fail("in-place left UV update failed", ok.error());
+        auto rb_uv_left = readback_tex();
+        if (!rb_uv_left)
+            return Fail("in-place left UV readback failed", rb_uv_left.error());
+        if (auto ok = host.UpdateRenderMeshVertices({
+                .handle = *tex_quad,
+                .positions = full_positions,
+                .uvs = right_uvs,
+            });
+            !ok)
+            return Fail("in-place right UV update failed", ok.error());
+        auto rb_uv_right = readback_tex();
+        if (!rb_uv_right)
+            return Fail("in-place right UV readback failed", rb_uv_right.error());
+        const auto uv_left_px = px_at(*rb_uv_left, 4U, 4U);
+        const auto uv_right_px = px_at(*rb_uv_right, 4U, 4U);
+        if (uv_left_px.red < 200U || uv_left_px.green > 16U ||
+            uv_right_px.green < 200U || uv_right_px.red > 16U)
+        {
+            return Fail("in-place UV update did not shift sampled texel from red half to green half");
+        }
+
+        if (!host.ReleaseRenderMesh(*tex_quad) || !host.ReleaseTexture(*white_tex))
+            return Fail("in-place vertex update textured teardown release failed");
+    }
+
+    if (!host.ReleaseRenderMesh(*mesh_a) || !host.ReleaseRenderMesh(*mesh_b))
+        return Fail("in-place vertex update mesh release failed");
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("in-place vertex update idle wait failed", idle.error());
+
+    const omega::app::GpuHostSnapshot final = host.Snapshot();
+    if (final.meshes.resident_slots != 0U || final.meshes.reserved_slots != 0U ||
+        final.meshes.resident_positions != 0U || final.meshes.resident_triangle_indices != 0U ||
+        final.meshes.resident_logical_bytes != 0U || final.textures.resident_slots != 0U ||
+        final.textures.resident_logical_bytes != 0U)
+    {
+        return Fail("in-place vertex update left residual GPU residency");
+    }
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: in-place vertex update passed driver=" << driver
+              << " single=passed batch=passed transactional_rejects=8\n";
+    return 0;
+}
+
+// Dynamic transfer-buffer reuse and growth proof for repeated UpdateRgba8Texture calls.
+//
+// Exercises create (16B) -> reuse (16B) -> grow (1024B) -> reuse smaller (16B) -> reuse
+// larger (1024B) -> back-to-back burst without WaitForIdle, verifying readback pixels and
+// exact update counters on every GPU driver.
+[[nodiscard]] int RunDynamicTextureUpdateReuseCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kSmallExtent = 2U;
+    constexpr std::size_t kSmallBytes =
+        static_cast<std::size_t>(kSmallExtent) * kSmallExtent * 4U;
+    constexpr std::uint32_t kLargeExtent = 16U;
+    constexpr std::size_t kLargeBytes =
+        static_cast<std::size_t>(kLargeExtent) * kLargeExtent * 4U;
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 2U,
+            .maximum_resident_logical_bytes = kSmallBytes + kLargeBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 1U,
+            .maximum_resident_positions = 4U,
+            .maximum_resident_triangle_indices = 6U,
+            .maximum_resident_logical_bytes = 72U,
+        });
+    if (!created_host)
+        return Fail("dynamic texture update host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+
+    const auto fill_solid = [](auto& pixels, const std::uint8_t r, const std::uint8_t g,
+                               const std::uint8_t b) {
+        for (std::size_t i = 0U; i < pixels.size(); i += 4U)
+        {
+            pixels[i + 0U] = std::byte{r};
+            pixels[i + 1U] = std::byte{g};
+            pixels[i + 2U] = std::byte{b};
+            pixels[i + 3U] = std::byte{255U};
+        }
+    };
+
+    std::array<std::byte, kSmallBytes> small_pixels{};
+    std::array<std::byte, kLargeBytes> large_pixels{};
+    fill_solid(small_pixels, 0U, 0U, 0U);
+    fill_solid(large_pixels, 0U, 0U, 0U);
+
+    auto small_tex = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kSmallExtent,
+        .height = kSmallExtent,
+        .pixels = small_pixels,
+    });
+    auto large_tex = host.UploadRgba8Texture(omega::runtime::Rgba8TextureUploadView{
+        .width = kLargeExtent,
+        .height = kLargeExtent,
+        .pixels = large_pixels,
+    });
+    if (!small_tex || !large_tex)
+        return Fail("dynamic texture update initial upload failed");
+
+    constexpr std::array<omega::asset::Float3IR, 4U> quad_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.5F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.5F},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+    auto dummy_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = quad_positions,
+        .triangle_indices = quad_indices,
+    });
+    if (!dummy_quad)
+        return Fail("dynamic texture update dummy quad upload failed", dummy_quad.error());
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    const std::array dummy_cmds{omega::runtime::RenderMeshDrawCommand{
+        .mesh = *dummy_quad,
+        .object_to_clip = omega::asset::kIdentityMatrix4x4IR,
+        .color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U},
+        .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+    }};
+    if (!packet.mesh_draw_list.Assign(dummy_cmds))
+        return Fail("dynamic texture update dummy draw-list assign failed");
+
+    constexpr omega::runtime::RenderSourceRectQ16 kFullSource{
+        .left = 0U,
+        .top = 0U,
+        .right = omega::runtime::kNormalizedRenderExtent,
+        .bottom = omega::runtime::kNormalizedRenderExtent,
+    };
+    constexpr omega::runtime::RenderTargetRectQ16 kFullDest{
+        .left = 0U,
+        .top = 0U,
+        .right = omega::runtime::kNormalizedRenderExtent,
+        .bottom = omega::runtime::kNormalizedRenderExtent,
+    };
+    const auto verify_texture_color = [&](const omega::runtime::RenderTextureHandle tex,
+                                          const omega::runtime::RenderClearColorRgba8 expected,
+                                          const std::string_view label) -> bool {
+        const std::array overlay_cmds{omega::runtime::RenderTextureBlitCommand{
+            .texture = tex,
+            .source = kFullSource,
+            .destination = kFullDest,
+            .fit_mode = omega::runtime::RenderTextureFitMode::Stretch,
+            .filter_mode = omega::runtime::RenderTextureFilterMode::Nearest,
+        }};
+        auto list = omega::runtime::RenderDrawList::Create(overlay_cmds);
+        if (!list)
+        {
+            (void)Fail("dynamic texture update overlay list create failed", std::string(label));
+            return false;
+        }
+        packet.draw_list = *list;
+        auto rb = omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+        if (!rb)
+        {
+            (void)Fail("dynamic texture update readback failed", rb.error());
+            return false;
+        }
+        for (const auto px : *rb)
+        {
+            if (px != expected)
+            {
+                (void)Fail("dynamic texture update pixel mismatch", std::string(label));
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1. Create dynamic transfer buffer at 16B.
+    fill_solid(small_pixels, 255U, 0U, 0U);
+    if (auto ok = host.UpdateRgba8Texture(*small_tex,
+            {.width = kSmallExtent, .height = kSmallExtent, .pixels = small_pixels});
+        !ok)
+        return Fail("dynamic texture update step 1 failed", ok.error());
+    if (!verify_texture_color(*small_tex, {255U, 0U, 0U, 255U}, "step1-red-16B"))
+        return 1;
+
+    // 2. Reuse dynamic transfer buffer at 16B.
+    fill_solid(small_pixels, 0U, 255U, 0U);
+    if (auto ok = host.UpdateRgba8Texture(*small_tex,
+            {.width = kSmallExtent, .height = kSmallExtent, .pixels = small_pixels});
+        !ok)
+        return Fail("dynamic texture update step 2 failed", ok.error());
+    if (!verify_texture_color(*small_tex, {0U, 255U, 0U, 255U}, "step2-green-16B"))
+        return 1;
+
+    // 3. Grow dynamic transfer buffer from 16B to 1024B.
+    fill_solid(large_pixels, 0U, 0U, 255U);
+    if (auto ok = host.UpdateRgba8Texture(*large_tex,
+            {.width = kLargeExtent, .height = kLargeExtent, .pixels = large_pixels});
+        !ok)
+        return Fail("dynamic texture update step 3 failed", ok.error());
+    if (!verify_texture_color(*large_tex, {0U, 0U, 255U, 255U}, "step3-blue-1024B"))
+        return 1;
+
+    // 4. Reuse 1024B dynamic transfer buffer for 16B update.
+    fill_solid(small_pixels, 255U, 255U, 0U);
+    if (auto ok = host.UpdateRgba8Texture(*small_tex,
+            {.width = kSmallExtent, .height = kSmallExtent, .pixels = small_pixels});
+        !ok)
+        return Fail("dynamic texture update step 4 failed", ok.error());
+    if (!verify_texture_color(*small_tex, {255U, 255U, 0U, 255U}, "step4-yellow-16B"))
+        return 1;
+
+    // 5. Reuse 1024B dynamic transfer buffer for 1024B update.
+    fill_solid(large_pixels, 0U, 255U, 255U);
+    if (auto ok = host.UpdateRgba8Texture(*large_tex,
+            {.width = kLargeExtent, .height = kLargeExtent, .pixels = large_pixels});
+        !ok)
+        return Fail("dynamic texture update step 5 failed", ok.error());
+    if (!verify_texture_color(*large_tex, {0U, 255U, 255U, 255U}, "step5-cyan-1024B"))
+        return 1;
+
+    // 6. Back-to-back alternating burst without WaitForIdle to verify cycle=true transfer reuse.
+    for (std::uint32_t i = 0U; i < 4U; ++i)
+    {
+        const bool last = (i == 3U);
+        fill_solid(small_pixels, last ? 255U : static_cast<std::uint8_t>(20U + i * 30U),
+            0U, last ? 255U : 40U);
+        if (auto ok = host.UpdateRgba8Texture(*small_tex,
+                {.width = kSmallExtent, .height = kSmallExtent, .pixels = small_pixels});
+            !ok)
+            return Fail("dynamic texture update burst small failed", ok.error());
+        fill_solid(large_pixels, last ? 255U : 50U,
+            last ? 255U : static_cast<std::uint8_t>(30U + i * 25U), last ? 255U : 60U);
+        if (auto ok = host.UpdateRgba8Texture(*large_tex,
+                {.width = kLargeExtent, .height = kLargeExtent, .pixels = large_pixels});
+            !ok)
+            return Fail("dynamic texture update burst large failed", ok.error());
+    }
+    if (!verify_texture_color(*small_tex, {255U, 0U, 255U, 255U}, "burst-final-small-magenta") ||
+        !verify_texture_color(*large_tex, {255U, 255U, 255U, 255U}, "burst-final-large-white"))
+    {
+        return 1;
+    }
+
+    const omega::app::GpuHostSnapshot after_updates = host.Snapshot();
+    constexpr std::uint64_t kExpectedUpdates = 13U;
+    constexpr std::uint64_t kExpectedUpdateBytes = 7U * kSmallBytes + 6U * kLargeBytes;
+    if (after_updates.successful_updates != kExpectedUpdates ||
+        after_updates.successful_update_logical_bytes != kExpectedUpdateBytes)
+    {
+        return Fail("dynamic texture update counters did not match expected totals");
+    }
+
+    // Dimension mismatch must still fail without mutating counters.
+    if (host.UpdateRgba8Texture(*small_tex,
+            {.width = kLargeExtent, .height = kLargeExtent, .pixels = large_pixels}) ||
+        host.Snapshot() != after_updates)
+    {
+        return Fail("mismatched UpdateRgba8Texture was accepted or mutated counters");
+    }
+
+    packet.draw_list = {};
+    if (!host.ReleaseTexture(*small_tex) || !host.ReleaseTexture(*large_tex) ||
+        !host.ReleaseRenderMesh(*dummy_quad))
+    {
+        return Fail("dynamic texture update teardown release failed");
+    }
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("dynamic texture update idle wait failed", idle.error());
+
+    const omega::app::GpuHostSnapshot final = host.Snapshot();
+    if (final.textures.resident_slots != 0U || final.textures.resident_logical_bytes != 0U ||
+        !MeshPoolIsEmpty(final.meshes))
+    {
+        return Fail("dynamic texture update left residual GPU residency");
+    }
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: dynamic texture update reuse passed driver=" << driver
+              << " updates=" << final.successful_updates
+              << " bytes=" << final.successful_update_logical_bytes << '\n';
+    return 0;
+}
+
+// Multi-draw RecordMeshPass state-caching proof.
+//
+// Proves that pipeline, fragment-uniform (memcmp), and fragment-sampler caching in RecordMeshPass
+// produces identical pixels across:
+// 1. Consecutive draws sharing identical pipeline, fragment uniforms, texture, and sampler.
+// 2. Pipeline switches between Textured OpaqueCutout, Flat Fill, Wireframe, AlphaBlend, Additive,
+//    and returning to the exact same textured state after switching away.
+// 3. Per-draw fragment uniform mutations (fog_enabled) and texture/sampler switches (Repeat/Clamp)
+//    while keeping the same pipeline bound.
+[[nodiscard]] int RunRecordMeshPassStateCacheCase(const omega::app::SdlPlatformService& platform)
+{
+    constexpr std::uint32_t kTextureExtent = 8U;
+    constexpr std::size_t kTextureBytes =
+        static_cast<std::size_t>(kTextureExtent) * kTextureExtent * 4U;
+    constexpr std::uint64_t kQuadPositions = 4U;
+    constexpr std::uint64_t kQuadIndices = 6U;
+    constexpr std::uint64_t kFullQuadBytes = 4U * 12U + 6U * 4U + 4U * 8U + 4U * 12U;
+    static_assert(kFullQuadBytes == 152U);
+
+    auto created_host = omega::app::SdlGpuHost::Create(platform, false,
+        omega::runtime::RenderTexturePoolConfig{
+            .slot_capacity = 4U,
+            .maximum_resident_logical_bytes = 4U * kTextureBytes,
+        },
+        omega::runtime::RenderMeshPoolConfig{
+            .slot_capacity = 3U,
+            .maximum_resident_positions = 3U * kQuadPositions,
+            .maximum_resident_triangle_indices = 3U * kQuadIndices,
+            .maximum_resident_logical_bytes = 3U * kFullQuadBytes,
+        });
+    if (!created_host)
+        return Fail("state cache host creation failed", created_host.error());
+    auto host = std::move(*created_host);
+    const std::string driver(host.driver_name());
+
+    constexpr std::array<omega::asset::Float3IR, 4U> unit_positions{
+        omega::asset::Float3IR{.x = -1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = -1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 0.2F},
+        omega::asset::Float3IR{.x = -1.0F, .y = 1.0F, .z = 0.2F},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> quad_uvs{
+        std::array<float, 2U>{{0.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 0.0F}},
+        std::array<float, 2U>{{1.0F, 1.0F}},
+        std::array<float, 2U>{{0.0F, 1.0F}},
+    };
+    constexpr std::array<std::array<float, 2U>, 4U> wrap_uvs{
+        std::array<float, 2U>{{1.25F, 0.5F}},
+        std::array<float, 2U>{{1.25F, 0.5F}},
+        std::array<float, 2U>{{1.25F, 0.5F}},
+        std::array<float, 2U>{{1.25F, 0.5F}},
+    };
+    constexpr std::array<omega::asset::Float3IR, 4U> unit_colors{
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+        omega::asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F},
+    };
+    constexpr std::array<std::uint32_t, 6U> quad_indices{0U, 1U, 2U, 0U, 2U, 3U};
+
+    auto flat_quad = host.UploadRenderMesh(omega::runtime::RenderMeshUploadView{
+        .positions = unit_positions,
+        .triangle_indices = quad_indices,
+    });
+    if (!flat_quad)
+        return Fail("state cache flat quad upload failed", flat_quad.error());
+
+    constexpr omega::asset::Matrix4x4IR kTL{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, -0.5F,
+            0.0F, 0.5F, 0.0F, 0.5F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kTR{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, 0.5F,
+            0.0F, 0.5F, 0.0F, 0.5F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kTRBehind{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, 0.5F,
+            0.0F, 0.5F, 0.0F, 0.5F,
+            0.0F, 0.0F, 1.0F, 0.6F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kBL{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, -0.5F,
+            0.0F, 0.5F, 0.0F, -0.5F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kBLInset{
+        .row_major = {
+            0.35F, 0.0F, 0.0F, -0.5F,
+            0.0F, 0.35F, 0.0F, -0.5F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kBR{
+        .row_major = {
+            0.5F, 0.0F, 0.0F, 0.5F,
+            0.0F, 0.5F, 0.0F, -0.5F,
+            0.0F, 0.0F, 1.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 1.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kTLw200{
+        .row_major = {
+            100.0F, 0.0F, 0.0F, -100.0F,
+            0.0F, 100.0F, 0.0F, 100.0F,
+            0.0F, 0.0F, 100.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 200.0F,
+        },
+    };
+    constexpr omega::asset::Matrix4x4IR kTRw200{
+        .row_major = {
+            100.0F, 0.0F, 0.0F, 100.0F,
+            0.0F, 100.0F, 0.0F, 100.0F,
+            0.0F, 0.0F, 100.0F, 0.0F,
+            0.0F, 0.0F, 0.0F, 200.0F,
+        },
+    };
+
+    auto packet_storage = std::make_unique<omega::runtime::RenderFramePacket>();
+    omega::runtime::RenderFramePacket& packet = *packet_storage;
+    const auto readback = [&](const std::span<const omega::runtime::RenderMeshDrawCommand> cmds) {
+        if (!packet.mesh_draw_list.Assign(cmds))
+        {
+            return std::expected<std::array<omega::runtime::RenderClearColorRgba8, 64U>,
+                std::string>(std::unexpected(std::string{"state cache draw-list assign failed"}));
+        }
+        return omega::app::detail::SdlGpuHostTestAccess::ReadbackMeshesForTesting(host, packet);
+    };
+    constexpr auto px_at = [](const auto& pixels, const std::size_t col,
+                               const std::size_t row) noexcept {
+        return pixels[row * 8U + col];
+    };
+
+    // Part 1 (all drivers): Fill -> Fill (cached) -> Wireframe -> Fill in one pass.
+    packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+    const std::array flat_mixed_cmds{
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *flat_quad,
+            .object_to_clip = kTL,
+            .color = {.red = 255U, .green = 0U, .blue = 0U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        },
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *flat_quad,
+            .object_to_clip = kTR,
+            .color = {.red = 0U, .green = 255U, .blue = 0U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        },
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *flat_quad,
+            .object_to_clip = kBLInset,
+            .color = {.red = 255U, .green = 255U, .blue = 0U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Wireframe,
+        },
+        omega::runtime::RenderMeshDrawCommand{
+            .mesh = *flat_quad,
+            .object_to_clip = kBR,
+            .color = {.red = 0U, .green = 0U, .blue = 255U, .alpha = 255U},
+            .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+        },
+    };
+    auto flat_rb = readback(flat_mixed_cmds);
+    if (!flat_rb)
+        return Fail("state cache flat/wireframe readback failed", flat_rb.error());
+    bool found_wireframe_yellow = false;
+    for (std::size_t row = 4U; row < 8U; ++row)
+    {
+        for (std::size_t col = 0U; col < 4U; ++col)
+        {
+            const auto px = px_at(*flat_rb, col, row);
+            if (px.red == 255U && px.green == 255U && px.blue == 0U && px.alpha == 255U)
+                found_wireframe_yellow = true;
+        }
+    }
+    if (px_at(*flat_rb, 1U, 1U) != omega::runtime::RenderClearColorRgba8{255U, 0U, 0U, 255U} ||
+        px_at(*flat_rb, 5U, 1U) != omega::runtime::RenderClearColorRgba8{0U, 255U, 0U, 255U} ||
+        px_at(*flat_rb, 5U, 5U) != omega::runtime::RenderClearColorRgba8{0U, 0U, 255U, 255U} ||
+        !found_wireframe_yellow)
+    {
+        return Fail("state cache Fill->Fill->Wireframe->Fill pass produced wrong pixels");
+    }
+
+    // Part 2 (D3D12): Textured state cache across identical draws, pipeline switches,
+    // fragment-uniform mutations, and texture/sampler transitions.
+    if (driver == "direct3d12")
+    {
+        const auto make_solid = [](const std::uint8_t r, const std::uint8_t g,
+                                   const std::uint8_t b, const std::uint8_t a) {
+            std::array<std::byte, kTextureBytes> pixels{};
+            for (std::size_t i = 0U; i < kTextureBytes; i += 4U)
+            {
+                pixels[i + 0U] = std::byte{r};
+                pixels[i + 1U] = std::byte{g};
+                pixels[i + 2U] = std::byte{b};
+                pixels[i + 3U] = std::byte{a};
+            }
+            return pixels;
+        };
+        std::array<std::byte, kTextureBytes> split_rg_px{};
+        for (std::uint32_t y = 0U; y < kTextureExtent; ++y)
+        {
+            for (std::uint32_t x = 0U; x < kTextureExtent; ++x)
+            {
+                const bool right = x >= kTextureExtent / 2U;
+                const std::size_t off =
+                    (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
+                split_rg_px[off + 0U] = right ? std::byte{0U} : std::byte{255U};
+                split_rg_px[off + 1U] = right ? std::byte{255U} : std::byte{0U};
+                split_rg_px[off + 2U] = std::byte{0U};
+                split_rg_px[off + 3U] = std::byte{255U};
+            }
+        }
+        const auto red_px = make_solid(255U, 0U, 0U, 255U);
+        const auto white_px = make_solid(255U, 255U, 255U, 255U);
+        const auto blend_red_px = make_solid(255U, 0U, 0U, 128U);
+
+        auto red_tex = host.UploadRgba8Texture(
+            {.width = kTextureExtent, .height = kTextureExtent, .pixels = red_px});
+        auto white_tex = host.UploadRgba8Texture(
+            {.width = kTextureExtent, .height = kTextureExtent, .pixels = white_px});
+        auto blend_red_tex = host.UploadRgba8Texture(
+            {.width = kTextureExtent, .height = kTextureExtent, .pixels = blend_red_px});
+        auto split_rg_tex = host.UploadRgba8Texture(
+            {.width = kTextureExtent, .height = kTextureExtent, .pixels = split_rg_px});
+        auto tex_quad = host.UploadRenderMesh(
+            {.positions = unit_positions,
+             .triangle_indices = quad_indices,
+             .uvs = quad_uvs,
+             .vertex_colors = unit_colors},
+            omega::app::TexturedMeshLighting::VertexOnly);
+        auto wrap_quad = host.UploadRenderMesh(
+            {.positions = unit_positions,
+             .triangle_indices = quad_indices,
+             .uvs = wrap_uvs,
+             .vertex_colors = unit_colors},
+            omega::app::TexturedMeshLighting::VertexOnly);
+        if (!red_tex || !white_tex || !blend_red_tex || !split_rg_tex || !tex_quad || !wrap_quad)
+            return Fail("state cache textured resource upload failed");
+
+        // Subtest A: consecutive identical textured draws + mid-pass texture switch.
+        packet.clear_color = {.red = 0U, .green = 0U, .blue = 0U, .alpha = 255U};
+        packet.atmosphere = {};
+        packet.atmosphere.fog_max_strength = 0.0F;
+        const std::array identical_cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kTL,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *red_tex,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kTR,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *red_tex,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kBL,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_tex,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kBR,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_tex,
+                .fog_enabled = false,
+            },
+        };
+        auto rb_a = readback(identical_cmds);
+        if (!rb_a)
+            return Fail("state cache identical-draw readback failed", rb_a.error());
+        const auto a_tl = px_at(*rb_a, 1U, 1U);
+        const auto a_tr = px_at(*rb_a, 5U, 1U);
+        const auto a_bl = px_at(*rb_a, 1U, 5U);
+        const auto a_br = px_at(*rb_a, 5U, 5U);
+        if (a_tl.red < 245U || a_tl.green > 4U || a_tr.red < 245U || a_tr.green > 4U ||
+            a_bl.red < 245U || a_bl.green < 245U || a_bl.blue < 245U ||
+            a_br.red < 245U || a_br.green < 245U || a_br.blue < 245U)
+        {
+            return Fail("state cache identical/switched textured draws rendered wrong colors");
+        }
+
+        // Subtest B: Textured -> Flat Fill -> Wireframe -> same Textured (must rebind) -> Clamp.
+        const std::array rebind_cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kTL,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *red_tex,
+                .address_mode = omega::runtime::RenderMeshAddressMode::Repeat,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *flat_quad,
+                .object_to_clip = kTR,
+                .color = {.red = 0U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *flat_quad,
+                .object_to_clip = kTRBehind,
+                .color = {.red = 255U, .green = 255U, .blue = 0U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Wireframe,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kBL,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *red_tex,
+                .address_mode = omega::runtime::RenderMeshAddressMode::Repeat,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *wrap_quad,
+                .object_to_clip = kBR,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *split_rg_tex,
+                .address_mode = omega::runtime::RenderMeshAddressMode::Clamp,
+                .fog_enabled = false,
+            },
+        };
+        auto rb_b = readback(rebind_cmds);
+        if (!rb_b)
+            return Fail("state cache pipeline-rebind readback failed", rb_b.error());
+        const auto b_tl = px_at(*rb_b, 1U, 1U);
+        const auto b_tr = px_at(*rb_b, 5U, 1U);
+        const auto b_bl = px_at(*rb_b, 1U, 5U);
+        const auto b_br = px_at(*rb_b, 5U, 5U);
+        if (b_tl.red < 245U || b_tl.green > 4U ||
+            b_tr.red > 4U || b_tr.green < 245U || b_tr.blue < 245U ||
+            b_bl.red < 245U || b_bl.green > 4U ||
+            b_br.green < 245U || b_br.red > 4U)
+        {
+            return Fail(
+                "state cache failed to rebind sampler/uniforms after flat+wireframe switch or Clamp switch");
+        }
+
+        // Subtest C: Fragment uniform change (fog_enabled true -> false) on same pipeline+texture,
+        // followed by AlphaBlend -> Additive pipeline switches on the same translucent texture.
+        packet.clear_color = {.red = 0U, .green = 0U, .blue = 200U, .alpha = 255U};
+        packet.atmosphere = {};
+        packet.atmosphere.fog_color = {.x = 0.0F, .y = 1.0F, .z = 0.0F};
+        packet.atmosphere.fog_near = 100.0F;
+        packet.atmosphere.fog_far = 200.0F;
+        packet.atmosphere.fog_max_strength = 1.0F;
+        const std::array blend_and_fog_cmds{
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kTLw200,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_tex,
+                .blend_mode = omega::runtime::RenderMeshBlendMode::OpaqueCutout,
+                .fog_enabled = true,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kTRw200,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *white_tex,
+                .blend_mode = omega::runtime::RenderMeshBlendMode::OpaqueCutout,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kBL,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *blend_red_tex,
+                .blend_mode = omega::runtime::RenderMeshBlendMode::AlphaBlend,
+                .fog_enabled = false,
+            },
+            omega::runtime::RenderMeshDrawCommand{
+                .mesh = *tex_quad,
+                .object_to_clip = kBR,
+                .color = {.red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
+                .raster_mode = omega::runtime::RenderMeshRasterMode::Fill,
+                .texture = *blend_red_tex,
+                .blend_mode = omega::runtime::RenderMeshBlendMode::Additive,
+                .fog_enabled = false,
+            },
+        };
+        auto rb_c = readback(blend_and_fog_cmds);
+        if (!rb_c)
+            return Fail("state cache fog/blend readback failed", rb_c.error());
+        const auto c_tl = px_at(*rb_c, 1U, 1U);
+        const auto c_tr = px_at(*rb_c, 5U, 1U);
+        const auto c_bl = px_at(*rb_c, 1U, 5U);
+        const auto c_br = px_at(*rb_c, 5U, 5U);
+        if (c_tl.green < 245U || c_tl.red > 10U || c_tl.blue > 10U ||
+            c_tr.red < 245U || c_tr.green < 245U || c_tr.blue < 245U ||
+            c_bl.red < 105U || c_bl.red > 150U || c_bl.blue < 80U || c_bl.blue > 125U ||
+            c_br.red < 105U || c_br.red > 150U || c_br.blue < 185U)
+        {
+            return Fail("state cache fog_enabled or AlphaBlend/Additive transition produced wrong pixels");
+        }
+
+        if (!host.ReleaseRenderMesh(*tex_quad) || !host.ReleaseRenderMesh(*wrap_quad) ||
+            !host.ReleaseTexture(*red_tex) || !host.ReleaseTexture(*white_tex) ||
+            !host.ReleaseTexture(*blend_red_tex) || !host.ReleaseTexture(*split_rg_tex))
+        {
+            return Fail("state cache textured resource release failed");
+        }
+    }
+
+    if (!host.ReleaseRenderMesh(*flat_quad))
+        return Fail("state cache flat quad release failed");
+    if (auto idle = host.WaitForIdle(); !idle)
+        return Fail("state cache idle wait failed", idle.error());
+
+    const omega::app::GpuHostSnapshot final = host.Snapshot();
+    if (final.meshes.resident_slots != 0U || final.meshes.resident_logical_bytes != 0U ||
+        final.textures.resident_slots != 0U || final.textures.resident_logical_bytes != 0U)
+    {
+        return Fail("state cache test left residual GPU residency");
+    }
+
+    std::cout << "omega_sdl_gpu_mesh_smoke: RecordMeshPass state cache passed driver=" << driver
+              << " flat_wireframe=passed"
+              << (driver == "direct3d12" ? " textured_rebind_blend_fog=passed" : " textured=skipped")
+              << '\n';
+    return 0;
+}
 } // namespace
 
 int main()
@@ -2461,6 +3747,12 @@ int main()
         return fog_result;
     if (const int gs_result = RunPs2GsRenderingRulesCase(platform); gs_result != 0)
         return gs_result;
+    if (const int vtx_result = RunInPlaceVertexUpdateCase(platform); vtx_result != 0)
+        return vtx_result;
+    if (const int dyn_tex_result = RunDynamicTextureUpdateReuseCase(platform); dyn_tex_result != 0)
+        return dyn_tex_result;
+    if (const int cache_result = RunRecordMeshPassStateCacheCase(platform); cache_result != 0)
+        return cache_result;
 
     auto created_host = omega::app::SdlGpuHost::Create(platform, false,
         omega::runtime::RenderTexturePoolConfig{

@@ -12,6 +12,7 @@
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
 #include "omega/asset/texture_storage_ir.h"
+#include "omega/content/agent_appearance.h"
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/model_member_source.h"
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -188,6 +190,31 @@ struct LevelAudioCues
     bool read_failed = false;
 };
 
+// Owned combat, UI, environment, and NPC vocal cues resolved by SBlk v3 cue name from mounted
+// .BNK sound banks (with raw non-VOX fallback when banks carry no SBlk v3 name table).
+// Vocal cues (V_* / VOX.BNK) are strictly isolated to npc_death_clip and npc_hit_clip.
+struct LevelCombatAudioBankCues
+{
+    std::optional<asset::MonoPcm16IR> primary_fire_clip;
+    std::optional<asset::MonoPcm16IR> sidearm_fire_clip;
+    std::optional<asset::MonoPcm16IR> reload_clip;
+    std::optional<asset::MonoPcm16IR> dry_fire_clip;
+    std::optional<asset::MonoPcm16IR> hit_clip;
+    std::optional<asset::MonoPcm16IR> footstep_clip;
+    std::optional<asset::MonoPcm16IR> ui_select_clip;
+    std::optional<asset::MonoPcm16IR> objective_clip;
+    std::optional<asset::MonoPcm16IR> alert_clip;
+    std::optional<asset::MonoPcm16IR> explosion_clip;
+    std::optional<asset::MonoPcm16IR> npc_death_clip;
+    std::optional<asset::MonoPcm16IR> npc_hit_clip;
+
+    std::string primary_fire_cue_name;
+    std::string sidearm_fire_cue_name;
+    bool matched_named_cue = false;
+
+    [[nodiscard]] bool operator==(const LevelCombatAudioBankCues&) const = default;
+};
+
 struct LoadedActorPartRange
 {
     std::size_t first_index = 0U;
@@ -346,6 +373,48 @@ struct LoadedWeaponCurve
 
     [[nodiscard]] bool operator==(const LoadedWeaponCurve&) const = default;
 };
+
+// Owned localized level briefing fields decoded dynamically from GAMEDATA/<LEVEL>/STRINGS.DAT.
+struct LevelBriefingMetadata
+{
+    std::string level_code;
+    std::string level_name;
+    std::string location_line;
+    std::string sublocation_line;
+    std::string briefing_text;
+    bool from_strings_dat = false;
+
+    [[nodiscard]] bool operator==(const LevelBriefingMetadata&) const = default;
+};
+
+// Owned weapon database record decoded dynamically from GAMEDATA/COMMON/WEAPONS.WDB.
+struct LoadedWeaponDatabaseEntry
+{
+    std::uint16_t record_index = 0U;
+    std::string model_skl;
+    std::string fire_sound_cue;
+    std::string reload_sound_cue;
+    std::string display_name;
+    std::uint32_t category_id = 0U;
+    std::uint32_t damage = 0U;
+    std::uint32_t effective_range = 0U;
+    std::uint32_t max_range = 0U;
+    std::uint32_t magazine_capacity = 0U;
+    std::uint32_t reserve_magazines = 0U;
+    float fire_rate_param = 0.0F;
+    float reload_duration_seconds = 0.0F;
+    WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+    bool is_sidearm = false;
+
+    [[nodiscard]] bool operator==(const LoadedWeaponDatabaseEntry&) const = default;
+};
+
+// [any worker thread; stateless/reentrant] Parses a binary WEAPONS.WDB payload
+// (16-byte header: version == 4, count <= 1024; followed by count * 320-byte fixed records)
+// into owned LoadedWeaponDatabaseEntry items. Fails closed on truncation, trailing bytes,
+// unsupported version, oversized count, non-finite floats, or DecodeLimits breaches.
+[[nodiscard]] asset::DecodeResult<std::vector<LoadedWeaponDatabaseEntry>> ParseWeaponsDatabase(
+    std::span<const std::byte> bytes, asset::DecodeLimits limits = {});
 
 // A duration filter for diagnostic playback. It assigns no event identity.
 [[nodiscard]] bool IsShortLevelAudioCue(const asset::MonoPcm16IR& clip) noexcept;
@@ -580,6 +649,47 @@ public:
                            ActorClipSource clips = ActorClipSource::Gameplay) const;
 
     // [any worker thread after Open(); thread-safe]
+    // Discovers modular player agent customization options dynamically from GAMEDATA/FRONTEND/
+    // (MALE.SKL, FEMALE.SKL, MANSKM.HOG, MANTEX.HOG, MANSORT2.TXT, MANLIGHT.TXT). Returns
+    // {.available = false} cleanly without error when customization assets are absent.
+    [[nodiscard]] std::expected<AgentCustomizationCatalog, GameDataError>
+    DiscoverAgentCustomizationCatalog() const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Assembles a customized player agent from GAMEDATA/FRONTEND/ assets (applying physique .BON,
+    // skin tone across HEAD/NECK/HAND, face, hair style with automatic _HAT-0 selection when
+    // headgear is equipped, hair color, eye color, beard, makeup/scar alpha compositing onto HEAD,
+    // hat, eyewear, shirt, vest, pants, and boots). Accepts an optional pre-discovered
+    // `cached_catalog` to avoid rescanning FRONTEND archives on rapid turntable edits. Delegates
+    // cleanly to LoadSkinnedActorBundle when FRONTEND customization assets are unavailable.
+    [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
+    LoadCustomAgentBundle(std::string_view level_code,
+                          const AgentAppearanceSpec& spec,
+                          ActorClipSource clips = ActorClipSource::Gameplay,
+                          const AgentCustomizationCatalog* cached_catalog = nullptr) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Decodes localized briefing metadata from GAMEDATA/<LEVEL>/STRINGS.DAT via
+    // retail::ParseRetailStringTable. Returns {.level_code = normalized, .from_strings_dat = false}
+    // cleanly when STRINGS.DAT is absent for the requested level.
+    [[nodiscard]] std::expected<LevelBriefingMetadata, GameDataError>
+    LoadLevelBriefingMetadata(std::string_view level_code) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Loads and parses GAMEDATA/COMMON/WEAPONS.WDB, resolving display names against
+    // GAMEDATA/COMMON/STRINGS.DAT when present. Returns an empty vector cleanly when absent.
+    [[nodiscard]] std::expected<std::vector<LoadedWeaponDatabaseEntry>, GameDataError>
+    LoadWeaponsDatabase() const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Looks up one exact case-insensitive SBlk v3 cue name across the level and shared .BNK sound
+    // banks (excluding VOX banks unless cue_name starts with V_ / VOX_) and decodes only that
+    // single matched cue via DecodeBnkNamedCue. Returns std::nullopt cleanly when unmatched.
+    [[nodiscard]] std::expected<std::optional<asset::MonoPcm16IR>, GameDataError>
+    LoadLevelNamedSoundBankCue(std::string_view level_code,
+                               std::string_view cue_name) const;
+
+    // [any worker thread after Open(); thread-safe]
     // Discovers and decodes up to `max_weapons` compact non-humanoid standalone .SKM meshes
     // (with optional matching .TDX texture) from mounted level or shared archives. Returns an
     // empty vector cleanly when no matching standalone weapon meshes are present.
@@ -615,6 +725,15 @@ public:
     // signature). Returns an empty vector cleanly when no .BNK entries are present.
     [[nodiscard]] std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
     LoadLevelSoundBankCues(std::string_view level_code, std::size_t max_cues = 8U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Bounded on-demand scan of level, COMMON, FRONTEND, and ZMEDIA .BNK sound banks using SBlk v3
+    // cue-name tables to resolve distinct non-silent combat, weapon, UI, environment, and NPC vocal
+    // PCM16 cues. Decodes only matched cues via DecodeBnkNamedCue; strictly isolates V_* / VOX.BNK
+    // vocal cues to npc_death_clip and npc_hit_clip. Falls back to raw non-VOX .BNK extraction
+    // only when no named SBlk cue matched across scanned banks.
+    [[nodiscard]] std::expected<LevelCombatAudioBankCues, GameDataError>
+    LoadLevelCombatSoundBankCues(std::string_view level_code) const;
 
     // [any worker thread after Open(); thread-safe]
     // PROVISIONAL / EXPERIMENTAL: Bounded loader for GAMEDATA/<CODE>/OBJECTS.HOG -> nested .HOG
