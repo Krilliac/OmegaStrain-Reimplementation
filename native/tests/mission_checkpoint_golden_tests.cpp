@@ -4237,6 +4237,85 @@ void TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak()
         "Wave 64 re-detection after Patrol cooldown sets npc_re_alerted without re-firing npc_alerted");
 }
 
+void TestShortGuardPatrolAndSparseFalls()
+{
+    const std::array<SpatialMeshIR, 1> floor{MakeArenaSpatialMesh(false, false)};
+    constexpr float radius = kMissionPlayerColliderRadius;
+    for (const float span : {3.0F, 8.0F, 10.5F, 40.0F})
+    {
+        TacticalMissionWorld world;
+        world.BuildCollisionFromSpatialMeshes(floor);
+        world.AddPatrolNpc({0, 0, radius}, {span, 0, radius}, 100.0F);
+        TacticalGameplaySession session;
+        session.Initialize({-150, 150, radius});
+        const auto start = world.CaptureCheckpoint(session);
+        const auto run = [&] {
+            int turns = 0;
+            float furthest = 0.0F;
+            bool bounded = true;
+            for (int i = 0; i < 240; ++i)
+            {
+                const auto facing = world.npcs().front().facing.x;
+                static_cast<void>(world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false));
+                const auto& guard = world.npcs().front();
+                if (guard.facing.x * facing < 0.0F)
+                    ++turns;
+                const float x = guard.character.position.x;
+                furthest = std::max(furthest, x);
+                bounded = bounded && x >= -0.001F && x <= span + 0.001F;
+                if (span == 40.0F && i == 0)
+                    Check(std::fabs(x - 0.384F) < 0.001F, "long patrol keeps its existing pace");
+            }
+            Check(bounded && furthest >= span * 0.8F && turns >= 1 && turns <= 4,
+                "short patrol traverses the route without reversing every few ticks");
+            return world.CaptureCheckpoint(session);
+        };
+        const auto finished = run();
+        Check(world.RestoreCheckpoint(session, start) && run() == finished,
+            "patrol motion replays from the original checkpoint");
+    }
+
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(floor);
+    world.AddPatrolNpc({0, 0, radius}, {0, 0, radius}, 100.0F);
+    TacticalGameplaySession session;
+    session.Initialize({-150, 150, radius});
+    auto saved = world.CaptureCheckpoint(session);
+    auto& guard = saved.npcs.front();
+    guard.character.position = {5, 0, 36};
+    guard.character.grounded = false;
+    guard.health.hitpoints = 61.0F;
+    Check(world.RestoreCheckpoint(session, saved), "restore ordinary guard over a lower floor");
+    const auto step = [&](std::uint32_t ms) {
+        static_cast<void>(world.StepWorld(session, {.step_ms = ms}, {0, 1, 0}, false));
+    };
+    step(16U);
+    const auto& live = world.npcs().front().character;
+    Check(!live.grounded && live.position.z < 36.0F && live.velocity.z < 0.0F,
+        "an ordinary guard does not hover during an empty local query");
+    for (int i = 0; i < 120; ++i)
+        step(16U);
+    Check(live.grounded && std::fabs(live.position.z - radius) < 0.001F,
+        "guard falls across a sparse gap and lands on a real floor");
+    guard.character.position = {30, 0, 30};
+    guard.character.velocity.z = -1000.0F;
+    Check(world.RestoreCheckpoint(session, saved), "restore fast guard fall");
+    step(250U);
+    Check(world.npcs().front().character.grounded &&
+              world.npcs().front().character.position.x > 20.0F &&
+              std::fabs(world.npcs().front().character.position.z - radius) < 0.001F,
+        "fast guard fall hits the lower floor rather than tunneling past it");
+    guard.character.position = {200, 0, 3};
+    guard.character.velocity.z = -30.0F;
+    Check(world.RestoreCheckpoint(session, saved), "restore ordinary guard at an open edge");
+    step(250U);
+    const auto& recovered = world.npcs().front();
+    Check(recovered.character.position == Float3IR{0, 0, radius} &&
+              recovered.character.velocity == Float3IR{} && recovered.character.grounded &&
+              recovered.health.hitpoints == 61.0F,
+        "a live guard below the whole level returns to its supported patrol without healing");
+}
+
 void TestPlayerFallAcrossSparseCollision()
 {
     SpatialMeshIR mesh{};
@@ -4518,6 +4597,7 @@ int main()
     TestBuriedNpcSpawnUsesSupportedPatrolFloor();
     TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance();
     TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak();
+    TestShortGuardPatrolAndSparseFalls();
     TestPlayerFallAcrossSparseCollision();
     TestWave65StairRampGroundingAndAiSuppressionCoverTransitions();
 

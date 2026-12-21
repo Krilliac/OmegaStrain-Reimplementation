@@ -788,6 +788,33 @@ weapon range and read-only selection, the three focused suites passed
 again. These checks cover native behavior only. Console targeting rules
 and full mission completion remain unverified.
 
+### Short patrols and lower floors
+
+In Carthage, five guards on eight-unit routes each reversed direction
+600 times in 600 simulation steps. Each endpoint used a four-unit arrival
+radius. Both endpoints could count as reached near the midpoint.
+
+Routine patrols now limit arrival to one eighth of the horizontal leg,
+up to the prior four-unit radius. Near the route the patrol speed allows
+at least a second to travel between the arrival areas. This is a native
+timing choice. Pursuit and cover movement retain their existing speeds.
+
+With the same checkpoint and 600 steps of 16 ms, those five guards each
+reversed ten times. A separate storefront check matched 17 fixed-camera
+samples by mission time and player position. The guard covered a span
+of 5.664 units along the patrol axis, up from 0.384. The camera sometimes
+suppressed the local actor at close range during the stairway descent.
+A dark gap beside the storefront needs further visual investigation.
+
+Guards in a level with collision now retain gravity through empty local
+queries. Players and guards share the bounded fall speed and extended
+downward query. An ordinary live guard with a verified patrol start can
+recover when its entire collider passes below the world. Previously
+repaired starts retain their earlier recovery checks. Synthetic tests
+cover short and long patrol replay, a lower landing, a fast restored fall
+and recovery without healing. The mounted patrol sample did not show
+suspended guards.
+
 ### Keeping patrols on the level
 
 The first floor search starts three units above the authored NPC position.
@@ -1334,6 +1361,8 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Patrol turns | Guards reversed on every step. A diagnostic reused a local variable name and the first test observer was in sight range. | Renamed the local and moved the observer out of range. Ten failing assertions passed after the movement correction. Confirmed the result in the mounted mall. |
+| 2026-12-21 | Patrol verification | The lower route search used a height limit that excluded the mall. The first install folder already existed. | Expanded the diagnostic range, replayed both flights on foot and ran the six installation checks in a fresh folder. |
 | 2026-12-21 | Guard range | A guard upstairs appeared only 6 m away. The first build treated the numeric roster ID as optional. | Corrected the ID check. Rebuilt the app and verified projected range, high contrast and unchanged controls. |
 | 2026-12-21 | Street traversal | The local route search could not reach the upstairs guard directly from the doorway. | Open. The side street provided access to another guard. A search limit does not prove the upstairs target is unreachable. |
 | 2026-12-21 | Campaign labels | Internal codes appeared as names. Several long names clipped during the first display pass. | Looked up titles in the mounted table. Checked the revised pause, list and debrief captures. |

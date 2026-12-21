@@ -86,6 +86,7 @@ static_assert(kMissionActorHeight * kMissionNpcCoverHeightScale >=
               2.0F * kMissionPlayerColliderRadius);
 inline constexpr float kMissionNpcMoveSpeed = 24.0F;
 inline constexpr float kMissionNpcArriveRadius = 4.0F;
+inline constexpr float kMissionActorGravity = 30.0F;
 inline constexpr float kMissionCoverSnapMaxDistance = 14.0F;
 inline constexpr float kMissionCoverBreakDistance = 20.0F;
 inline constexpr float kMissionShotNoiseRadius =
@@ -452,7 +453,7 @@ public:
     {
         bvh_ = {};
         supported_player_spawn_.reset();
-        repaired_starts_ = {};
+        patrol_recovery_ = {};
         cover_segments_.clear();
         in_cover_ = false;
         active_cover_segment_index_.reset();
@@ -522,7 +523,7 @@ public:
     void ClearNpcs() noexcept
     {
         npcs_.clear();
-        repaired_starts_ = {};
+        patrol_recovery_ = {};
     }
 
     [[nodiscard]] static asset::Float3IR PatrolFacing(
@@ -617,6 +618,14 @@ public:
         entry.facing = PatrolFacing(clean_start, clean_end);
         entry.patrol_a = clean_start;
         entry.patrol_b = clean_end;
+        // Cache only verified starts from this level, never a saved position.
+        if (!bvh_.empty() && !patrol_recovery_[npcs_.size()])
+        {
+            const auto z = SupportedPatrolZ(clean_start[0], clean_start[1], clean_start[2],
+                kMissionPlayerColliderRadius + 0.25F);
+            if (z && std::fabs(*z - clean_start[2]) <= 0.25F)
+                patrol_recovery_[npcs_.size()] = PatrolRecovery{clean_start, false};
+        }
         entry.patrol_to_b = true;
         entry.defeated = false;
         entry.was_alerted = false;
@@ -1014,7 +1023,7 @@ public:
             if (end_z)
                 snapped_end[2] = *end_z;
             if (!start_z && RepairPatrolStart(snapped_start, snapped_end, end_z.has_value()))
-                repaired_starts_[npcs_.size()] = snapped_start;
+                patrol_recovery_[npcs_.size()] = PatrolRecovery{snapped_start, true};
             AddPatrolNpc(snapped_start, snapped_end, 100.0F);
         }
 
@@ -1165,19 +1174,8 @@ public:
         const float player_query_pad =
             kMissionPlayerColliderRadius +
             (kTacticalBaseMoveSpeed * kTacticalSprintSpeedScale * dt) + 8.0F;
-        constexpr float player_gravity = 30.0F;
         gameplay::CharacterState pre_step_character = session.character;
-        // Bound even an extreme restored fall. At the maximum 250 ms tick
-        // the 32 substeps each travel less than the 1.6-unit collider radius,
-        // including gravity. Ordinary jumps and falls stay below this speed.
-        constexpr float max_fall_speed = 150.0F;
-        if (pre_step_character.velocity.z < -max_fall_speed)
-            pre_step_character.velocity.z = -max_fall_speed;
-        // All substeps share one candidate list. A fast fall can cross a floor
-        // beyond the horizontal query radius during a single long tick.
-        const float fall = std::max(0.0F, player_gravity * dt - pre_step_character.velocity.z) * dt;
-        QueryNearbyTriangles(pre_step_character.position, player_query_pad,
-            std::max(0.0F, fall + kMissionPlayerColliderRadius - player_query_pad));
+        QueryActorTriangles(pre_step_character, player_query_pad, dt);
         result.player_result = session.Step(input);
         if (!bvh_.empty())
         {
@@ -1204,7 +1202,7 @@ public:
                 pre_step_character.grounded = HasPlayerGroundContact(pre_step_character);
             }
             player_params.move_speed = kTacticalBaseMoveSpeed * stance_scale * magnitude;
-            player_params.gravity = player_gravity;
+            player_params.gravity = kMissionActorGravity;
             player_params.jump_speed = 14.0F;
             const gameplay::CharacterInput char_input{
                 .move = {.x = right, .y = fwd, .z = 0.0F},
@@ -3298,16 +3296,20 @@ private:
     // Preserve supported lower storeys, ordinary falls and defeated guards.
     void RecoverFallenPatrol(std::size_t i, MissionNpcEntry& npc) const noexcept
     {
-        if (!repaired_starts_[i] || !npc.is_alive() || npc.id != i + 1U ||
-            npc.patrol_a != *repaired_starts_[i] || npc.character.velocity.z > 0.0F)
+        const auto& recovery = patrol_recovery_[i];
+        if (!recovery || !npc.is_alive() || npc.id != i + 1U ||
+            npc.patrol_a != recovery->start || npc.character.velocity.z > 0.0F)
             return;
         const auto& p = npc.character.position;
         const float probe_z = p.z + kMissionPlayerColliderRadius;
         if (probe_z >= npc.patrol_a[2] - kMissionPlayerColliderRadius)
             return;
         const auto bounds = bvh_.bounds();
+        // Only previously buried patrols need early repair inside the level.
+        // Ordinary guards must be wholly below the world before recovery.
         if (!bounds || (probe_z >= bounds->minimum.z &&
-                RaycastWalkableZFloorDown({p.x, p.y, probe_z}, probe_z - bounds->minimum.z + 1.0F)))
+                (!recovery->repaired || RaycastWalkableZFloorDown(
+                    {p.x, p.y, probe_z}, probe_z - bounds->minimum.z + 1.0F))))
             return;
         npc.character.position = ToFloat3(npc.patrol_a);
         npc.character.velocity = {};
@@ -3870,6 +3872,19 @@ private:
         params.radius = kMissionPlayerColliderRadius;
         probe.position.z -= 0.01F;
         return gameplay::StepCharacter(probe, {}, params, nearby_triangles_, 0.0F).grounded;
+    }
+
+    void QueryActorTriangles(gameplay::CharacterState& actor, float pad, float dt)
+    {
+        // At the maximum 250 ms tick even a fast restored fall must travel
+        // less than one collider radius per substep (32 substeps including gravity).
+        constexpr float max_fall_speed = 150.0F;
+        if (!bvh_.empty() && actor.velocity.z < -max_fall_speed)
+            actor.velocity.z = -max_fall_speed;
+        // The same candidate list serves every substep, including landings
+        // on a lower floor outside the horizontal search radius.
+        const float fall = std::max(0.0F, kMissionActorGravity * dt - actor.velocity.z) * dt;
+        QueryNearbyTriangles(actor.position, pad, std::max(0.0F, fall + kMissionPlayerColliderRadius - pad));
     }
 
     void QueryNearbyTriangles(const asset::Float3IR& center, const float pad,
@@ -4931,6 +4946,7 @@ private:
             const float hold_range = npc.weapon.cooldown_seconds > 0.0F
                 ? kMissionNpcDirectHitRange : kMissionNpcWeaponRange;
             asset::Float3IR desired_move{};
+            float move_speed = kMissionNpcMoveSpeed;
             if (npc.cover_box_index >= 0)
             {
                 if (npc.in_cover)
@@ -4979,12 +4995,23 @@ private:
                     ToFloat3(npc.patrol_b),
                 }};
                 const std::uint32_t target_wp = npc.patrol_to_b ? 1U : 0U;
+                // Keep the two arrival areas apart on short horizontal legs.
+                // Allow at least a second for a normal traverse between them.
+                const float span = std::hypot(waypoints[1].x - waypoints[0].x,
+                    waypoints[1].y - waypoints[0].y);
+                const float arrival = std::min(kMissionNpcArriveRadius, span * 0.125F);
                 const gameplay::NpcPatrolPlan plan = gameplay::PlanNpcPatrol(
-                    npc.character.position,
-                    waypoints,
-                    target_wp,
-                    kMissionNpcArriveRadius,
-                    npc.facing);
+                    npc.character.position, waypoints, target_wp, arrival, npc.facing);
+                if (span > 1.0e-4F && npc.ai.state == gameplay::NpcState::Patrol)
+                {
+                    const auto& target = waypoints[plan.waypoint];
+                    const float distance = std::hypot(target.x - npc.character.position.x,
+                        target.y - npc.character.position.y);
+                    constexpr float min_leg_seconds = 1.0F;
+                    // A guard returning from a chase can still close a long gap.
+                    if (distance <= span + arrival)
+                        move_speed = std::min(move_speed, (span - 2.0F * arrival) / min_leg_seconds);
+                }
                 npc.patrol_to_b = (plan.waypoint == 1U);
                 npc.facing = plan.facing;
                 desired_move = plan.move;
@@ -4992,12 +5019,12 @@ private:
 
             const float npc_query_pad =
                 kMissionPlayerColliderRadius + (kMissionNpcMoveSpeed * dt) + 8.0F;
-            QueryNearbyTriangles(npc.character.position, npc_query_pad);
+            QueryActorTriangles(npc.character, npc_query_pad, dt);
 
             gameplay::CharacterControllerParams npc_params{};
             npc_params.radius = kMissionPlayerColliderRadius;
-            npc_params.move_speed = kMissionNpcMoveSpeed;
-            npc_params.gravity = nearby_triangles_.empty() ? 0.0F : 30.0F;
+            npc_params.move_speed = move_speed;
+            npc_params.gravity = bvh_.empty() ? 0.0F : kMissionActorGravity;
             npc_params.jump_speed = 0.0F;
 
             const gameplay::CharacterInput npc_input{
@@ -5324,7 +5351,12 @@ private:
     std::vector<gameplay::CoverSegment> cover_segments_;
     std::vector<PopCoverBox> pop_cover_boxes_;
     std::vector<MissionNpcEntry> npcs_;
-    std::array<std::optional<std::array<float, 3>>, kMaxMissionNpcs> repaired_starts_{};
+    struct PatrolRecovery
+    {
+        std::array<float, 3> start{};
+        bool repaired = false;
+    };
+    std::array<std::optional<PatrolRecovery>, kMaxMissionNpcs> patrol_recovery_{};
     std::vector<MissionTriggerEntry> triggers_;
     std::vector<MissionPickupState> pickups_;
     std::optional<gameplay::MissionGraphRuntime> mission_graph_{};
