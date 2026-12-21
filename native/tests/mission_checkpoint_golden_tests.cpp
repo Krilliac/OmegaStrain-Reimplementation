@@ -280,6 +280,80 @@ void TestStealthCoverSnapReleaseAndAuditoryAlertPropagation()
         "standing up behind LowCover exposes player to direct NPC sightline");
 }
 
+void TestExtractionWaitsForLanding()
+{
+    TacticalMissionWorld world;
+    const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(false, false)};
+    world.BuildCollisionFromSpatialMeshes(meshes);
+    world.ConfigureDefaultMissionGraph(
+        {0, 0, kMissionPlayerColliderRadius}, {0, 20, kMissionPlayerColliderRadius});
+    TacticalGameplaySession session;
+    session.Initialize({0, 0, kMissionPlayerColliderRadius});
+    const auto step = [&](const TacticalStepInput& input) {
+        return world.StepWorld(session, input, {0, 1, 0}, false);
+    };
+
+    // Cross the extraction boundary while airborne on the same tick as
+    // infiltration and neutralization. Neither trigger pass may award a win.
+    const auto entered = step({.move_forward = 1.0F, .jump_pressed = true, .step_ms = 100U});
+    Check(entered.player_jumped && !session.character.grounded &&
+              session.character.position.y > 2.0F && world.active_checkpoint_mask() == 0x3U &&
+              !entered.mission_just_completed && !session.mission_completed,
+        "airborne entry can advance infiltration but cannot complete extraction");
+    const auto airborne = world.CaptureCheckpoint(session);
+    const auto land = [&] {
+        TacticalWorldStepResult result{};
+        for (int i = 0; i < 70 && !session.character.grounded; ++i)
+        {
+            result = step({.step_ms = 16U});
+            if (session.mission_completed)
+                break;
+        }
+        Check(result.player_landed && result.mission_just_completed &&
+                  session.mission_completed && world.active_checkpoint_mask() == 0x7U,
+            "landing inside the extraction zone completes the mission exactly on contact");
+        return world.CaptureCheckpoint(session);
+    };
+    const auto finished = land();
+    Check(world.RestoreCheckpoint(session, airborne) && land() == finished,
+        "airborne extraction checkpoint replays the same landing and completion");
+
+    // A cover snap runs after physics and may have moved the player beyond
+    // the end of the floor. The pre-snap contact cannot authorize extraction.
+    auto ledge = MakeArenaSpatialMesh(true, false);
+    ledge.vertices[1].x = ledge.vertices[2].x = 20.0F;
+    for (bool lower_floor : {false, true})
+    {
+        if (lower_floor)
+        {
+            const auto n = static_cast<std::uint32_t>(ledge.vertices.size());
+            ledge.vertices.insert(ledge.vertices.end(),
+                {{20, -20, -1}, {50, -20, -1}, {50, 20, -1}, {20, 20, -1}});
+            ledge.triangles.push_back({{n, n + 1U, n + 2U}});
+            ledge.triangles.push_back({{n, n + 2U, n + 3U}});
+        }
+        TacticalMissionWorld ledge_world;
+        ledge_world.BuildCollisionFromSpatialMeshes(std::span{&ledge, 1U});
+        ledge_world.ConfigureDefaultMissionGraph(
+            {15, 0, kMissionPlayerColliderRadius}, {39, 0, kMissionPlayerColliderRadius});
+        session.Initialize({15, 0, kMissionPlayerColliderRadius});
+        const auto snapped = ledge_world.StepWorld(
+            session, TacticalStepInput{.step_ms = 16U}, {0, 1, 0}, true);
+        Check(snapped.cover_snapped && session.character.position.x > 22.0F &&
+                  !session.character.grounded && ledge_world.active_checkpoint_mask() == 0x3U &&
+                  !session.mission_completed,
+            "a cover snap past the ledge cannot reuse the previous floor for extraction");
+        if (lower_floor)
+        {
+            TacticalWorldStepResult landing{};
+            for (int i = 0; i < 30 && !session.mission_completed; ++i)
+                landing = ledge_world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false);
+            Check(landing.player_landed && landing.mission_just_completed,
+                "extraction waits until the player lands on the lower floor");
+        }
+    }
+}
+
 void TestFullThreePhaseObjectiveDagAndCampaignPersistence()
 {
     const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(false, false)};
@@ -4374,6 +4448,7 @@ int main()
 {
     TestCollisionBvhBuildWallBlockingAndHitscanOcclusion();
     TestStealthCoverSnapReleaseAndAuditoryAlertPropagation();
+    TestExtractionWaitsForLanding();
     TestFullThreePhaseObjectiveDagAndCampaignPersistence();
     TestGoldenCheckpointCaptureDivergeRestoreAndBitExactReplay();
     TestPopDrivenWorldAndCheckpointReplay();

@@ -571,7 +571,35 @@ recovery policy. The camera uses the level start direction. Both a
 legacy airborne save and a replay of the jump sequence returned to
 supported ground. A new quicksave reloaded in a separate process with
 mask 23, 100 health, 20 armor and 5/110 ammunition. The player could
-move again. A supported path to the extraction trigger remains open.
+move again. The subsequent west passage run reached the native trigger
+on supported ground.
+
+### Training extraction on landing
+
+Replaying the saved fall with lateral input exposed a second defect.
+The agent received credit for extraction while descending at 28.24
+units per second above a gap. Both local trigger checks now require
+ground contact for extraction. Infiltration and other local objectives
+keep their existing rules. Shared objective imports and restoration of
+completed missions use their existing paths.
+
+A cover snap can cross a ledge after physics. When a snap moves a
+grounded player, the controller checks support again at the destination
+with a fresh collision query. Tests cover empty space, a floor one unit
+below the snap, entering the zone during a jump, landing and replay.
+
+A continuous sequence of walking and jumping from the Intel Relay slot
+went west through the lower passage and past the sandbags. At 77,920 ms
+the player was inside the zone and airborne with three objectives.
+At 77,968 ms the player landed with 1.600 units of floor clearance at
+the collider center. The mask advanced from 23 to 31 and the debrief
+showed rank A, four objectives and one bonus. A fresh process reopened
+the completed slot and started TORONTO1 with the same agent.
+
+The landing is about 28 units below the marker and within the existing
+32-unit vertical allowance. No trigger, map surface or mission target
+moved. This verifies a path through the native level. The intended
+console route and objective geometry remain unverified.
 
 ### Spacing between guards in the lower yard
 
@@ -1270,11 +1298,12 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Training extraction | An unsupported fall completed the mission. The initial check missed a snap over a lower floor. Walk-only search stopped at a barrier. | Rechecked controller contact after moved cover snaps and required grounded extraction. Replayed both the failed shortcut and the lower passage with jumps. |
 | 2026-12-21 | Mounted fall | Seven checkpoint checks and four flat-session checks failed on the old controller. Initial review found false jump contact and possible tunneling on extreme falls. The first recovery faced a wall. | Validated contact and bounded fall speed. Rechecked saved falls at -125 and -1000. Used the refined spawn and camera direction. Verified a fresh reload and movement. |
 | 2026-12-21 | Training survey | The opaque-only visual sample contained zero faces. | Rechecked all material types against the collision grid and confirmed the gap. No surfaces were added. |
 | 2026-12-21 | Debrief damage | One Training slot showed 88 HP in Enhanced and 88% in VanillaDisc. The first local comparison used the wrong next-mission frame index. | Corrected both labels and checked the 128-point case. Regenerated the comparison with the captured frame and verified all seven views. |
 | 2026-12-21 | Release rebuild | Missing Ninja dependency records triggered recompilation. LNK1104 reported the content service object missing during the first library link. | Built the library serially after the object finished, then linked the remaining targets with two jobs. The dependency audit found 1,117 object records and zero foreign dependencies. The original record loss remains unexplained. |
-| 2026-12-21 | Training stairs | Empty local collision results coincided with a grounded agent descending at 1.36 units per second while idle. | Idle drift fixed. The former route relied on false ground contact. A supported extraction route remains open. |
+| 2026-12-21 | Training stairs | Empty local collision results coincided with a grounded agent descending at 1.36 units per second while idle. | Idle drift fixed. The former route relied on false ground contact. A later run reached the zone through the west passage. |
 | 2026-12-21 | Offline debrief | The time was presented as a new campaign record and medals overlapped. Review found the Vanilla compositor still supplied a fallback time. | Corrected both presentations. The mounted slot was reopened in a separate process. |
 | 2026-12-21 | Extraction verification | The walk-only search stopped at the stairs. The old probe rejected a completed mission’s frozen timer. A redundant 626-step rebuild was stopped. MSVC initially treated an object as source. | Used normal jumps, checked the frozen timer on reload and passed the renderer object directly to the linker. The subsequent Release rebuild verified the final Vanilla change. |
 | 2026-12-21 | Yard overlap | Stationary overlap failed on a floor and in the empty diagnostic scene. The first correction moved a middle guard into a previously clear neighbour. | Resolved. A final swept contact check fixed the three-guard regression. Wall, ledge, long-step, separate-deck, defeated-guard and checkpoint tests also passed. |

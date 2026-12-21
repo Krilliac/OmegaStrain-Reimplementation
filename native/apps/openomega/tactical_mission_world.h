@@ -1199,10 +1199,7 @@ public:
             {
                 // A broadphase candidate can be a wall or a floor well below
                 // the feet. Confirm contact before trusting a saved jump flag.
-                auto probe = pre_step_character;
-                probe.position.z -= 0.01F;
-                pre_step_character.grounded = gameplay::StepCharacter(
-                    probe, {}, player_params, nearby_triangles_, 0.0F).grounded;
+                pre_step_character.grounded = HasPlayerGroundContact(pre_step_character);
             }
             player_params.move_speed = kTacticalBaseMoveSpeed * stance_scale * magnitude;
             player_params.gravity = player_gravity;
@@ -1238,6 +1235,14 @@ public:
                 session.character.position.x - pre_step_character.position.x,
                 session.character.position.y - pre_step_character.position.y};
             UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+            // A cover snap can carry the player beyond the previous floor.
+            // Refresh the candidates at the destination before trusting contact.
+            if (result.cover_snapped && session.character.grounded && !bvh_.empty() &&
+                session.character.position != last_player_position_)
+            {
+                QueryNearbyTriangles(session.character.position, player_query_pad);
+                session.character.grounded = HasPlayerGroundContact(session.character);
+            }
         }
         last_player_position_ = session.character.position;
 
@@ -3857,6 +3862,14 @@ private:
         return false;
     }
 
+    [[nodiscard]] bool HasPlayerGroundContact(gameplay::CharacterState probe) const noexcept
+    {
+        gameplay::CharacterControllerParams params{};
+        params.radius = kMissionPlayerColliderRadius;
+        probe.position.z -= 0.01F;
+        return gameplay::StepCharacter(probe, {}, params, nearby_triangles_, 0.0F).grounded;
+    }
+
     void QueryNearbyTriangles(const asset::Float3IR& center, const float pad,
         const float extra_below = 0.0F)
     {
@@ -5152,15 +5165,17 @@ private:
         UpdateDangerLevel(threat_target, dt);
     }
 
-    void EvaluateActiveTriggers(const asset::Float3IR& player_pos) noexcept
+    void EvaluateActiveTriggers(const gameplay::CharacterState& player) noexcept
     {
         if (!mission_graph_.has_value())
             return;
 
+        const auto& player_pos = player.position;
         for (MissionTriggerEntry& trigger : triggers_)
         {
             if (trigger.triggered)
                 continue;
+
             const auto state = mission_graph_->StateOf(trigger.objective_id);
             if (!state.has_value() || *state != gameplay::MissionObjectiveState::Active)
                 continue;
@@ -5173,6 +5188,10 @@ private:
             if (std::isfinite(horiz_dist) && horiz_dist <= trigger.radius &&
                 std::fabs(dz) <= vertical_limit)
             {
+                // Keep the zone armed while jumping or falling through it.
+                if (trigger.objective_id == kMissionExtractObjectiveId && !player.grounded)
+                    continue;
+
                 trigger.triggered = true;
                 (void)mission_graph_->NotifyZoneReached(trigger.zone_id);
                 (void)mission_graph_->NotifyInteracted(trigger.zone_id);
@@ -5205,7 +5224,7 @@ private:
             }
         }
 
-        EvaluateActiveTriggers(session.character.position);
+        EvaluateActiveTriggers(session.character);
 
         if (const auto neutralize_state = mission_graph_->StateOf(kMissionNeutralizeObjectiveId);
             neutralize_state.has_value() &&
@@ -5215,7 +5234,7 @@ private:
             (void)mission_graph_->NotifyGroupEliminated(kMissionHostileGroupId);
             // Re-evaluate triggers in case a downstream stage became active while the
             // player is already standing inside its zone.
-            EvaluateActiveTriggers(session.character.position);
+            EvaluateActiveTriggers(session.character);
         }
 
         (void)mission_graph_->Step(dt);
