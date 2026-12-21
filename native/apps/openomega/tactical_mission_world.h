@@ -4753,6 +4753,11 @@ private:
                 }
             }
 
+            // Stop for a suppressive shot at weapon range, then close the
+            // remaining gap during cooldown. Once close enough to deal
+            // damage, hold position through the whole firing cycle.
+            const float hold_range = npc.weapon.cooldown_seconds > 0.0F
+                ? kMissionNpcDirectHitRange : kMissionNpcWeaponRange;
             asset::Float3IR desired_move{};
             if (npc.cover_box_index >= 0)
             {
@@ -4775,7 +4780,9 @@ private:
                     desired_move = plan.move;
                 }
             }
-            else if (gameplay::NpcHoldsPositionToAim(npc.ai.state, sees_player))
+            else if (gameplay::NpcHoldsPositionToAim(npc.ai.state, sees_player) &&
+                     (npc.ai.state != gameplay::NpcState::Chasing ||
+                         npc.distance_squared_to(session.character.position) <= hold_range * hold_range))
             {
                 const float dx = session.character.position.x - npc.character.position.x;
                 const float dy = session.character.position.y - npc.character.position.y;

@@ -1421,11 +1421,8 @@ struct OmegaAppTestAccess final
         };
         const auto fire = [&](asset::Float3IR hit) {
             rt.tracer_count = 0;
-            app.muzzle_flash_remaining_seconds_ = 0.1F;
-            app.muzzle_flash_world_pos_ = start;
-            app.SpawnNonSandboxTracer(rt, start, hit, true);
-            rt.tracers[0].pending_rifle_muzzle = true;
-            app.SpawnNonSandboxTracer(rt, npc, start, false);
+            app.SpawnNonSandboxTracer(rt, start, hit, true, OmegaApp::MountedShooter::Player);
+            app.SpawnNonSandboxTracer(rt, npc, start, false, OmegaApp::MountedShooter::Npc);
             return app.ApplyTexturedLevelSceneCamera(scene.camera).has_value();
         };
         if (!fire(end) || rt.tracers[0].pending_rifle_muzzle ||
@@ -1479,6 +1476,49 @@ struct OmegaAppTestAccess final
             return false;
         rifle.rifle_tip.reset();
         return fire(end) && rt.tracers[0].start == start && app.muzzle_flash_world_pos_ == start;
+    }
+
+    [[nodiscard]] static bool CloseCameraPreservesIncomingFire(OmegaApp& app)
+    {
+        auto& scene = *app.diagnostic_scene_presentation_;
+        auto& rt = *scene.tactical_runtime;
+        if (!SetNonSandboxAimForward(app, {0, 1, 0}) || scene.local_player_clip)
+            return false;
+        const auto p = rt.session.character.position;
+        const asset::Float3IR start{p.x, p.y + 1, p.z + 1};
+        const asset::Float3IR end{p.x, p.y + 9, p.z + 1};
+        const asset::Float3IR npc{p.x + 2, p.y + 8, p.z + 1};
+        const auto draws = [&](int beams, int flashes) {
+            if (!app.ApplyTexturedLevelSceneCamera(scene.camera))
+                return false;
+            const auto cmds = scene.draw_list.commands();
+            const auto count = [&](auto mesh) {
+                return std::count_if(cmds.begin(), cmds.end(),
+                    [mesh](const auto& cmd) { return cmd.mesh == mesh; });
+            };
+            return count(rt.tracer_mesh_handle) == beams &&
+                count(scene.muzzle_flash_mesh) == flashes;
+        };
+
+        // Simultaneous local and incoming shots. Hit/miss and weapon slot
+        // cannot identify the shooter. Rebuilding the same view must be stable.
+        rt.tracer_count = 0;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Sidearm;
+        app.SpawnNonSandboxTracer(rt, start, end, false, OmegaApp::MountedShooter::Player);
+        app.SpawnNonSandboxTracer(rt, npc, start, true, OmegaApp::MountedShooter::Npc);
+        if (!draws(1, 0) || !draws(1, 0) || rt.tracer_count != 2 ||
+            rt.tracers[0].end != end || rt.tracers[1].start != npc)
+            return false;
+        const auto cmds = scene.draw_list.commands();
+        const auto incoming = std::find_if(cmds.begin(), cmds.end(),
+            [&](const auto& cmd) { return cmd.mesh == rt.tracer_mesh_handle; });
+        if (incoming == cmds.end() || incoming->color.green != 110U)
+            return false;
+
+        // An NPC can own the flash after the previous flash expires.
+        app.muzzle_flash_remaining_seconds_ = 0.0F;
+        app.SpawnNonSandboxTracer(rt, npc, start, false, OmegaApp::MountedShooter::Npc);
+        return draws(2, 1) && app.muzzle_flash_world_pos_ == npc;
     }
 
     [[nodiscard]] static bool CrowdedFramePreservesShot(OmegaApp& app)
@@ -11453,6 +11493,8 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
 
     Check(Access::MountedShotUsesFiringPose(app),
         "Mounted shot uses the rifle pose once and preserves NPC, slot-switch and close-hit origins");
+    Check(Access::CloseCameraPreservesIncomingFire(app),
+        "Close camera hides detached local shot effects and keeps incoming beams and flashes");
     Access::ReleaseDiagnosticScene(app);
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 32 teardown stops co-op runner and releases all GPU meshes with zero leaks");

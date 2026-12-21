@@ -1796,6 +1796,8 @@ private:
         std::uint64_t completed_steps = 0U;
     };
 
+    enum class MountedShooter : std::uint8_t { Player, Npc };
+
     struct DiagnosticScenePresentation
     {
         std::array<runtime::RenderMeshHandle,
@@ -1984,9 +1986,11 @@ private:
                 asset::Float3IR end{};
                 float remaining_seconds = 0.0F;
                 bool hit_target = false;
+                MountedShooter shooter = MountedShooter::Player;
                 // Follows this beam through compaction until the first rendered pose.
                 bool pending_rifle_muzzle = false;
             };
+            MountedShooter flash_shooter = MountedShooter::Player;
             static constexpr std::size_t kMaxNonSandboxTracers = 8U;
             std::array<NonSandboxTracerBeam, kMaxNonSandboxTracers> tracers{};
             std::size_t tracer_count = 0U;
@@ -2629,7 +2633,7 @@ private:
     void SpawnNonSandboxTracer(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
         const asset::Float3IR& start, const asset::Float3IR& end,
-        bool hit_target) noexcept;
+        bool hit_target, MountedShooter shooter) noexcept;
     void LoadSandboxNpcActorVariants(
         DiagnosticScenePresentation& presentation) noexcept;
     void LoadSandboxSidecarWeaponCurves(

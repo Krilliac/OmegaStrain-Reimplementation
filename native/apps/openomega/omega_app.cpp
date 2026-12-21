@@ -16739,15 +16739,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             if (world_result.player_shot)
                             {
                                 const auto& shot = *world_result.player_shot;
-                                muzzle_flash_remaining_seconds_ = 0.12F;
-                                muzzle_flash_world_pos_ = shot.start;
-                                // A newer local shot supersedes any unseen pose. NPC fire
-                                // can append another beam before the next camera update.
-                                for (std::size_t i = 0; i < rt.tracer_count; ++i)
-                                    rt.tracers[i].pending_rifle_muzzle = false;
-                                SpawnNonSandboxTracer(rt, shot.start, shot.end, hit_npc_this_step);
-                                rt.tracers[rt.tracer_count - 1U].pending_rifle_muzzle =
-                                    rt.session.loadout.active_slot == gameplay::LoadoutSlot::Primary;
+                                SpawnNonSandboxTracer(rt, shot.start, shot.end, hit_npc_this_step,
+                                    MountedShooter::Player);
                             }
                         }
                         else if (world_result.player_result.dry_fire)
@@ -16803,13 +16796,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     }
                                 }
                             }
-                            SpawnNonSandboxTracer(
-                                rt, npc_origin, player_target, world_result.player_hit);
-                            if (muzzle_flash_remaining_seconds_ <= 0.0F)
-                            {
-                                muzzle_flash_remaining_seconds_ = 0.12F;
-                                muzzle_flash_world_pos_ = npc_origin;
-                            }
+                            SpawnNonSandboxTracer(rt, npc_origin, player_target,
+                                world_result.player_hit, MountedShooter::Npc);
                         }
                         if (world_result.player_hit)
                         {
@@ -17094,18 +17082,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.8F);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON FIRE");
-                            muzzle_flash_remaining_seconds_ = 0.12F;
-                            muzzle_flash_world_pos_ = asset::Float3IR{
+                            const asset::Float3IR tracer_start{
                                 .x = rt.session.character.position.x + rt.aim_forward[0U] * 1.4F,
                                 .y = rt.session.character.position.y + rt.aim_forward[1U] * 1.4F,
                                 .z = rt.session.character.position.z + 2.2F + rt.aim_forward[2U] * 1.4F,
                             };
                             const asset::Float3IR tracer_end{
-                                .x = muzzle_flash_world_pos_.x + rt.aim_forward[0U] * 24.0F,
-                                .y = muzzle_flash_world_pos_.y + rt.aim_forward[1U] * 24.0F,
-                                .z = muzzle_flash_world_pos_.z + rt.aim_forward[2U] * 24.0F,
+                                .x = tracer_start.x + rt.aim_forward[0U] * 24.0F,
+                                .y = tracer_start.y + rt.aim_forward[1U] * 24.0F,
+                                .z = tracer_start.z + rt.aim_forward[2U] * 24.0F,
                             };
-                            SpawnNonSandboxTracer(rt, muzzle_flash_world_pos_, tracer_end, false);
+                            SpawnNonSandboxTracer(rt, tracer_start, tracer_end, false, MountedShooter::Player);
                         }
                         else if (step_result.dry_fire)
                         {
@@ -21029,11 +21016,34 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             if (tactical->tracers[i].pending_rifle_muzzle)
                 pending = &tactical->tracers[i];
     auto flash_origin = muzzle_flash_world_pos_;
-    // Preserve the pass order while keeping room for live gameplay effects.
+    // Hide the local muzzle and beam with the weapon when the camera
+    // retracts. Incoming fire and the brief illumination remain visible.
+    const bool active_follow_camera = tactical && !presentation.active_pop_camera_index &&
+        tactical->mission_world &&
+        (tactical->mission_world->used_pop_player_spawn() || tactical->iso_actor_mesh_handle.valid());
+    const bool suppress_close_local_player = [&]() {
+        if (!active_follow_camera)
+            return false;
+        const auto& rt = *tactical;
+        const auto eye = ExtractCameraWorldPosition(updated_camera);
+        const auto shoulder = ComputeNonSandboxThirdPersonShoulderPivot(
+            rt.session.character.position, rt.aim_forward, &rt.mission_world->collision_bvh(),
+            1.15F + 0.40F * std::clamp(rt.cover_peek_shoulder_blend, 0.0F, 1.0F),
+            rt.camera_stance_height_offset);
+        const float arm = std::hypot(eye.x - shoulder.position.x, eye.y - shoulder.position.y);
+        return arm < MinimumVisibleFollowArm(shoulder.clamped_right_offset);
+    }();
+    const auto visible_shot = [suppress_close_local_player](MountedShooter shooter) {
+        return !suppress_close_local_player || shooter != MountedShooter::Player;
+    };
     const std::size_t flash_slots = graphics_settings_.enhanced_lighting &&
-        muzzle_flash_remaining_seconds_ > 0.0F ? 1U : 0U;
-    const std::size_t shot_slots = flash_slots +
-        (graphics_settings_.enhanced_lighting && tactical ? tactical->tracer_count : 0U);
+        muzzle_flash_remaining_seconds_ > 0.0F &&
+        (!tactical || visible_shot(tactical->flash_shooter)) ? 1U : 0U;
+    std::size_t shot_slots = flash_slots;
+    if (graphics_settings_.enhanced_lighting && tactical)
+        for (std::size_t i = 0; i < tactical->tracer_count; ++i)
+            if (visible_shot(tactical->tracers[i].shooter))
+                ++shot_slots;
     const std::size_t effect_slots = shot_slots +
         (tactical && tactical->mission_world && tactical->mission_world->active_throwable_count()
             ? tactical->visual_throwable_count : 0U);
@@ -21094,29 +21104,6 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             }
         };
         const float foot_offset = kMissionPlayerColliderRadius;
-        const bool active_follow_camera =
-            !presentation.active_pop_camera_index.has_value() &&
-            rt.mission_world != nullptr &&
-            (rt.mission_world->used_pop_player_spawn() ||
-             rt.iso_actor_mesh_handle.valid());
-        bool suppress_close_local_player = false;
-        if (active_follow_camera)
-        {
-            const asset::Float3IR cam_eye = ExtractCameraWorldPosition(updated_camera);
-            const NonSandboxShoulderPivot shoulder = ComputeNonSandboxThirdPersonShoulderPivot(
-                rt.session.character.position, rt.aim_forward,
-                &rt.mission_world->collision_bvh(),
-                1.15F + 0.40F * std::clamp(rt.cover_peek_shoulder_blend, 0.0F, 1.0F),
-                rt.camera_stance_height_offset);
-            const float dx = cam_eye.x - shoulder.position.x;
-            const float dy = cam_eye.y - shoulder.position.y;
-            const float dist_horiz = std::hypot(dx, dy);
-            if (std::isfinite(dist_horiz) &&
-                dist_horiz < MinimumVisibleFollowArm(shoulder.clamped_right_offset))
-            {
-                suppress_close_local_player = true;
-            }
-        }
         if (!suppress_close_local_player &&
             rt.iso_actor_gpu.valid() &&
             can_draw(rt.iso_actor_gpu, rt.iso_actor_gpu.hand_grip_transform.has_value(), effect_slots))
@@ -21593,10 +21580,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     }
 
     // 8-slot non-sandbox tracer streaks (Enhanced PC lazy mesh upload on first shot).
-    if (graphics_settings_.enhanced_lighting &&
-        presentation.tactical_runtime != nullptr &&
-        presentation.tactical_runtime->tracer_count > 0U &&
-        EnsureNonSandboxTracerMesh(*presentation.tactical_runtime))
+    if (shot_slots > flash_slots && tactical && EnsureNonSandboxTracerMesh(*tactical))
     {
         const auto& rt = *presentation.tactical_runtime;
         for (std::size_t ti = 0U; ti < rt.tracer_count; ++ti)
@@ -21604,6 +21588,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             if (mesh_commands.size() >= mounted_draw::Limit(flash_slots))
                 break;
             const auto& beam = rt.tracers[ti];
+            if (!visible_shot(beam.shooter))
+                continue;
             if (const auto beam_xform = MakeTracerTransform(
                     &beam == pending ? flash_origin : beam.start, beam.end, TracerMesh::MountedCube))
             {
@@ -21627,8 +21613,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     OrderActorTransparency(std::span{mesh_commands}.subspan(actor_begin));
 
     // Additive crossed-quad muzzle-flash star (Enhanced PC lazy upload on first shot).
-    if (graphics_settings_.enhanced_lighting &&
-        muzzle_flash_remaining_seconds_ > 0.0F &&
+    if (flash_slots != 0U &&
         mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame &&
         EnsureMuzzleFlashResources(presentation))
     {
@@ -35349,13 +35334,28 @@ bool OmegaApp::EnsureNonSandboxTracerMesh(
 void OmegaApp::SpawnNonSandboxTracer(
     DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
     const asset::Float3IR& start, const asset::Float3IR& end,
-    const bool hit_target) noexcept
+    const bool hit_target, const MountedShooter shooter) noexcept
 {
+    const bool local = shooter == MountedShooter::Player;
+    // Local fire takes priority in the shared flash slot. An incoming
+    // beam must not change its owner or steal a pending rifle pose.
+    if (local || muzzle_flash_remaining_seconds_ <= 0.0F)
+    {
+        muzzle_flash_remaining_seconds_ = 0.12F;
+        muzzle_flash_world_pos_ = start;
+        rt.flash_shooter = shooter;
+    }
+    if (local)
+        for (std::size_t i = 0; i < rt.tracer_count; ++i)
+            rt.tracers[i].pending_rifle_muzzle = false;
     const DiagnosticScenePresentation::NonSandboxTacticalRuntime::NonSandboxTracerBeam beam{
         .start = start,
         .end = end,
         .remaining_seconds = 0.14F,
         .hit_target = hit_target,
+        .shooter = shooter,
+        .pending_rifle_muzzle = local && rt.mission_world &&
+            rt.session.loadout.active_slot == gameplay::LoadoutSlot::Primary,
     };
     if (rt.tracer_count < rt.tracers.size())
     {

@@ -512,6 +512,44 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Guard pursuit and close-camera fire
+
+In the Training replay a guard with clear sight, no cover assignment
+and a last-seen target stayed about 79 units away for 6.144 seconds.
+It was already chasing. The previous movement rule told it to hold aim
+even where its weapon could never fire.
+
+An uncovered guard now keeps the initial alert pause, then pursues the
+last-seen position if outside weapon range. Within 28 units it can
+stop for suppressive fire. Between shots it closes to the 24-unit
+direct-hit range. Inside that range it holds its position. These checks
+use 3D distance. Cover orders retain priority. The existing line of
+sight, weapon timing and damage rules still decide whether a shot hits.
+This is a native gameplay decision. Original console timings remain
+unverified.
+
+The follow camera already hides the local weapon when forced against
+a wall. Each mounted tracer now records its shooter. The shared flash
+records its owner separately because a guard can fire while the player's
+flash is active. When the camera hides the weapon, the renderer also
+omits the player's flash sprite and tracer mesh. Light on the surrounding
+scene, incoming fire, hit feedback and the shot simulation remain active.
+
+Three paired Training encounters matched on player position, aim, ammo,
+hits, target health and selection across 53 samples. The hallway frame
+with two simultaneous shots kept the incoming beam only. Five player
+shots each at the window and in the hall no longer drew detached beams
+or flash sprites. The 16 open-camera frames remained pixel-identical.
+All 18 mounted levels matched checkpoint replay, with 17 disc UI screens
+checked and no image dump requested.
+
+In the repeated 6.144-second test the guard paused at 27.86 units, then
+closed to 23.64 during cooldown. The player kept 76 armor until the
+guard was in direct-hit range and ended with 52. The same inputs and
+checkpoint previously left the guard at 79.47 units. The revised build
+passed 18 selected Release tests and six isolated installation checks,
+including GPU smoke.
+
 ### Target indicators and cover
 
 In Training the nearest living guard was 44.55 units away and cover
@@ -1088,8 +1126,10 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
-| 2026-12-21 | Training window | At the opening opposite the sixth guard the muzzle flash appears without a visible weapon. | Open. The close-camera rule suppresses the avatar. Check local shot effects separately from incoming fire. |
-| 2026-12-21 | Distant pursuit | An uncovered Training guard held aim at about 79 units with clear sight and idle weapon timers beyond the 28-unit weapon range. | Open. Check the decision to hold position against the firing range before changing pursuit. |
+| 2026-12-21 | Guard firing pose | In the hallway the guard lowers its weapon while a just-fired tracer still extends toward the player. | Open. Check the transition from standing fire to a moving pose during cooldown. |
+| 2026-12-21 | Engagement verification | MSVC rejected a test coordinate type (C2664) and a moved camera flag fell out of scope (C2065). Listing CTest cases in a read-only shell could not open its temporary log. | Resolved. Initialized the array explicitly, shared the camera flag across draw passes, and ran CTest with writable build logs. |
+| 2026-12-21 | Training window | At the opening opposite the sixth guard the muzzle flash appears without a visible weapon. | Resolved. The new close-camera draw-list regression failed on the original renderer. With shooter tracking, the camera hides the local effects and keeps incoming shots. |
+| 2026-12-21 | Distant pursuit | An uncovered Training guard held aim at about 79 units with clear sight and idle weapon timers beyond the 28-unit weapon range. | Resolved. Four pursuit checks failed before the fix. A first attempt to close immediately to 24 units broke the existing 26-unit suppressive-fire case. Closing during cooldown passes both suites. |
 | 2026-12-20 | Guard tilt | The bottom cue switched abruptly. The first fade could leave two labels when the camera stopped. | A timed single marker fades through the fixed arrow. The held-camera replay settled at both anchors. |
 | 2026-12-20 | Training patrols | In a fresh native Training run two guards fell below the collision surface while remaining alive. After 1,800 steps guard 5 was at Z -693.63 and guard 6 at -544.45. Both were marked grounded despite negative vertical velocity. | Fixed on three measured levels. A buried-start regression failed before the repair and passed afterward. Verified Training save versions 1 through 3. |
 | 2026-12-20 | Guard waypoint | The distance label obscured the target during a pan. The first fix introduced a 269-pixel change at the left edge and the next placed the diamond over the reticle at steep pitch. | Separated the edge cue from the label and limited the gradual release to lateral movement. The original install folder was occupied, so verification used a fresh directory. |

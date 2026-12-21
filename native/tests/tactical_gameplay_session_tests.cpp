@@ -403,6 +403,121 @@ void TestRecordMissionCompletionPersistence()
     }
 }
 
+void TestUncoveredChasingNpcClosesToEffectiveFireRange()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    const auto seed = [](TacticalMissionWorld& world, TacticalGameplaySession& session, Float3IR player) {
+        session.Initialize({player.x, player.y, player.z});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius},
+            {0, 0, kMissionPlayerColliderRadius});
+        auto state = world.CaptureCheckpoint(session);
+        auto& npc = state.npcs[0];
+        npc.ai.state = omega::gameplay::NpcState::Chasing;
+        npc.ai.last_seen_player_pos = player;
+        npc.ai.has_last_seen = true;
+        npc.ai.timer = 0;
+        npc.was_alerted = true;
+        npc.facing = {1, 0, 0};
+        return world.RestoreCheckpoint(session, state);
+    };
+    const auto distance = [](const TacticalGameplaySession& session, const MissionNpcEntry& npc) {
+        return std::hypot(session.character.position.x - npc.character.position.x,
+            session.character.position.y - npc.character.position.y,
+            session.character.position.z - npc.character.position.z);
+    };
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const bool seeded = seed(world, session, {60, 0, kMissionPlayerColliderRadius});
+        Check(seeded, "distant uncovered chase fixture restores a valid last-seen target");
+        if (!seeded)
+            return;
+        const auto first = world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false);
+        Check(world.npcs()[0].ai.has_last_seen &&
+                  world.npcs()[0].ai.state == omega::gameplay::NpcState::Chasing &&
+                  world.npcs()[0].character.position.x > 0.1F &&
+                  world.npcs()[0].horizontal_speed() > 0.25F && !first.npc_fired,
+            "a visible uncovered chasing guard advances instead of aiming from beyond weapon range");
+        bool reached = false, no_distant_fire = !first.npc_fired;
+        bool suppressed = false, advanced_during_cooldown = false;
+        for (int step = 0; step < 80; ++step)
+        {
+            const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+            const auto& npc = world.npcs()[0];
+            const float range = distance(session, npc);
+            if (range > kMissionNpcWeaponRange)
+                no_distant_fire = no_distant_fire && !result.npc_fired;
+            if (range <= kMissionNpcWeaponRange && range > kMissionNpcDirectHitRange)
+            {
+                if (result.npc_fired && !result.player_hit)
+                    suppressed = true;
+                if (suppressed && npc.weapon.cooldown_seconds > 0.0F && npc.horizontal_speed() > 0.25F)
+                    advanced_during_cooldown = true;
+            }
+            if (range <= kMissionNpcDirectHitRange)
+            {
+                reached = true;
+                break;
+            }
+        }
+        Check(no_distant_fire, "pursuit never fires while outside the twenty-eight-unit weapon gate");
+        Check(suppressed && advanced_during_cooldown && reached,
+            "the guard fires suppressively, advances during cooldown and reaches direct-hit distance");
+        bool stopped = false, engaged = false;
+        if (reached)
+        {
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false));
+            const auto stop = world.npcs()[0].character.position;
+            stopped = world.npcs()[0].horizontal_speed() < 0.01F;
+            for (int step = 0; step < 25; ++step)
+            {
+                const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+                const auto& npc = world.npcs()[0];
+                stopped = stopped && std::hypot(npc.character.position.x - stop.x,
+                    npc.character.position.y - stop.y) < 0.01F;
+                engaged = engaged || (result.npc_fired && result.player_hit);
+                if (engaged)
+                    break;
+            }
+        }
+        Check(stopped && engaged,
+            "inside direct-hit distance the guard stops and completes a damaging return-fire cycle");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const bool seeded = seed(world, session, {20, 0, kMissionPlayerColliderRadius});
+        Check(seeded, "near uncovered chase fixture restores cleanly");
+        if (!seeded)
+            return;
+        bool stationary = true, engaged = false;
+        for (int step = 0; step < 25; ++step)
+        {
+            const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+            const auto& npc = world.npcs()[0];
+            stationary = stationary && std::hypot(npc.character.position.x, npc.character.position.y) < 0.01F;
+            engaged = engaged || (result.npc_fired && result.player_hit);
+            if (engaged)
+                break;
+        }
+        Check(stationary && engaged,
+            "a guard already twenty units away keeps aiming in place and firing rather than crowding the player");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const bool seeded = seed(world, session, {20, 0, kMissionPlayerColliderRadius + 24.0F});
+        Check(seeded, "off-height chase fixture restores cleanly");
+        if (!seeded)
+            return;
+        const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+        Check(world.npcs()[0].ai.has_last_seen && world.npcs()[0].character.position.x > 0.1F &&
+                  distance(session, world.npcs()[0]) > kMissionNpcWeaponRange && !result.npc_fired,
+            "a visible guard separated vertically uses three-dimensional range and keeps pursuing without distant fire");
+    }
+}
+
 void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
 {
     TacticalMissionWorld world;
@@ -2422,6 +2537,7 @@ int main()
     TestGadgetConsumptionHealingAndDeathGuard();
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
+    TestUncoveredChasingNpcClosesToEffectiveFireRange();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestMountedPlayerShotSegments();
     TestMountedTargetLockSelection();
