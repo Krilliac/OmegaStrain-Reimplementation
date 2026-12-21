@@ -5644,7 +5644,7 @@ struct HeldWeaponDrawBinding final
         constexpr std::array<char, 8U> kMagic{'O', 'O', 'T', 'A', 'C', '0', '1', '\0'};
         for (const char c : kMagic)
             push_u8(static_cast<std::uint8_t>(c));
-        push_u32(snap.mounted_aim ? 2U : 1U);
+        push_u32(snap.mounted_aim ? 3U : 1U);
 
         push_f32(snap.character.position.x);
         push_f32(snap.character.position.y);
@@ -5681,7 +5681,14 @@ struct HeldWeaponDrawBinding final
             push_u32(item.uses_remaining);
         }
 
-        // Save NPC state vector (bounded <= kMaxMissionNpcs).
+        auto push_vec3 = [&](const asset::Float3IR& v) {
+            push_f32(v.x);
+            push_f32(v.y);
+            push_f32(v.z);
+        };
+        // Mounted v3 includes the dynamic state needed to resume the same encounter.
+        if (snap.npcs.size() > kMaxMissionNpcs)
+            return std::nullopt;
         const std::uint32_t npc_count = static_cast<std::uint32_t>(
             std::min<std::size_t>(snap.npcs.size(), kMaxMissionNpcs));
         push_u32(npc_count);
@@ -5696,6 +5703,26 @@ struct HeldWeaponDrawBinding final
             push_u8(n.defeated ? 1U : 0U);
             push_u8(n.was_alerted ? 1U : 0U);
             push_u8(static_cast<std::uint8_t>(n.ai.state));
+            if (snap.mounted_aim)
+            {
+                if (n.id != i + 1U || !TacticalMissionWorld::IsValidNpcSnapshot(n))
+                    return std::nullopt;
+                push_u32(n.id);
+                push_vec3(n.character.velocity);
+                push_u8(n.character.grounded);
+                push_vec3(n.facing);
+                push_u8(n.patrol_to_b);
+                push_vec3(n.ai.last_seen_player_pos);
+                push_u8(n.ai.has_last_seen);
+                push_f32(n.ai.timer);
+                push_f32(n.weapon.aim_seconds);
+                push_f32(n.weapon.cooldown_seconds);
+                push_u32(static_cast<std::uint32_t>(n.cover_box_index + 1));
+                push_u8(n.in_cover);
+                push_u8(n.peeking_from_cover);
+                push_f32(n.cover_cycle_seconds);
+                push_u8(n.burst_shots_remaining);
+            }
         }
 
         const std::uint32_t pickup_count = static_cast<std::uint32_t>(
@@ -5816,7 +5843,7 @@ struct HeldWeaponDrawBinding final
             return false;
     }
     std::uint32_t version = 0U;
-    if (!read_u32(version) || (version != 1U && version != 2U))
+    if (!read_u32(version) || (version < 1U || version > 3U))
         return false;
 
     TacticalWorldSnapshot decoded = snap;
@@ -5882,47 +5909,64 @@ struct HeldWeaponDrawBinding final
         }
     }
 
-    for (MissionNpcEntry& npc_entry : decoded.npcs)
-    {
-        npc_entry.cover_box_index = -1;
-        npc_entry.in_cover = false;
-        npc_entry.peeking_from_cover = false;
-        npc_entry.cover_cycle_seconds = 0.0F;
-        npc_entry.burst_shots_remaining = 0U;
-    }
+    auto read_vec3 = [&](asset::Float3IR& v) {
+        return read_f32(v.x) && read_f32(v.y) && read_f32(v.z);
+    };
+    auto read_flag = [&](bool& flag) {
+        std::uint8_t value = 0U;
+        if (!read_u8(value) || value > 1U)
+            return false;
+        flag = value != 0U;
+        return true;
+    };
     std::uint32_t npc_count = 0U;
-    if (!read_u32(npc_count) || npc_count > kMaxMissionNpcs)
+    if (!read_u32(npc_count) || npc_count > kMaxMissionNpcs ||
+        (destination && version >= 3U && npc_count != decoded.npcs.size()))
         return false;
     for (std::uint32_t i = 0U; i < npc_count; ++i)
     {
-        float nx = 0.0F;
-        float ny = 0.0F;
-        float nz = 0.0F;
-        float nhp = 0.0F;
-        std::uint8_t nalive = 0U;
-        std::uint8_t ndef = 0U;
-        std::uint8_t nalert = 0U;
-        std::uint8_t nstate = 0U;
-        if (!read_f32(nx) || !read_f32(ny) || !read_f32(nz) || !read_f32(nhp) ||
-            !read_u8(nalive) || !read_u8(ndef) || !read_u8(nalert) || !read_u8(nstate))
-        {
-            return false;
-        }
+        // Keep level data only. Older slots lack movement, awareness and weapon timers.
+        MissionNpcEntry n{};
+        n.id = i + 1U;
         if (i < decoded.npcs.size())
         {
-            decoded.npcs[i].character.position = {.x = nx, .y = ny, .z = nz};
-            decoded.npcs[i].health.hitpoints = nhp;
-            decoded.npcs[i].health.alive = (nalive != 0U);
-            decoded.npcs[i].defeated = (ndef != 0U);
-            decoded.npcs[i].was_alerted = (nalert != 0U);
-            if (nstate <= static_cast<std::uint8_t>(gameplay::NpcState::Searching))
-                decoded.npcs[i].ai.state = static_cast<gameplay::NpcState>(nstate);
-            decoded.npcs[i].cover_box_index = -1;
-            decoded.npcs[i].in_cover = false;
-            decoded.npcs[i].peeking_from_cover = false;
-            decoded.npcs[i].cover_cycle_seconds = 0.0F;
-            decoded.npcs[i].burst_shots_remaining = 0U;
+            const auto& spawn = decoded.npcs[i];
+            if (destination && version >= 3U && n.id != spawn.id)
+                return false;
+            n.patrol_a = spawn.patrol_a;
+            n.patrol_b = spawn.patrol_b;
+            n.weapon_params = spawn.weapon_params;
         }
+        std::uint8_t state = 0U;
+        if (!read_vec3(n.character.position) || !read_f32(n.health.hitpoints) ||
+            !read_flag(n.health.alive) || !read_flag(n.defeated) || !read_flag(n.was_alerted) ||
+            !read_u8(state) || state > static_cast<std::uint8_t>(gameplay::NpcState::Searching))
+            return false;
+        n.ai.state = static_cast<gameplay::NpcState>(state);
+        if (version >= 3U)
+        {
+            std::uint32_t id = 0U;
+            std::uint32_t cover = 0U;
+            if (!read_u32(id) || id != n.id || !read_vec3(n.character.velocity) ||
+                !read_flag(n.character.grounded) || !read_vec3(n.facing) ||
+                !read_flag(n.patrol_to_b) || !read_vec3(n.ai.last_seen_player_pos) ||
+                !read_flag(n.ai.has_last_seen) || !read_f32(n.ai.timer) ||
+                !read_f32(n.weapon.aim_seconds) || !read_f32(n.weapon.cooldown_seconds) ||
+                !read_u32(cover) || cover > 32768U || !read_flag(n.in_cover) ||
+                !read_flag(n.peeking_from_cover) || !read_f32(n.cover_cycle_seconds) ||
+                !read_u8(n.burst_shots_remaining))
+                return false;
+            n.cover_box_index = static_cast<std::int16_t>(static_cast<int>(cover) - 1);
+            if (!TacticalMissionWorld::IsValidNpcSnapshot(n))
+                return false;
+        }
+        else
+        {
+            n.character.grounded = true;
+            n.facing = TacticalMissionWorld::PatrolFacing(n.patrol_a, n.patrol_b);
+        }
+        if (i < decoded.npcs.size())
+            decoded.npcs[i] = n;
     }
 
     std::uint32_t pickup_count = 0U;
@@ -5980,7 +6024,7 @@ struct HeldWeaponDrawBinding final
             decoded.total_damage_taken = saved_damage_taken;
         }
     }
-    if (version == 2U)
+    if (version >= 2U)
     {
         auto& aim = decoded.mounted_aim.emplace();
         for (float& v : aim)

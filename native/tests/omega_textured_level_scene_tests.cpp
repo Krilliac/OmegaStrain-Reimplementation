@@ -8807,13 +8807,23 @@ void TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(
             static_cast<void>(world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false));
             auto advanced = world.CaptureCheckpoint(session);
             advanced.mounted_aim = std::array<float, 3>{0.8F, 0.48F, 0.36F};
+            auto& guard = advanced.npcs.front();
+            guard.character.velocity = {2, 3, 4};
+            guard.character.grounded = false;
+            guard.facing = {0, -1, 0};
+            guard.patrol_to_b = false;
+            guard.ai.last_seen_player_pos = {5, 6, 7};
+            guard.ai.has_last_seen = true;
+            guard.ai.timer = 0.3F;
+            guard.weapon.aim_seconds = 0.8F;
+            guard.weapon.cooldown_seconds = 0.514F;
             const auto bytes = Access::EncodeTacticalWorldSnapshotBlob(advanced);
             auto loaded = initial;
             Check(advanced.active_checkpoint_mask == 1U && bytes &&
                       Access::ApplyTacticalWorldSnapshotBlob(*bytes, loaded) &&
                       loaded.mission_checkpoint == advanced.mission_checkpoint &&
                       loaded.mounted_aim == advanced.mounted_aim &&
-                      loaded.triggers == advanced.triggers &&
+                      loaded.triggers == advanced.triggers && loaded.npcs == advanced.npcs &&
                       world.RestoreCheckpoint(session, loaded) &&
                       world.active_objective_stage_label() == "NEUTRALIZE",
                 "disk mission graph and triggered zone restore before the first tick");
@@ -8824,7 +8834,53 @@ void TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(
                 const auto prior = loaded;
                 Check(!Access::ApplyTacticalWorldSnapshotBlob(truncated, loaded) && loaded == prior,
                     "truncated mounted view and mission data cannot replace a valid snapshot");
+
+                // OOTAC01 has a 78-byte header through item_count, 16 bytes per
+                // item, a count, and a 20-byte base record for our one guard.
+                const std::size_t count_at = 78U + 16U * advanced.loadout.count;
+                const std::size_t id_at = count_at + 4U + 20U;
+                constexpr std::size_t extension_size = 66U;
+                Check(bytes->size() >= id_at + extension_size && (*bytes)[8] == std::byte{3},
+                    "mounted slots write the v3 NPC extension");
+                if (bytes->size() >= id_at + extension_size)
+                {
+                    for (const auto offset : {count_at, id_at, id_at + 16U})
+                    {
+                        auto corrupt = *bytes;
+                        corrupt[offset] = std::byte{255};
+                        Check(!Access::ApplyTacticalWorldSnapshotBlob(corrupt, loaded) &&
+                                  loaded == prior,
+                            "invalid NPC count, ID or grounded flag cannot alter a snapshot");
+                    }
+                    // Strip the single extension to reconstruct the v2 wire layout.
+                    auto v2 = *bytes;
+                    v2[8] = std::byte{2};
+                    v2.erase(v2.begin() + static_cast<std::ptrdiff_t>(id_at),
+                        v2.begin() + static_cast<std::ptrdiff_t>(id_at + extension_size));
+                    auto fresh = initial;
+                    Check(Access::ApplyTacticalWorldSnapshotBlob(v2, fresh) &&
+                              Access::ApplyTacticalWorldSnapshotBlob(v2, loaded) &&
+                              loaded.npcs == fresh.npcs && loaded.npcs.front().patrol_to_b &&
+                              loaded.npcs.front().weapon.cooldown_seconds == 0.0F &&
+                              loaded.mounted_aim == advanced.mounted_aim &&
+                              loaded.mission_checkpoint == advanced.mission_checkpoint,
+                        "v2 restores graph and view without inheriting live patrol or weapon state");
+                }
             }
+            auto covered = advanced;
+            auto& sentry = covered.npcs.front();
+            sentry.cover_box_index = 0;
+            sentry.in_cover = true;
+            sentry.peeking_from_cover = true;
+            sentry.cover_cycle_seconds = 0.25F;
+            sentry.burst_shots_remaining = 1U;
+            const auto cover_bytes = Access::EncodeTacticalWorldSnapshotBlob(covered);
+            Check(cover_bytes && Access::ApplyTacticalWorldSnapshotBlob(*cover_bytes, loaded) &&
+                      loaded.npcs == covered.npcs && !world.RestoreCheckpoint(session, loaded),
+                "NPC cover and burst survive disk, but the destination must contain that cover");
+            sentry.weapon.cooldown_seconds = -1.0F;
+            Check(!Access::EncodeTacticalWorldSnapshotBlob(covered),
+                "invalid NPC timers cannot enter a mounted save");
             advanced.mounted_aim = std::array<float, 3>{0, 0, 0};
             Check(!Access::EncodeTacticalWorldSnapshotBlob(advanced),
                 "zero-length mounted view is rejected");

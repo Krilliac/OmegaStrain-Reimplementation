@@ -333,8 +333,10 @@ With a keyboard, use F6 and F7 in play or in the prompt.
 There is one PC slot per recognized level and confirmed profile/character
 pair. A direct diagnostic launch without an active profile has its own
 guest slot. The checkpoint includes the mission graph, player, camera,
-inventory, cover state, triggers and NPCs. Active projectiles, tracers,
-sounds, held inputs and diagnostic counters do not resume.
+inventory, triggers and NPCs. NPCs retain their patrol direction, awareness,
+weapon timing and use of cover. The player resumes outside cover on a disk
+load. Active projectiles, tracers, sounds, held inputs and diagnostic
+counters do not resume.
 
 **NO PC CHECKPOINT** means this slot is empty. **CHECKPOINT INCOMPATIBLE**
 or **CHECKPOINT UNAVAILABLE** leaves the scene in place. **SAVED IN SESSION
@@ -767,11 +769,12 @@ Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
   caption confirmation and cancelling cleanly on window focus loss or
   controller disconnect.
 
-Mounted mission saves now keep the current objectives and look direction.
-Older mounted slots recover objective progress from their saved checkpoint
-bits. They do not contain a look direction. Saving again writes the new
-tactical payload, which older builds cannot read. Use a different slot if
-you need to keep a save for an earlier build.
+Mounted mission saves use tactical format version 3. Version 2 keeps the
+objectives and look direction. Version 1 recovers objectives from checkpoint
+bits and has no saved view. Both older versions load with default patrol
+direction, awareness timers, weapon timing and NPC cover because those
+fields were never saved. Older builds cannot read version 3. Use a separate
+PC data directory to keep your previous save playable on an older build.
 
 ### Co-Op LAN Lobby (`Shift+F2`) & Live Squad Telemetry
 

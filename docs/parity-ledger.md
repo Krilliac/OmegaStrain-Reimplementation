@@ -475,8 +475,8 @@ next game tick could activate the same trigger again. Saving outside
 the zone reproduced the loss. The checkpoint bits went from 17 to 16
 and the player returned to BREACH with the bonus and ammo intact.
 
-The OOTAC01 tactical payload now uses version 2 when a mounted view is
-present. It carries the aim direction independently of spawn yaw, the
+Version 2 of the OOTAC01 tactical payload introduced the mounted view.
+It carries the aim direction independently of spawn yaw, the
 mission graph snapshot including its topology fingerprint, and trigger
 identities and flags. The destination world validates the graph before
 publication. The in-session checkpoint also carries the saved look
@@ -491,6 +491,26 @@ turning, moving, restoring via F7 and reopening in a separate process
 retained the new view, stage and ammo. Nine malformed test records left
 the live state unchanged. A mismatched Training graph also left an
 active Toronto scene intact before a valid cross-level load succeeded.
+
+### Resuming a mounted encounter
+
+Saving mid-fight in Training and comparing F7 to reopening the PC slot at
+25,536 ms exposed differences in three of nine enemies. One faced the
+opposite direction, one was 6.144 world units away from its expected
+position, and the closest guard had lost 0.514 seconds of weapon cooldown.
+
+Mounted version 3 adds 66 bytes per NPC for ID, velocity, grounding, facing,
+patrol direction, last sighting and awareness timer, weapon timing, cover
+and burst state. Patrol endpoints and weapon parameters come from the
+destination level. Ordered IDs and record counts must match the mounted
+world. Older records use spawn defaults for missing NPC fields. The
+in-memory copy still includes player cover. A disk load clears player cover.
+
+A new save made after opening a version 2 Training slot matched the F7
+replay for all nine NPCs at 25,536, 25,680 and 25,840 ms. The comparison
+covered the recorded position, facing, patrol direction, velocity, AI,
+health, weapon and cover fields. The original encounter took five hits
+and changed the waypoint from 22 m to 118 m with eight survivors.
 
 ### Mounted rifle fire
 
@@ -900,6 +920,8 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Near-wall shot | With a wall at x=4 a target at x=9 took 22 damage while one at x=3 took none. Without the wall both took 22. | Open. Reproduced with a controlled mounted sight probe. |
+| 2026-12-20 | NPC checkpoint continuity | Three guards diverged between F7 and a restart from the same Training checkpoint. | Fixed in mounted v3. Nine NPCs matched at all three replay times. |
 | 2026-12-20 | Mounted checkpoint progress | Loading a standalone slot discarded the objective mask. Saving away from the first trigger exposed a Stage 2 to Stage 1 regression. | Fixed for current and legacy mounted graphs. Verified an old save, a new save and a cross-level load. |
 | 2026-12-20 | Mounted checkpoint view | F7 kept the intervening look direction. Restarting used the spawn angle. | New checkpoints restore saved yaw and pitch independently of spawn yaw. Older slots never stored the direction. |
 | 2026-12-20 | Training camera | An NPC crossed the camera and hid the player at the doorway. | Improved in the matched replay using a foreground fade. The remaining 49 gameplay samples matched byte for byte. |

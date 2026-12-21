@@ -478,6 +478,74 @@ public:
 
     void ClearNpcs() noexcept { npcs_.clear(); }
 
+    [[nodiscard]] static asset::Float3IR PatrolFacing(
+        const std::array<float, 3>& start, const std::array<float, 3>& end) noexcept
+    {
+        const float dx = end[0] - start[0];
+        const float dy = end[1] - start[1];
+        const float length = std::hypot(dx, dy);
+        if (std::isfinite(length) && length > 1.0e-4F)
+            return {.x = dx / length, .y = dy / length, .z = 0.0F};
+        return {.x = 1.0F, .y = 0.0F, .z = 0.0F};
+    }
+
+    // Level-independent checks also run when parsing a slot before mounting its level.
+    [[nodiscard]] static bool IsValidNpcSnapshot(const MissionNpcEntry& npc) noexcept
+    {
+        if (npc.id == 0U || !IsValidNpcState(npc.ai.state))
+            return false;
+        if (!IsFiniteFloat3(npc.character.position) || !IsFiniteFloat3(npc.character.velocity) ||
+            !IsFiniteFloat3(npc.facing) || !IsFiniteFloat3(npc.ai.last_seen_player_pos) ||
+            !IsFiniteArray3(npc.patrol_a) || !IsFiniteArray3(npc.patrol_b))
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.ai.timer) || npc.ai.timer < 0.0F)
+            return false;
+        if (!std::isfinite(npc.health.hitpoints) || npc.health.hitpoints < 0.0F)
+            return false;
+        if (!std::isfinite(npc.weapon.aim_seconds) || npc.weapon.aim_seconds < 0.0F ||
+            !std::isfinite(npc.weapon.cooldown_seconds) || npc.weapon.cooldown_seconds < 0.0F)
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.weapon_params.damage) || npc.weapon_params.damage < 0.0F ||
+            !std::isfinite(npc.weapon_params.aim_up_seconds) ||
+            npc.weapon_params.aim_up_seconds < 0.0F ||
+            !std::isfinite(npc.weapon_params.cooldown_seconds) ||
+            npc.weapon_params.cooldown_seconds < 0.0F)
+        {
+            return false;
+        }
+        if (npc.defeated && npc.health.alive)
+            return false;
+        if (!npc.defeated && !npc.health.alive)
+            return false;
+        if (npc.health.alive && !(npc.health.hitpoints > 0.0F))
+            return false;
+        if (!npc.health.alive && npc.health.hitpoints != 0.0F)
+            return false;
+        if (npc.cover_box_index < -1)
+            return false;
+        if (npc.cover_box_index < 0 && (npc.in_cover || npc.peeking_from_cover))
+            return false;
+        if (!npc.in_cover && npc.peeking_from_cover)
+            return false;
+        if (npc.defeated &&
+            (npc.cover_box_index != -1 || npc.in_cover || npc.peeking_from_cover))
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.cover_cycle_seconds) || npc.cover_cycle_seconds < 0.0F ||
+            npc.cover_cycle_seconds > kMissionNpcCoverCycleDurationSeconds)
+        {
+            return false;
+        }
+        if (npc.burst_shots_remaining > kMissionNpcCoverBurstShots)
+            return false;
+        return true;
+    }
+
     void AddPatrolNpc(
         const std::array<float, 3> start,
         const std::array<float, 3> patrol_end,
@@ -492,16 +560,6 @@ public:
             (std::isfinite(max_health) && max_health > 0.0F) ? max_health : 100.0F;
 
         const asset::Float3IR start_f = ToFloat3(clean_start);
-        const asset::Float3IR end_f = ToFloat3(clean_end);
-        asset::Float3IR initial_facing{.x = 1.0F, .y = 0.0F, .z = 0.0F};
-        const float dx = end_f.x - start_f.x;
-        const float dy = end_f.y - start_f.y;
-        const float horiz_len = std::hypot(dx, dy);
-        if (std::isfinite(horiz_len) && horiz_len > 1.0e-4F)
-        {
-            initial_facing = {.x = dx / horiz_len, .y = dy / horiz_len, .z = 0.0F};
-        }
-
         MissionNpcEntry entry{};
         entry.id = static_cast<std::uint32_t>(npcs_.size() + 1U);
         entry.character.position = start_f;
@@ -509,7 +567,7 @@ public:
         entry.character.grounded = true;
         entry.ai = {};
         entry.health = gameplay::HealthState{.hitpoints = clean_health, .alive = true};
-        entry.facing = initial_facing;
+        entry.facing = PatrolFacing(clean_start, clean_end);
         entry.patrol_a = clean_start;
         entry.patrol_b = clean_end;
         entry.patrol_to_b = true;
@@ -1652,8 +1710,13 @@ public:
 
         for (const MissionNpcEntry& npc : snapshot.npcs)
         {
-            if (!IsValidNpcEntry(npc))
+            if (!IsValidNpcSnapshot(npc))
                 return false;
+            if (npc.cover_box_index >= 0 &&
+                static_cast<std::size_t>(npc.cover_box_index) >= pop_cover_boxes_.size())
+            {
+                return false;
+            }
         }
         for (const MissionTriggerEntry& trigger : snapshot.triggers)
         {
@@ -2050,67 +2113,6 @@ private:
             return true;
         }
         return false;
-    }
-
-    [[nodiscard]] bool IsValidNpcEntry(const MissionNpcEntry& npc) const noexcept
-    {
-        if (npc.id == 0U || !IsValidNpcState(npc.ai.state))
-            return false;
-        if (!IsFiniteFloat3(npc.character.position) || !IsFiniteFloat3(npc.character.velocity) ||
-            !IsFiniteFloat3(npc.facing) || !IsFiniteFloat3(npc.ai.last_seen_player_pos) ||
-            !IsFiniteArray3(npc.patrol_a) || !IsFiniteArray3(npc.patrol_b))
-        {
-            return false;
-        }
-        if (!std::isfinite(npc.ai.timer) || npc.ai.timer < 0.0F)
-            return false;
-        if (!std::isfinite(npc.health.hitpoints) || npc.health.hitpoints < 0.0F)
-            return false;
-        if (!std::isfinite(npc.weapon.aim_seconds) || npc.weapon.aim_seconds < 0.0F ||
-            !std::isfinite(npc.weapon.cooldown_seconds) || npc.weapon.cooldown_seconds < 0.0F)
-        {
-            return false;
-        }
-        if (!std::isfinite(npc.weapon_params.damage) || npc.weapon_params.damage < 0.0F ||
-            !std::isfinite(npc.weapon_params.aim_up_seconds) ||
-            npc.weapon_params.aim_up_seconds < 0.0F ||
-            !std::isfinite(npc.weapon_params.cooldown_seconds) ||
-            npc.weapon_params.cooldown_seconds < 0.0F)
-        {
-            return false;
-        }
-        if (npc.defeated && npc.health.alive)
-            return false;
-        if (!npc.defeated && !npc.health.alive)
-            return false;
-        if (npc.health.alive && !(npc.health.hitpoints > 0.0F))
-            return false;
-        if (!npc.health.alive && npc.health.hitpoints != 0.0F)
-            return false;
-        if (npc.cover_box_index < -1)
-            return false;
-        if (npc.cover_box_index >= 0 &&
-            static_cast<std::size_t>(npc.cover_box_index) >= pop_cover_boxes_.size())
-        {
-            return false;
-        }
-        if (npc.cover_box_index < 0 && (npc.in_cover || npc.peeking_from_cover))
-            return false;
-        if (!npc.in_cover && npc.peeking_from_cover)
-            return false;
-        if (npc.defeated &&
-            (npc.cover_box_index != -1 || npc.in_cover || npc.peeking_from_cover))
-        {
-            return false;
-        }
-        if (!std::isfinite(npc.cover_cycle_seconds) || npc.cover_cycle_seconds < 0.0F ||
-            npc.cover_cycle_seconds > kMissionNpcCoverCycleDurationSeconds)
-        {
-            return false;
-        }
-        if (npc.burst_shots_remaining > kMissionNpcCoverBurstShots)
-            return false;
-        return true;
     }
 
     static void ReleaseNpcCover(MissionNpcEntry& npc) noexcept
