@@ -4542,12 +4542,14 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         const auto prop_tdx = MakeDirect24Tdx(0x42U);
         const auto nested_prop_hog = MakeHog({
             {.name = "CAR_AMBULANCE.VUM", .payload = valid_vum},
-            {.name = "BAD_PROP.VUM", .payload = bad_vum},
-            {.name = "BAD_TEX.TDX", .payload = bad_vum},
+            {.name = "RETRY_PROP.VUM", .payload = bad_vum},
+            {.name = "RETRY_TEX.TDX", .payload = bad_vum},
             {.name = "PROP.TDX", .payload = prop_tdx},
         });
         const auto nested_dup_hog = MakeHog({
             {.name = "CAR_AMBULANCE.VUM", .payload = valid_vum},
+            {.name = "RETRY_PROP.VUM", .payload = valid_vum},
+            {.name = "RETRY_TEX.TDX", .payload = prop_tdx},
             {.name = "PROP.TDX", .payload = prop_tdx},
             {.name = "DOOR_GLASS.VUM", .payload = valid_vum},
         });
@@ -4576,13 +4578,16 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                 Check(bundle.has_value(), "LoadLevelObjectsBundle decodes nested OBJECTS.HOG");
                 if (bundle)
                 {
-                    Check(bundle->nested_hog_count == 2U && bundle->meshes.size() == 2U &&
-                              bundle->textures.size() == 1U && bundle->skipped_vum_count == 1U &&
+                    Check(bundle->nested_hog_count == 2U && bundle->meshes.size() == 3U &&
+                              bundle->textures.size() == 2U && bundle->skipped_vum_count == 1U &&
                               bundle->skipped_tdx_count == 1U &&
                               bundle->meshes[0].vum_name == "car_ambulance.vum" &&
-                              bundle->meshes[1].vum_name == "door_glass.vum" &&
-                              bundle->textures[0].tdx_name == "prop.tdx",
-                        "LoadLevelObjectsBundle deduplicates nested .VUM/.TDX and counts malformed skips");
+                              bundle->meshes[1].vum_name == "retry_prop.vum" &&
+                              bundle->meshes[2].vum_name == "door_glass.vum" &&
+                              bundle->textures[0].tdx_name == "prop.tdx" &&
+                              bundle->textures[1].tdx_name == "retry_tex.tdx",
+                        "LoadLevelObjectsBundle deduplicates nested .VUM/.TDX, retries malformed "
+                        "same-name entries across archives, and counts malformed skips");
                 }
                 const auto capped = obj_svc->LoadLevelObjectsBundle("TORONTO1", 0U);
                 Check(capped.has_value() && capped->meshes.empty() && capped->textures.empty() &&
@@ -4620,6 +4625,8 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                 "LoadLevelObjectsBundle enforces shared maximum_output_bytes fail-closed");
             check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_items = 2U; },
                 "LoadLevelObjectsBundle enforces shared maximum_items fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_scratch_bytes = 8U; },
+                "LoadLevelObjectsBundle enforces maximum_scratch_bytes fail-closed");
         }
         std::filesystem::remove_all(obj_root, obj_err);
 

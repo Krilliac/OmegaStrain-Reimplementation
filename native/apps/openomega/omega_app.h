@@ -8,6 +8,7 @@
 #include "level_scene_framing.h"
 #include "mounted_camera_geometry.h"
 #include "mounted_draw_budget.h"
+#include "pop_level_objects.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
@@ -1842,6 +1843,22 @@ private:
         MountedCameraGeometry camera_geometry{};
         std::vector<std::uint16_t> environment_texture_slots{};
         std::vector<mounted_draw::BatchBounds> environment_bounds{};
+        struct PlacedLevelObjectGpuMesh final
+        {
+            runtime::RenderMeshHandle mesh{};
+            std::size_t texture_slot = static_cast<std::size_t>(-1);
+            runtime::RenderMeshBlendMode blend_mode =
+                runtime::RenderMeshBlendMode::OpaqueCutout;
+            bool fog_enabled = true;
+        };
+        pop_objects::PopAclPvsIndex pop_acl_pvs{};
+        pop_objects::PopPvsQueryScratch pop_pvs_scratch{};
+        std::vector<PlacedLevelObjectGpuMesh> level_object_gpu_meshes{};
+        std::vector<runtime::RenderTextureHandle> level_object_texture_handles{};
+        std::vector<pop_objects::PlacedLevelObjectInstance> level_object_instances{};
+        std::uint32_t level_objects_loaded_count = 0U;
+        std::uint32_t level_objects_placed_count = 0U;
+        std::uint32_t level_objects_pvs_culled_count = 0U;
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.

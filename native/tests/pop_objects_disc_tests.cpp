@@ -1,5 +1,6 @@
 // Opt-in private-data aggregate structural verification for extended .POP game-object decoding
-// (NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, INL:). Skips (exit 77) unless
+// (GOB:, ACL:, NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, INL:, SND:, SKY:). Skips
+// (exit 77) unless
 // OPENOMEGA_PRIVATE_RETAIL_DATA names an ISO image or an extracted disc folder. Reads only;
 // never writes disc data.
 //

@@ -1,6 +1,7 @@
 #include "create_agent_framing.h"
 #include "support_hand.h"
 #include "mounted_draw_budget.h"
+#include "pop_level_objects.h"
 #include "ipca_ui_theme.h"
 #include "level_details_view.h"
 #include "level_scene_framing.h"
@@ -19888,6 +19889,125 @@ void TestWave65bHeadlessOffscreenAndDiagnosticSummaryJson(
 }
 } // namespace
 
+void TestPopLevelObjectsAndAclPvs()
+{
+    using namespace omega;
+    using namespace omega::app::pop_objects;
+
+    Check(QueryVisibleZones(BuildPopAclPvsIndex({}, {}), {0.0F, 0.0F, 0.0F}).fail_open,
+        "ACL PVS fails open on empty POP data");
+
+    const std::array<PopAclPvsBox, 3U> inl_boxes{{
+        {.level_id = 2U, .zone_p2 = 0U,
+         .aabb_min = {-10.0F, -10.0F, -5.0F}, .aabb_max = {10.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_p2 = 1U,
+         .aabb_min = {20.0F, -10.0F, -5.0F}, .aabb_max = {40.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_p2 = 2U,
+         .aabb_min = {100.0F, -10.0F, -5.0F}, .aabb_max = {120.0F, 10.0F, 10.0F}},
+    }};
+    // Zone 0 omits self (matches TORONTO1 p2=59) and lists zone 1 only.
+    const std::vector<std::vector<PopAclZoneRef>> acl_zones{
+        {{.level_id = 2U, .zone_p2 = 1U}},
+        {{.level_id = 2U, .zone_p2 = 0U}},
+        {},
+    };
+
+    const PopAclPvsIndex pvs_index = BuildPopAclPvsIndex(inl_boxes, acl_zones);
+    Check(pvs_index.complete && pvs_index.primary_level_id == 2U,
+        "ACL PVS builds complete index for primary level");
+    const PopPvsQueryResult inside = QueryVisibleZones(pvs_index, {0.0F, 0.0F, 0.0F});
+    Check(!inside.fail_open && inside.inl_visible.size() == 3U &&
+              inside.inl_visible[0] == 1U && inside.inl_visible[1] == 1U &&
+              inside.inl_visible[2] == 0U,
+        "ACL PVS keeps self zone even when omitted and marks ACL-listed zone visible");
+    Check(QueryVisibleZones(pvs_index, {999.0F, 0.0F, 0.0F}).fail_open,
+        "ACL PVS fails open when camera lies outside every INL box");
+
+    const std::array<PopObjectLink, 1U> hidden_link{{{2U, 2U}}};
+    const std::array<PopObjectLink, 1U> visible_link{{{2U, 1U}}};
+    const std::array<PopObjectLink, 1U> foreign_link{{{5U, 2U}}};
+    Check(!IsGobPotentiallyVisible(inside, hidden_link),
+        "ACL PVS culls GOB linked solely to non-visible primary INL");
+    Check(IsGobPotentiallyVisible(inside, visible_link),
+        "ACL PVS keeps GOB linked to visible primary INL");
+    Check(IsGobPotentiallyVisible(inside, foreign_link),
+        "ACL PVS fails open for foreign-level GOB link");
+    Check(IsGobPotentiallyVisible(inside, {}),
+        "ACL PVS fails open for unlinked GOB");
+
+    // Out-of-range ACL zone_p2 forces fail-open index (matches incomplete mappings).
+    std::array<PopAclPvsBox, 3U> bad_boxes = inl_boxes;
+    bad_boxes[2].zone_p2 = 99U;
+    Check(!BuildPopAclPvsIndex(bad_boxes, acl_zones).complete,
+        "ACL PVS marks index incomplete when any INL zone_p2 exceeds ACL count");
+
+    omega::app::mounted_draw::BatchBounds bounds{};
+    bounds.IncludeFinite({0.0F, 0.0F, 0.0F});
+    bounds.IncludeFinite({1.0F, 1.0F, 0.0F});
+    const std::array<std::string_view, 1U> mat_names{{"CRATE.TDX"}};
+    const std::array<PopBundleMeshCandidate, 1U> bundle_meshes{{
+        {.vum_name = "crate_weapon_dark.vum",
+         .local_bounds = bounds,
+         .material_names = {mat_names.begin(), mat_names.end()}},
+    }};
+    const std::array<std::string_view, 1U> bundle_tex{{"crate.tdx"}};
+    const std::array<float, 9U> id_basis{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    const std::vector<PopObjectCandidate> gobs{
+        {.name = "no_vum", .position = {1.0F, 2.0F, 3.0F}, .basis_3x3 = id_basis},
+        {.name = "CRATE_WEAPON_DARK.VUM",
+         .position = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F},
+         .basis_3x3 = id_basis},
+        {.name = "CRATE_WEAPON_DARK.VUM", .position = {5.0F, 6.0F, 7.0F},
+         .basis_3x3 = id_basis, .links = {{2U, 1U}}},
+        {.name = "CRATE_WEAPON_DARK.VUM", .position = {5.0F, 6.0F, 7.0F},
+         .basis_3x3 = id_basis, .links = {{2U, 1U}}},
+    };
+    const SelectedLevelObjectsPlan plan =
+        SelectPlacedLevelObjects(gobs, bundle_meshes, bundle_tex, 8U, 16U);
+    Check(plan.bundle_mesh_indices.size() == 1U && plan.instances.size() == 1U &&
+              plan.mesh_bundle_texture_indices[0].has_value() &&
+              *plan.mesh_bundle_texture_indices[0] == 0U &&
+              std::fabs(plan.instances[0].local_to_world.row_major[3] - 5.0F) < 1.0e-5F &&
+              std::fabs(plan.instances[0].local_to_world.row_major[7] - 6.0F) < 1.0e-5F &&
+              std::fabs(plan.instances[0].local_to_world.row_major[11] - 7.0F) < 1.0e-5F,
+        "SelectPlacedLevelObjects matches case-insensitively, skips no_vum/NaN, and deduplicates");
+    Check(RemainingObjectDrawBudget(768U) == 0U && RemainingObjectDrawBudget(760U, 4U) == 4U,
+        "RemainingObjectDrawBudget caps placed objects strictly under 768 draws");
+    Check(!IsFiniteTransform({1.0e20F, 0.0F, 0.0F}, id_basis),
+        "IsFiniteTransform rejects out-of-range finite positions before llround");
+    const std::array<float, 9U> rot90{0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    const asset::Matrix4x4IR rot_m = BuildGobLocalToWorld({10.0F, 0.0F, 0.0F}, rot90);
+    const omega::app::mounted_draw::BatchBounds rot_b =
+        TransformBounds({0.0F, 0.0F, 0.0F}, {2.0F, 0.0F, 1.0F}, rot_m);
+    Check(std::fabs(rot_b.minimum.x - 10.0F) < 1.0e-5F &&
+              std::fabs(rot_b.maximum.y - 2.0F) < 1.0e-5F,
+        "TransformBounds applies basis rotation and translation in row-major form");
+    const std::array<PopObjectLink, 2U> mixed_links{{{2U, 2U}, {2U, 1U}}};
+    Check(IsGobPotentiallyVisible(inside, mixed_links),
+        "ACL PVS keeps GOB when at least one linked primary INL is visible");
+
+    // Overlapping boundary boxes: box 0 ACL lists zone 1, box 1 ACL lists zone 2.
+    const std::array<PopAclPvsBox, 3U> boundary_boxes{{
+        {.level_id = 2U, .zone_p2 = 0U,
+         .aabb_min = {-10.0F, -10.0F, -5.0F}, .aabb_max = {10.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_p2 = 1U,
+         .aabb_min = {0.0F, -10.0F, -5.0F}, .aabb_max = {20.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_p2 = 2U,
+         .aabb_min = {30.0F, -10.0F, -5.0F}, .aabb_max = {40.0F, 10.0F, 10.0F}},
+    }};
+    const std::vector<std::vector<PopAclZoneRef>> boundary_acl{
+        {{.level_id = 2U, .zone_p2 = 1U}},
+        {{.level_id = 2U, .zone_p2 = 2U}},
+        {},
+    };
+    const PopPvsQueryResult on_boundary =
+        QueryVisibleZones(BuildPopAclPvsIndex(boundary_boxes, boundary_acl), {5.0F, 0.0F, 0.0F});
+    Check(!on_boundary.fail_open && on_boundary.inl_visible.size() == 3U &&
+              on_boundary.inl_visible[0] == 1U && on_boundary.inl_visible[1] == 1U &&
+              on_boundary.inl_visible[2] == 1U,
+        "ACL PVS expands every unique active boundary zone even if listed by another active zone");
+}
+
 int main()
 {
     TestLevelSceneFramingMath();
@@ -19934,6 +20054,7 @@ int main()
         TestMountedWristAttachment();
         TestSupportHand();
         TestMountedDrawBudget();
+        TestPopLevelObjectsAndAclPvs();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);
