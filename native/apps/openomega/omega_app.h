@@ -969,6 +969,7 @@ public:
         runtime::RenderTextureHandle texture{};
         bool procedural = false;
         bool wrist_local = false;
+        std::optional<asset::Float3IR> fore_end;
         [[nodiscard]] static bool UsesWristSpace(bool standalone_exact_rig,
             const asset::Float3IR& low, const asset::Float3IR& high) noexcept;
         content::WeaponMeshArchetype archetype = content::WeaponMeshArchetype::Unknown;

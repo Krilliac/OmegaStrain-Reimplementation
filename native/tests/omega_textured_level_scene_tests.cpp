@@ -1,4 +1,5 @@
 #include "create_agent_framing.h"
+#include "support_hand.h"
 #include "ipca_ui_theme.h"
 #include "level_details_view.h"
 #include "level_scene_framing.h"
@@ -9409,6 +9410,71 @@ void TestCreateAgentFraming()
                   widest <= 96.01F && (top < 80.1F || widest > 95.9F),
             "full yaw stays clear of labels and footer and uses the available height or width");
     }
+}
+
+void TestSupportHand()
+{
+    using namespace omega::app::support_hand;
+    Check(BlendWeight(false, true, 0.25F) == 0.25F &&
+              BlendWeight(true, false, 0.25F) == 0.75F &&
+              BlendWeight(true, true, 0.25F) == 1.0F &&
+              BlendWeight(true, false, 1.0F) == 0.0F &&
+              BlendWeight(false, false, 0.5F) == 0.0F,
+        "support follows aim entry, stance changes and aim release");
+    const std::array<Point, 4> sleeve{{
+        {0.8F, 0.20F, -0.18F}, {1.4F, 0.20F, -0.18F},
+        {0.8F, 0.40F, 0.02F}, {1.4F, 0.40F, 0.02F},
+    }};
+    const std::array<std::uint32_t, 6> faces{0, 1, 2, 2, 1, 3};
+    const auto rest = ForeEnd(sleeve, faces);
+    Check(rest && std::fabs(rest->y - 0.135F) < 0.0001F &&
+              std::fabs(rest->z + 0.08F) < 0.0001F,
+        "fore-end uses the lower edge and lateral center in wrist coordinates");
+    auto short_mesh = sleeve;
+    for (auto& p : short_mesh)
+        p.x *= 0.5F;
+    Check(!ForeEnd(short_mesh, faces) && !ForeEnd(sleeve, std::span{faces}.first<5>()) &&
+              !ForeEnd(sleeve, std::array<std::uint32_t, 3>{0, 1, 99}),
+        "short, incomplete and invalid surfaces provide no support correction");
+
+    const Point shoulder{0, 0, 0}, elbow{1, 0, 0}, wrist{1, 1, 0};
+    const Point shift{0, 0.12F, -0.21F};
+    const auto result = Solve(shoulder, elbow, wrist, shift);
+    Check(result.has_value(), "reachable support pose solves");
+    if (result)
+    {
+        const Arm arm{shoulder, elbow, *result};
+        const auto move = [&](Point p, std::uint32_t joint) {
+            Point normal{0, 0, 1};
+            arm.Apply(p, normal, omega::asset::SkinInfluenceIR{
+                .joint_indices = {joint}, .weights = {1.0F}, .used_influences = 1U});
+            Check(std::fabs(Length(normal) - 1.0F) < 0.0001F,
+                "corrected authored normal remains unit length");
+            return p;
+        };
+        const Point target = Add(wrist, shift);
+        Check(std::fabs(Length(Sub(result->elbow, shoulder)) - 1.0F) < 0.0001F &&
+                  std::fabs(Length(Sub(target, result->elbow)) - 1.0F) < 0.0001F &&
+                  Length(Sub(move(elbow, 13), move(elbow, 17))) < 0.0001F &&
+                  Length(Sub(move(wrist, 17), target)) < 0.0001F &&
+                  Length(Sub(move(wrist, 19), target)) < 0.0001F,
+            "both support segments retain length and meet at the elbow and wrist");
+        Point seam = elbow;
+        Point normal{0, 0, 1};
+        arm.Apply(seam, normal, omega::asset::SkinInfluenceIR{
+            .joint_indices = {13U, 17U}, .weights = {0.4F, 0.6F}, .used_influences = 2U});
+        Check(Length(Sub(seam, result->elbow)) < 0.0001F &&
+                  std::fabs(Length(normal) - 1.0F) < 0.0001F,
+            "a shared elbow vertex follows its two weighted segments");
+        Check(move(shoulder, 13) == shoulder && move(wrist, 20) == wrist &&
+                  move(elbow, 18) == elbow,
+            "the support shoulder, opposite wrist and trigger forearm stay fixed");
+    }
+    Check(!Solve(shoulder, elbow, wrist, {1, 0, 0}) &&
+              !Solve(shoulder, shoulder, wrist, shift) &&
+              !Solve(shoulder, elbow, wrist, {NAN, 0, 0}) &&
+              !Solve(shoulder, elbow, {2, 0, 0}, {0.1F, 0, 0}),
+        "invalid, excessive or unreachable adjustments preserve the authored pose");
 }
 
 void TestMountedWristAttachment()
@@ -19233,6 +19299,7 @@ int main()
         TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
         TestCreateAgentFraming();
         TestMountedWristAttachment();
+        TestSupportHand();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);

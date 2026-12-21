@@ -1,4 +1,5 @@
 #include "omega_app.h"
+#include "support_hand.h"
 #include "agent_name_view.h"
 #include "create_agent_framing.h"
 #include "diagnostic_actor_marker.h"
@@ -4398,7 +4399,8 @@ struct EvaluatedIsoActorBundleMesh
     const float time_seconds, const float target_height = kIsoActorNativeHeight,
     const asset::CookedAnimationClipIR* const from_clip = nullptr,
     const float from_time_seconds = 0.0F,
-    const float blend_alpha = 1.0F) noexcept
+    const float blend_alpha = 1.0F,
+    const std::optional<asset::Float3IR> fore_end = {}) noexcept
 {
     constexpr std::size_t kMaxActorVertices = 65536U;
     const asset::ModelIR& model = bundle.model;
@@ -4443,6 +4445,7 @@ struct EvaluatedIsoActorBundleMesh
             }
         }
         std::optional<asset::Matrix4x4IR> raw_hand_grip{};
+        std::optional<support_hand::Arm> support;
 
         if (model.skeleton.has_value() && !model.skeleton->joints.empty() &&
             model.skin_influences.has_value() &&
@@ -4616,6 +4619,65 @@ struct EvaluatedIsoActorBundleMesh
                     }
                 }
                 raw_hand_grip = anim_global[best_grip];
+                // Only the known paired arm topology and a verified player rifle
+                // pose may use the geometry-derived support point.
+                const auto rifle_pose = [&](const asset::CookedAnimationClipIR* pose) {
+                    const auto matches = [&](content::PlayerClipRole role) {
+                        const auto id = bundle.player_clips.Find(role);
+                        return id && *id < bundle.clips.size() && pose == &bundle.clips[*id];
+                    };
+                    return matches(content::PlayerClipRole::RifleAim) ||
+                        matches(content::PlayerClipRole::CrouchAim);
+                };
+                const float weight = support_hand::BlendWeight(
+                    use_crossfade && rifle_pose(from_clip), rifle_pose(clip),
+                    use_crossfade ? blend_alpha : 1.0F);
+                const auto& joints = model.skeleton->joints;
+                if (fore_end && best_grip == 20U && joint_count == 21U &&
+                    joints[19].parent_index == 17U && joints[17].parent_index == 13U &&
+                    joints[20].parent_index == 18U && joints[18].parent_index == 15U &&
+                    bind_global[19].row_major[3] < 0.0F && bind_global[20].row_major[3] > 0.0F &&
+                    weight > 0.0F)
+                {
+                    using namespace support_hand;
+                    Point palm{};
+                    std::size_t count = 0;
+                    for (std::size_t v = 0; v < vert_count; ++v)
+                    {
+                        const auto& inf = (*model.skin_influences)[v];
+                        const auto used = std::min<std::size_t>(inf.used_influences, inf.weights.size());
+                        for (std::size_t u = 0; u < used; ++u)
+                        {
+                            if (inf.joint_indices[u] == 19U && inf.weights[u] >= 0.95F)
+                            {
+                                palm = Add(palm, TransformPointMat4(skin_palette[19], model.mesh.positions[v]));
+                                ++count;
+                                break;
+                            }
+                        }
+                    }
+                    if (count >= 8U)
+                    {
+                        palm = Scale(palm, 1.0F / static_cast<float>(count));
+                        const auto local = TransformPointMat4(
+                            InvertAffineMat4OrIdentity(*raw_hand_grip), palm);
+                        // Retain the animation's reach along the fore-end.
+                        const Point delta{0.0F, fore_end->y - local.y, fore_end->z - local.z};
+                        const float fade = std::clamp((0.50F - Length(delta)) / 0.10F, 0.0F, 1.0F);
+                        const float reach = std::clamp(
+                            (0.25F - std::fabs(local.x - fore_end->x)) / 0.06F, 0.0F, 1.0F);
+                        if (reach > 0.0F && fade > 0.0F)
+                        {
+                            const auto shift = TransformVectorMat4(*raw_hand_grip,
+                                Scale(delta, fade * reach * weight));
+                            const auto shoulder = ExtractTranslationOrZero(anim_global[13]);
+                            const auto elbow = ExtractTranslationOrZero(anim_global[17]);
+                            const auto wrist = ExtractTranslationOrZero(anim_global[19]);
+                            if (auto sol = Solve(shoulder, elbow, wrist, shift))
+                                support = Arm{shoulder, elbow, *sol};
+                        }
+                    }
+                }
             }
 
             for (std::size_t v = 0U; v < vert_count; ++v)
@@ -4736,6 +4798,13 @@ struct EvaluatedIsoActorBundleMesh
                 ? bind_max_extent
                 : anim_max_extent;
         const float norm_scale = (max_extent > 1.0e-4F) ? (target_height / max_extent) : 1.0F;
+        if (support && bind_max_extent > 1.0e-4F &&
+            kIsoActorNativeHeight / bind_max_extent >= 0.5F &&
+            kIsoActorNativeHeight / bind_max_extent <= 2.0F)
+        {
+            for (std::size_t v = 0; v < vert_count; ++v)
+                support->Apply(skinned_positions[v], skinned_normals[v], (*model.skin_influences)[v]);
+        }
         // Keep the head and shoulder band of this pose, including crouches.
         // Accumulate it in the existing normalization pass without storing vertices.
         const float shoulder_z = 0.76F * extent_z * norm_scale;
@@ -5327,10 +5396,11 @@ struct HeldWeaponDrawBinding final
     const std::span<const runtime::RenderTextureHandle> shared_textures = {},
     const asset::CookedAnimationClipIR* const from_clip = nullptr,
     const float from_time_seconds = 0.0F,
-    const float blend_alpha = 1.0F) noexcept
+    const float blend_alpha = 1.0F,
+    const std::optional<asset::Float3IR> fore_end = {}) noexcept
 {
     auto evaluated = EvaluateIsoSkinnedActorBundleMesh(
-        bundle, clip, time_seconds, target_height, from_clip, from_time_seconds, blend_alpha);
+        bundle, clip, time_seconds, target_height, from_clip, from_time_seconds, blend_alpha, fore_end);
     if (!evaluated || evaluated->parts.empty())
         return false;
 
@@ -16907,7 +16977,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     to_clip, rt.iso_actor_pose_blend.active_time_seconds,
                                     kIsoActorNativeHeight, nullptr, {},
                                     from_clip, rt.iso_actor_pose_blend.previous_time_seconds,
-                                    blend_alpha))
+                                    blend_alpha, active_slot_idx == 0U &&
+                                        diagnostic_scene_presentation_->player_weapon_count > 0U
+                                        ? diagnostic_scene_presentation_->player_weapons[0].fore_end
+                                        : std::nullopt))
                             {
                                 rt.iso_actor_mesh_handle = rt.iso_actor_gpu.parts.front().mesh;
                             }
@@ -26888,7 +26961,10 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         kIsoActorNativeHeight / kSandboxHumanoidScale,
                         &sandbox.player_skinned_sample_vertex, {},
                         from_clip, sandbox.iso_player_pose_blend.previous_time_seconds,
-                        blend_alpha))
+                        blend_alpha, active_slot_idx == 0U &&
+                            diagnostic_scene_presentation_->player_weapon_count > 0U
+                            ? diagnostic_scene_presentation_->player_weapons[0].fore_end
+                            : std::nullopt))
                 {
                     ++sandbox.actor_skin_uploads;
                 }
@@ -34069,6 +34145,9 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                             .texture = tex_handle,
                             .procedural = false,
                             .wrist_local = wrist_local,
+                            .fore_end = wrist_local && slot_ordinal == 0U && max_x >= 1.35F
+                                ? support_hand::ForeEnd(raw_pos, wm.model.mesh.triangle_indices)
+                                : std::nullopt,
                             .archetype = wm.archetype,
                         };
                 }

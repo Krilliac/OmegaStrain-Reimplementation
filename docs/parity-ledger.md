@@ -268,7 +268,26 @@ A Toronto deployment on a disposable profile selected a standing idle,
 shouldered rifle, two-handed pistol, crouched idle, crouched rifle,
 rifle reload and forward walk. Releasing aim and stopping both selected
 the standing idle. The same 18 captures matched byte for byte after the
-review fixes. The support hand still needs a weapon alignment check.
+review fixes. Frozen-camera inspection then exposed a support-hand offset.
+
+### Rifle support hand
+
+Three auxiliary viewpoints of the same submitted pose showed lateral
+misalignment when standing and a gap below the fore-end when crouched.
+For eligible wrist-local primary meshes, intersect the fore-end once
+at upload. Use the underside and lateral center to guide the support
+palm in the trigger wrist's coordinates. This is an inferred contact
+point for the known 21-joint arm chains. Keep the weapon attachment,
+trigger hand and original root normalization intact. Reject unreachable
+poses and fade the correction across animation transitions.
+
+At 0.32 seconds in both rifle poses for both starting presets in Training
+and Toronto, all eight trigger-wrist matrices matched the uncorrected
+evaluation exactly. The mean position of strongly weighted support-hand
+vertices reached the inferred cross section within 0.001 local units.
+The four Toronto pistol views matched the prior screenshots byte for
+byte. This does not establish finger contact or prevent all clipping.
+Shared vertices use weighted pose corrections after skinning.
 
 ### Native callsign entry
 
@@ -554,6 +573,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Support arm | Review found abrupt correction loss between poses. A measurement build used an obsolete scratch header. The dependency gate caught a content-service include in the solver. | Blend both clip endpoints and test mixed elbow weights. Recompiled the measurement against the current header and verified eight pose samples. Use the runtime pose interface for skinning types. |
 | 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |
 | 2026-12-20 | Standing and aim clips | Stationary targeting looked sideways with the rifle lowered. The first matching combat clip was a backward jog. | Corrected player role reservations and checked 13 Toronto gameplay views, including aim release. |
 | 2026-12-20 | Pose coverage | Initial review caught moving aim and specific reloads being overridden. A synthetic archive borrowed temporary filenames and lost its role clips. | Added competing-action tests and stable fixture names. The reviewer rechecked selection and the corrected content suite passed. |
