@@ -471,6 +471,7 @@ def run_gpu_smoke(
     if not smoke_script.is_file():
         raise ReleaseVerificationError("tools/launch_openomega_smoke.py is unavailable")
     smoke_env = dict(base_env)
+    smoke_env["OPENOMEGA_HEADLESS"] = "1"
     smoke_env["SDL_AUDIO_DRIVER"] = "dummy"
     smoke_env["SDL_GPU_DRIVER"] = gpu_driver
     completed = subprocess.run(
@@ -480,6 +481,7 @@ def run_gpu_smoke(
             str(smoke_script),
             "--exe",
             str(extracted_exe),
+            "--diagnostic-summary",
             "--mode",
             "menu",
             "--mode",
@@ -500,8 +502,18 @@ def run_gpu_smoke(
         payload = json.loads(completed.stdout.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         raise ReleaseVerificationError("gpu smoke produced invalid JSON") from exc
-    if not isinstance(payload, dict) or not payload.get("ok"):
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
         raise ReleaseVerificationError("gpu smoke summary reported failure")
+    modes = payload.get("modes")
+    if not isinstance(modes, list) or len(modes) != 2:
+        raise ReleaseVerificationError("expected both menu and sandbox gpu smoke results")
+    for expected, result in zip(("menu", "sandbox"), modes):
+        if (not isinstance(result, dict) or result.get("mode") != expected
+                or result.get("ok") is not True):
+            raise ReleaseVerificationError(f"missing or failed {expected} gpu smoke")
+        diagnostic = result.get("diagnostic")
+        if not isinstance(diagnostic, dict) or diagnostic.get("headless") is not True:
+            raise ReleaseVerificationError(f"{expected} gpu smoke did not confirm headless mode")
     return True
 
 

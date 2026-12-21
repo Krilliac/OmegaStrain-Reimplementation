@@ -1039,6 +1039,142 @@ class NativeLevelSmokeTests(unittest.TestCase):
             self.assertNotIn("diagnostic", summary["modes"][0])
             self.assertTrue((out / "native-play-ITALY.png").is_file())
 
+    def test_explicit_agent_variant_overrides_inheritance_in_both_modes(self) -> None:
+        for mode in ("native-level", "native-play"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                exe = root / "openomega.exe"
+                exe.write_bytes(b"not executed")
+                calls: list[dict[str, object]] = []
+                metadata = {"selected_agent_variant": [1, 11], "loaded_agent_variant": [1, 11]}
+                stdout = NATIVE_LEVEL_LOG + smoke.DIAGNOSTIC_SUMMARY_PREFIX + json.dumps(metadata) + "\n"
+                with mock.patch.dict(os.environ, {"OPENOMEGA_AGENT_VARIANT": "7:9"}), \
+                        mock.patch.object(smoke.subprocess, "run",
+                            side_effect=self._runner(calls, stdout=stdout)):
+                    rc, output = self._invoke([
+                        "--exe", str(exe), "--out-dir", str(root / "out"),
+                        "--mode", mode, "--data-root", str(root), "--level", "MINSK",
+                        "--frames", "48", "--screenshot-frame", "47", "--agent-variant", "1:11",
+                    ])
+                    self.assertEqual(os.environ["OPENOMEGA_AGENT_VARIANT"], "7:9")
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(calls[0]["env"]["OPENOMEGA_AGENT_VARIANT"], "1:11")
+                self.assertEqual(calls[0]["env"]["OPENOMEGA_DIAGNOSTIC_SUMMARY"], "1")
+                self.assertEqual(json.loads(output)["modes"][0]["diagnostic"], metadata)
+                self.assertTrue((root / "out" / f"{mode}-MINSK.png").is_file())
+
+    def test_omitted_agent_variant_preserves_inheritance_without_requiring_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls: list[dict[str, object]] = []
+            with mock.patch.dict(os.environ, {"OPENOMEGA_AGENT_VARIANT": "7:9"}), \
+                    mock.patch.object(smoke.subprocess, "run", side_effect=self._runner(calls)):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-level", "--data-root", str(root), "--level", "MINSK",
+                    "--frames", "48", "--screenshot-frame", "47",
+                ])
+                self.assertEqual(os.environ["OPENOMEGA_AGENT_VARIANT"], "7:9")
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(calls[0]["env"]["OPENOMEGA_AGENT_VARIANT"], "7:9")
+            self.assertNotIn("diagnostic", json.loads(output)["modes"][0])
+
+    def test_agent_variant_requires_exact_selected_and_loaded_metadata_before_export(self) -> None:
+        summaries = [None, "broken-json", {}, {"selected_agent_variant": [1, 2]},
+            {"loaded_agent_variant": [1, 2]}]
+        for key in ("selected_agent_variant", "loaded_agent_variant"):
+            for invalid in (None, [1, 3], [True, 2], [1, 2.0], [1], [1, 2, 3], "1:2"):
+                value = {"selected_agent_variant": [1, 2], "loaded_agent_variant": [1, 2]}
+                value[key] = invalid
+                summaries.append(value)
+        for mode in ("native-level", "native-play"):
+            for summary in summaries:
+                with self.subTest(mode=mode, summary=summary), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    exe = root / "openomega.exe"
+                    exe.write_bytes(b"not executed")
+                    stdout = NATIVE_LEVEL_LOG
+                    if summary is not None:
+                        encoded = summary if isinstance(summary, str) else json.dumps(summary)
+                        stdout += smoke.DIAGNOSTIC_SUMMARY_PREFIX + encoded + "\n"
+                    with mock.patch.object(smoke.subprocess, "run",
+                            side_effect=self._runner([], stdout=stdout)):
+                        rc, output = self._invoke([
+                            "--exe", str(exe), "--out-dir", str(root / "out"),
+                            "--mode", mode, "--data-root", str(root), "--level", "MINSK",
+                            "--frames", "48", "--screenshot-frame", "47", "--agent-variant", "1:2",
+                        ])
+                    self.assertEqual(rc, 1, output)
+                    result = json.loads(output)["modes"][0]
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(len(result["errors"]), 1)
+                    self.assertIsNone(result["png_name"])
+                    self.assertFalse(any((root / "out").glob("*.png")))
+                    self.assertNotIn("diagnostic", result)
+
+    def test_invalid_agent_variant_and_mixed_modes_rejected_before_launch(self) -> None:
+        with mock.patch.object(smoke.subprocess, "run") as runner:
+            for spec in ("", "12:0", "0:12", "-1:2", "1,2", "01:2", " 1:2", "1:2 ",
+                    "١:2", "1:２", "1:2:3", "1.0:2"):
+                with self.subTest(spec=spec):
+                    rc, _ = self._invoke(["--exe", "unused.exe", "--out-dir", "unused",
+                        "--mode", "native-play", "--agent-variant", spec])
+                    self.assertEqual(rc, 2)
+            for modes in ([], ["menu"], ["sandbox"], ["native-level", "menu"],
+                    ["native-level", "native-play"]):
+                with self.subTest(modes=modes):
+                    args = ["--exe", "unused.exe", "--out-dir", "unused", "--agent-variant", "0:11"]
+                    for mode in modes:
+                        args += ["--mode", mode]
+                    self.assertEqual(self._invoke(args)[0], 2)
+            runner.assert_not_called()
+
+    def test_requested_diagnostic_summary_missing_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls: list[dict[str, object]] = []
+            with mock.patch.object(smoke.subprocess, "run",
+                    side_effect=self._runner(calls,
+                        stdout="OpenOmega native shell: rendered_frames=6\n", stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                    "--diagnostic-summary",
+                ])
+            self.assertEqual(rc, 1, output)
+            summary = json.loads(output)
+            self.assertFalse(summary["ok"])
+            self.assertEqual(summary["modes"][0]["errors"],
+                ["requested diagnostic summary missing"])
+            self.assertFalse((root / "out/native-play-ITALY.png").exists())
+
+    def test_inherited_diagnostic_summary_is_cleared_without_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "openomega.exe"
+            exe.write_bytes(b"not executed")
+            calls: list[dict[str, object]] = []
+            with mock.patch.dict(os.environ,
+                    {"OPENOMEGA_DIAGNOSTIC_SUMMARY": "1"}, clear=False), \
+                    mock.patch.object(smoke.subprocess, "run",
+                        side_effect=self._runner(calls,
+                            stdout="OpenOmega native shell: rendered_frames=6\n", stderr="")):
+                rc, output = self._invoke([
+                    "--exe", str(exe), "--out-dir", str(root / "out"),
+                    "--mode", "native-play", "--data-root", str(root),
+                    "--level", "ITALY", "--frames", "6", "--screenshot-frame", "5",
+                ])
+                self.assertEqual(os.environ["OPENOMEGA_DIAGNOSTIC_SUMMARY"], "1")
+            self.assertEqual(rc, 0, output)
+            self.assertNotIn("OPENOMEGA_DIAGNOSTIC_SUMMARY", calls[0]["env"],
+                "child inherited diagnostics without an explicit request")
+            self.assertNotIn("diagnostic", json.loads(output)["modes"][0])
+
     def test_headless_default_windowed_opt_out_and_diagnostic_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

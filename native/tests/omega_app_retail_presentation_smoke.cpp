@@ -1,6 +1,8 @@
+#include "agent_name_view.h"
 #include "opening_movie_player.h"
 #include "omega_app.h"
 #include "sdl_input_service.h"
+#include "virtual_pad_fixture.h"
 
 #include "omega/asset/frontend_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
@@ -116,6 +118,50 @@ struct OmegaAppTestAccess final
         const std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept
     {
         app.UpdateRetailFrontEndPresentation(input, pointer, elapsed);
+    }
+
+    static void ForceNextMenuComposition(OmegaApp& app) noexcept
+    {
+        app.retail_screen_has_animation_ = true;
+    }
+
+    static bool OpenStartChoice(OmegaApp& app)
+    {
+        return app.PublishCreationStart(CreationStart::Training);
+    }
+
+    static CreationStart StartChoice(const OmegaApp& app)
+    {
+        return app.creation_start_;
+    }
+
+    static const AgentNameEditor& NameEditor(const OmegaApp& app) noexcept
+    {
+        return app.creation_name_;
+    }
+
+    static bool SetTestProfile(OmegaApp& app, const runtime::InputBindingProfile& profile)
+    {
+        return app.sdl_input_ && app.sdl_input_->SetBindingProfile(profile);
+    }
+
+    static bool HasCreationDeployKey(const OmegaApp& app) noexcept
+    {
+        if (!app.input_)
+            return false;
+        for (const auto& binding : app.input_->bindings().bindings())
+        {
+            if (binding.device == runtime::InputDevice::Keyboard &&
+                binding.code == SDL_SCANCODE_F4 &&
+                binding.action == OmegaApp::kSandboxBriefingDeployAction)
+                return true;
+        }
+        return false;
+    }
+
+    static void SelectVariant(OmegaApp& app, const std::uint32_t variant) noexcept
+    {
+        app.active_agent_variant_index_ = variant;
     }
 
     [[nodiscard]] static frontend::presentation::RetailFrontEndNavState RetailNav(
@@ -579,7 +625,8 @@ private:
 // only the capability creates an otherwise identical uncomposable candidate.
 [[nodiscard]] FrontEndScreenBundle MakeRoutingBundle(
     const bool valid_capability, const bool hidden_button_ancestor = false,
-    const bool pointer_routes = false, const bool disable_first_button = false)
+    const bool pointer_routes = false, const bool disable_first_button = false,
+    const bool creation_rows = false)
 {
     FrontendVisualNodeIR root = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{
@@ -605,7 +652,7 @@ private:
         hidden.children.push_back(std::move(hidden_button));
         root_widget.children.push_back(std::move(hidden));
     }
-    FrontendWidgetIR button = MakeWidget("newagent");
+    FrontendWidgetIR button = MakeWidget(creation_rows ? "gender" : "newagent");
     button.kind = FrontendWidgetKind::Button;
     button.enabled = !disable_first_button;
     if (pointer_routes)
@@ -622,7 +669,16 @@ private:
     {
         root_widget.children.push_back(std::move(button));
     }
-    if (pointer_routes)
+    if (creation_rows)
+    {
+        for (const auto* id : {"randomize", "body", "head", "name"})
+        {
+            auto row = MakeWidget(id);
+            row.kind = FrontendWidgetKind::Button;
+            root_widget.children.push_back(std::move(row));
+        }
+    }
+    else if (pointer_routes)
     {
         FrontendWidgetIR load = MakeWidget("loadagent");
         load.kind = FrontendWidgetKind::Button;
@@ -1369,6 +1425,317 @@ void CheckPreviewOptionsRoutingBoundary()
     }
 }
 
+void CheckNamePointerAndContrast()
+{
+    using namespace omega::app;
+    AgentNameEditor editor;
+    editor.Begin();
+    AgentNameInput batch;
+    CollectNameClick(batch, 27, 153);
+    CollectNameClick(batch, 53, 153); // gap between keys
+    CollectNameClick(batch, 300, 270); // space
+    CollectNameClick(batch, 302, 353); // apply
+    editor.Apply(batch);
+    Check(!editor.open && editor.accepted.View() == "A" && batch.count == 3U,
+        "name keys use half-open bounds and Apply trims trailing space");
+    editor.Begin();
+    batch = {};
+    CollectNameClick(batch, 75, 351);
+    editor.Apply(batch);
+    Check(editor.draft.View().empty(), "name pointer deletes the last character");
+    batch = {};
+    CollectNameClick(batch, 166, 354);
+    editor.Apply(batch);
+    Check(!editor.open && editor.accepted.View() == "A", "name pointer cancels deletion");
+    editor.Begin();
+    std::vector<std::uint8_t> regular(640U * 448U * 4U);
+    auto contrast = regular;
+    DrawAgentName(regular, editor, false);
+    DrawAgentName(contrast, editor, true);
+    Check(regular != contrast && regular[(180U * 640U + 450U) * 4U + 3U] == 0U &&
+              contrast[(180U * 640U + 450U) * 4U + 3U] == 0U,
+        "contrast mode changes the editor but leaves the preview clear");
+}
+
+void CheckStartingLevels()
+{
+    using namespace omega::app;
+    using Choice = CreationStart;
+    const std::array<std::string, 4U> levels{"BELARUS1", "MINSK", "TORONTO1", "TRAINING"};
+    const auto all = std::span{levels};
+    Check(NewAgentLevel(all, Choice::Closed) == "TRAINING" &&
+              NewAgentLevel(all, Choice::Training) == "TRAINING" &&
+              NewAgentLevel(all, Choice::Campaign) == "TORONTO1",
+        "new-agent choices are independent of alphabetical discovery order");
+    Check(NewAgentLevel(all.first(3), Choice::Closed) == "TORONTO1" &&
+              NewAgentLevel(all.last(1), Choice::Closed) == "TRAINING" &&
+              NewAgentLevel(all.first(2), Choice::Closed) == "BELARUS1" &&
+              NewAgentLevel({}, Choice::Closed).empty() &&
+              NewAgentLevel(all.first(3), Choice::Training).empty() &&
+              NewAgentLevel(all.last(1), Choice::Campaign).empty(),
+        "partial mounts have a fallback but explicit choices never redirect");
+    Check(CreationStartHit(28, 159) == Choice::Training &&
+              CreationStartHit(315, 278) == Choice::Campaign &&
+              CreationStartHit(50, 320) == Choice::Closed &&
+              !CreationStartHit(315, 213) && !CreationStartHit(316, 278),
+        "offline choice hit boxes match the three displayed rows");
+}
+
+void CheckCreationGamepad(const bool keyboard_legend)
+{
+    using omega::content::FrontEndScreenKey;
+    using omega::content::PackAgentVariant;
+    namespace rt = omega::runtime;
+    omega::test::VirtualPadFixture pad;
+    auto config = rt::ParseConfigText("input.gamepad_enabled=true\n");
+    Check(pad.initialized && pad.id != 0U && config, "creation virtual pad initializes");
+    if (!pad.id || !config)
+        return;
+    auto settings = TestSettings();
+    settings.gamepad_enabled = true;
+    settings.graphics.pc_adapted_text = keyboard_legend;
+    auto app = OmegaAppTestAccess::Create(std::move(*config), settings, nullptr,
+        rt::FrontEndPresentationMode::DeveloperDiagnostics);
+    Check(app && SDL_GetGamepadFromID(pad.id) != nullptr, "creation app owns the virtual pad");
+    if (!app || !SDL_GetGamepadFromID(pad.id))
+        return;
+    const ScopedOsPointerAndFocusEventsDisabled no_os_input;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    Check(OmegaAppTestAccess::SetTestProfile(*app, rt::DefaultInputBindingProfile()),
+        "creation uses the default in-memory input profile");
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true, false, true, false, true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, FrontEndScreenKey::CreateAgent, true);
+    const auto button = [&](SDL_GamepadButton code, bool down) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
+        e.gbutton.which = pad.id;
+        e.gbutton.button = static_cast<Uint8>(code);
+        e.gbutton.down = down;
+        Check(SDL_PushEvent(&e), "virtual gamepad event enqueues");
+    };
+    const auto step = [&]() {
+        OmegaAppTestAccess::OverrideNextRunElapsed(
+            *app, OmegaAppTestAccess::FrameConfig(*app).simulation_step);
+        const auto run = app->Run(1);
+        Check(run && run->rendered_frames == 1 && !run->quit_requested,
+            "controller frame renders without quitting");
+    };
+    const auto tap = [&](SDL_GamepadButton a, SDL_GamepadButton b = SDL_GAMEPAD_BUTTON_INVALID) {
+        button(a, true);
+        if (b != SDL_GAMEPAD_BUTTON_INVALID)
+            button(b, true);
+        step();
+        button(a, false);
+        if (b != SDL_GAMEPAD_BUTTON_INVALID)
+            button(b, false);
+        step();
+    };
+    const auto at = [&](std::uint32_t row, std::uint32_t body, std::uint32_t head) {
+        const auto nav = OmegaAppTestAccess::RetailNav(*app);
+        return nav.screen == FrontEndScreenKey::CreateAgent && nav.selected == row &&
+            app->active_agent_variant_index() == PackAgentVariant(body, head);
+    };
+    constexpr auto lb = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER;
+    constexpr auto rb = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+    constexpr auto down = SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+    constexpr auto up = SDL_GAMEPAD_BUTTON_DPAD_UP;
+    tap(rb);
+    Check(at(0, 1, 0), "RB on Gender changes only the starting preset");
+    tap(lb);
+    Check(at(0, 0, 0), "LB on Gender toggles back");
+    tap(lb, rb);
+    Check(at(0, 0, 0), "opposing shoulder presses cancel");
+    tap(down, rb);
+    Check(at(1, 0, 0), "navigation wins over a simultaneous shoulder press");
+    tap(rb);
+    Check(at(1, 5, 7), "RB on Randomize steps both native selections");
+    tap(lb);
+    Check(at(1, 0, 0), "LB on Randomize reverses the native step");
+    tap(down);
+    tap(lb);
+    Check(at(2, 11, 0), "LB on Body wraps backward and preserves the head");
+    tap(rb, SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(at(2, 0, 0), "accept and a shoulder together apply the row once");
+    tap(down);
+    tap(lb);
+    Check(at(3, 0, 11), "LB on Head wraps backward and preserves the body");
+    button(rb, true);
+    step();
+    step();
+    button(rb, false);
+    step();
+    Check(at(3, 0, 0), "holding RB steps the head once");
+    tap(down);
+    tap(lb);
+    tap(rb);
+    Check(at(4, 0, 0), "shoulders on Name leave appearance unchanged");
+    const auto& name = OmegaAppTestAccess::NameEditor(*app);
+    const auto before_name = OmegaAppTestAccess::RetailFrontEndTexture(*app);
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(name.open && name.draft.View().empty(), "Name opens an empty draft");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(false, false, true, false, true));
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(name.open && name.draft.View().empty(),
+        "unpublished name input does not mutate the visible draft");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(true, false, true, false, true));
+    tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    tap(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    Check(name.draft.View() == "BA" && name.accepted.View().empty(),
+        "controller types into the draft only");
+    tap(SDL_GAMEPAD_BUTTON_WEST);
+    tap(SDL_GAMEPAD_BUTTON_START);
+    Check(!name.open && at(4, 0, 0) && name.accepted.View() == "B",
+        "controller delete and Start confirm without leaving the editor row");
+    const auto keys = [&](std::initializer_list<SDL_Scancode> list) {
+        for (auto code : list)
+        {
+            for (bool pressed : {true, false})
+            {
+                SDL_Event e{};
+                e.type = pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                e.key.scancode = code;
+                e.key.down = pressed;
+                Check(SDL_PushEvent(&e), "name key enqueues");
+            }
+        }
+        step();
+    };
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    keys({SDL_SCANCODE_Q, SDL_SCANCODE_E, SDL_SCANCODE_H, SDL_SCANCODE_F4});
+    Check(name.draft.View() == "BQEH" && at(4, 0, 0),
+        "batched typing consumes shortcut letters and suppresses deployment");
+    keys({SDL_SCANCODE_ESCAPE});
+    Check(!name.open && name.accepted.View() == "B" && at(4, 0, 0),
+        "Escape restores the previous name without leaving creation");
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    keys({SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_SPACE, SDL_SCANCODE_E, SDL_SCANCODE_C,
+        SDL_SCANCODE_H, SDL_SCANCODE_O, SDL_SCANCODE_MINUS, SDL_SCANCODE_4,
+        SDL_SCANCODE_SPACE, SDL_SCANCODE_RETURN, SDL_SCANCODE_E});
+    Check(!name.open && name.accepted.View() == "ECHO-4" && at(4, 0, 0),
+        "confirm trims spaces and ignores remaining input in that pump");
+    tap(SDL_GAMEPAD_BUTTON_SOUTH);
+    for (int i = 0; i < 5; ++i)
+        keys({SDL_SCANCODE_A, SDL_SCANCODE_A, SDL_SCANCODE_A, SDL_SCANCODE_A});
+    Check(name.draft.size == 24U && name.accepted.View() == "ECHO-4",
+        "draft is bounded by PC slot capacity");
+    tap(SDL_GAMEPAD_BUTTON_EAST);
+    Check(!name.open && name.accepted.View() == "ECHO-4" &&
+              OmegaAppTestAccess::RetailFrontEndTexture(*app) == before_name,
+        "controller cancel preserves the name and reuses the preview texture");
+    using Choice = omega::app::CreationStart;
+    Check(OmegaAppTestAccess::OpenStartChoice(*app) &&
+              OmegaAppTestAccess::StartChoice(*app) == Choice::Training,
+        "offline start opens on Training");
+    tap(down);
+    tap(lb);
+    keys({SDL_SCANCODE_Q, SDL_SCANCODE_H});
+    Check(at(4, 0, 0) && OmegaAppTestAccess::StartChoice(*app) == Choice::Campaign &&
+              name.accepted.View() == "ECHO-4",
+        "mission selection does not edit the underlying agent");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(false, false, true, false, true));
+    tap(up);
+    Check(OmegaAppTestAccess::StartChoice(*app) == Choice::Campaign,
+        "a rejected selection frame preserves the published mission");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(true, false, true, false, true));
+    tap(up);
+    Check(OmegaAppTestAccess::StartChoice(*app) == Choice::Training,
+        "D-pad Up returns to Training");
+    tap(SDL_GAMEPAD_BUTTON_EAST);
+    Check(at(4, 0, 0) && name.accepted.View() == "ECHO-4" &&
+              OmegaAppTestAccess::StartChoice(*app) == Choice::Closed &&
+              OmegaAppTestAccess::RetailFrontEndTexture(*app) == before_name,
+        "Back restores the same draft and reuses the menu texture");
+    tap(up);
+    tap(up);
+    Check(at(2, 0, 0), "D-pad navigation returns to Body");
+    auto profile = rt::DefaultInputBindingProfile();
+    const auto bound = rt::RebindAction(profile, rt::LogicalInputAction::MoveBack,
+        rt::BindingSlot::Secondary,
+        rt::NeutralControlBinding::Gamepad(rt::NeutralGamepadButton::LeftShoulder));
+    Check(bound && OmegaAppTestAccess::SetTestProfile(*app, profile),
+        "remap LB to navigation in memory");
+    tap(lb);
+    Check(at(3, 0, 0), "remapped LB navigates without a second appearance action");
+    tap(rb);
+    Check(at(3, 0, 1), "unassigned RB still adjusts the selected head");
+    // Keep the live menu but substitute an unpublishable candidate. The
+    // shoulder step must not advance the model under the previous frame.
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(false, false, true, false, true));
+    OmegaAppTestAccess::ForceNextMenuComposition(*app);
+    tap(rb);
+    Check(at(3, 0, 1) && OmegaAppTestAccess::RetailPreviewActive(*app),
+        "a refused menu upload leaves the head and focus unchanged");
+    OmegaAppTestAccess::InstallRetailBundle(*app, FrontEndScreenKey::CreateAgent,
+        MakeRoutingBundle(true, false, true, false, true));
+    tap(rb);
+    Check(at(3, 0, 2), "a new edge after recovery commits exactly once");
+    tap(rb, SDL_GAMEPAD_BUTTON_EAST);
+    Check(OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::Title &&
+              name.accepted.View().empty() &&
+              app->active_agent_variant_index() == PackAgentVariant(0U, 2U),
+        "Back and a shoulder together leave the directly opened editor without another edit");
+}
+
+void CheckCreationKeysBeforeDeployment()
+{
+    using omega::content::FrontEndScreenKey;
+    auto app = CreateDiagnosticApp(nullptr);
+    Check(app.has_value(), "fresh diagnostic menu starts for keyboard checks");
+    if (!app)
+        return;
+    const ScopedOsPointerAndFocusEventsDisabled no_os_input;
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::Title, MakeRoutingBundle(true));
+    OmegaAppTestAccess::InstallRetailBundle(
+        *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true, false, true, false, true));
+    OmegaAppTestAccess::BeginRetailFrontEndPresentation(*app, FrontEndScreenKey::CreateAgent, true);
+    const auto tap = [&](SDL_Scancode key) {
+        PumpOptionsKey(*app, key, true);
+        PumpOptionsKey(*app, key, false);
+    };
+    Check(!OmegaAppTestAccess::HasCreationDeployKey(*app),
+        "constructing the menu does not extend the base input table");
+    // The local preview upgrades input before its first SDL pump.
+    tap(SDL_SCANCODE_E);
+    Check(OmegaAppTestAccess::HasCreationDeployKey(*app) &&
+              app->active_agent_variant_index() == omega::content::PackAgentVariant(1U, 0U) &&
+              OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::CreateAgent,
+        "the first E press changes body and F4 is available before any level has been played");
+    tap(SDL_SCANCODE_D);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 0U,
+        "rotation does not advance the Create Agent row");
+    tap(SDL_SCANCODE_S);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 1U,
+        "S advances the Create Agent row");
+    tap(SDL_SCANCODE_A);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 1U,
+        "rotating left keeps the second row selected");
+    tap(SDL_SCANCODE_W);
+    Check(OmegaAppTestAccess::RetailNav(*app).selected == 0U,
+        "W moves back up the Create Agent rows");
+    tap(SDL_SCANCODE_H);
+    tap(SDL_SCANCODE_Q);
+    Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(0U, 1U),
+        "H cycles the head and Q restores the body before deployment");
+    tap(SDL_SCANCODE_RETURN);
+    Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(1U, 1U) &&
+              OmegaAppTestAccess::RetailNav(*app).screen == FrontEndScreenKey::CreateAgent,
+        "Enter on Gender changes preset without leaving the editor or dropping the head choice");
+    tap(SDL_SCANCODE_RETURN);
+    Check(app->active_agent_variant_index() == omega::content::PackAgentVariant(0U, 1U),
+        "Enter on Gender cycles back to the first preset");
+}
+
 void CheckRetailNavigationCommitsOnlyAfterPublication()
 {
     using omega::content::FrontEndScreenKey;
@@ -1411,6 +1778,9 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
     const auto title_command = title_commands.empty()
         ? omega::runtime::RenderTextureBlitCommand{}
         : title_commands.front();
+    const auto previous = omega::content::PackAgentVariant(1U, 3U);
+    const auto edited = omega::content::PackAgentVariant(4U, 2U);
+    OmegaAppTestAccess::SelectVariant(*app, previous);
 
     OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
         *app, RetailFrontEndNavInput{.accept = true});
@@ -1426,6 +1796,8 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
           after_refused.front() == title_command &&
           OmegaAppTestAccess::RetailPreviewActive(*app),
         "an uncomposable destination preserves the Title pixels and navigation");
+    Check(app->active_agent_variant_index() == previous,
+        "a refused New Agent request preserves the previous selection");
 
     OmegaAppTestAccess::InstallRetailBundle(
         *app, FrontEndScreenKey::CreateAgent, MakeRoutingBundle(true));
@@ -1438,6 +1810,12 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
               OmegaAppTestAccess::RetailNav(*app) &&
           OmegaAppTestAccess::RetailPreviewActive(*app),
         "the same destination commits once its pixels publish");
+    Check(app->active_agent_variant_index() == 0U,
+        "New Agent starts with a fresh appearance after a previous selection");
+    OmegaAppTestAccess::SelectVariant(*app, edited);
+    OmegaAppTestAccess::UpdateRetailFrontEndPresentation(*app, RetailFrontEndNavInput{});
+    Check(app->active_agent_variant_index() == edited,
+        "remaining in Create Agent keeps the edited appearance");
 
     OmegaAppTestAccess::UpdateRetailFrontEndPresentation(
         *app, RetailFrontEndNavInput{.back = true});
@@ -1445,6 +1823,8 @@ void CheckRetailNavigationCommitsOnlyAfterPublication()
               FrontEndScreenKey::Title &&
           OmegaAppTestAccess::RetailPreviewActive(*app),
         "Back commits only with the republished Title");
+    Check(app->active_agent_variant_index() == previous,
+        "Back discards the draft and restores the selection active before New Agent");
 
     OmegaAppTestAccess::ClearRetailBundle(
         *app, FrontEndScreenKey::CreateAgent);
@@ -1989,6 +2369,11 @@ int main(int argc, char** argv)
         CheckElapsedRetailAnimation();
         CheckRunPropagatesRetailAnimationElapsed();
         CheckRetailNavigationCommitsOnlyAfterPublication();
+        CheckCreationKeysBeforeDeployment();
+        CheckNamePointerAndContrast();
+        CheckStartingLevels();
+        CheckCreationGamepad(false);
+        CheckCreationGamepad(true);
         CheckRetailPointerNavigation();
         CheckDisabledRetailButtons();
         CheckStartScreenOverrideIsTransactional();

@@ -83,6 +83,8 @@ struct RenderMeshDrawCommand
     float normal_yaw_radians = 0.0F;
     bool spherical_reflection_uv = false;
     bool unlit_sky = false;
+    // A precomposited opaque backdrop uses its RGB even where alpha is zero.
+    bool disable_alpha_cutout = false;
 
     friend constexpr bool operator==(
         const RenderMeshDrawCommand&, const RenderMeshDrawCommand&) noexcept = default;

@@ -68,6 +68,11 @@ public:
         std::size_t count = 0;
         for (const auto& batch : batches)
         {
+            if constexpr (requires { batch.portal_id; })
+            {
+                if (batch.portal_id != 0U)
+                    continue;
+            }
             if (batch.indices.size() % 3U != 0U || batch.indices.size() / 3U > kMaxFaces - count ||
                 batch.positions.size() != batch.uvs.size())
                 return {};
@@ -108,6 +113,11 @@ public:
             triangles.reserve(count);
             for (const auto& batch : batches)
             {
+                if constexpr (requires { batch.portal_id; })
+                {
+                    if (batch.portal_id != 0U)
+                        continue;
+                }
                 const auto slot = batch.texture_slot;
                 // Missing texture slots use the opaque neutral swatch.
                 const bool cutout = slot < resident && !result.masks_[slot].alpha.empty();
@@ -212,4 +222,166 @@ public:
         return candidate;
     }
 };
+
+// Candidate eye position on the opposite (left) shoulder, preserving a true
+// rearward component so lateral offset alone never satisfies close-camera cuts.
+[[nodiscard]] inline asset::Float3IR OppositeShoulderCandidate(
+    const asset::Float3IR body, const asset::Float3IR shoulder,
+    const float forward_x, const float forward_y, const float rise_per_unit) noexcept
+{
+    constexpr float back = 3.6F;
+    constexpr float left = 1.85F;
+    return asset::Float3IR{
+        body.x - forward_x * back - forward_y * left,
+        body.y - forward_y * back + forward_x * left,
+        shoulder.z + rise_per_unit * back};
+}
+
+// Revalidates both physical collision and render-only visual clearance for a
+// candidate eye position, including the segment from current_eye and a 6-axis
+// near-plane clearance box.
+[[nodiscard]] inline bool IsOppositeShoulderEyeClear(
+    const gameplay::SpatialBvh& collision, const MountedCameraGeometry* visual,
+    const asset::Float3IR body, const asset::Float3IR shoulder, const asset::Float3IR head,
+    const asset::Float3IR current_eye, const asset::Float3IR candidate) noexcept
+{
+    using Point = asset::Float3IR;
+    if (collision.empty() || !std::isfinite(candidate.x) || !std::isfinite(candidate.y) ||
+        !std::isfinite(candidate.z))
+        return false;
+    const auto blocked = [&](Point from, Point to) noexcept {
+        const Point delta{to.x - from.x, to.y - from.y, to.z - from.z};
+        const float length = std::hypot(delta.x, delta.y, delta.z);
+        return !std::isfinite(length) || collision.Raycast(from, delta, length) ||
+            (visual && visual->Distance(from, to));
+    };
+    if (blocked(shoulder, candidate) || blocked(current_eye, candidate) ||
+        blocked(body, candidate) || blocked(head, candidate))
+        return false;
+    constexpr float margin = 0.55F;
+    for (const Point offset : {Point{margin, 0, 0}, Point{-margin, 0, 0},
+             Point{0, margin, 0}, Point{0, -margin, 0}, Point{0, 0, margin}, Point{0, 0, -margin}})
+    {
+        if (blocked(candidate, {candidate.x + offset.x, candidate.y + offset.y, candidate.z + offset.z}))
+            return false;
+    }
+    return true;
+}
+
+// When a side wall forces the right shoulder view inside the actor, try
+// a compact view from the open side. The original eye remains the fallback.
+[[nodiscard]] inline std::optional<asset::Float3IR> TryOppositeShoulder(
+    const gameplay::SpatialBvh& collision, const MountedCameraGeometry* visual,
+    const asset::Float3IR body, const asset::Float3IR shoulder, const asset::Float3IR head,
+    const asset::Float3IR current_eye, const asset::Float3IR wall_normal,
+    const float forward_x, const float forward_y, const float rise_per_unit) noexcept
+{
+    const float side_dot = forward_y * wall_normal.x - forward_x * wall_normal.y;
+    if (collision.empty() || !(side_dot < -0.5F) || !(std::fabs(wall_normal.z) <= 0.2F) ||
+        !std::isfinite(rise_per_unit))
+        return std::nullopt;
+
+    const asset::Float3IR candidate =
+        OppositeShoulderCandidate(body, shoulder, forward_x, forward_y, rise_per_unit);
+    if (!IsOppositeShoulderEyeClear(collision, visual, body, shoulder, head, current_eye, candidate))
+        return std::nullopt;
+    return candidate;
+}
+
+struct OppositeShoulderBlendResult final
+{
+    asset::Float3IR eye{};
+    float blend = 0.0F;
+};
+
+// Smoothly blends between the clamped right-shoulder eye and a clear opposite
+// shoulder with arm hysteresis, revalidating both collision and render-only
+// visual clearance every tick. Aiming, peeking, sight queries and spawn
+// selection must bypass this helper. When blend_step <= 0, evaluates read-only
+// at previous_blend without advancing state.
+[[nodiscard]] inline OppositeShoulderBlendResult ResolveSmoothedOppositeShoulder(
+    const gameplay::SpatialBvh& collision, const MountedCameraGeometry* visual,
+    const asset::Float3IR body, const asset::Float3IR shoulder, const asset::Float3IR head,
+    const asset::Float3IR base_eye, const asset::Float3IR wall_normal,
+    const float forward_x, const float forward_y, const float rise_per_unit,
+    const float min_visible_arm, const float previous_blend, const float blend_step) noexcept
+{
+    using Point = asset::Float3IR;
+    const float prev = std::isfinite(previous_blend) ? std::clamp(previous_blend, 0.0F, 1.0F) : 0.0F;
+    const float step = std::isfinite(blend_step) ? std::clamp(blend_step, 0.0F, 1.0F) : 1.0F;
+    if (collision.empty() || !std::isfinite(rise_per_unit) || !std::isfinite(min_visible_arm))
+        return {base_eye, 0.0F};
+
+    const auto lerp_eye = [&](const Point& target, const float t) noexcept {
+        return Point{
+            base_eye.x + (target.x - base_eye.x) * t,
+            base_eye.y + (target.y - base_eye.y) * t,
+            base_eye.z + (target.z - base_eye.z) * t};
+    };
+
+    // Read-only evaluation (e.g. render pass after sim tick): never advance
+    // blend state, and still revalidate clearance at `prev`.
+    if (step <= 0.0F)
+    {
+        if (prev <= 1.0e-4F)
+            return {base_eye, 0.0F};
+        const Point anchor =
+            OppositeShoulderCandidate(body, shoulder, forward_x, forward_y, rise_per_unit);
+        const Point blended = (prev >= 1.0F - 1.0e-4F) ? anchor : lerp_eye(anchor, prev);
+        if (!IsOppositeShoulderEyeClear(
+                collision, visual, body, shoulder, head, base_eye, blended))
+            return {base_eye, 0.0F};
+        return {blended, prev};
+    }
+
+    const float arm_xy = std::hypot(base_eye.x - shoulder.x, base_eye.y - shoulder.y);
+    constexpr float kHysteresisMargin = 0.65F;
+    const bool want_enter = arm_xy < min_visible_arm;
+    const bool want_hold = prev > 0.01F && arm_xy < min_visible_arm + kHysteresisMargin;
+
+    if (want_enter || want_hold)
+    {
+        if (const auto alternate = TryOppositeShoulder(collision, visual, body, shoulder, head,
+                base_eye, wall_normal, forward_x, forward_y, rise_per_unit))
+        {
+            const float desired = std::clamp(prev + step, 0.0F, 1.0F);
+            // Advance smoothly while ensuring every intermediate eye stays both
+            // physically/visually clear and outside the close-suppression radius.
+            const std::array<float, 4> probes{desired, 0.50F, 0.75F, 1.0F};
+            for (const float candidate_t : probes)
+            {
+                if (candidate_t < desired - 1.0e-5F)
+                    continue;
+                if (candidate_t >= 1.0F - 1.0e-5F)
+                    return {*alternate, 1.0F};
+                const Point blended = lerp_eye(*alternate, candidate_t);
+                const float blended_arm = std::hypot(blended.x - shoulder.x, blended.y - shoulder.y);
+                if (blended_arm >= min_visible_arm &&
+                    IsOppositeShoulderEyeClear(
+                        collision, visual, body, shoulder, head, base_eye, blended))
+                {
+                    return {blended, candidate_t};
+                }
+            }
+            return {*alternate, 1.0F};
+        }
+        if (want_enter)
+            return {base_eye, 0.0F};
+        // Inside the hysteresis band with an open right arm (e.g. wall_normal
+        // cleared after turning), fall through to the smooth return ramp.
+    }
+
+    if (prev <= 1.0e-4F)
+        return {base_eye, 0.0F};
+
+    const float next = std::clamp(prev - step, 0.0F, 1.0F);
+    if (next <= 1.0e-4F)
+        return {base_eye, 0.0F};
+
+    const Point anchor = OppositeShoulderCandidate(body, shoulder, forward_x, forward_y, rise_per_unit);
+    const Point blended = lerp_eye(anchor, next);
+    if (!IsOppositeShoulderEyeClear(collision, visual, body, shoulder, head, base_eye, blended))
+        return {base_eye, 0.0F};
+    return {blended, next};
+}
 } // namespace omega::app

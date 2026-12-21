@@ -1521,6 +1521,18 @@ project-authored diagnostic controls, not a retail input, aiming, or combat map.
 The zero-file `omega_sdl_gpu_texture_smoke` target compiles whenever tests and the SDL backend are
 built, but hardware/display-dependent CTest registration is off by default for headless safety.
 Configure with `-DOMEGA_RUN_GPU_SMOKE_TEST=ON` to register it as a serial GPU integration test.
+Windows CI runs the texture and mesh smokes directly alongside the headless movie
+and capture checks. On Direct3D 12, the mesh checker first verifies four distinct
+swatches, then reuses the mesh slot with one constant nonzero UV and verifies
+green across the entire quad. Other drivers explicitly skip the DXIL checker.
+
+For frame comparisons, pass both `--gs-png` and `--native-png` to
+`tools/compare_pcsx2_frame_parity.py` alongside `--gs-dump`. Both frames must have
+at least 5% non-black pixels and a luminance standard deviation of at least 5.
+Add `--min-histogram-similarity` with a value from 0 to 1 to require a minimum
+reported Bhattacharyya coefficient. Use `--fail-on-mismatch` for exit code 2
+on a failed check. Choose a threshold using matched views. The histogram measures
+brightness distribution and cannot establish spatial alignment or gameplay parity.
 
 OpenOmega owns a native persistence database rather than emulating PS2 RAM, memory-card hardware,
 or emulator savestates. Non-probe startup opens the platform-native `OpenOmega/native-save`

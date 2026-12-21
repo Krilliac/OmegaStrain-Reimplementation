@@ -93,7 +93,8 @@ struct HitscanResult
 // [any thread; reentrant] Nearest sphere target struck by the ray
 // `origin` + t*`direction` for t in (0, max_range], subject to level occlusion:
 // a target is only reported if no triangle in `occluders` blocks the segment
-// from `origin` to the impact point. Targets are spheres of `target_radius`
+// from the origin to either the impact point or the target centre.
+// Targets are spheres of `target_radius`
 // centred on `target_positions[i]`; `alive[i] == false` targets are skipped.
 // A zero-length/non-finite direction, an empty target list, or a non-finite
 // max_range yields `hit == false`. Ties resolve to the smaller distance, then
@@ -105,13 +106,9 @@ struct HitscanResult
 // `target_radius`, a non-positive `max_range`, and a non-finite target position
 // are likewise fail-soft (no hit / that target skipped).
 //
-// A target is only considered when its centre lies AHEAD of the origin along
-// the ray. That check is load-bearing rather than an optimisation: a sphere
-// large enough to contain the origin has its entry point behind the shooter, so
-// the exit point would be taken instead -- and the exit of a sphere centred
-// behind you is still in front of you. Without the guard a shot could kill an
-// enemy standing at the shooter's back whenever the hit radius was comparable
-// to the spacing between actors.
+// Only targets centred ahead of the origin are eligible, including when
+// the muzzle is inside the sphere. In that case the shot resolves at the
+// closest approach to the centre, so walls behind the target do not shield it.
 //
 // A single sphere per target is the whole hit model: no capsules, no per-bone hit zones, no
 // penetration through occluders, and no falloff of damage with distance. At most 2^32-1 targets

@@ -178,6 +178,17 @@ void TestPcPauseMenuMissionDossier() {
         "pause menu with dossier.available==false preserves full-width Main "
         "layout and translucent navy glass");
 
+  PcPauseMenuViewData named = base;
+  named.active_title = "Westport, District 4: Transfer Station";
+  std::vector<std::uint8_t> named_frame(kBytes);
+  RasterizePcPauseMenuRgba8(named_frame, kW, kH, named, TestBitmapGlyph);
+  Check(pc_pause_menu_detail::MissionLocationLabel(named.active_level_code,
+            named.active_title) == named.active_title &&
+            named.active_level_code == base.active_level_code && named_frame != no_dossier &&
+            std::equal(named_frame.begin() + 70U * kW * 4U, named_frame.end(),
+                       no_dossier.begin() + 70U * kW * 4U),
+        "mounted title changes only the pause header and preserves the level identifier");
+
   PcPauseMenuViewData with_dossier = base;
   with_dossier.dossier.available = true;
   with_dossier.dossier.stage_index = 2U;
@@ -879,6 +890,11 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
   debrief.damage_taken = 0U;
   debrief.has_next_mission = true;
 
+  {
+    omega::app::ipca_ui::StackText damage;
+    omega::app::pc_debrief_detail::AppendDamagePoints(damage, 128U);
+    Check(damage.View() == "128 PTS", "Debrief reports cumulative damage above 100 in points");
+  }
   const auto deb_custom = render_debrief(debrief);
   PcDebriefSummary deb_van_unmounted = debrief;
   deb_van_unmounted.vanilla_style = true;
@@ -1127,6 +1143,35 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
               px_c_med != px_hc_med &&
               px_c_med != px_v_med,
           "PcDebriefView renders non-empty agency_medals_line distinctly across CustomIpca, WCAG high_contrast, and VanillaDisc");
+
+    // Offline runs have no campaign record. A stale best must not change
+    // the badge or replace the agent name, even when it beats the run.
+    for (const bool hc : {false, true}) {
+      auto offline = deb_c_med;
+      offline.high_contrast = hc;
+      offline.agency_rank_label = {};
+      offline.campaign_progress_line = {};
+      offline.offline_callsign = "ECHO-9";
+      offline.best_time_ms = 0U;
+      const auto unranked = render_debrief(offline);
+      offline.best_time_ms = 1U;
+      offline.best_time_label = "00:00.01";
+      Check(render_debrief(offline) == unranked,
+            "Offline debrief cannot advertise a campaign record or best time");
+      offline.offline_callsign = "OTHER AGENT";
+      const auto renamed = render_debrief(offline);
+      Check(RegionDifferenceBytes(unranked, renamed, kDebW, 246U, 84U, 205U, 36U) > 100U,
+            "Offline debrief shows the current callsign beside the elapsed time");
+      offline.offline_callsign = "ECHO-9";
+      offline.agency_medals_line = "MEDALS: 2/6  [SHARPSHOOTER, GHOST PROTOCOL]";
+      const auto medals = render_debrief(offline);
+      offline.agency_medals_line = "MEDALS: 2/6  [FIELD VETERAN, FIRST DEPLOY]";
+      const auto alternate = render_debrief(offline);
+      Check(RegionDifferenceBytes(medals, alternate, kDebW, 450U, 325U, 144U, 9U) > 50U &&
+                RegionDifferenceBytes(medals, alternate, kDebW, 450U, 339U, 144U, 9U) > 50U &&
+                RegionDifferenceBytes(medals, alternate, kDebW, 450U, 335U, 144U, 2U) == 0U,
+            "Offline medal names occupy two distinct rows with a clear gap");
+    }
 
     // Wave 56: 6-medal Debrief horizontal padding check staying cleanly inside rw - 20.0F
     // (x in [448..596], zero bleed into x=440..447 / x=597..604 corner brackets & card borders)
@@ -2169,16 +2214,19 @@ void TestWave62HudStanceReloadReticleAndLevelDetailsVanillaParity() {
     const auto f_crouch = render_hud(d_crouch);
     const auto f_cover = render_hud(d_cover);
     const std::size_t stance_diff_base =
-        RegionDifferenceBytes(f_base, f_crouch, kW, 280U, 374U, 80U, 20U);
+        RegionDifferenceBytes(f_base, f_crouch, kW, 364U, 374U, 80U, 20U);
     const std::size_t stance_diff_cover =
-        RegionDifferenceBytes(f_crouch, f_cover, kW, 280U, 374U, 80U, 20U);
+        RegionDifferenceBytes(f_crouch, f_cover, kW, 364U, 374U, 80U, 20U);
     const std::size_t stance_bottom_bleed =
         RegionDifferenceBytes(f_base, f_crouch, kW, 0U, 398U, kW, kH - 398U);
     const std::size_t stance_radar_bleed =
         RegionDifferenceBytes(f_base, f_crouch, kW, 0U, 300U, 140U, 148U);
     const std::size_t stance_weapon_bleed =
         RegionDifferenceBytes(f_base, f_crouch, kW, 450U, 300U, 190U, 148U);
-    Check(stance_diff_base > 300U && stance_diff_cover > 80U &&
+    const bool hand_area_clear =
+        RegionDifferenceBytes(f_base, f_crouch, kW, 280U, 374U, 80U, 20U) == 0U &&
+        RegionDifferenceBytes(f_base, f_cover, kW, 280U, 374U, 80U, 20U) == 0U;
+    Check(hand_area_clear && stance_diff_base > 300U && stance_diff_cover > 80U &&
               stance_bottom_bleed == 0U && stance_radar_bleed == 0U &&
               stance_weapon_bleed == 0U,
           std::string("Wave 62 HUD CROUCH/COVER stance pill renders cleanly above y=398 in ") +

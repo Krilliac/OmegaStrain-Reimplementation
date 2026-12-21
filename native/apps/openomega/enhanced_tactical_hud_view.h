@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -61,6 +62,13 @@ enum class EnhancedHudWeaponSilhouette : std::uint8_t
     Gadget = 5U,
 };
 
+enum class ObjectiveElevation : std::uint8_t
+{
+    Level,
+    Above,
+    Below,
+};
+
 struct EnhancedTacticalHudData
 {
     std::string_view level_code;
@@ -75,6 +83,7 @@ struct EnhancedTacticalHudData
     std::uint32_t objectives_completed = 0U;
     std::uint32_t objectives_total = 0U;
     std::uint32_t objective_distance_meters = 0U;
+    ObjectiveElevation objective_elevation = ObjectiveElevation::Level;
     float objective_bearing_radians = 0.0F;
     char objective_bearing_arrow = '^';
     bool has_objective_target = false;
@@ -99,6 +108,8 @@ struct EnhancedTacticalHudData
     bool projected_objective_clamped = false;
     float projected_objective_x = 0.0F;
     float projected_objective_y = 0.0F;
+    std::optional<float> objective_edge_y{};
+    std::uint8_t objective_edge_blend = 0U;
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
     std::span<const std::uint8_t> disc_composed_rgba8{};
@@ -112,6 +123,54 @@ struct EnhancedTacticalHudData
 
 namespace enhanced_tactical_hud_detail
 {
+// A guard can stand directly upstairs. Use the same center-to-center
+// distance as guard selection, independent of camera pitch and pose.
+// Zone radii and the VanillaDisc readout remain horizontal.
+inline void SetObjectiveRange(EnhancedTacticalHudData& data, const float horizontal,
+    const float height_delta, const bool guard) noexcept
+{
+    data.objective_elevation = ObjectiveElevation::Level;
+    float distance = horizontal;
+    if (guard && !data.vanilla_style && std::isfinite(height_delta))
+    {
+        distance = std::hypot(horizontal, height_delta);
+        // Leave small ramps, stance changes and ordinary jumps unmarked.
+        constexpr float elevation_threshold = 6.0F;
+        if (std::fabs(height_delta) >= elevation_threshold)
+            data.objective_elevation = height_delta > 0.0F
+                ? ObjectiveElevation::Above : ObjectiveElevation::Below;
+    }
+    data.objective_distance_meters = std::isfinite(distance)
+        ? static_cast<std::uint32_t>(std::clamp(distance + 0.5F, 0.0F, 9999.0F)) : 0U;
+}
+
+// The label ends 24 HUD pixels below the diamond. Leave a further
+// seven pixels above the silhouette and stay below the top banner.
+[[nodiscard]] inline float WaypointYAboveActor(float y, float top) noexcept
+{
+    if (!std::isfinite(top))
+        return y;
+    return std::min(y, std::max(62.0F, top - 31.0F));
+}
+
+[[nodiscard]] inline float WaypointYAbovePlayer(const float x, const float y,
+    const float left, const float top, const float right, const float bottom,
+    const bool npc_target = false) noexcept
+{
+    if (right <= left || bottom <= top || bottom <= 0.0F || top >= kEnhancedHudHeight)
+        return y;
+    const float clearance = std::max({left - x, x - right, y - bottom});
+    const float raised = WaypointYAboveActor(y, top);
+    if (npc_target)
+    {
+        // A nearby guard can cross the shoulder in one camera step. Bound
+        // the vertical release by horizontal travel, independent of depth.
+        return std::min(y, raised + 0.5F * std::max(0.0F, clearance - 22.0F));
+    }
+    const float weight = std::clamp((42.0F - clearance) / 20.0F, 0.0F, 1.0F);
+    return y - weight * (y - raised);
+}
+
 [[nodiscard]] constexpr EnhancedHudWeaponSilhouette ResolveWeaponSilhouette(
     const EnhancedHudWeaponSilhouette requested, const std::uint32_t slot) noexcept
 {
@@ -584,14 +643,16 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
         }
     }
 
-    // Compact stance pill (COVER when crouching in cover, else CROUCH) centered at y=376..391
-    // (strictly below reload bar y=370 and above VanillaDisc objective text y=398 & captions y>=412).
+    // Put stance beside the weapon cluster, clear of the crouched hands.
+    // Keep the same vertical band between reload and the objective text.
     if (data.crouching)
     {
         const std::string_view label = data.in_cover ? "COVER" : "CROUCH";
         constexpr float kPillW = 66.0F;
         constexpr float kPillH = 15.0F;
-        const float px = cx - kPillW * 0.5F;
+        const float stance_x = width >= kEnhancedHudWidth
+            ? static_cast<float>(width) - 236.0F : cx;
+        const float px = stance_x - kPillW * 0.5F;
         constexpr float kPy = 376.0F;
         const Rgba8 bg = data.high_contrast
             ? Rgba8{0U, 0U, 0U, 242U}
@@ -606,13 +667,13 @@ inline void DrawEnhancedHudStanceAndReload(const ipca_ui::Rgba8Surface s,
             const float tw = std::min(kPillW - 8.0F,
                 MeasureVanillaBitmapTextWidth(data.vanilla_font, label, 8.0F, 0.9F));
             DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label,
-                cx - tw * 0.5F, kPy + 3.2F, 8.0F,
+                stance_x - tw * 0.5F, kPy + 3.2F, 8.0F,
                 data.in_cover ? ps2_gold : ps2_white, false, {0U, 0U, 0U, 0U}, kPillW - 8.0F);
         }
         else
         {
             const float tw = MeasureIpcaTextWidth(label, 7.8F, 0.14F);
-            DrawIpcaTextRgba8(s, label, cx - tw * 0.5F, kPy + 3.6F, 7.8F,
+            DrawIpcaTextRgba8(s, label, stance_x - tw * 0.5F, kPy + 3.6F, 7.8F,
                 accent, 0.14F, false, {0U, 0U, 0U, 0U}, kPillW - 8.0F);
         }
     }
@@ -814,32 +875,66 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         const std::size_t blip_count = std::min(data.radar_blip_count, data.radar_blips.size());
         const float max_blip_radius = vanilla_mode ? 43.0F : 45.0F;
         const float meters_to_pixels = max_blip_radius / kRadarRangeMeters;
-        const auto project_blip = [&](const EnhancedHudRadarBlip& blip, float& out_x, float& out_y) noexcept -> bool {
-            if (!std::isfinite(blip.right_meters) || !std::isfinite(blip.forward_meters))
-                return false;
-            float rx = blip.right_meters * meters_to_pixels;
-            float ry = -blip.forward_meters * meters_to_pixels; // +forward is UP
-            const float dist = std::hypot(rx, ry);
-            if (dist > max_blip_radius)
-            {
-                const float inv = max_blip_radius / dist;
-                rx *= inv;
-                ry *= inv;
-            }
-            out_x = kCx + rx;
-            out_y = kCy + ry;
-            return true;
+        struct Marker
+        {
+            float x = 0.0F;
+            float y = 0.0F;
+            std::uint8_t kind = 0U;
+            std::uint32_t count = 1U;
+            bool distant_enemy = false;
         };
-
+        std::array<Marker, std::tuple_size_v<decltype(data.radar_blips)>> markers{};
+        std::size_t marker_count = 0U;
         for (std::size_t i = 0U; i < blip_count; ++i)
         {
-            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
+            const auto& blip = data.radar_blips[i];
+            const float dist = std::hypot(blip.right_meters, blip.forward_meters);
+            if (!std::isfinite(dist))
+                continue;
+            const bool distant = dist > kRadarRangeMeters;
+            const float scale = distant ? max_blip_radius / dist : meters_to_pixels;
+            const float x = kCx + blip.right_meters * scale;
+            const float y = kCy - blip.forward_meters * scale;
+            const bool distant_enemy = !vanilla_mode && distant && blip.kind <= 2U;
+            if (distant_enemy)
+            {
+                // Group only contacts clamped to the rim. Keep the first bearing
+                // and the highest alert state. Leave room for a two-digit badge.
+                constexpr float kSpacing = 14.0F;
+                auto placed = std::span{markers}.first(marker_count);
+                const auto match = std::find_if(placed.begin(), placed.end(), [&](const Marker& m) {
+                    const float dx = m.x - x;
+                    const float dy = m.y - y;
+                    return m.distant_enemy && dx * dx + dy * dy < kSpacing * kSpacing;
+                });
+                if (match != placed.end())
+                {
+                    ++match->count;
+                    match->kind = std::max(match->kind, blip.kind);
+                    continue;
+                }
+            }
+            markers[marker_count++] = Marker{x, y, blip.kind, 1U, distant_enemy};
+        }
+
+        const auto active = std::span{markers}.first(marker_count);
+        // Finish clustering before insetting badges. Text and the objective
+        // clearance check must use the same centres.
+        const auto badge_radius = [](const Marker& m) { return m.count < 10U ? 5.6F : 7.2F; };
+        for (auto& m : active)
+        {
+            if (m.count < 2U)
+                continue;
+            const float inset = (kRadius - badge_radius(m) - 3.0F) / max_blip_radius;
+            m.x = kCx + (m.x - kCx) * inset;
+            m.y = kCy + (m.y - kCy) * inset;
+        }
+        for (const auto& blip : active)
+        {
             if (blip.kind == 4U)
                 continue;
-            float bx = 0.0F;
-            float by = 0.0F;
-            if (!project_blip(blip, bx, by))
-                continue;
+            const float bx = blip.x;
+            const float by = blip.y;
             if (blip.kind == 3U)
             {
                 // Pickup dot (emerald green).
@@ -851,8 +946,20 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 const Rgba8 blip_col = blip.kind >= 2U
                     ? p.danger_red
                     : (blip.kind == 1U ? p.amber_warn : p.gold);
-                DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by + 2.8F, bx + 3.2F, by + 2.8F,
-                    blip_col);
+                const std::uint32_t count = blip.count;
+                if (count == 1U)
+                {
+                    DrawFilledTriangleAa(s, bx, by - 3.6F, bx - 3.2F, by + 2.8F, bx + 3.2F, by + 2.8F,
+                        blip_col);
+                    continue;
+                }
+                StackText label;
+                label.AppendU32(count);
+                constexpr float kHeight = 6.8F;
+                const float w = MeasureIpcaTextWidth(label.View(), kHeight, 0.0F);
+                DrawFilledCircleAa(s, bx, by, badge_radius(blip), blip_col);
+                DrawIpcaTextRgba8(s, label.View(), bx - w * 0.5F, by - kHeight * 0.5F,
+                    kHeight, Rgba8{3U, 9U, 18U, 255U}, 0.0F, false);
             }
         }
 
@@ -864,15 +971,12 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             data.high_contrast ? Rgba8{0U, 220U, 255U, 125U} : Rgba8{36U, 186U, 255U, 130U};
         const Rgba8 ally_center =
             data.high_contrast ? Rgba8{255U, 255U, 255U, 255U} : Rgba8{224U, 252U, 255U, 255U};
-        for (std::size_t i = 0U; i < blip_count; ++i)
+        for (const auto& blip : active)
         {
-            const EnhancedHudRadarBlip& blip = data.radar_blips[i];
             if (blip.kind != 4U)
                 continue;
-            float bx = 0.0F;
-            float by = 0.0F;
-            if (!project_blip(blip, bx, by))
-                continue;
+            const float bx = blip.x;
+            const float by = blip.y;
             // Allied Co-Op Teammate: glowing cyan halo ring + filled diamond + bright center gleam.
             DrawGlowingCircleRingAa(s, bx, by, 4.8F, data.high_contrast ? 1.2F : 1.0F,
                 ally_ring, ally_glow, 1.8F);
@@ -935,8 +1039,6 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             const float dir_y = -std::cos(b);
             const float perp_x = -dir_y;
             const float perp_y = dir_x;
-            const float ox = kCx + dir_x * (kRadius - 1.5F);
-            const float oy = kCy + dir_y * (kRadius - 1.5F);
 
             // Directional rim wedge.
             const float tip_x = kCx + dir_x * (kRadius + 4.5F);
@@ -948,15 +1050,32 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 base_x - perp_x * 4.5F, base_y - perp_y * 4.5F,
                 p.cyan_bright);
 
-            // Orange/gold objective diamond (◆) nested inside the rim.
-            const float dx = kCx + dir_x * (kRadius - 8.5F);
-            const float dy = kCy + dir_y * (kRadius - 8.5F);
+            // Keep the wedge fixed. Slide the diamond inward on its true
+            // bearing when the usual rim position would hide a contact.
+            float distance = kRadius - 8.5F;
+            for (const float candidate : {kRadius - 8.5F, 29.0F, 18.0F})
+            {
+                const float x = kCx + dir_x * candidate;
+                const float y = kCy + dir_y * candidate;
+                const bool busy = std::any_of(active.begin(), active.end(), [&](const Marker& m) {
+                    const float radius = m.count > 1U ? badge_radius(m) :
+                        (m.kind == 4U ? 5.5F : 3.8F);
+                    const float gap = radius + 4.8F;
+                    const float u = m.x - x, v = m.y - y;
+                    return u * u + v * v < gap * gap;
+                });
+                if (!busy)
+                {
+                    distance = candidate;
+                    break;
+                }
+            }
+            const float dx = kCx + dir_x * distance;
+            const float dy = kCy + dir_y * distance;
             const Rgba8 diamond_col =
                 data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 152U, 36U, 255U};
             DrawFilledTriangleAa(s, dx, dy - 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
             DrawFilledTriangleAa(s, dx, dy + 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
-            (void)ox;
-            (void)oy;
         }
 
         // Subtle CVR pill on upper-right radar rim ONLY when in_cover is true.
@@ -1255,26 +1374,79 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         const Rgba8 halo_fill =
             data.high_contrast ? Rgba8{0U, 0U, 0U, 216U} : Rgba8{7U, 16U, 30U, 152U};
 
-        // Recessed translucent circular halo so the waypoint remains legible over bright sky.
-        DrawFilledCircleAa(s, ox, oy, 9.5F, halo_fill);
+        const float edge_y = data.objective_edge_y && std::isfinite(*data.objective_edge_y)
+            ? std::clamp(*data.objective_edge_y, 58.0F, 304.0F) : oy;
+        // Preserve the projected bearing at the lower edge. Place the label
+        // above the diamond there to clear the radar, cover badge and weapon arc.
+        StackText dist_txt;
+        dist_txt.AppendU32(data.objective_distance_meters);
+        dist_txt.AppendChar('M');
+        const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
+        const float arrow_w = data.objective_elevation == ObjectiveElevation::Level ? 0.0F : 10.0F;
+        const float pill_w = std::max(28.0F, dw + 10.0F + arrow_w);
+        const float pill_h = 12.5F;
+        const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
+            std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
+        const auto draw_marker = [&](float marker_y, std::uint8_t opacity) {
+            if (opacity == 0U)
+                return;
+            const auto fade = [opacity](Rgba8 color) {
+                return WithAlpha(color, static_cast<std::uint8_t>(
+                    (static_cast<unsigned>(color[3]) * opacity + 127U) / 255U));
+            };
+            const auto cyan = fade(p.cyan_bright);
+            const auto glow = fade(p.electric_glow);
+            const auto amber = fade(amber_core);
+            // Recessed translucent circular halo so the waypoint remains legible over bright sky.
+            DrawFilledCircleAa(s, ox, marker_y, 9.5F, fade(halo_fill));
 
-        // Glowing outer diamond frame.
-        constexpr float kOuterR = 8.5F;
-        DrawLineAa(s, ox, oy - kOuterR, ox + kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
-        DrawLineAa(s, ox + kOuterR, oy, ox, oy + kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
-        DrawLineAa(s, ox, oy + kOuterR, ox - kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
-        DrawLineAa(s, ox - kOuterR, oy, ox, oy - kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+            // Glowing outer diamond frame.
+            constexpr float kOuterR = 8.5F;
+            DrawLineAa(s, ox, marker_y - kOuterR, ox + kOuterR, marker_y, 1.5F, cyan, glow, 2.0F);
+            DrawLineAa(s, ox + kOuterR, marker_y, ox, marker_y + kOuterR, 1.5F, cyan, glow, 2.0F);
+            DrawLineAa(s, ox, marker_y + kOuterR, ox - kOuterR, marker_y, 1.5F, cyan, glow, 2.0F);
+            DrawLineAa(s, ox - kOuterR, marker_y, ox, marker_y - kOuterR, 1.5F, cyan, glow, 2.0F);
 
-        // Inner glowing amber/gold objective diamond.
-        constexpr float kInnerR = 4.4F;
-        DrawFilledTriangleAa(s, ox, oy - kInnerR, ox - kInnerR, oy, ox + kInnerR, oy, amber_core);
-        DrawFilledTriangleAa(s, ox, oy + kInnerR, ox - kInnerR, oy, ox + kInnerR, oy, amber_core);
+            // Inner glowing amber/gold objective diamond.
+            constexpr float kInnerR = 4.4F;
+            DrawFilledTriangleAa(s, ox, marker_y - kInnerR, ox - kInnerR, marker_y, ox + kInnerR, marker_y, amber);
+            DrawFilledTriangleAa(s, ox, marker_y + kInnerR, ox - kInnerR, marker_y, ox + kInnerR, marker_y, amber);
+
+            const float pill_y = marker_y >= 288.0F ? marker_y - 11.5F - pill_h : marker_y + 11.5F;
+            FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
+                fade(data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U}),
+                fade(WithAlpha(amber_core, 210U)), 1.0F);
+            const float content_x = pill_x + (pill_w - dw - arrow_w) * 0.5F;
+            if (arrow_w > 0.0F)
+            {
+                // The separate edge chevron still points toward the target.
+                const float dir = data.objective_elevation == ObjectiveElevation::Above ? -1.0F : 1.0F;
+                const float x = content_x + 3.0F;
+                const float mid = pill_y + pill_h * 0.5F;
+                const float tip = mid + dir * 3.6F;
+                DrawLineAa(s, x, mid - dir * 3.2F, x, tip, 1.5F, cyan);
+                DrawLineAa(s, x - 3.0F, mid, x, tip, 1.5F, cyan);
+                DrawLineAa(s, x + 3.0F, mid, x, tip, 1.5F, cyan);
+            }
+            DrawIpcaTextRgba8(s, dist_txt.View(), content_x + arrow_w, pill_y + 2.5F,
+                7.5F, fade(data.high_contrast ? p.ink : p.gold), 0.11F, false);
+        };
+
+        // Fade through the solid chevron. Never draw two copies of the
+        // distance or move the label through the player's sight line.
+        const auto blend = data.projected_objective_clamped ? data.objective_edge_blend : 0U;
+        if (edge_y == oy)
+            draw_marker(oy, 255U);
+        else if (blend < 128U)
+            draw_marker(oy, static_cast<std::uint8_t>(255U - 2U * blend));
+        else
+            draw_marker(edge_y, static_cast<std::uint8_t>(2U * blend - 255U));
 
         // Directional edge-clamp chevron when the objective projects outside the viewport.
         if (data.projected_objective_clamped)
         {
             float dx = ox - static_cast<float>(width) * 0.5F;
-            float dy = oy - static_cast<float>(height) * 0.5F;
+            float dy = edge_y - static_cast<float>(height) * 0.5F;
             const float len = std::hypot(dx, dy);
             if (len > 1.0e-3F)
             {
@@ -1289,9 +1461,9 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             const float px = -dy;
             const float py = dx;
             const float tip_x = ox + dx * 15.0F;
-            const float tip_y = oy + dy * 15.0F;
+            const float tip_y = edge_y + dy * 15.0F;
             const float base_x = ox + dx * 10.2F;
-            const float base_y = oy + dy * 10.2F;
+            const float base_y = edge_y + dy * 10.2F;
             DrawFilledTriangleAa(s, tip_x, tip_y,
                 base_x + px * 4.0F, base_y + py * 4.0F,
                 base_x - px * 4.0F, base_y - py * 4.0F, amber_core);
@@ -1300,22 +1472,6 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             DrawLineAa(s, tip_x, tip_y, base_x - px * 4.0F, base_y - py * 4.0F, 1.0F,
                 p.cyan_bright, amber_glow, 1.4F);
         }
-
-        // Compact distance pill underneath the diamond.
-        StackText dist_txt;
-        dist_txt.AppendU32(data.objective_distance_meters);
-        dist_txt.AppendChar('M');
-        const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
-        const float pill_w = std::max(28.0F, dw + 10.0F);
-        const float pill_h = 12.5F;
-        const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
-            std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
-        const float pill_y = oy + 11.5F;
-        FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
-            data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U},
-            WithAlpha(amber_core, 210U), 1.0F);
-        DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
-            7.5F, data.high_contrast ? p.ink : p.gold, 0.11F, false);
     }
 
     if (data.squad_mate_count > 0U)

@@ -7,6 +7,8 @@
 #include "level_browser_view.h"
 #include "level_scene_framing.h"
 #include "mounted_camera_geometry.h"
+#include "mounted_draw_budget.h"
+#include "pop_level_objects.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
@@ -21,11 +23,14 @@
 #include "sandbox_checkpoint.h"
 #include "sdl_audio_service.h"
 #include "sdl_gpu_host.h"
+#include "agent_name.h"
+#include "creation_start.h"
 #include "sdl_input_service.h"
 #include "sdl_platform_service.h"
 #include "tactical_gameplay_session.h"
 #include "tactical_mission_world.h"
 #include "vanilla_fnt_text_renderer.h"
+#include "waypoint_transition.h"
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/game_data_service.h"
@@ -546,20 +551,18 @@ public:
         return content::PackAgentVariant(body, static_cast<std::uint32_t>(stepped));
     }
     [[nodiscard]] static constexpr std::uint32_t StepPackedAgentRandomVariant(
-        const std::uint32_t packed) noexcept
+        const std::uint32_t packed, const bool reverse = false) noexcept
     {
-        const std::uint32_t cur_body =
-            content::UnpackAgentBodyVariant(packed) % content::kMaxAgentBodyVariants;
-        const std::uint32_t cur_head =
-            content::UnpackAgentHeadVariant(packed) % content::kMaxAgentHeadVariants;
-        const std::uint32_t next_body = (cur_body + 5U) % content::kMaxAgentBodyVariants;
-        const std::uint32_t next_head = (cur_head + 7U) % content::kMaxAgentHeadVariants;
-        return content::PackAgentVariant(next_body, next_head);
+        const auto body = StepPackedAgentBodyVariant(packed, reverse ? -5 : 5);
+        return StepPackedAgentHeadVariant(body, reverse ? -7 : 7);
     }
     [[nodiscard]] static constexpr std::optional<std::uint32_t>
     CycleCreateAgentControlIdentifier(
-        const std::uint32_t packed, const std::string_view identifier) noexcept
+        const std::uint32_t packed, const std::string_view identifier,
+        const int direction = 1) noexcept
     {
+        if (direction != -1 && direction != 1)
+            return std::nullopt;
         const auto contains_ci = [](const std::string_view hay,
                                     const std::string_view needle) constexpr noexcept -> bool {
             if (needle.empty() || hay.size() < needle.size())
@@ -584,20 +587,29 @@ public:
             }
             return false;
         };
+        if (contains_ci(identifier, "gender"))
+        {
+            // This row selects between the two creation presets. A shared
+            // model has no preset identity, so start at the first one.
+            const auto body = content::UnpackAgentBodyVariant(packed);
+            const auto head = content::UnpackAgentHeadVariant(packed) %
+                content::kMaxAgentHeadVariants;
+            return content::PackAgentVariant(body == 0U ? 1U : 0U, head);
+        }
         if (contains_ci(identifier, "head") || contains_ci(identifier, "hair") ||
             contains_ci(identifier, "face") || contains_ci(identifier, "goggles"))
         {
-            return StepPackedAgentHeadVariant(packed, 1);
+            return StepPackedAgentHeadVariant(packed, direction);
         }
         if (contains_ci(identifier, "body") || contains_ci(identifier, "suit") ||
             contains_ci(identifier, "armor") || contains_ci(identifier, "gear") ||
             contains_ci(identifier, "style") || contains_ci(identifier, "model"))
         {
-            return StepPackedAgentBodyVariant(packed, 1);
+            return StepPackedAgentBodyVariant(packed, direction);
         }
         if (contains_ci(identifier, "random"))
         {
-            return StepPackedAgentRandomVariant(packed);
+            return StepPackedAgentRandomVariant(packed, direction < 0);
         }
         return std::nullopt;
     }
@@ -929,6 +941,13 @@ public:
     {
         runtime::RenderMeshHandle mesh{};
         std::size_t texture_index = static_cast<std::size_t>(-1);
+        runtime::RenderMeshBlendMode blend_mode = runtime::RenderMeshBlendMode::OpaqueCutout;
+    };
+
+    struct ActorUpperBounds final
+    {
+        asset::Float3IR minimum{};
+        asset::Float3IR maximum{};
     };
 
     struct UploadedIsoActorGpu final
@@ -937,9 +956,17 @@ public:
         std::vector<runtime::RenderTextureHandle> textures{};
         std::uint32_t total_triangles = 0U;
         std::optional<asset::Matrix4x4IR> hand_grip_transform{};
+        // Menu edits can change the selected variant before replacing live geometry.
+        std::optional<std::uint32_t> player_variant;
+        ActorUpperBounds upper_body_bounds{};
+        mounted_draw::BatchBounds pose_bounds{};
         bool active_clip_is_crouch = false;
+        float hand_unit_scale = 1.0F;
+        // Signed sine of the active obstruction turn, reset on a clear pose.
+        float rifle_turn = 0.0F;
 
         [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
+        [[nodiscard]] asset::Matrix4x4IR GripFor(bool wrist_local) const noexcept;
     };
 
     struct UploadedIsoWeaponGpu final
@@ -947,6 +974,13 @@ public:
         runtime::RenderMeshHandle mesh{};
         runtime::RenderTextureHandle texture{};
         bool procedural = false;
+        bool wrist_local = false;
+        std::optional<asset::Float3IR> fore_end;
+        std::optional<asset::Float3IR> rifle_tip;
+        float rifle_tip_radius = 0.0F;
+        mounted_draw::BatchBounds mesh_bounds{};
+        [[nodiscard]] static bool UsesWristSpace(bool standalone_exact_rig,
+            const asset::Float3IR& low, const asset::Float3IR& high) noexcept;
         content::WeaponMeshArchetype archetype = content::WeaponMeshArchetype::Unknown;
 
         [[nodiscard]] bool valid() const noexcept { return mesh.valid(); }
@@ -1008,6 +1042,7 @@ private:
     static constexpr std::uint32_t kTogglePauseMenuAction = 54U;
     static constexpr std::uint32_t kSandboxSelectGadgetAction = 55U;
     static constexpr std::uint32_t kToggleUiThemeAction = 56U;
+    static constexpr std::uint32_t kTacticalInteractAction = 57U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1158,6 +1193,8 @@ private:
     // [game/main thread; no concurrent use] Startup-only transactional adoption:
     // load, compose, and publish first; commit navigation/tick/animation only
     // after the complete operation succeeds.
+    void CommitPublishedRetailNavigation(
+        const frontend::presentation::RetailFrontEndNavState& next) noexcept;
     [[nodiscard]] bool TryAdoptRetailScreen(
         content::FrontEndScreenKey screen) noexcept;
     // [game/main thread; no concurrent use] Stages an optional resolved startup
@@ -1173,7 +1210,9 @@ private:
     ComposeRetailScreenPresentation(
         const content::FrontEndScreenBundle& bundle,
         std::string_view selected_identifier, std::uint32_t animation_tick,
-        bool& out_has_animation, const PcAgentMenu* candidate_page = nullptr) noexcept;
+        bool& out_has_animation, const PcAgentMenu* candidate_page = nullptr,
+        const AgentNameEditor* name = nullptr,
+        CreationStart start = CreationStart::Closed) noexcept;
     // Separate PC commands are available only in the opt-in offline viewer.
     // The decoded navigation reducer stays independent of native persistence.
     [[nodiscard]] bool HandlePcAgentInput(
@@ -1223,7 +1262,8 @@ private:
     bool UpdateRetailFrontEndPresentation(
         const frontend::presentation::RetailFrontEndNavInput& input,
         const PreviewPointerSample* pointer = nullptr,
-        std::optional<std::chrono::nanoseconds> elapsed = std::nullopt) noexcept;
+        std::optional<std::chrono::nanoseconds> elapsed = std::nullopt,
+        int creation_step = 0, const AgentNameInput* name_input = nullptr) noexcept;
     // [game/main/render thread; no concurrent use] Atomically rebuilds fixed CPU
     // texture fallback/overlay commands and, when a scene is resident, the
     // environment-plus-actor mesh commands for the final post-step position.
@@ -1238,6 +1278,8 @@ private:
     [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
     [[nodiscard]] runtime::RenderSceneAtmosphere CurrentRenderAtmosphere() const noexcept;
     struct DiagnosticScenePresentation;
+    [[nodiscard]] static std::optional<asset::SceneCameraIR> MountedFollowCamera(
+        const DiagnosticScenePresentation& scene, bool for_sight = false) noexcept;
     [[nodiscard]] bool CycleNonSandboxPopCameraPreset() noexcept;
     [[nodiscard]] std::expected<void, std::string> ApplyTexturedLevelSceneCamera(
         const asset::SceneCameraIR& updated_camera);
@@ -1575,6 +1617,8 @@ private:
         // Transient player .SKA blend & sidecar .GUN telemetry strictly outside
         // SandboxCheckpoint / ComputeSandboxSceneId so checkpoint determinism is untouched.
         gameplay::ActorPoseBlendState iso_player_pose_blend{};
+        gameplay::PlayerTravel player_travel{};
+        gameplay::ActorPoseBlendState leg_pose_blend{};
         std::size_t active_player_clip_index = 0U;
         float last_step_dt_seconds = 1.0F / 60.0F;
         float player_reload_anim_remaining_seconds = 0.0F;
@@ -1754,6 +1798,8 @@ private:
         std::uint64_t completed_steps = 0U;
     };
 
+    enum class MountedShooter : std::uint8_t { Player, Npc };
+
     struct DiagnosticScenePresentation
     {
         std::array<runtime::RenderMeshHandle,
@@ -1775,6 +1821,8 @@ private:
         bool textured_level_scene = false;
         std::vector<runtime::RenderTextureHandle> level_texture_handles{};
         LevelSceneBounds level_scene_bounds{};
+        // Present only when the current draw list includes the local player.
+        std::optional<asset::Matrix4x4IR> local_player_clip;
         simulation::Position3 level_scene_last_locomotion{};
         std::uint32_t textured_draw_count = 0U;
         std::uint32_t level_mip_texture_count = 0U;
@@ -1795,6 +1843,30 @@ private:
         std::optional<std::size_t> active_pop_camera_index{};
         MountedCameraGeometry camera_geometry{};
         std::vector<std::uint16_t> environment_texture_slots{};
+        std::vector<mounted_draw::BatchBounds> environment_bounds{};
+        std::vector<std::uint32_t> environment_portal_ids{};
+        std::vector<pop_objects::FramedCellPortalSpec> framed_cell_portals{};
+        struct PlacedLevelObjectGpuSubmesh final
+        {
+            runtime::RenderMeshHandle mesh{};
+            std::size_t texture_slot = static_cast<std::size_t>(-1);
+            runtime::RenderMeshBlendMode blend_mode =
+                runtime::RenderMeshBlendMode::OpaqueCutout;
+            bool fog_enabled = true;
+            std::uint8_t opacity_alpha = 255U;
+        };
+        struct PlacedLevelObjectGpuMesh final
+        {
+            std::vector<PlacedLevelObjectGpuSubmesh> submeshes{};
+        };
+        pop_objects::PopAclPvsIndex pop_acl_pvs{};
+        pop_objects::PopPvsQueryScratch pop_pvs_scratch{};
+        std::vector<PlacedLevelObjectGpuMesh> level_object_gpu_meshes{};
+        std::vector<runtime::RenderTextureHandle> level_object_texture_handles{};
+        std::vector<pop_objects::PlacedLevelObjectInstance> level_object_instances{};
+        std::uint32_t level_objects_loaded_count = 0U;
+        std::uint32_t level_objects_placed_count = 0U;
+        std::uint32_t level_objects_pvs_culled_count = 0U;
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.
@@ -1852,11 +1924,17 @@ private:
             runtime::RenderTextureHandle details_texture{};
             runtime::RenderDrawList details_draw_list{};
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
+            std::array<float, 3> spawn_aim_forward{0.0F, 1.0F, 0.0F};
+            bool mouse_look_captured = false;
+            float pending_mouse_dx = 0.0F;
+            float pending_mouse_dy = 0.0F;
             bool player_aiming = false;
             float aim_camera_blend = 0.0F;
             float camera_stance_height_offset = 0.0F;
             float cover_peek_shoulder_blend = 0.0F;
+            float opposite_shoulder_blend = 0.0F;
             std::optional<std::size_t> locked_npc_index{};
+            WaypointTransition waypoint_transition{};
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};
             std::uint32_t level_switch_count = 0U;
@@ -1884,6 +1962,7 @@ private:
             std::uint32_t iso_actor_triangle_count = 0U;
             std::size_t active_actor_clip_index = 0U;
             gameplay::ActorPoseBlendState iso_actor_pose_blend{};
+            gameplay::ActorPoseBlendState leg_pose_blend{};
             float player_reload_anim_remaining_seconds = 0.0F;
             gameplay::RecoilKickState recoil_kick_state{};
             std::uint32_t recoil_shot_sequence = 0U;
@@ -1899,7 +1978,7 @@ private:
                 UploadedIsoActorGpu actor_gpu{};
                 std::array<UploadedIsoActorGpu, kMaxExtraPoseSlots> extra_pose_gpus{};
                 std::size_t pose_slot_count = 1U;
-                std::array<std::uint8_t, 6U> bucket_to_slot{0U, 0U, 0U, 0U, 0U, 0U};
+                std::array<std::uint8_t, 7U> bucket_to_slot{};
                 std::array<std::size_t, 4U> slot_clip_indices{0U, 0U, 0U, 0U};
                 std::array<float, 4U> slot_eval_times{-1.0F, -1.0F, -1.0F, -1.0F};
                 std::array<gameplay::ActorPoseBlendState, 4U> slot_pose_blends{};
@@ -1934,7 +2013,13 @@ private:
                 asset::Float3IR end{};
                 float remaining_seconds = 0.0F;
                 bool hit_target = false;
+                MountedShooter shooter = MountedShooter::Player;
+                // Follows this beam through compaction until the first rendered pose.
+                bool pending_rifle_muzzle = false;
+                std::optional<std::size_t> pending_npc_index{};
+                bool pending_npc_flash = false;
             };
+            MountedShooter flash_shooter = MountedShooter::Player;
             static constexpr std::size_t kMaxNonSandboxTracers = 8U;
             std::array<NonSandboxTracerBeam, kMaxNonSandboxTracers> tracers{};
             std::size_t tracer_count = 0U;
@@ -2124,7 +2209,8 @@ private:
         runtime::RenderMeshHandle backdrop_mesh{};
         UploadedIsoActorGpu actor_gpu{};
         std::uint32_t loaded_variant = 0xFFFFFFFFU;
-        float yaw_radians = 3.14159265F + 0.25F;
+        asset::Matrix4x4IR preview_projection = asset::kIdentityMatrix4x4IR;
+        float yaw_radians = 3.14159265F - 0.25F;
         float anim_time = 0.0F;
         bool drag_active = false;
         double last_drag_x = 0.0;
@@ -2465,7 +2551,7 @@ private:
     [[nodiscard]] std::expected<std::string, std::string> DeployBriefingTarget(
         bool require_mounted_view);
     [[nodiscard]] std::expected<std::string, std::string> SwitchSandboxLevel(
-        std::string_view level_code, bool require_mounted_view);
+        std::string_view level_code, bool require_mounted_view, bool require_player = false);
     void HideLevelDetails(Sandbox3DState& sandbox) noexcept;
     // [game/main thread; no concurrent use] Fail-soft persistence of project-owned
     // sandbox objective progress when a confirmed profile+character exists and the
@@ -2486,6 +2572,7 @@ private:
     // live BriefingRoomSession scene roster to mounted GameDataService level
     // codes (keeping DefaultProjectBriefingScenes intact when empty) and
     // selection sync to the active level code.
+    [[nodiscard]] std::string_view MountedMissionTitle(std::string_view code) const noexcept;
     void SyncBriefingRoomToMountedLevels(
         std::span<const std::string> level_codes,
         std::string_view active_level_code) noexcept;
@@ -2542,7 +2629,8 @@ private:
     void AttachNonSandboxRealtimeAudio() noexcept;
     void UpgradeInputBindingsForTexturedLevelScene() noexcept;
     [[nodiscard]] std::expected<std::string, std::string>
-    SwitchNonSandboxTexturedLevel(std::string_view level_code);
+    SwitchNonSandboxTexturedLevel(std::string_view level_code,
+        const persistence::PcSaveSlotRecord* saved = nullptr);
     // [game thread] Local PC input editor. Never consumes replay or movie input.
     [[nodiscard]] bool RefreshPcControls();
     // [game/main thread] Read metadata on entry, open only the explicitly
@@ -2575,7 +2663,8 @@ private:
     void SpawnNonSandboxTracer(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
         const asset::Float3IR& start, const asset::Float3IR& end,
-        bool hit_target) noexcept;
+        bool hit_target, MountedShooter shooter,
+        std::optional<std::size_t> npc_index = std::nullopt) noexcept;
     void LoadSandboxNpcActorVariants(
         DiagnosticScenePresentation& presentation) noexcept;
     void LoadSandboxSidecarWeaponCurves(
@@ -2608,8 +2697,10 @@ private:
     [[nodiscard]] bool TryLaunchPcSaveSlotFromLoadAgent(
         std::uint8_t slot_index) noexcept;
     [[nodiscard]] bool TryCreateAndDeployAgentFromCreateScreen() noexcept;
-    [[nodiscard]] bool BootTexturedLevelSceneIfNeeded(
-        std::string_view level_code) noexcept;
+    [[nodiscard]] static bool RestoreCandidateSlot(DiagnosticScenePresentation& candidate,
+        const persistence::PcSaveSlotRecord& saved) noexcept;
+    [[nodiscard]] bool BootTexturedLevelSceneIfNeeded(std::string_view level_code,
+        const persistence::PcSaveSlotRecord* saved = nullptr) noexcept;
     [[nodiscard]] bool OpenPauseMenu() noexcept;
     void ClosePauseMenu(bool refresh_hud = true) noexcept;
     [[nodiscard]] bool RefreshPcPauseMenuPanel() noexcept;
@@ -2889,6 +2980,9 @@ private:
     // published and is cleared on the same frame that returns to any menu.
     bool project_diagnostic_launch_consumed_ = false;
     bool project_diagnostic_play_active_ = false;
+    // A successfully deployed standalone PC slot is separate from an
+    // identified campaign session and grants no profile progress access.
+    bool standalone_slot_play_active_ = false;
     // Explicit per-launch activation only. The corresponding confirmation is
     // persisted before this value is published, but startup never copies a durable
     // confirmation into session state or selects a profile implicitly. This value
@@ -2935,6 +3029,14 @@ private:
     runtime::AccessibilitySettings accessibility_settings_{};
     runtime::GraphicsSettings graphics_settings_{};
     std::uint32_t active_agent_variant_index_ = 0U;
+    std::optional<std::uint32_t> variant_before_new_agent_;
+    AgentNameEditor creation_name_{};
+    CreationStart creation_start_ = CreationStart::Closed;
+    bool PublishCreationStart(CreationStart start) noexcept;
+    void FinishAgentDeployment(FrontEndMainRow row) noexcept;
+    AgentName active_pc_agent_name_{};
+    [[nodiscard]] std::expected<void, std::string> SavePcSlotWithName(
+        std::uint8_t slot, std::string_view label, const AgentName& name);
     bool flashlight_enabled_ = false;
     float muzzle_flash_remaining_seconds_ = 0.0F;
     asset::Float3IR muzzle_flash_world_pos_{};

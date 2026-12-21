@@ -1,6 +1,7 @@
 #include "enhanced_tactical_hud_view.h"
 #include "pc_mp_lobby_view.h"
 #include "pc_pause_menu_view.h"
+#include "waypoint_transition.h"
 
 #include <algorithm>
 #include <array>
@@ -458,6 +459,71 @@ void TestPcPauseMenuMainMissionSelectAndHighContrast()
         "MissionSelect high-contrast mode renders black glass backdrop and distinct palette");
 }
 
+void TestEnhancedRadarCrowding()
+{
+    using namespace omega::app;
+    EnhancedTacticalHudData data{};
+    const auto render = [&]() {
+        std::vector<std::uint8_t> pixels(kEnhancedHudWidth * kEnhancedHudHeight * 4U);
+        RasterizeEnhancedHudPanelRgba8(pixels, kEnhancedHudWidth, kEnhancedHudHeight, data, TestGlyph);
+        return pixels;
+    };
+    data.radar_blips.fill({.right_meters = 90.0F});
+    data.radar_blip_count = 1U;
+    const auto single = render();
+    data.radar_blip_count = 2U;
+    const auto pair = render();
+    data.has_objective_target = true;
+    data.objective_bearing_radians = 1.57079633F;
+    const auto shared = render();
+    bool count_visible = true;
+    for (std::uint32_t y = 370U; y <= 377U; ++y)
+        for (std::uint32_t x = 114U; x <= 120U; ++x)
+            count_visible = count_visible && PixelAtU8(shared, kEnhancedHudWidth, x, y) ==
+                PixelAtU8(pair, kEnhancedHudWidth, x, y);
+    const auto orange = PixelAtU8(shared, kEnhancedHudWidth, 103U, 374U);
+    Check(count_visible && orange[0] > 240U && orange[1] >= 140U && orange[2] < 60U,
+        "a same-bearing objective moves inward without covering the radar count");
+    data.has_objective_target = false;
+    data.objective_bearing_radians = 0.0F;
+    data.radar_blips[1U].forward_meters = 4.0F;
+    Check(render() == pair, "nearby out-of-range contacts share one stable count");
+    data.radar_blips[1U].forward_meters = 22.0F;
+    Check(render() == pair, "adjacent count badges reserve their full diameter on the rim");
+    data.radar_blips[1U].forward_meters = 40.0F;
+    Check(render() != pair, "separate rim bearings keep individual markers");
+    data.radar_blips[1U] = {.right_meters = 90.0F, .kind = 2U};
+    const auto mixed = render();
+    data.radar_blips[0U].kind = 2U;
+    Check(mixed != pair && render() == mixed, "the highest alert controls a mixed badge");
+    data.radar_blips[0U].kind = 0U;
+    data.radar_blips[1U].forward_meters = std::numeric_limits<float>::quiet_NaN();
+    Check(render() == single, "invalid radar contacts do not contribute to counts");
+    data.radar_blips.fill({.right_meters = 90.0F});
+    data.radar_blips[1U].right_meters = 44.0F;
+    Check(render() != pair, "an in-range contact keeps its own marker near the rim");
+    data.radar_blips[1U] = data.radar_blips[0U];
+    data.vanilla_style = true;
+    const auto vanilla = render();
+    data.radar_blips[1U].forward_meters = 8.0F;
+    Check(render() != vanilla, "classic presentation retains separate contact bearings");
+    data.vanilla_style = false;
+    data.radar_blips[1U] = data.radar_blips[0U];
+    data.radar_blip_count = data.radar_blips.size();
+    const auto full = render();
+    data.radar_blip_count = std::numeric_limits<std::size_t>::max();
+    Check(render() == full && full != pair, "radar count is capped at the contact array size");
+    // A count is taller than a single triangle. Verify visible ink above its tip.
+    bool above_tip = false;
+    for (std::uint32_t x = 112U; x <= 122U; ++x)
+    {
+        if (PixelAtU8(pair, kEnhancedHudWidth, x, 369U) !=
+            PixelAtU8(single, kEnhancedHudWidth, x, 369U))
+            above_tip = true;
+    }
+    Check(above_tip, "overlapping rim triangles are replaced by a visible count badge");
+}
+
 void TestEnhancedTacticalHudSubRectsAndStates()
 {
     using namespace omega::app;
@@ -646,6 +712,48 @@ void TestEnhancedTacticalHudSubRectsAndStates()
               PixelAtU8(proj_on_frame, kW, 320U, 20U)[3U] == 0U,
         "on-screen projected objective renders glowing amber diamond without touching top band");
 
+    using enhanced_tactical_hud_detail::SetObjectiveRange;
+    auto height = proj_on;
+    SetObjectiveRange(height, 6.0F, 18.0F, true);
+    Check(height.objective_distance_meters == 19U &&
+              height.objective_elevation == ObjectiveElevation::Above,
+        "guard range accounts for the storey above the player");
+    SetObjectiveRange(height, 0.0F, -18.0F, true);
+    Check(height.objective_distance_meters == 18U &&
+              height.objective_elevation == ObjectiveElevation::Below,
+        "a guard directly below cannot read as zero range");
+    SetObjectiveRange(height, 12.0F, 18.0F, false);
+    Check(height.objective_distance_meters == 12U &&
+              height.objective_elevation == ObjectiveElevation::Level,
+        "zone distance remains horizontal and clears the guard cue");
+    height.vanilla_style = true;
+    SetObjectiveRange(height, 12.0F, 18.0F, true);
+    Check(height.objective_distance_meters == 12U &&
+              height.objective_elevation == ObjectiveElevation::Level,
+        "disc readout retains its horizontal distance");
+    height.vanilla_style = false;
+    for (float dz : {-5.99F, 0.0F, 5.99F, std::numeric_limits<float>::quiet_NaN()})
+    {
+        SetObjectiveRange(height, 10.0F, dz, true);
+        Check(height.objective_elevation == ObjectiveElevation::Level,
+            "small or invalid height differences do not add a cue");
+    }
+    for (bool hc : {false, true})
+    {
+        height.high_contrast = hc;
+        std::vector<std::uint8_t> above(kBytes), below(kBytes);
+        SetObjectiveRange(height, 8.0F, 6.0F, true);
+        RasterizeEnhancedHudPanelRgba8(above, kW, kH, height, TestGlyph);
+        SetObjectiveRange(height, 8.0F, -6.0F, true);
+        RasterizeEnhancedHudPanelRgba8(below, kW, kH, height, TestGlyph);
+        Check(height.objective_distance_meters == 10U &&
+                  height.objective_elevation == ObjectiveElevation::Below && above != below &&
+                  std::equal(above.begin(), above.begin() + 191U * kW * 4U, below.begin()) &&
+                  std::equal(above.begin() + 205U * kW * 4U, above.end(),
+                      below.begin() + 205U * kW * 4U),
+            "opposite elevations at equal range change only the distance pill");
+    }
+
     EnhancedTacticalHudData proj_clamped = data;
     proj_clamped.has_projected_objective = true;
     proj_clamped.projected_objective_clamped = true;
@@ -671,6 +779,133 @@ void TestEnhancedTacticalHudSubRectsAndStates()
               PixelAtU8(proj_bottom_frame, kW, 604U, 332U) == PixelAtU8(idle_frame, kW, 604U, 332U),
         "bottom-right off-screen objective clamps to y=304 without overlapping lower HUD rings");
 
+    // The bottom center limit is for the diamond, not its distance label.
+    // Keep every radar contact and weapon pixel intact, including in high contrast.
+    for (const bool hc : {false, true})
+    {
+        auto lower = data;
+        lower.in_cover = true;
+        lower.high_contrast = hc;
+        lower.objective_distance_meters = 9999U;
+        std::vector<std::uint8_t> fixed(kBytes);
+        RasterizeEnhancedHudPanelRgba8(fixed, kW, kH, lower, TestGlyph);
+        lower.has_projected_objective = true;
+        lower.projected_objective_clamped = true;
+        lower.projected_objective_y = 304.0F;
+        for (const auto elevation : {ObjectiveElevation::Level, ObjectiveElevation::Below})
+        for (const auto x : {74U, 91U, 120U, 576U, 604U})
+        {
+            lower.objective_elevation = elevation;
+            lower.projected_objective_x = static_cast<float>(x);
+            std::vector<std::uint8_t> frame(kBytes);
+            RasterizeEnhancedHudPanelRgba8(frame, kW, kH, lower, TestGlyph);
+            const auto center = PixelAtU8(frame, kW, x, 304U);
+            Check(center[0] > 200U && center[3] > 200U &&
+                      PixelAtU8(frame, kW, x, 286U)[3] > 150U,
+                "Lower diamond stays on its bearing with the distance above");
+            constexpr std::size_t start = 316U * kW * 4U;
+            Check(std::equal(frame.begin() + start, frame.end(), fixed.begin() + start),
+                "Lower waypoint leaves radar, cover badge and weapon cluster unchanged");
+        }
+    }
+
+    // The label can move away from a partially visible NPC. Its edge
+    // chevron must stay at the same position and bearing.
+    auto edge = proj_on;
+    edge.projected_objective_x = 604.0F;
+    edge.projected_objective_y = 230.0F;
+    edge.projected_objective_clamped = true;
+    std::vector<std::uint8_t> at_edge(kBytes), lifted(kBytes);
+    RasterizeEnhancedHudPanelRgba8(at_edge, kW, kH, edge, TestGlyph);
+    edge.objective_edge_y = edge.projected_objective_y;
+    edge.projected_objective_y = 148.0F;
+    RasterizeEnhancedHudPanelRgba8(lifted, kW, kH, edge, TestGlyph);
+    bool arrow_preserved = true;
+    for (std::uint32_t y = 220U; y < 241U; ++y)
+        for (std::uint32_t x = 616U; x < 624U; ++x)
+            arrow_preserved = arrow_preserved &&
+                PixelAtU8(at_edge, kW, x, y) == PixelAtU8(lifted, kW, x, y);
+    Check(arrow_preserved && PixelAtU8(lifted, kW, 617U, 230U)[3] > 150U &&
+              PixelAtU8(lifted, kW, 604U, 148U)[0] > 200U,
+        "a displaced NPC waypoint retains the direction cue at the original screen edge");
+
+    WaypointTransition transfer;
+    Check(transfer.Step(7U, 1000U, false) == 0U &&
+              transfer.Step(7U, 1032U, true) == 64U &&
+              transfer.Step(7U, 1032U, true) == 64U &&
+              transfer.Step(7U, 1048U, false) == 32U &&
+              transfer.Step(7U, 1144U, true) == 223U &&
+              transfer.Step(7U, 1160U, true) == 255U &&
+              transfer.Step(7U, 1320U, true) == 255U,
+        "a held view settles at one cue, with reversible progress and no repeated-tick advance");
+    Check(transfer.Step(8U, 1336U, false) == 0U &&
+              transfer.Step(8U, 200U, true) == 255U &&
+              transfer.Step(8U, 328U, false) == 0U,
+        "a new target or a rewind resets the handoff to the current view");
+    edge.projected_objective_x = 320.0F;
+    edge.projected_objective_y = 100.0F;
+    edge.objective_edge_y = 304.0F;
+    std::vector<std::uint8_t> transition(kBytes);
+    RasterizeEnhancedHudPanelRgba8(lifted, kW, kH, edge, TestGlyph);
+    edge.objective_edge_blend = 255U;
+    RasterizeEnhancedHudPanelRgba8(at_edge, kW, kH, edge, TestGlyph);
+    const auto arrow = PixelAtU8(lifted, kW, 320U, 316U);
+    constexpr std::size_t mid_begin = 148U * kW * 4U;
+    constexpr std::size_t mid_end = 260U * kW * 4U;
+    for (const auto phase : {64U, 128U, 191U})
+    {
+        edge.objective_edge_blend = static_cast<std::uint8_t>(phase);
+        RasterizeEnhancedHudPanelRgba8(transition, kW, kH, edge, TestGlyph);
+        const auto& full = phase < 128U ? lifted : at_edge;
+        const auto faded = [&](std::uint32_t y) {
+            return PixelAtU8(transition, kW, 320U, y)[3] < PixelAtU8(full, kW, 320U, y)[3];
+        };
+        Check(faded(phase < 128U ? 100U : 304U) && faded(phase < 128U ? 117U : 286U) &&
+                  PixelAtU8(transition, kW, 320U, phase < 128U ? 304U : 100U) ==
+                      PixelAtU8(full, kW, 320U, phase < 128U ? 304U : 100U),
+            "only one of the two anchors draws a fading diamond and distance pill");
+        Check(arrow[3] > 150U && PixelAtU8(transition, kW, 320U, 316U) == arrow &&
+                  std::equal(lifted.begin() + mid_begin, lifted.begin() + mid_end,
+                      transition.begin() + mid_begin),
+            "the edge arrow stays solid and the transition never draws through the reticle");
+    }
+    edge.objective_edge_y.reset();
+    edge.projected_objective_y = 304.0F;
+    RasterizeEnhancedHudPanelRgba8(transition, kW, kH, edge, TestGlyph);
+    Check(transition == at_edge, "a fully transferred marker matches the normal lower cue");
+
+    using enhanced_tactical_hud_detail::WaypointYAbovePlayer;
+    using enhanced_tactical_hud_detail::WaypointYAboveActor;
+    const float above_guard = WaypointYAboveActor(232.0F, 190.0F);
+    Check(above_guard == 159.0F && WaypointYAboveActor(120, 190) == 120.0F &&
+              WaypointYAboveActor(110, 64) == 62.0F &&
+              WaypointYAboveActor(160, std::numeric_limits<float>::quiet_NaN()) == 160.0F,
+        "a guard waypoint clears the label without lowering it or moving into the banner");
+    const auto across_guard = [above_guard](float x) {
+        return WaypointYAbovePlayer(x, above_guard, 94, 111, 320, 260, true);
+    };
+    Check(across_guard(320) == 80.0F && across_guard(560) == above_guard &&
+              across_guard(342) == across_guard(320) &&
+              across_guard(386) - across_guard(342) == 22.0F &&
+              across_guard(28) - across_guard(72) == 22.0F,
+        "guard label releases gradually on either side of the player at a fast pan");
+    const auto over_head = [](const float x, const float y) {
+        return WaypointYAbovePlayer(x, y, 184.0F, 151.0F, 254.0F, 249.0F);
+    };
+    Check(over_head(245.0F, 209.0F) == 120.0F &&
+              over_head(245.0F, 126.0F) == 120.0F,
+        "An overlapping head clears both the diamond and a label-only collision");
+    Check(over_head(245.0F, 106.0F) == 106.0F &&
+              over_head(312.0F, 209.0F) == 209.0F &&
+              over_head(245.0F, 304.0F) == 304.0F,
+        "Unobstructed projections keep their original height");
+    Check(over_head(286.0F, 209.0F) > over_head(280.0F, 209.0F) &&
+              over_head(286.0F, 209.0F) < over_head(296.0F, 209.0F),
+        "Panning past the shoulder gradually releases the vertical offset");
+    Check(WaypointYAbovePlayer(245, 100, 180, 70, 260, 145) == 62.0F &&
+              WaypointYAbovePlayer(245, 100, 0, 0, 0, 0) == 100.0F,
+        "Displacement respects the banner and skips empty bounds");
+
     // Non-finite projected coordinates fail soft without mutating idle clear zones.
     EnhancedTacticalHudData proj_nan = data;
     proj_nan.has_projected_objective = true;
@@ -691,6 +926,7 @@ int main()
     TestRasterizeLiveLobbyStates();
     TestRasterizeDiscoveredServerList();
     TestPcPauseMenuMainMissionSelectAndHighContrast();
+    TestEnhancedRadarCrowding();
     TestEnhancedTacticalHudSubRectsAndStates();
 
     if (g_failures != 0)

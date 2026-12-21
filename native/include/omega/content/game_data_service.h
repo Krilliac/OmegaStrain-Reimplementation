@@ -7,12 +7,15 @@
 #include "omega/asset/level_ir.h"
 #include "omega/asset/level_material_catalogs_ir.h"
 #include "omega/asset/level_spatial_ir.h"
+#include "omega/asset/material_catalog_ir.h"
 #include "omega/asset/model_ir.h"
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
+#include "omega/asset/texture_storage_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/model_member_source.h"
+#include "omega/content/player_clip_roles.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/retail/sub_script_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
@@ -100,6 +103,37 @@ struct LevelVisualGeometryDiagnosticReport
     [[nodiscard]] bool operator==(const LevelVisualGeometryDiagnosticReport&) const = default;
 };
 
+struct LevelObjectMeshEntry
+{
+    std::string vum_name;
+    retail::VumVisualGeometryIR geometry;
+    asset::MaterialCatalogIR material_catalog;
+
+    bool operator==(const LevelObjectMeshEntry&) const = default;
+};
+
+struct LevelObjectTextureEntry
+{
+    std::string tdx_name;
+    asset::TextureStorageIR texture;
+
+    bool operator==(const LevelObjectTextureEntry&) const = default;
+};
+
+// PROVISIONAL / EXPERIMENTAL: Bounded nested OBJECTS.HOG visual meshes and textures
+// decoded from GAMEDATA/<CODE>/OBJECTS.HOG -> nested .HOG -> (.VUM, .TDX). Returns an
+// empty bundle cleanly when OBJECTS.HOG is absent. Carries zero retail rendering parity claims.
+struct LevelObjectsBundleIR
+{
+    std::vector<LevelObjectMeshEntry> meshes;
+    std::vector<LevelObjectTextureEntry> textures;
+    std::uint32_t nested_hog_count = 0U;
+    std::uint32_t skipped_vum_count = 0U;
+    std::uint32_t skipped_tdx_count = 0U;
+
+    bool operator==(const LevelObjectsBundleIR&) const = default;
+};
+
 inline constexpr std::size_t kDefaultMaximumLevelAudioClips = 32U;
 inline constexpr std::size_t kHardMaximumLevelAudioClips = 512U;
 
@@ -163,6 +197,13 @@ struct LoadedActorPartRange
     [[nodiscard]] constexpr bool operator==(const LoadedActorPartRange&) const noexcept = default;
 };
 
+// Only the creation turntable requests a dedicated menu idle.
+enum class ActorClipSource : std::uint8_t
+{
+    Gameplay,
+    CreationPreview,
+};
+
 // Owned skinned/animated actor bundle decoded dynamically from mounted retail archives
 // (.SKL -> .SKEL/.BON/.SKM/.TDX + bounded .SKA animation clips). Provisional diagnostic
 // reconstruction; makes zero retail gameplay or rendering parity claims.
@@ -178,6 +219,9 @@ struct LoadedSkinnedActorBundle
     std::size_t total_triangles = 0U;
     bool has_skeleton = false;
     std::vector<asset::Float3IR> part_normals;
+    // Only an unshared, matching hair binding on a complete creation preset.
+    std::optional<std::size_t> creation_hair_slot;
+    PlayerClipSlots player_clips{};
 };
 
 enum class WeaponMeshArchetype : std::uint8_t
@@ -261,6 +305,7 @@ struct LoadedWeaponMesh
     std::string stem;
     std::vector<asset::Float3IR> normals;
     WeaponMeshArchetype archetype = WeaponMeshArchetype::Unknown;
+    bool standalone_exact_rig = false;
 };
 
 inline constexpr std::uint32_t kMaxAgentBodyVariants = 12U;
@@ -522,13 +567,17 @@ public:
         const LevelAudioIndex& index, std::size_t ordinal) const;
 
     // [any worker thread after Open(); thread-safe]
-    // Discovers and decodes a level/shared actor bundle (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8
-    // .SKA clips) dynamically from the mounted ISO/extracted disc. Empty model_stem selects the
-    // shared headed player actor at `agent_variant_index` (0 = default).
+    // Decodes mounted actor data (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8 .SKA clips).
+    // Gameplay players may also reserve a crouched stride and up to seven
+    // directional or running cycles (16 clips maximum).
+    // Empty model_stem selects a player variant. Bodies 0 and 1 prefer complete
+    // front-end presets with numbered face materials for alternate heads.
+    // Other bodies, fallback and explicit names resolve against level and shared data.
     [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError>
     LoadSkinnedActorBundle(std::string_view level_code,
                            std::string_view model_stem = {},
-                           std::uint32_t agent_variant_index = 0U) const;
+                           std::uint32_t agent_variant_index = 0U,
+                           ActorClipSource clips = ActorClipSource::Gameplay) const;
 
     // [any worker thread after Open(); thread-safe]
     // Discovers and decodes up to `max_weapons` compact non-humanoid standalone .SKM meshes
@@ -566,6 +615,14 @@ public:
     // signature). Returns an empty vector cleanly when no .BNK entries are present.
     [[nodiscard]] std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
     LoadLevelSoundBankCues(std::string_view level_code, std::size_t max_cues = 8U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // PROVISIONAL / EXPERIMENTAL: Bounded loader for GAMEDATA/<CODE>/OBJECTS.HOG -> nested .HOG
+    // archives, decoding static/prop .VUM meshes (visual geometry + material catalog) and .TDX
+    // textures under shared DecodeLimits. Returns empty bundle cleanly when OBJECTS.HOG is absent.
+    [[nodiscard]] std::expected<LevelObjectsBundleIR, GameDataError>
+    LoadLevelObjectsBundle(std::string_view level_code,
+                           std::size_t max_nested_archives = 128U) const;
 
 private:
     struct CueSearch;

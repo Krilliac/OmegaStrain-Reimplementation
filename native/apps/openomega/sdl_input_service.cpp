@@ -1211,13 +1211,13 @@ InputPumpResult SdlInputService::PumpEvents(
         mode == ControlsInputMode::TitleBrowsing;
     const bool lobby_mode = mode == ControlsInputMode::LobbyMenu ||
         mode == ControlsInputMode::LobbyTextEdit;
-    bool suppress = browsing || lobby_mode ||
+    bool suppress = browsing || lobby_mode || mode == ControlsInputMode::AgentNameEdit ||
         mode == ControlsInputMode::MovieBrowser || mode == ControlsInputMode::Capturing ||
         checkpoint_mode;
     bool disarmed = false;
     bool browser_view_disarmed = false;
     bool controls_pointer_disarmed = !browsing && !lobby_mode &&
-        mode != ControlsInputMode::MovieBrowser;
+        mode != ControlsInputMode::MovieBrowser && mode != ControlsInputMode::AgentNameEdit;
     bool preview_disarmed = !((collect_preview_pointer && mode == ControlsInputMode::Disabled) ||
         (browser_collection && !browser_reset));
     if (suppress)
@@ -1441,6 +1441,11 @@ InputPumpResult SdlInputService::PumpEvents(
                 consumed = false;
             if (event.gbutton.button == SDL_GAMEPAD_BUTTON_WEST)
             {
+                if (fresh_button && collect_preview_pointer && mode == ControlsInputMode::Disabled &&
+                    !preview_disarmed && !suppress &&
+                    !FindControlInProfile(impl_->binding_profile,
+                        runtime::NeutralControlBinding::Gamepad(runtime::NeutralGamepadButton::West)))
+                    result.preview_west_pressed = true;
                 if (fresh_button && browser_collection && !suppress && !browser_view_disarmed &&
                     !result.window_focus_lost && !result.quit_requested)
                 {
@@ -1491,16 +1496,61 @@ InputPumpResult SdlInputService::PumpEvents(
                     chosen = CheckpointCommand::Cancel;
             }
         }
-        if (mode != ControlsInputMode::Disabled && result.window_focus_lost)
+        // Direct delivery in Disabled mode must also stay disarmed until the
+        // next pump, even if more input was queued after the focus event.
+        if (result.window_focus_lost)
         {
             disarmed = true;
             suppress = true;
             pending_count = 0U;
+            result.preview_west_pressed = false;
             result.controls_command = mode == ControlsInputMode::Capturing
                 ? ControlsCommand::Cancel : ControlsCommand::None;
             result.lobby_command = LobbyCommand::None;
             result.lobby_text_char = '\0';
             result.captured_binding = {};
+        }
+        if (mode == ControlsInputMode::AgentNameEdit)
+        {
+            if (disarmed || result.quit_requested || result.window_focus_lost)
+            {
+                result.agent_name = {};
+                continue;
+            }
+            if (fresh_movie_key && !screenshot_key_event)
+            {
+                switch (event.key.scancode)
+                {
+                case SDL_SCANCODE_RETURN:
+                case SDL_SCANCODE_KP_ENTER: result.agent_name.Push(NameAction::Confirm); break;
+                case SDL_SCANCODE_ESCAPE: result.agent_name.Push(NameAction::Cancel); break;
+                case SDL_SCANCODE_BACKSPACE: result.agent_name.Push(NameAction::Erase); break;
+                case SDL_SCANCODE_LEFT: result.agent_name.Push(NameAction::Left); break;
+                case SDL_SCANCODE_RIGHT: result.agent_name.Push(NameAction::Right); break;
+                case SDL_SCANCODE_UP: result.agent_name.Push(NameAction::Up); break;
+                case SDL_SCANCODE_DOWN: result.agent_name.Push(NameAction::Down); break;
+                default:
+                    if (const char c = TranslateLobbyTextScancode(event.key.scancode, event.key.mod))
+                        result.agent_name.Push(NameAction::Type, c);
+                    break;
+                }
+            }
+            else if (fresh_button)
+            {
+                switch (event.gbutton.button)
+                {
+                case SDL_GAMEPAD_BUTTON_DPAD_UP: result.agent_name.Push(NameAction::Up); break;
+                case SDL_GAMEPAD_BUTTON_DPAD_DOWN: result.agent_name.Push(NameAction::Down); break;
+                case SDL_GAMEPAD_BUTTON_DPAD_LEFT: result.agent_name.Push(NameAction::Left); break;
+                case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: result.agent_name.Push(NameAction::Right); break;
+                case SDL_GAMEPAD_BUTTON_WEST: result.agent_name.Push(NameAction::Erase); break;
+                case SDL_GAMEPAD_BUTTON_SOUTH: result.agent_name.Push(NameAction::Insert); break;
+                case SDL_GAMEPAD_BUTTON_START: result.agent_name.Push(NameAction::Confirm); break;
+                case SDL_GAMEPAD_BUTTON_EAST: result.agent_name.Push(NameAction::Cancel); break;
+                default: break;
+                }
+            }
+            continue;
         }
         if (!disarmed && !screenshot_key_event &&
             result.checkpoint_command == CheckpointCommand::None &&

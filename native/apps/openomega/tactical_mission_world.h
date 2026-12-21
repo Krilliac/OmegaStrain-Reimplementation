@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mounted_ground.h"
+#include "pop_door_names.h"
 #include "tactical_gameplay_session.h"
 
 #include "omega/gameplay/character_controller.h"
@@ -40,6 +41,9 @@ inline constexpr std::size_t kMaxMissionTriggers = 16U;
 inline constexpr std::size_t kMaxMissionPickups = 64U;
 inline constexpr std::size_t kMaxMissionCoverSegments = 64U;
 inline constexpr std::size_t kMaxPopCoverBoxes = 64U;
+inline constexpr std::size_t kMaxMissionDoors = 32U;
+inline constexpr std::size_t kMaxMissionLadders = 64U;
+inline constexpr float kMissionDoorPadlockMaxHp = 1.0F;
 inline constexpr std::size_t kMaxMissionCollisionTriangles = 262'144U;
 
 inline constexpr std::uint32_t kMissionInfiltrateObjectiveId = 1U;
@@ -80,8 +84,16 @@ inline constexpr float kMissionSpawnAheadFloorProbeDist = 5.0F;
 inline constexpr float kMissionNpcCoverPhaseStaggerStepSeconds = 0.67F;
 inline constexpr float kMissionHitscanMaxRange = 400.0F;
 inline constexpr float kMissionNpcHitRadius = 6.0F;
+inline constexpr float kMissionActorHeight = 5.26F;
+inline constexpr float kMissionNpcCoverHeightScale = 0.68F;
+static_assert(kMissionActorHeight * kMissionNpcCoverHeightScale >=
+              2.0F * kMissionPlayerColliderRadius);
 inline constexpr float kMissionNpcMoveSpeed = 24.0F;
 inline constexpr float kMissionNpcArriveRadius = 4.0F;
+inline constexpr float kMissionActorGravity = 30.0F;
+inline constexpr float kMissionLadderClimbSpeed = 18.0F;
+inline constexpr float kMissionLadderGrabReachPad = 1.2F;
+inline constexpr float kMissionMantleMaxHeight = kMissionActorHeight + 0.1F;
 inline constexpr float kMissionCoverSnapMaxDistance = 14.0F;
 inline constexpr float kMissionCoverBreakDistance = 20.0F;
 inline constexpr float kMissionShotNoiseRadius =
@@ -124,6 +136,12 @@ inline constexpr float kMissionActorTorsoTargetHeightAboveFeet = 3.2F;
 inline constexpr float kMissionActorLosTargetHeightAboveFeet = 3.6F;
 inline constexpr std::uint8_t kMissionNpcCoverBurstShots = 2U;
 inline constexpr std::size_t kMaxNpcsPerPopCoverBox = 2U;
+
+enum class MissionSightMode : std::uint8_t
+{
+    Manual,
+    TargetLock,
+};
 
 enum class MissionNpcAwareness : std::uint8_t
 {
@@ -186,6 +204,14 @@ struct MissionNpcEntry final
 
     [[nodiscard]] bool is_alive() const noexcept { return !defeated && health.alive; }
 
+    [[nodiscard]] double distance_squared_to(const asset::Float3IR& origin) const noexcept
+    {
+        const double dx = static_cast<double>(character.position.x) - origin.x;
+        const double dy = static_cast<double>(character.position.y) - origin.y;
+        const double dz = static_cast<double>(character.position.z) - origin.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
     [[nodiscard]] float horizontal_speed() const noexcept
     {
         if (!std::isfinite(character.velocity.x) || !std::isfinite(character.velocity.y))
@@ -207,6 +233,13 @@ struct MissionNpcEntry final
     [[nodiscard]] bool hiding_in_cover() const noexcept
     {
         return is_alive() && in_cover && !peeking_from_cover;
+    }
+
+    [[nodiscard]] float upper_cap_centre_z() const noexcept
+    {
+        const float height = kMissionActorHeight *
+            (hiding_in_cover() ? kMissionNpcCoverHeightScale : 1.0F);
+        return character.position.z + (height - 2.0F * kMissionPlayerColliderRadius);
     }
 
     [[nodiscard]] bool firing() const noexcept
@@ -245,8 +278,12 @@ struct MissionNpcEntry final
             return peeking_from_cover ? MissionNpcAnimPose::PeekAimFire
                                       : MissionNpcAnimPose::CrouchCover;
         }
+        // A guard can advance between shots while maintaining aim. A
+        // cooldown alone also survives loss of sight and must not keep
+        // a searching guard in the firing pose.
         if (is_moving())
-            return MissionNpcAnimPose::Patrol;
+            return std::isfinite(weapon.aim_seconds) && weapon.aim_seconds > 0.0F
+                ? MissionNpcAnimPose::PeekAimFire : MissionNpcAnimPose::Patrol;
         if (ai.state == gameplay::NpcState::Alerted ||
             ai.state == gameplay::NpcState::Chasing || firing())
         {
@@ -262,6 +299,13 @@ struct MissionNpcEntry final
 
 using MissionNpcState = MissionNpcEntry;
 
+struct MissionWaypoint final
+{
+    asset::Float3IR position{};
+    std::optional<float> npc_top_z;
+    std::uint32_t npc_id = 0U;
+};
+
 struct MissionTriggerEntry final
 {
     std::uint32_t objective_id = 0U;
@@ -271,6 +315,45 @@ struct MissionTriggerEntry final
     bool triggered = false;
 
     [[nodiscard]] bool operator==(const MissionTriggerEntry&) const = default;
+};
+
+struct DestructibleDoorBarrier final
+{
+    std::uint32_t id = 0U;
+    std::uint32_t pair_object_id_a = 0U;
+    std::uint32_t pair_object_id_b = 0U;
+    asset::Float3IR center{};
+    asset::Float3IR axis_u{.x = 1.0F, .y = 0.0F, .z = 0.0F};
+    asset::Float3IR normal_n{.x = 0.0F, .y = 1.0F, .z = 0.0F};
+    float half_span = 2.6F;
+    float slab_half_thickness = 1.25F;
+    float sill_min_z = 0.0F;
+    float head_max_z = 0.0F;
+    float padlock_min_z = 0.0F;
+    float padlock_max_z = 0.0F;
+    float padlock_half_width = 1.20F;
+    float padlock_hp = kMissionDoorPadlockMaxHp;
+    bool unlocked = false;
+    bool opened = false;
+    bool is_interact_door = false;
+    std::vector<std::uint32_t> blocked_triangle_indices{};
+
+    [[nodiscard]] bool operator==(const DestructibleDoorBarrier&) const = default;
+};
+
+struct LadderVolume final
+{
+    float min_x = 0.0F;
+    float max_x = 0.0F;
+    float min_y = 0.0F;
+    float max_y = 0.0F;
+    float base_z = 0.0F;
+    float top_z = 0.0F;
+    float center_x = 0.0F;
+    float center_y = 0.0F;
+    std::uint32_t rung_count = 0U;
+
+    [[nodiscard]] bool operator==(const LadderVolume&) const = default;
 };
 
 struct TacticalWorldSnapshot final
@@ -291,6 +374,8 @@ struct TacticalWorldSnapshot final
     std::optional<std::uint32_t> active_pop_cover_box_index{};
     bool has_mission_graph = false;
     gameplay::MissionCheckpointSnapshot mission_checkpoint{};
+    // The app owns the live look direction. The spawn yaw is separate.
+    std::optional<std::array<float, 3>> mounted_aim{};
     std::vector<MissionNpcEntry> npcs;
     std::vector<MissionTriggerEntry> triggers;
     std::vector<MissionPickupState> pickups;
@@ -304,8 +389,19 @@ struct TacticalWorldSnapshot final
     std::uint32_t shots_hit = 0U;
     std::uint32_t npcs_neutralized = 0U;
     float total_damage_taken = 0.0F;
+    std::uint32_t opened_door_mask = 0U;
 
     [[nodiscard]] bool operator==(const TacticalWorldSnapshot&) const = default;
+};
+
+// Value-owned endpoints for presentation of one resolved player shot.
+// Produced and consumed on the simulation thread, with ordinary value copying.
+struct PlayerShotSegment final
+{
+    asset::Float3IR start{};
+    asset::Float3IR end{};
+
+    [[nodiscard]] bool operator==(const PlayerShotSegment&) const = default;
 };
 
 struct TacticalWorldStepResult final
@@ -316,8 +412,12 @@ struct TacticalWorldStepResult final
     bool player_hit_enemy = false;
     bool player_eliminated_enemy = false;
     bool player_stepped_on_ground = false;
+    // Accepted motion before cover snapping. Never carry across frames.
+    std::array<float, 2> player_travel{};
+    std::optional<PlayerShotSegment> player_shot{};
     bool player_jumped = false;
     bool player_landed = false;
+    bool player_recovered = false;
     float player_landing_speed = 0.0F;
     bool npc_alerted = false;
     bool npc_re_alerted = false;
@@ -332,6 +432,12 @@ struct TacticalWorldStepResult final
     bool mission_just_completed = false;
     std::uint32_t active_checkpoint_mask = 0U;
     std::optional<asset::Float3IR> firing_npc_muzzle_pos{};
+    // Same first firing guard as the simulation muzzle, for this step only.
+    std::optional<std::size_t> firing_npc_index{};
+    asset::Float3IR firing_npc_endpoint{};
+    bool firing_npc_hit_player = false;
+    bool door_opened = false;
+    std::uint32_t opened_door_id = 0U;
 
     [[nodiscard]] bool operator==(const TacticalWorldStepResult&) const = default;
 };
@@ -395,12 +501,19 @@ public:
     void BuildCollisionFromSpatialMeshes(const std::span<const asset::SpatialMeshIR> meshes)
     {
         bvh_ = {};
+        supported_player_spawn_.reset();
+        patrol_recovery_ = {};
         cover_segments_.clear();
+        ladders_.clear();
         in_cover_ = false;
         active_cover_segment_index_.reset();
         active_pop_cover_box_index_.reset();
         nearby_triangle_indices_.clear();
         nearby_triangles_.clear();
+        doors_.clear();
+        exempt_triangle_flags_.clear();
+        active_bvh_ = {};
+        any_door_opened_ = false;
 
         std::vector<gameplay::CollisionTriangle> triangles;
         for (const asset::SpatialMeshIR& mesh : meshes)
@@ -439,6 +552,7 @@ public:
         {
             bvh_ = std::move(*built);
             ExtractCoverSegmentsFromTriangles(bvh_.triangles());
+            ExtractLadderVolumesFromTriangles(bvh_.triangles());
         }
     }
 
@@ -461,7 +575,79 @@ public:
         return true;
     }
 
-    void ClearNpcs() noexcept { npcs_.clear(); }
+    void ClearNpcs() noexcept
+    {
+        npcs_.clear();
+        patrol_recovery_ = {};
+    }
+
+    [[nodiscard]] static asset::Float3IR PatrolFacing(
+        const std::array<float, 3>& start, const std::array<float, 3>& end) noexcept
+    {
+        const float dx = end[0] - start[0];
+        const float dy = end[1] - start[1];
+        const float length = std::hypot(dx, dy);
+        if (std::isfinite(length) && length > 1.0e-4F)
+            return {.x = dx / length, .y = dy / length, .z = 0.0F};
+        return {.x = 1.0F, .y = 0.0F, .z = 0.0F};
+    }
+
+    // Level-independent checks also run when parsing a slot before mounting its level.
+    [[nodiscard]] static bool IsValidNpcSnapshot(const MissionNpcEntry& npc) noexcept
+    {
+        if (npc.id == 0U || !IsValidNpcState(npc.ai.state))
+            return false;
+        if (!IsFiniteFloat3(npc.character.position) || !IsFiniteFloat3(npc.character.velocity) ||
+            !IsFiniteFloat3(npc.facing) || !IsFiniteFloat3(npc.ai.last_seen_player_pos) ||
+            !IsFiniteArray3(npc.patrol_a) || !IsFiniteArray3(npc.patrol_b))
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.ai.timer) || npc.ai.timer < 0.0F)
+            return false;
+        if (!std::isfinite(npc.health.hitpoints) || npc.health.hitpoints < 0.0F)
+            return false;
+        if (!std::isfinite(npc.weapon.aim_seconds) || npc.weapon.aim_seconds < 0.0F ||
+            !std::isfinite(npc.weapon.cooldown_seconds) || npc.weapon.cooldown_seconds < 0.0F)
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.weapon_params.damage) || npc.weapon_params.damage < 0.0F ||
+            !std::isfinite(npc.weapon_params.aim_up_seconds) ||
+            npc.weapon_params.aim_up_seconds < 0.0F ||
+            !std::isfinite(npc.weapon_params.cooldown_seconds) ||
+            npc.weapon_params.cooldown_seconds < 0.0F)
+        {
+            return false;
+        }
+        if (npc.defeated && npc.health.alive)
+            return false;
+        if (!npc.defeated && !npc.health.alive)
+            return false;
+        if (npc.health.alive && !(npc.health.hitpoints > 0.0F))
+            return false;
+        if (!npc.health.alive && npc.health.hitpoints != 0.0F)
+            return false;
+        if (npc.cover_box_index < -1)
+            return false;
+        if (npc.cover_box_index < 0 && (npc.in_cover || npc.peeking_from_cover))
+            return false;
+        if (!npc.in_cover && npc.peeking_from_cover)
+            return false;
+        if (npc.defeated &&
+            (npc.cover_box_index != -1 || npc.in_cover || npc.peeking_from_cover))
+        {
+            return false;
+        }
+        if (!std::isfinite(npc.cover_cycle_seconds) || npc.cover_cycle_seconds < 0.0F ||
+            npc.cover_cycle_seconds > kMissionNpcCoverCycleDurationSeconds)
+        {
+            return false;
+        }
+        if (npc.burst_shots_remaining > kMissionNpcCoverBurstShots)
+            return false;
+        return true;
+    }
 
     void AddPatrolNpc(
         const std::array<float, 3> start,
@@ -477,16 +663,6 @@ public:
             (std::isfinite(max_health) && max_health > 0.0F) ? max_health : 100.0F;
 
         const asset::Float3IR start_f = ToFloat3(clean_start);
-        const asset::Float3IR end_f = ToFloat3(clean_end);
-        asset::Float3IR initial_facing{.x = 1.0F, .y = 0.0F, .z = 0.0F};
-        const float dx = end_f.x - start_f.x;
-        const float dy = end_f.y - start_f.y;
-        const float horiz_len = std::hypot(dx, dy);
-        if (std::isfinite(horiz_len) && horiz_len > 1.0e-4F)
-        {
-            initial_facing = {.x = dx / horiz_len, .y = dy / horiz_len, .z = 0.0F};
-        }
-
         MissionNpcEntry entry{};
         entry.id = static_cast<std::uint32_t>(npcs_.size() + 1U);
         entry.character.position = start_f;
@@ -494,9 +670,17 @@ public:
         entry.character.grounded = true;
         entry.ai = {};
         entry.health = gameplay::HealthState{.hitpoints = clean_health, .alive = true};
-        entry.facing = initial_facing;
+        entry.facing = PatrolFacing(clean_start, clean_end);
         entry.patrol_a = clean_start;
         entry.patrol_b = clean_end;
+        // Cache only verified starts from this level, never a saved position.
+        if (!bvh_.empty() && !patrol_recovery_[npcs_.size()])
+        {
+            const auto z = SupportedPatrolZ(clean_start[0], clean_start[1], clean_start[2],
+                kMissionPlayerColliderRadius + 0.25F);
+            if (z && std::fabs(*z - clean_start[2]) <= 0.25F)
+                patrol_recovery_[npcs_.size()] = PatrolRecovery{clean_start, false};
+        }
         entry.patrol_to_b = true;
         entry.defeated = false;
         entry.was_alerted = false;
@@ -634,6 +818,7 @@ public:
         throwable_splash_hits_ = 0U;
 
         BuildCollisionFromSpatialMeshes(spatial_meshes);
+        BuildDestructibleDoorsFromPop(pop);
 
         // 0b. INL: chest-high / prop-sized cover AABBs (bounded to kMaxPopCoverBoxes),
         // populated before PLR: spawn evaluation so spawns embedded in props are penalized.
@@ -765,6 +950,8 @@ public:
         }
 
         session.Initialize({spawn.x, spawn.y, spawn.z});
+        if (spawn_has_z_up_floor)
+            supported_player_spawn_ = spawn;
         last_player_position_ = session.character.position;
 
         // 2. WPN: bounded deterministic reserve-ammo scaling when loadouts exist.
@@ -883,10 +1070,17 @@ public:
                 }
             }
 
-            const std::array<float, 3> snapped_start = SnapNpcFloorZ(start);
-            const std::array<float, 3> snapped_patrol_end =
-                (patrol_end == start) ? snapped_start : SnapNpcFloorZ(patrol_end);
-            AddPatrolNpc(snapped_start, snapped_patrol_end, 100.0F);
+            auto snapped_start = start;
+            auto snapped_end = patrol_end;
+            const auto start_z = SnapNpcFloorZ(start);
+            const auto end_z = patrol_end == start ? start_z : SnapNpcFloorZ(patrol_end);
+            if (start_z)
+                snapped_start[2] = *start_z;
+            if (end_z)
+                snapped_end[2] = *end_z;
+            if (!start_z && RepairPatrolStart(snapped_start, snapped_end, end_z.has_value()))
+                patrol_recovery_[npcs_.size()] = PatrolRecovery{snapped_start, true};
+            AddPatrolNpc(snapped_start, snapped_end, 100.0F);
         }
 
         const bool has_pop_npcs = !npcs_.empty();
@@ -997,11 +1191,23 @@ public:
         }
     }
 
+    // The presentation can refine a POP start for camera clearance. Call
+    // once after that pass, before loading any saved player position.
+    void ConfirmPlayerSpawnFloor(const asset::Float3IR& position) noexcept
+    {
+        const auto floor = RaycastWalkableZFloorDown(position, kMissionPlayerColliderRadius + 0.25F);
+        if (floor && std::fabs(floor->distance - kMissionPlayerColliderRadius) <= 0.25F &&
+            HasClearFloorHeadroom(position.x, position.y, position.z - floor->distance))
+            supported_player_spawn_ = position;
+    }
+
     [[nodiscard]] TacticalWorldStepResult StepWorld(
         TacticalGameplaySession& session,
         const TacticalStepInput& input,
         const std::array<float, 3>& aim_forward,
-        const bool toggle_cover_pressed)
+        const bool toggle_cover_pressed,
+        std::optional<asset::Float3IR> sight_point = std::nullopt,
+        const MissionSightMode sight_mode = MissionSightMode::Manual)
     {
         bound_session_.ptr = &session;
         if (pending_weapon_specs_.has_value())
@@ -1024,11 +1230,15 @@ public:
         const float player_query_pad =
             kMissionPlayerColliderRadius +
             (kTacticalBaseMoveSpeed * kTacticalSprintSpeedScale * dt) + 8.0F;
-        const gameplay::CharacterState pre_step_character = session.character;
-        QueryNearbyTriangles(pre_step_character.position, player_query_pad);
+        gameplay::CharacterState pre_step_character = session.character;
+        QueryActorTriangles(pre_step_character, player_query_pad, dt);
         result.player_result = session.Step(input);
-        if (!nearby_triangles_.empty())
+        if (!bvh_.empty())
         {
+            // A gap in a mounted level is still subject to gravity. Older saves
+            // can report a ground contact even when no surface is in reach.
+            if (nearby_triangles_.empty())
+                pre_step_character.grounded = false;
             const float fwd = std::isfinite(input.move_forward)
                                   ? std::clamp(input.move_forward, -1.0F, 1.0F)
                                   : 0.0F;
@@ -1041,20 +1251,70 @@ public:
                                   : (session.sprinting ? kTacticalSprintSpeedScale : 1.0F);
             gameplay::CharacterControllerParams player_params{};
             player_params.radius = kMissionPlayerColliderRadius;
+            if (input.jump_pressed && pre_step_character.grounded && !session.crouching)
+            {
+                // A broadphase candidate can be a wall or a floor well below
+                // the feet. Confirm contact before trusting a saved jump flag.
+                pre_step_character.grounded = HasPlayerGroundContact(pre_step_character);
+            }
             player_params.move_speed = kTacticalBaseMoveSpeed * stance_scale * magnitude;
-            player_params.gravity = 30.0F;
+            player_params.gravity = kMissionActorGravity;
             player_params.jump_speed = 14.0F;
             const gameplay::CharacterInput char_input{
                 .move = {.x = right, .y = fwd, .z = 0.0F},
                 .jump_requested = input.jump_pressed && !session.crouching,
             };
-            session.character = StepCharacterSubstepped(
-                pre_step_character, char_input, player_params, nearby_triangles_, dt, &bvh_);
+            bool stepped_on_ladder = false;
+            if (!ladders_.empty() && !session.crouching)
+            {
+                stepped_on_ladder = TryStepOnLadder(
+                    pre_step_character, right, fwd, input.jump_pressed, dt, session.character);
+            }
+            if (!stepped_on_ladder)
+            {
+                session.character = StepCharacterSubstepped(
+                    pre_step_character, char_input, player_params, nearby_triangles_, dt,
+                    &collision_bvh());
+                if (input.jump_pressed && !session.crouching && magnitude > 0.1F)
+                {
+                    TryMantleReachableLedge(
+                        pre_step_character, right / magnitude, fwd / magnitude, session.character);
+                }
+            }
+
+            // Leave lower storeys and normal drops alone. Only recover after
+            // the entire collider has passed below all mounted geometry.
+            if (const auto bounds = bvh_.bounds(); supported_player_spawn_ && bounds &&
+                session.character.velocity.z < 0.0F &&
+                session.character.position.z + kMissionPlayerColliderRadius < bounds->minimum.z)
+            {
+                session.character.position = *supported_player_spawn_;
+                session.character.velocity = {};
+                session.character.grounded = true;
+                in_cover_ = false;
+                active_cover_segment_index_.reset();
+                active_pop_cover_box_index_.reset();
+                result.player_recovered = true;
+            }
         }
         last_player_position_ = session.character.position;
 
-        // 2. Tactical cover snap / release.
-        UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+        // 2. Tactical cover snap / release. Recovery is not walking or landing.
+        if (!result.player_recovered)
+        {
+            result.player_travel = {
+                session.character.position.x - pre_step_character.position.x,
+                session.character.position.y - pre_step_character.position.y};
+            UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+            // A cover snap can carry the player beyond the previous floor.
+            // Refresh the candidates at the destination before trusting contact.
+            if (result.cover_snapped && session.character.grounded && !bvh_.empty() &&
+                session.character.position != last_player_position_)
+            {
+                QueryNearbyTriangles(session.character.position, player_query_pad);
+                session.character.grounded = HasPlayerGroundContact(session.character);
+            }
+        }
         last_player_position_ = session.character.position;
 
         const float player_horiz_speed =
@@ -1066,7 +1326,7 @@ public:
             pre_step_character.grounded && !session.character.grounded &&
             input.jump_pressed && !session.crouching;
         result.player_landed =
-            !pre_step_character.grounded && session.character.grounded;
+            !result.player_recovered && !pre_step_character.grounded && session.character.grounded;
         if (result.player_landed && std::isfinite(pre_step_character.velocity.z) &&
             pre_step_character.velocity.z < 0.0F)
         {
@@ -1076,10 +1336,14 @@ public:
         // 2b. Collect nearby INV: world pickups (bounded heal + reserve ammo).
         UpdatePickups(session, result);
 
+        // 2c. Open nearby interactable framed cell doors (I_Door).
+        if (input.interact_pressed && session.health.alive && !doors_.empty())
+            TryInteractNearestDoor(session, result);
+
         // 3. Player hitscan fire (BVH wall-occluded) + auditory alert propagation.
         if (result.player_result.fired)
         {
-            ResolvePlayerShot(session, aim_forward, result);
+            ResolvePlayerShot(session, aim_forward, sight_point, sight_mode, result);
         }
 
         // 4. Advance live NPC vision, awareness, pursuit/patrol, and movement.
@@ -1157,13 +1421,53 @@ public:
             return 0U;
         }
 
-        const std::uint32_t initial_completed = mission_graph_->CompletedMask();
+        const auto count = ApplyObjectiveMask(*mission_graph_, triggers_, shared_mask);
+        if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
+            session.mission_completed = true;
+        return count;
+    }
+
+    // Earlier PC slots stored only the objective bits. Rebuild from the
+    // destination's initial graph rather than the live player's progress.
+    [[nodiscard]] bool RestoreLegacyObjectives(TacticalWorldSnapshot& snap,
+        std::uint32_t mask) const noexcept
+    {
+        if (!mission_graph_)
+            return mask == 0U && !snap.has_mission_graph;
+        if (!snap.has_mission_graph)
+            return false;
+        auto graph = *mission_graph_;
+        graph.Reset();
+        for (auto& trigger : snap.triggers)
+            trigger.triggered = false;
+        // Optional nodes must be replayed before the final required node
+        // closes the graph to further notifications.
+        std::uint32_t bonus = 0;
+        for (const auto& node : graph.Nodes())
+            if (!node.required && node.checkpoint_bit)
+                bonus |= 1U << *node.checkpoint_bit;
+        ApplyObjectiveMask(graph, snap.triggers, mask & bonus);
+        ApplyObjectiveMask(graph, snap.triggers, mask);
+        if (graph.CheckpointMask() != mask)
+            return false;
+        if (!snap.health.alive)
+            graph.NotifyPlayerDefeated();
+        snap.mission_checkpoint = graph.CaptureCheckpoint();
+        snap.active_checkpoint_mask = mask;
+        return true;
+    }
+
+private:
+    static std::size_t ApplyObjectiveMask(gameplay::MissionGraphRuntime& graph,
+        std::span<MissionTriggerEntry> triggers, std::uint32_t shared_mask) noexcept
+    {
+        const std::uint32_t initial_completed = graph.CompletedMask();
         for (std::size_t pass = 0U; pass < gameplay::kMaxMissionObjectives; ++pass)
         {
             bool progressed = false;
             const std::span<const gameplay::MissionObjectiveNode> nodes =
-                mission_graph_->Nodes();
-            const std::uint32_t active_mask = mission_graph_->ActiveMask();
+                graph.Nodes();
+            const std::uint32_t active_mask = graph.ActiveMask();
             const std::size_t node_count =
                 std::min(nodes.size(), gameplay::kMaxMissionObjectives);
 
@@ -1185,24 +1489,24 @@ public:
                 switch (nodes[i].kind)
                 {
                 case gameplay::MissionObjectiveKind::ReachZone:
-                    completed_now = mission_graph_->NotifyZoneReached(nodes[i].target_id);
+                    completed_now = graph.NotifyZoneReached(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::EliminateGroup:
-                    completed_now = mission_graph_->NotifyGroupEliminated(nodes[i].target_id);
+                    completed_now = graph.NotifyGroupEliminated(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::Interact:
-                    completed_now = mission_graph_->NotifyInteracted(nodes[i].target_id);
+                    completed_now = graph.NotifyInteracted(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::OptionalBonus:
                     completed_now =
-                        mission_graph_->NotifyOptionalBonusCompleted(nodes[i].target_id);
+                        graph.NotifyOptionalBonusCompleted(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::SurviveTimer:
                     if (nodes[i].time_limit_seconds > 0.0F)
                     {
-                        const std::uint32_t before = mission_graph_->CompletedMask();
-                        (void)mission_graph_->Step(nodes[i].time_limit_seconds);
-                        if ((mission_graph_->CompletedMask() & ~before) != 0U)
+                        const std::uint32_t before = graph.CompletedMask();
+                        (void)graph.Step(nodes[i].time_limit_seconds);
+                        if ((graph.CompletedMask() & ~before) != 0U)
                             completed_now = 1U;
                     }
                     break;
@@ -1210,7 +1514,7 @@ public:
                 if (completed_now > 0U)
                 {
                     progressed = true;
-                    for (MissionTriggerEntry& trigger : triggers_)
+                    for (MissionTriggerEntry& trigger : triggers)
                     {
                         if (trigger.objective_id == nodes[i].id)
                             trigger.triggered = true;
@@ -1219,20 +1523,18 @@ public:
             }
 
             if (!progressed ||
-                mission_graph_->Outcome() != gameplay::MissionOutcome::InProgress)
+                graph.Outcome() != gameplay::MissionOutcome::InProgress)
             {
                 break;
             }
         }
 
-        if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
-            session.mission_completed = true;
-
         const std::uint32_t newly_completed =
-            mission_graph_->CompletedMask() & ~initial_completed;
+            graph.CompletedMask() & ~initial_completed;
         return static_cast<std::size_t>(std::popcount(newly_completed));
     }
 
+public:
     // [simulation thread; zero-alloc] Spawns a visual/audio-only replicated
     // remote co-op throwable (zero damage, zero splash radius).
     [[nodiscard]] std::optional<gameplay::ProjectileHandle> SpawnRemoteThrowable(
@@ -1319,8 +1621,9 @@ public:
 
         const float safe_dt = std::min(dt_seconds, 0.25F);
         std::array<gameplay::ProjectileEvent, 32U> proj_events{};
+        const gameplay::SpatialBvh& active = collision_bvh();
         const std::size_t event_count = projectiles_.StepProjectiles(
-            safe_dt, bvh_.empty() ? nullptr : &bvh_, proj_events);
+            safe_dt, active.empty() ? nullptr : &active, proj_events);
 
         auto propagate_noise = [&](const gameplay::StealthNoiseEvent& noise) noexcept {
             for (MissionNpcEntry& npc : npcs_)
@@ -1418,7 +1721,7 @@ public:
                             ev.position,
                             ev.splash_radius,
                             std::span<const asset::Float3IR>(npc_positions.data(), npc_count),
-                            bvh_.empty() ? nullptr : &bvh_,
+                            active.empty() ? nullptr : &active,
                             splash_hits);
 
                         for (std::size_t h = 0U; h < splash_count; ++h)
@@ -1528,6 +1831,7 @@ public:
             (std::isfinite(total_damage_taken_) && total_damage_taken_ > 0.0F)
                 ? total_damage_taken_
                 : 0.0F;
+        snapshot.opened_door_mask = opened_door_mask();
         return snapshot;
     }
 
@@ -1536,6 +1840,16 @@ public:
     [[nodiscard]] bool RestoreCheckpoint(
         TacticalGameplaySession& session,
         const TacticalWorldSnapshot& snapshot)
+    {
+        return RestoreCheckpointIf(session, snapshot, []() noexcept { return true; });
+    }
+
+    // The caller may need to stage an associated presentation change. Invoke
+    // its guard once after validation and allocations, before changing live state.
+    template <typename BeforeCommit>
+    [[nodiscard]] bool RestoreCheckpointIf(
+        TacticalGameplaySession& session, const TacticalWorldSnapshot& snapshot,
+        BeforeCommit&& before_commit)
     {
         if (!gameplay::IsLoadoutValid(snapshot.loadout))
             return false;
@@ -1585,8 +1899,13 @@ public:
 
         for (const MissionNpcEntry& npc : snapshot.npcs)
         {
-            if (!IsValidNpcEntry(npc))
+            if (!IsValidNpcSnapshot(npc))
                 return false;
+            if (npc.cover_box_index >= 0 &&
+                static_cast<std::size_t>(npc.cover_box_index) >= pop_cover_boxes_.size())
+            {
+                return false;
+            }
         }
         for (const MissionTriggerEntry& trigger : snapshot.triggers)
         {
@@ -1600,6 +1919,8 @@ public:
         }
 
         if (snapshot.nav_linked_npc_count > snapshot.npcs.size())
+            return false;
+        if (doors_.size() < 32U && (snapshot.opened_door_mask >> doors_.size()) != 0U)
             return false;
         if (snapshot.has_mission_graph != mission_graph_.has_value())
             return false;
@@ -1621,8 +1942,13 @@ public:
 
         // Stage vector copies before mutating live state for strong exception safety.
         std::vector<MissionNpcEntry> npcs_copy = snapshot.npcs;
+        for (std::size_t i = 0U; i < npcs_copy.size(); ++i)
+            RecoverFallenPatrol(i, npcs_copy[i]);
         std::vector<MissionTriggerEntry> triggers_copy = snapshot.triggers;
         std::vector<MissionPickupState> pickups_copy = snapshot.pickups;
+
+        if (!before_commit())
+            return false;
 
         // All invariants verified and allocations succeeded: commit atomically.
         bound_session_.ptr = &session;
@@ -1661,12 +1987,85 @@ public:
             (snapshot.total_damage_taken > 0.0F) ? snapshot.total_damage_taken : 0.0F;
         if (restored_graph.has_value())
             mission_graph_ = std::move(*restored_graph);
+        for (std::size_t i = 0U; i < doors_.size(); ++i)
+        {
+            const bool is_open = ((snapshot.opened_door_mask >> i) & 1U) != 0U;
+            doors_[i].unlocked = is_open;
+            doors_[i].opened = is_open;
+            doors_[i].padlock_hp = is_open ? 0.0F : kMissionDoorPadlockMaxHp;
+        }
+        RefreshDoorExemptions();
         projectiles_.Clear();
 
         return true;
     }
 
     [[nodiscard]] std::span<const MissionNpcEntry> npcs() const noexcept { return npcs_; }
+
+    // The lock previews an unspread shot. It never steers the weapon, changes
+    // simulation state or keeps a stale index after the line of sight changes.
+    [[nodiscard]] std::optional<std::size_t> SelectTargetLock(
+        const TacticalGameplaySession& session, const std::array<float, 3>& aim_forward,
+        std::optional<asset::Float3IR> sight_point = std::nullopt,
+        std::optional<asset::Float3IR> camera_eye = std::nullopt) const noexcept
+    {
+        constexpr float lock_range = 45.0F;
+        if (!session.active || !session.health.alive || !IsFiniteArray3(aim_forward) ||
+            !IsFiniteFloat3(session.character.position) || npcs_.empty())
+            return std::nullopt;
+        const float length = std::hypot(aim_forward[0], aim_forward[1], aim_forward[2]);
+        if (!std::isfinite(length) || length <= 1.0e-4F)
+            return std::nullopt;
+
+        const auto muzzle = PlayerMuzzle(session);
+        const auto forward = NormalizeDirectionOrDefault(aim_forward);
+        const auto direction = SightDirection(muzzle, forward, sight_point).value_or(forward);
+        float range = lock_range;
+        if (const auto item = gameplay::GetEquippedItem(session.loadout, session.loadout.active_slot);
+            item && std::isfinite(item->spec.effective_range) && item->spec.effective_range > 0.0F)
+            range = std::clamp(item->spec.effective_range, 0.1F, lock_range);
+        const auto hit = TracePlayerShot(muzzle, direction, range, /*manual_aim=*/false).npc;
+        if (!hit.hit || hit.target >= npcs_.size())
+            return std::nullopt;
+        const auto& target = npcs_[hit.target];
+        if (target.distance_squared_to(session.character.position) > lock_range * lock_range)
+            return std::nullopt;
+        if (camera_eye)
+        {
+            auto torso = target.character.position;
+            torso.z += kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
+            if (!IsFiniteFloat3(*camera_eye) || IsSegmentOccludedByBvh(*camera_eye, torso))
+                return std::nullopt;
+        }
+        return hit.target;
+    }
+
+    // Use the objective's 3D distance and break ties by spawn order. Preserve
+    // that order among retained contacts so clustered markers keep their bearings.
+    [[nodiscard]] std::size_t SelectRadarNpcs(
+        const asset::Float3IR& player, std::span<std::size_t> indices) const noexcept
+    {
+        if (indices.empty())
+            return 0U;
+        std::array<std::pair<double, std::size_t>, kMaxMissionNpcs> candidates{};
+        std::size_t count = 0U;
+        for (std::size_t i = 0U; i < npcs_.size(); ++i)
+        {
+            if (!npcs_[i].is_alive())
+                continue;
+            const double distance = npcs_[i].distance_squared_to(player);
+            if (std::isfinite(distance))
+                candidates[count++] = {distance, i};
+        }
+        const auto kept = std::min(count, indices.size());
+        if (kept < count)
+            std::partial_sort(candidates.begin(), candidates.begin() + kept, candidates.begin() + count);
+        for (std::size_t i = 0U; i < kept; ++i)
+            indices[i] = candidates[i].second;
+        if (kept < count)
+            std::sort(indices.begin(), indices.begin() + kept);
+        return kept;
+    }
 
     [[nodiscard]] std::span<const MissionTriggerEntry> triggers() const noexcept
     {
@@ -1676,6 +2075,11 @@ public:
     [[nodiscard]] std::span<const gameplay::CoverSegment> cover_segments() const noexcept
     {
         return cover_segments_;
+    }
+
+    [[nodiscard]] std::span<const LadderVolume> ladders() const noexcept
+    {
+        return ladders_;
     }
 
     [[nodiscard]] std::span<const PopCoverBox> pop_cover_boxes() const noexcept
@@ -1737,7 +2141,7 @@ public:
         return highest;
     }
 
-    [[nodiscard]] std::optional<asset::Float3IR> active_objective_target() const noexcept
+    [[nodiscard]] std::optional<MissionWaypoint> active_objective_waypoint() const noexcept
     {
         if (mission_graph_.has_value())
         {
@@ -1750,7 +2154,7 @@ public:
                     continue;
                 const auto state = mission_graph_->StateOf(trigger.objective_id);
                 if (state.has_value() && *state == gameplay::MissionObjectiveState::Active)
-                    return ToFloat3(trigger.center);
+                    return MissionWaypoint{ToFloat3(trigger.center), std::nullopt};
             }
 
             if (const auto neutralize_state =
@@ -1758,17 +2162,24 @@ public:
                 neutralize_state.has_value() &&
                 *neutralize_state == gameplay::MissionObjectiveState::Active)
             {
-                return NearestAliveNpcPosition();
+                return NearestAliveNpcWaypoint();
             }
         }
 
         for (const MissionTriggerEntry& trigger : triggers_)
         {
             if (!trigger.triggered && IsFiniteArray3(trigger.center))
-                return ToFloat3(trigger.center);
+                return MissionWaypoint{ToFloat3(trigger.center), std::nullopt};
         }
 
-        return NearestAliveNpcPosition();
+        return NearestAliveNpcWaypoint();
+    }
+
+    [[nodiscard]] std::optional<asset::Float3IR> active_objective_target() const noexcept
+    {
+        if (const auto waypoint = active_objective_waypoint())
+            return waypoint->position;
+        return std::nullopt;
     }
 
     [[nodiscard]] std::string_view active_objective_stage_label() const noexcept
@@ -1842,7 +2253,212 @@ public:
         return bvh_.triangle_count();
     }
 
-    [[nodiscard]] const gameplay::SpatialBvh& collision_bvh() const noexcept { return bvh_; }
+    [[nodiscard]] const gameplay::SpatialBvh& collision_bvh() const noexcept
+    {
+        return (any_door_opened_ && !active_bvh_.empty()) ? active_bvh_ : bvh_;
+    }
+    [[nodiscard]] std::span<const DestructibleDoorBarrier> doors() const noexcept { return doors_; }
+    [[nodiscard]] std::uint32_t opened_door_mask() const noexcept
+    {
+        std::uint32_t mask = 0U;
+        const std::size_t n = std::min<std::size_t>(doors_.size(), 32U);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            if (doors_[i].opened)
+                mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(i));
+        }
+        return mask;
+    }
+    void RegisterFramedCellPortals(
+        const std::span<const pop_objects::FramedCellPortalSpec> portals)
+    {
+        if (bvh_.empty() || portals.empty())
+            return;
+        const auto all_triangles = bvh_.triangles();
+        if (all_triangles.empty())
+            return;
+
+        bool added_any = false;
+        for (const pop_objects::FramedCellPortalSpec& spec : portals)
+        {
+            if (doors_.size() >= kMaxMissionDoors)
+                break;
+            if (spec.portal_id == 0U ||
+                !std::isfinite(spec.center[0]) || !std::isfinite(spec.center[1]) ||
+                !std::isfinite(spec.center[2]) || !std::isfinite(spec.axis_u[0]) ||
+                !std::isfinite(spec.axis_u[1]) || !std::isfinite(spec.normal_n[0]) ||
+                !std::isfinite(spec.normal_n[1]) || !std::isfinite(spec.half_span) ||
+                !std::isfinite(spec.sill_min_z) || !std::isfinite(spec.head_max_z) ||
+                spec.half_span < kMissionPlayerColliderRadius ||
+                spec.head_max_z <= spec.sill_min_z)
+            {
+                continue;
+            }
+            const float u_len = std::hypot(spec.axis_u[0], spec.axis_u[1]);
+            const float n_len = std::hypot(spec.normal_n[0], spec.normal_n[1]);
+            if (!(u_len > 0.5F) || !(n_len > 0.5F))
+                continue;
+
+            const asset::Float3IR center{spec.center[0], spec.center[1], spec.center[2]};
+            const asset::Float3IR axis_u{spec.axis_u[0] / u_len, spec.axis_u[1] / u_len, 0.0F};
+            const asset::Float3IR normal_n{
+                spec.normal_n[0] / n_len, spec.normal_n[1] / n_len, 0.0F};
+
+            const bool duplicate = std::any_of(doors_.begin(), doors_.end(),
+                [&](const DestructibleDoorBarrier& existing) noexcept {
+                    return existing.id == spec.portal_id ||
+                        (std::fabs(existing.center.x - center.x) < 0.5F &&
+                         std::fabs(existing.center.y - center.y) < 0.5F &&
+                         std::fabs(existing.center.z - center.z) < 1.0F);
+                });
+            if (duplicate)
+                continue;
+
+            // Require walkable floor on BOTH sides of the framed leaf so solid walls
+            // or decorative facade panels never become passable portals.
+            const float probe_z = spec.sill_min_z + 2.5F;
+            const auto floor_plus = bvh_.Raycast(
+                {center.x + normal_n.x * 2.5F, center.y + normal_n.y * 2.5F, probe_z},
+                {0.0F, 0.0F, -1.0F}, 6.0F);
+            const auto floor_minus = bvh_.Raycast(
+                {center.x - normal_n.x * 2.5F, center.y - normal_n.y * 2.5F, probe_z},
+                {0.0F, 0.0F, -1.0F}, 6.0F);
+            if (!floor_plus || !floor_minus ||
+                floor_plus->normal.z < kMissionSpawnWalkableNormalZ ||
+                floor_minus->normal.z < kMissionSpawnWalkableNormalZ)
+            {
+                continue;
+            }
+            const float z_plus = probe_z - floor_plus->distance;
+            const float z_minus = probe_z - floor_minus->distance;
+            if (std::fabs(z_plus - spec.sill_min_z) > 1.2F ||
+                std::fabs(z_minus - spec.sill_min_z) > 1.2F)
+            {
+                continue;
+            }
+
+            DestructibleDoorBarrier door{};
+            door.id = spec.portal_id;
+            door.pair_object_id_a = spec.portal_id;
+            door.pair_object_id_b = spec.portal_id;
+            door.center = center;
+            door.axis_u = axis_u;
+            door.normal_n = normal_n;
+            door.half_span = spec.half_span;
+            door.slab_half_thickness = 0.35F;
+            door.sill_min_z = spec.sill_min_z;
+            door.head_max_z = spec.head_max_z;
+            door.padlock_hp = kMissionDoorPadlockMaxHp;
+            door.is_interact_door = true;
+
+            const float query_r = door.half_span + door.slab_half_thickness + 0.5F;
+            std::vector<std::uint32_t> candidates;
+            bvh_.QueryAabb(
+                {door.center.x - query_r, door.center.y - query_r, door.sill_min_z - 0.25F},
+                {door.center.x + query_r, door.center.y + query_r, door.head_max_z + 0.25F},
+                candidates);
+            for (const std::uint32_t idx : candidates)
+            {
+                if (idx >= all_triangles.size())
+                    continue;
+                const gameplay::CollisionTriangle& tri = all_triangles[idx];
+                const asset::Float3IR centroid{
+                    .x = (tri.a.x + tri.b.x + tri.c.x) / 3.0F,
+                    .y = (tri.a.y + tri.b.y + tri.c.y) / 3.0F,
+                    .z = (tri.a.z + tri.b.z + tri.c.z) / 3.0F,
+                };
+                const float rx = centroid.x - door.center.x;
+                const float ry = centroid.y - door.center.y;
+                const float du = rx * door.axis_u.x + ry * door.axis_u.y;
+                const float dn = rx * door.normal_n.x + ry * door.normal_n.y;
+                const float du_a = (tri.a.x - door.center.x) * door.axis_u.x +
+                    (tri.a.y - door.center.y) * door.axis_u.y;
+                const float du_b = (tri.b.x - door.center.x) * door.axis_u.x +
+                    (tri.b.y - door.center.y) * door.axis_u.y;
+                const float du_c = (tri.c.x - door.center.x) * door.axis_u.x +
+                    (tri.c.y - door.center.y) * door.axis_u.y;
+                const float max_abs_du =
+                    std::max({std::fabs(du_a), std::fabs(du_b), std::fabs(du_c)});
+                if (std::fabs(du) > door.half_span || max_abs_du > door.half_span + 0.25F ||
+                    std::fabs(dn) > door.slab_half_thickness ||
+                    centroid.z < door.sill_min_z - 0.05F || centroid.z > door.head_max_z + 0.05F)
+                {
+                    continue;
+                }
+                const float ex1 = tri.b.x - tri.a.x;
+                const float ey1 = tri.b.y - tri.a.y;
+                const float ez1 = tri.b.z - tri.a.z;
+                const float ex2 = tri.c.x - tri.a.x;
+                const float ey2 = tri.c.y - tri.a.y;
+                const float ez2 = tri.c.z - tri.a.z;
+                const float nx = ey1 * ez2 - ez1 * ey2;
+                const float ny = ez1 * ex2 - ex1 * ez2;
+                const float nz = ex1 * ey2 - ey1 * ex2;
+                const float tri_n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (!(tri_n_len > 1.0e-5F))
+                    continue;
+                if (std::fabs(nz / tri_n_len) >= 0.85F)
+                {
+                    const float tri_z_min = std::min({tri.a.z, tri.b.z, tri.c.z});
+                    const float dn_a = (tri.a.x - door.center.x) * door.normal_n.x +
+                        (tri.a.y - door.center.y) * door.normal_n.y;
+                    const float dn_b = (tri.b.x - door.center.x) * door.normal_n.x +
+                        (tri.b.y - door.center.y) * door.normal_n.y;
+                    const float dn_c = (tri.c.x - door.center.x) * door.normal_n.x +
+                        (tri.c.y - door.center.y) * door.normal_n.y;
+                    const float dn_span =
+                        std::max({dn_a, dn_b, dn_c}) - std::min({dn_a, dn_b, dn_c});
+                    if (tri_z_min <= door.sill_min_z + 0.05F || dn_span > 0.50F)
+                        continue;
+                }
+                door.blocked_triangle_indices.push_back(idx);
+            }
+            if (door.blocked_triangle_indices.empty())
+                continue;
+            std::sort(
+                door.blocked_triangle_indices.begin(), door.blocked_triangle_indices.end());
+            doors_.push_back(std::move(door));
+            added_any = true;
+        }
+        if (added_any && exempt_triangle_flags_.size() != all_triangles.size())
+            exempt_triangle_flags_.assign(all_triangles.size(), std::uint8_t{0U});
+    }
+
+    [[nodiscard]] bool IsDoorObjectOpened(const std::uint32_t object_id) const noexcept
+    {
+        if (object_id == 0U)
+            return false;
+        for (const DestructibleDoorBarrier& door : doors_)
+        {
+            if (door.opened &&
+                (door.pair_object_id_a == object_id || door.pair_object_id_b == object_id))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] static bool IsPortalClearForPlayer(
+        const DestructibleDoorBarrier& door) noexcept
+    {
+        return (2.0F * door.half_span) >= (2.0F * kMissionPlayerColliderRadius);
+    }
+    [[nodiscard]] std::optional<gameplay::SpatialRaycastHit> RaycastActiveBvh(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& direction,
+        const float max_distance) const noexcept
+    {
+        if (bvh_.empty())
+            return std::nullopt;
+        if (any_door_opened_)
+        {
+            if (!active_bvh_.empty())
+                return active_bvh_.Raycast(origin, direction, max_distance);
+            return bvh_.RaycastFiltered(
+                origin, direction, max_distance, &FilterOpenDoorTriangle, this);
+        }
+        return bvh_.Raycast(origin, direction, max_distance);
+    }
 
     [[nodiscard]] bool in_cover() const noexcept { return in_cover_; }
 
@@ -1980,67 +2596,6 @@ private:
             return true;
         }
         return false;
-    }
-
-    [[nodiscard]] bool IsValidNpcEntry(const MissionNpcEntry& npc) const noexcept
-    {
-        if (npc.id == 0U || !IsValidNpcState(npc.ai.state))
-            return false;
-        if (!IsFiniteFloat3(npc.character.position) || !IsFiniteFloat3(npc.character.velocity) ||
-            !IsFiniteFloat3(npc.facing) || !IsFiniteFloat3(npc.ai.last_seen_player_pos) ||
-            !IsFiniteArray3(npc.patrol_a) || !IsFiniteArray3(npc.patrol_b))
-        {
-            return false;
-        }
-        if (!std::isfinite(npc.ai.timer) || npc.ai.timer < 0.0F)
-            return false;
-        if (!std::isfinite(npc.health.hitpoints) || npc.health.hitpoints < 0.0F)
-            return false;
-        if (!std::isfinite(npc.weapon.aim_seconds) || npc.weapon.aim_seconds < 0.0F ||
-            !std::isfinite(npc.weapon.cooldown_seconds) || npc.weapon.cooldown_seconds < 0.0F)
-        {
-            return false;
-        }
-        if (!std::isfinite(npc.weapon_params.damage) || npc.weapon_params.damage < 0.0F ||
-            !std::isfinite(npc.weapon_params.aim_up_seconds) ||
-            npc.weapon_params.aim_up_seconds < 0.0F ||
-            !std::isfinite(npc.weapon_params.cooldown_seconds) ||
-            npc.weapon_params.cooldown_seconds < 0.0F)
-        {
-            return false;
-        }
-        if (npc.defeated && npc.health.alive)
-            return false;
-        if (!npc.defeated && !npc.health.alive)
-            return false;
-        if (npc.health.alive && !(npc.health.hitpoints > 0.0F))
-            return false;
-        if (!npc.health.alive && npc.health.hitpoints != 0.0F)
-            return false;
-        if (npc.cover_box_index < -1)
-            return false;
-        if (npc.cover_box_index >= 0 &&
-            static_cast<std::size_t>(npc.cover_box_index) >= pop_cover_boxes_.size())
-        {
-            return false;
-        }
-        if (npc.cover_box_index < 0 && (npc.in_cover || npc.peeking_from_cover))
-            return false;
-        if (!npc.in_cover && npc.peeking_from_cover)
-            return false;
-        if (npc.defeated &&
-            (npc.cover_box_index != -1 || npc.in_cover || npc.peeking_from_cover))
-        {
-            return false;
-        }
-        if (!std::isfinite(npc.cover_cycle_seconds) || npc.cover_cycle_seconds < 0.0F ||
-            npc.cover_cycle_seconds > kMissionNpcCoverCycleDurationSeconds)
-        {
-            return false;
-        }
-        if (npc.burst_shots_remaining > kMissionNpcCoverBurstShots)
-            return false;
-        return true;
     }
 
     static void ReleaseNpcCover(MissionNpcEntry& npc) noexcept
@@ -2182,17 +2737,18 @@ private:
         const asset::Float3IR& origin,
         const float max_distance) const noexcept
     {
-        if (bvh_.empty() || !IsFiniteFloat3(origin) || !std::isfinite(max_distance) ||
+        const gameplay::SpatialBvh& active = collision_bvh();
+        if (active.empty() || !IsFiniteFloat3(origin) || !std::isfinite(max_distance) ||
             !(max_distance > 0.0F))
         {
             return std::nullopt;
         }
-        const auto hit = bvh_.RaycastFiltered(
+        const auto hit = active.RaycastFiltered(
             origin,
             {.x = 0.0F, .y = 0.0F, .z = -1.0F},
             max_distance,
             &AcceptWalkableZTriangleFilter,
-            &bvh_);
+            &active);
         if (!hit.has_value() || !(hit->normal.z > kMissionSpawnWalkableNormalZ))
             return std::nullopt;
         return hit;
@@ -2206,7 +2762,7 @@ private:
         if (bvh_.empty())
             return true;
         const float min_clearance = std::max(3.2F, 2.0F * kMissionPlayerColliderRadius);
-        const auto ceiling_hit = bvh_.Raycast(
+        const auto ceiling_hit = RaycastActiveBvh(
             {.x = x, .y = y, .z = floor_z + 0.25F},
             {.x = 0.0F, .y = 0.0F, .z = 1.0F},
             min_clearance);
@@ -2937,15 +3493,15 @@ private:
     // (>= 0.5m above `pos[2]`) and filters for walkable-Z triangles so steep
     // props/overhangs are ignored, while leaving Y-up fixtures (normal.z == 0)
     // and empty/missed BVH queries untouched.
-    [[nodiscard]] std::array<float, 3> SnapNpcFloorZ(
+    [[nodiscard]] std::optional<float> SnapNpcFloorZ(
         const std::array<float, 3>& pos) const noexcept
     {
         if (bvh_.empty() || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) ||
             !std::isfinite(pos[2]))
         {
-            return pos;
+            return std::nullopt;
         }
-        float probe_z = pos[2] + 3.0F;
+        const float probe_z = pos[2] + kMissionSpawnFloorProbeUp;
         if (const auto up_hit = bvh_.Raycast(
                 {.x = pos[0], .y = pos[1], .z = pos[2] + 0.25F},
                 {.x = 0.0F, .y = 0.0F, .z = 1.0F},
@@ -2960,7 +3516,7 @@ private:
                 {
                     const float floor_z = below_ceiling_z - under_hit->distance;
                     if (std::isfinite(floor_z))
-                        return {pos[0], pos[1], floor_z + kMissionPlayerColliderRadius};
+                        return floor_z + kMissionPlayerColliderRadius;
                 }
             }
         }
@@ -2971,9 +3527,93 @@ private:
         {
             const float floor_z = z_origin.z - hit->distance;
             if (std::isfinite(floor_z))
-                return {pos[0], pos[1], floor_z + kMissionPlayerColliderRadius};
+                return floor_z + kMissionPlayerColliderRadius;
         }
-        return pos;
+        return std::nullopt;
+    }
+
+    // A missed probe is not evidence of a floor. Require clearance and
+    // support distributed around the collider before accepting a higher deck.
+    [[nodiscard]] std::optional<float> SupportedPatrolZ(
+        float x, float y, float top, float range) const noexcept
+    {
+        const auto hit = RaycastWalkableZFloorDown({x, y, top}, range);
+        if (!hit)
+            return std::nullopt;
+        const float floor = top - hit->distance;
+        if (!HasClearFloorHeadroom(x, y, floor) ||
+            CountSameLevelFloorSupport(x, y, floor, kMissionPlayerColliderRadius) < 6U)
+            return std::nullopt;
+        return floor + kMissionPlayerColliderRadius;
+    }
+
+    [[nodiscard]] bool RepairPatrolStart(std::array<float, 3>& start,
+        std::array<float, 3>& end, bool end_snapped) const noexcept
+    {
+        const float dx = end[0] - start[0], dy = end[1] - start[1];
+        const float distance = std::hypot(dx, dy);
+        if (bvh_.empty() || !(distance > 0.0F && distance <= 24.0F))
+            return false;
+        const auto higher = [&](const std::array<float, 3>& p) {
+            return SupportedPatrolZ(p[0], p[1], p[2] + kMissionSpawnFloorPreferredMaxDeltaZ,
+                kMissionSpawnFloorPreferredMaxDeltaZ - kMissionSpawnFloorProbeUp);
+        };
+        const auto end_z = end_snapped ? std::optional<float>{end[2]} : higher(end);
+        if (!end_z)
+            return false;
+        const auto same_floor = [&](float x, float y) {
+            constexpr float tolerance = kMissionSpawnSameLevelMaxStepZ;
+            return SupportedPatrolZ(x, y, *end_z - kMissionPlayerColliderRadius + tolerance,
+                2.0F * tolerance);
+        };
+        if (const auto z = higher(start);
+            z && std::fabs(*z - *end_z) <= kMissionSpawnSameLevelMaxStepZ &&
+            same_floor(start[0] + 0.5F * dx, start[1] + 0.5F * dy))
+        {
+            start[2] = *z;
+            end[2] = *end_z;
+            return true;
+        }
+        // A patrol can begin just beyond the edge of its intended deck.
+        // Only move inward along that short segment at the authored height.
+        if (end_snapped && std::fabs(start[2] - *end_z) <= kMissionPlayerColliderRadius)
+        {
+            const float fraction = std::min(0.25F, kMissionNpcArriveRadius / distance);
+            const float x = start[0] + fraction * dx;
+            const float y = start[1] + fraction * dy;
+            if (const auto z = same_floor(x, y))
+            {
+                start = {x, y, *z};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Old slots can contain a live guard underneath a newly repaired patrol.
+    // Preserve supported lower storeys, ordinary falls and defeated guards.
+    void RecoverFallenPatrol(std::size_t i, MissionNpcEntry& npc) const noexcept
+    {
+        const auto& recovery = patrol_recovery_[i];
+        if (!recovery || !npc.is_alive() || npc.id != i + 1U ||
+            npc.patrol_a != recovery->start || npc.character.velocity.z > 0.0F)
+            return;
+        const auto& p = npc.character.position;
+        const float probe_z = p.z + kMissionPlayerColliderRadius;
+        if (probe_z >= npc.patrol_a[2] - kMissionPlayerColliderRadius)
+            return;
+        const auto bounds = bvh_.bounds();
+        // Only previously buried patrols need early repair inside the level.
+        // Ordinary guards must be wholly below the world before recovery.
+        if (!bounds || (probe_z >= bounds->minimum.z &&
+                (!recovery->repaired || RaycastWalkableZFloorDown(
+                    {p.x, p.y, probe_z}, probe_z - bounds->minimum.z + 1.0F))))
+            return;
+        npc.character.position = ToFloat3(npc.patrol_a);
+        npc.character.velocity = {};
+        npc.character.grounded = true;
+        npc.patrol_to_b = true;
+        ReleaseNpcCover(npc);
     }
 
     [[nodiscard]] std::optional<asset::Float3IR> SnapAnchorToFloor(
@@ -3408,6 +4048,656 @@ private:
         };
     }
 
+    void ExtractLadderVolumesFromTriangles(
+        const std::span<const gameplay::CollisionTriangle> triangles)
+    {
+        struct RungCandidate final
+        {
+            float cx = 0.0F;
+            float cy = 0.0F;
+            float cz = 0.0F;
+            float min_x = 0.0F;
+            float max_x = 0.0F;
+            float min_y = 0.0F;
+            float max_y = 0.0F;
+        };
+        struct RungCluster final
+        {
+            double sum_x = 0.0;
+            double sum_y = 0.0;
+            float cx = 0.0F;
+            float cy = 0.0F;
+            std::int32_t gx = 0;
+            std::int32_t gy = 0;
+            std::size_t next_in_bucket = 0U;
+            std::vector<RungCandidate> items;
+        };
+
+        std::vector<RungCandidate> candidates;
+        for (const gameplay::CollisionTriangle& tri : triangles)
+        {
+            if (!IsFiniteFloat3(tri.a) || !IsFiniteFloat3(tri.b) || !IsFiniteFloat3(tri.c))
+                continue;
+            const float abx = tri.b.x - tri.a.x;
+            const float aby = tri.b.y - tri.a.y;
+            const float abz = tri.b.z - tri.a.z;
+            const float acx = tri.c.x - tri.a.x;
+            const float acy = tri.c.y - tri.a.y;
+            const float acz = tri.c.z - tri.a.z;
+            const float nx = aby * acz - abz * acy;
+            const float ny = abz * acx - abx * acz;
+            const float nz = abx * acy - aby * acx;
+            const float n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (!std::isfinite(n_len) || n_len <= 1.0e-4F)
+                continue;
+            if (std::fabs(nz) / n_len < 0.90F)
+                continue;
+            const float min_z = std::min(tri.a.z, std::min(tri.b.z, tri.c.z));
+            const float max_z = std::max(tri.a.z, std::max(tri.b.z, tri.c.z));
+            if (max_z - min_z > 0.25F)
+                continue;
+            const float min_x = std::min(tri.a.x, std::min(tri.b.x, tri.c.x));
+            const float max_x = std::max(tri.a.x, std::max(tri.b.x, tri.c.x));
+            const float min_y = std::min(tri.a.y, std::min(tri.b.y, tri.c.y));
+            const float max_y = std::max(tri.a.y, std::max(tri.b.y, tri.c.y));
+            const float dx = max_x - min_x;
+            const float dy = max_y - min_y;
+            const float minor_ext = std::min(dx, dy);
+            const float major_ext = std::max(dx, dy);
+            if (minor_ext > 1.2F || major_ext < 0.5F || major_ext > 6.0F)
+                continue;
+            const float e0 = std::hypot(tri.b.x - tri.a.x, tri.b.y - tri.a.y);
+            const float e1 = std::hypot(tri.c.x - tri.b.x, tri.c.y - tri.b.y);
+            const float e2 = std::hypot(tri.a.x - tri.c.x, tri.a.y - tri.c.y);
+            const float longest = std::max(e0, std::max(e1, e2));
+            if (!(longest > 1.0e-4F) || (n_len / longest) > 1.2F)
+                continue;
+            constexpr float kThird = 1.0F / 3.0F;
+            const float cx = tri.a.x * kThird + tri.b.x * kThird + tri.c.x * kThird;
+            const float cy = tri.a.y * kThird + tri.b.y * kThird + tri.c.y * kThird;
+            const float cz = tri.a.z * kThird + tri.b.z * kThird + tri.c.z * kThird;
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz))
+                continue;
+            candidates.push_back(RungCandidate{
+                .cx = cx,
+                .cy = cy,
+                .cz = cz,
+                .min_x = min_x,
+                .max_x = max_x,
+                .min_y = min_y,
+                .max_y = max_y,
+            });
+        }
+
+        static constexpr std::size_t kMaxRungClusters = 4096U;
+        static constexpr std::size_t kGridBucketCount = 8192U;
+        static constexpr std::size_t kNoCluster = std::numeric_limits<std::size_t>::max();
+        auto bucket_index = [](const std::int32_t gx, const std::int32_t gy) noexcept -> std::size_t {
+            const std::uint32_t ux = static_cast<std::uint32_t>(gx) * 0x9E3779B1U;
+            const std::uint32_t uy = static_cast<std::uint32_t>(gy) * 0x85EBCA77U;
+            return static_cast<std::size_t>((ux ^ uy) & (kGridBucketCount - 1U));
+        };
+        std::vector<RungCluster> clusters;
+        std::vector<std::size_t> bucket_head(kGridBucketCount, kNoCluster);
+        for (const RungCandidate& c : candidates)
+        {
+            if (std::fabs(c.cx) > 1.0e6F || std::fabs(c.cy) > 1.0e6F)
+                continue;
+            const auto cgx = static_cast<std::int32_t>(std::floor(c.cx));
+            const auto cgy = static_cast<std::int32_t>(std::floor(c.cy));
+            std::size_t best_idx = clusters.size();
+            float best_dist_sq = 1.0F;
+            for (std::int32_t oy = -1; oy <= 1; ++oy)
+            {
+                for (std::int32_t ox = -1; ox <= 1; ++ox)
+                {
+                    const std::int32_t qx = cgx + ox;
+                    const std::int32_t qy = cgy + oy;
+                    for (std::size_t i = bucket_head[bucket_index(qx, qy)];
+                         i != kNoCluster; i = clusters[i].next_in_bucket)
+                    {
+                        if (clusters[i].gx != qx || clusters[i].gy != qy)
+                            continue;
+                        const float adx = c.cx - clusters[i].cx;
+                        if (std::fabs(adx) > 1.0F)
+                            continue;
+                        const float ady = c.cy - clusters[i].cy;
+                        if (std::fabs(ady) > 1.0F)
+                            continue;
+                        const float d_sq = adx * adx + ady * ady;
+                        if (d_sq < best_dist_sq || (d_sq == best_dist_sq && i < best_idx))
+                        {
+                            best_dist_sq = d_sq;
+                            best_idx = i;
+                        }
+                    }
+                }
+            }
+            if (best_idx == clusters.size())
+            {
+                if (clusters.size() >= kMaxRungClusters)
+                    continue;
+                const std::size_t new_idx = clusters.size();
+                const std::size_t b = bucket_index(cgx, cgy);
+                clusters.push_back(RungCluster{
+                    .sum_x = static_cast<double>(c.cx),
+                    .sum_y = static_cast<double>(c.cy),
+                    .cx = c.cx,
+                    .cy = c.cy,
+                    .gx = cgx,
+                    .gy = cgy,
+                    .next_in_bucket = bucket_head[b],
+                    .items = {c},
+                });
+                bucket_head[b] = new_idx;
+            }
+            else
+            {
+                RungCluster& cl = clusters[best_idx];
+                cl.items.push_back(c);
+                cl.sum_x += static_cast<double>(c.cx);
+                cl.sum_y += static_cast<double>(c.cy);
+                const double inv_n = 1.0 / static_cast<double>(cl.items.size());
+                cl.cx = static_cast<float>(cl.sum_x * inv_n);
+                cl.cy = static_cast<float>(cl.sum_y * inv_n);
+                if (std::fabs(cl.cx) <= 1.0e6F && std::fabs(cl.cy) <= 1.0e6F)
+                {
+                    const auto new_gx = static_cast<std::int32_t>(std::floor(cl.cx));
+                    const auto new_gy = static_cast<std::int32_t>(std::floor(cl.cy));
+                    if (new_gx != cl.gx || new_gy != cl.gy)
+                    {
+                        const std::size_t old_b = bucket_index(cl.gx, cl.gy);
+                        std::size_t* link = &bucket_head[old_b];
+                        while (*link != kNoCluster && *link != best_idx)
+                            link = &clusters[*link].next_in_bucket;
+                        if (*link == best_idx)
+                            *link = cl.next_in_bucket;
+                        cl.gx = new_gx;
+                        cl.gy = new_gy;
+                        const std::size_t new_b = bucket_index(new_gx, new_gy);
+                        cl.next_in_bucket = bucket_head[new_b];
+                        bucket_head[new_b] = best_idx;
+                    }
+                }
+            }
+        }
+
+        std::vector<LadderVolume> detected;
+        std::vector<float> z_vals;
+        std::vector<float> uniq_z;
+        for (const RungCluster& cl : clusters)
+        {
+            if (cl.items.size() < 4U)
+                continue;
+            z_vals.clear();
+            z_vals.reserve(cl.items.size());
+            float min_x = cl.items[0].min_x;
+            float max_x = cl.items[0].max_x;
+            float min_y = cl.items[0].min_y;
+            float max_y = cl.items[0].max_y;
+            float min_cx = cl.items[0].cx;
+            float max_cx = cl.items[0].cx;
+            float min_cy = cl.items[0].cy;
+            float max_cy = cl.items[0].cy;
+            for (const RungCandidate& item : cl.items)
+            {
+                z_vals.push_back(item.cz);
+                min_x = std::min(min_x, item.min_x);
+                max_x = std::max(max_x, item.max_x);
+                min_y = std::min(min_y, item.min_y);
+                max_y = std::max(max_y, item.max_y);
+                min_cx = std::min(min_cx, item.cx);
+                max_cx = std::max(max_cx, item.cx);
+                min_cy = std::min(min_cy, item.cy);
+                max_cy = std::max(max_cy, item.cy);
+            }
+            if ((max_x - min_x > 1.5F && max_y - min_y > 1.5F) ||
+                std::hypot(max_cx - min_cx, max_cy - min_cy) > 1.0F)
+            {
+                continue;
+            }
+            std::sort(z_vals.begin(), z_vals.end());
+            uniq_z.clear();
+            for (const float z : z_vals)
+            {
+                if (uniq_z.empty() || z - uniq_z.back() > 0.25F)
+                    uniq_z.push_back(z);
+            }
+            if (uniq_z.size() < 4U)
+                continue;
+            std::size_t best_start = 0U;
+            std::size_t best_len = 1U;
+            std::size_t cur_start = 0U;
+            std::size_t cur_len = 1U;
+            for (std::size_t i = 1U; i < uniq_z.size(); ++i)
+            {
+                const float pitch = uniq_z[i] - uniq_z[i - 1U];
+                if (pitch >= 0.35F && pitch <= 1.80F)
+                {
+                    ++cur_len;
+                }
+                else
+                {
+                    if (cur_len > best_len)
+                    {
+                        best_start = cur_start;
+                        best_len = cur_len;
+                    }
+                    cur_start = i;
+                    cur_len = 1U;
+                }
+            }
+            if (cur_len > best_len)
+            {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+            const float base_z = uniq_z[best_start];
+            const float top_z = uniq_z[best_start + best_len - 1U];
+            if (best_len < 4U || (top_z - base_z) < 2.5F)
+                continue;
+            detected.push_back(LadderVolume{
+                .min_x = min_x,
+                .max_x = max_x,
+                .min_y = min_y,
+                .max_y = max_y,
+                .base_z = base_z,
+                .top_z = top_z,
+                .center_x = 0.5F * min_x + 0.5F * max_x,
+                .center_y = 0.5F * min_y + 0.5F * max_y,
+                .rung_count = static_cast<std::uint32_t>(best_len),
+            });
+        }
+        std::sort(detected.begin(), detected.end(),
+            [](const LadderVolume& a, const LadderVolume& b) noexcept {
+                if (a.rung_count != b.rung_count)
+                    return a.rung_count > b.rung_count;
+                return (a.top_z - a.base_z) > (b.top_z - b.base_z);
+            });
+        if (detected.size() > kMaxMissionLadders)
+            detected.resize(kMaxMissionLadders);
+        ladders_ = std::move(detected);
+    }
+
+    [[nodiscard]] bool IsHorizontalSegmentBlockedByClosedDoor(
+        const float x0,
+        const float y0,
+        const float x1,
+        const float y1,
+        const float z) const noexcept
+    {
+        for (const DestructibleDoorBarrier& door : doors_)
+        {
+            if (door.opened || door.blocked_triangle_indices.empty())
+                continue;
+            if (z < door.sill_min_z - 0.2F || z > door.head_max_z + 0.2F)
+                continue;
+            const float r0x = x0 - door.center.x;
+            const float r0y = y0 - door.center.y;
+            const float r1x = x1 - door.center.x;
+            const float r1y = y1 - door.center.y;
+            const float u0 = r0x * door.axis_u.x + r0y * door.axis_u.y;
+            const float n0 = r0x * door.normal_n.x + r0y * door.normal_n.y;
+            const float u1 = r1x * door.axis_u.x + r1y * door.axis_u.y;
+            const float n1 = r1x * door.normal_n.x + r1y * door.normal_n.y;
+            const float dn = n1 - n0;
+            const float pad_n = door.slab_half_thickness + 0.25F;
+            float tmin = 0.0F;
+            float tmax = 1.0F;
+            if (std::fabs(dn) < 1.0e-5F)
+            {
+                if (std::fabs(n0) > pad_n)
+                    continue;
+            }
+            else
+            {
+                float ta = (-pad_n - n0) / dn;
+                float tb = (pad_n - n0) / dn;
+                if (ta > tb)
+                    std::swap(ta, tb);
+                tmin = std::max(tmin, ta);
+                tmax = std::min(tmax, tb);
+                if (tmin > tmax)
+                    continue;
+            }
+            const float du = u1 - u0;
+            const float pad_u = door.half_span + 0.25F;
+            if (std::fabs(du) < 1.0e-5F)
+            {
+                if (std::fabs(u0) > pad_u)
+                    continue;
+            }
+            else
+            {
+                float ta = (-pad_u - u0) / du;
+                float tb = (pad_u - u0) / du;
+                if (ta > tb)
+                    std::swap(ta, tb);
+                tmin = std::max(tmin, ta);
+                tmax = std::min(tmax, tb);
+                if (tmin > tmax)
+                    continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool TryStepOnLadder(
+        const gameplay::CharacterState& pre_step,
+        const float move_x,
+        const float move_y,
+        const bool jump_pressed,
+        const float dt,
+        gameplay::CharacterState& out_character) const noexcept
+    {
+        if (!std::isfinite(dt) || !(dt > 0.0F) || !IsFiniteFloat3(pre_step.position))
+            return false;
+        const float move_len = std::hypot(move_x, move_y);
+        const float feet_z = pre_step.position.z - kMissionPlayerColliderRadius;
+        const float reach = kMissionPlayerColliderRadius + kMissionLadderGrabReachPad;
+        const LadderVolume* best = nullptr;
+        float best_dist = std::numeric_limits<float>::max();
+        for (const LadderVolume& lad : ladders_)
+        {
+            if (feet_z < lad.base_z - 2.2F || feet_z > lad.top_z + 0.25F)
+                continue;
+            if (feet_z >= lad.top_z - 0.35F && pre_step.grounded)
+                continue;
+            const float cx = std::clamp(pre_step.position.x, lad.min_x, lad.max_x);
+            const float cy = std::clamp(pre_step.position.y, lad.min_y, lad.max_y);
+            const float gx = cx - pre_step.position.x;
+            const float gy = cy - pre_step.position.y;
+            const float dist = std::hypot(gx, gy);
+            if (dist <= reach && dist < best_dist)
+            {
+                if (IsHorizontalSegmentBlockedByClosedDoor(
+                        pre_step.position.x, pre_step.position.y, cx, cy, pre_step.position.z))
+                {
+                    continue;
+                }
+                if (dist > 0.40F)
+                {
+                    const asset::Float3IR dir{.x = gx / dist, .y = gy / dist, .z = 0.0F};
+                    if (RaycastActiveBvh(pre_step.position, dir, dist - 0.35F).has_value())
+                        continue;
+                }
+                best_dist = dist;
+                best = &lad;
+            }
+        }
+        if (best == nullptr)
+            return false;
+        const float to_x = best->center_x - pre_step.position.x;
+        const float to_y = best->center_y - pre_step.position.y;
+        const float to_len = std::hypot(to_x, to_y);
+        const float dot_toward =
+            (move_len > 0.1F && to_len > 1.0e-4F)
+                ? ((move_x * to_x + move_y * to_y) / (move_len * to_len))
+                : 0.0F;
+        const bool pulling_away = (move_len > 0.1F && dot_toward < -0.50F);
+        const bool climbing_up =
+            (jump_pressed && !pulling_away) || (move_len > 0.1F && dot_toward > 0.30F);
+        const bool climbing_down = !climbing_up && pulling_away && !pre_step.grounded;
+        if (!climbing_up && !climbing_down)
+            return false;
+        if (climbing_down)
+        {
+            const float next_z = pre_step.position.z - kMissionLadderClimbSpeed * dt;
+            if (!std::isfinite(next_z))
+                return false;
+            const float drop_dist = pre_step.position.z - next_z;
+            if (drop_dist > 0.0F)
+            {
+                asset::Float3IR down_origin{
+                    .x = pre_step.position.x,
+                    .y = pre_step.position.y,
+                    .z = pre_step.position.z - 0.05F,
+                };
+                float remaining = drop_dist + kMissionPlayerColliderRadius;
+                constexpr float kRungFootprintPad = 0.10F;
+                const bool inside_ladder_xy =
+                    pre_step.position.x >= best->min_x - kRungFootprintPad &&
+                    pre_step.position.x <= best->max_x + kRungFootprintPad &&
+                    pre_step.position.y >= best->min_y - kRungFootprintPad &&
+                    pre_step.position.y <= best->max_y + kRungFootprintPad;
+                for (int probe_iter = 0; probe_iter < 8 && remaining > 0.0F; ++probe_iter)
+                {
+                    const auto hit = RaycastActiveBvh(
+                        down_origin,
+                        {.x = 0.0F, .y = 0.0F, .z = -1.0F},
+                        remaining);
+                    if (!hit.has_value())
+                        break;
+                    const float surf_z = down_origin.z - hit->distance;
+                    if (!std::isfinite(surf_z))
+                        break;
+                    if (inside_ladder_xy && surf_z > best->base_z + 0.35F &&
+                        surf_z < best->top_z - 0.25F)
+                    {
+                        const float advance = hit->distance + 0.05F;
+                        down_origin.z -= advance;
+                        remaining -= advance;
+                        continue;
+                    }
+                    out_character = pre_step;
+                    out_character.position.z = surf_z + kMissionPlayerColliderRadius;
+                    out_character.velocity = {};
+                    out_character.grounded = hit->normal.z > kMissionSpawnWalkableNormalZ;
+                    return true;
+                }
+            }
+            const float next_feet = next_z - kMissionPlayerColliderRadius;
+            if (next_feet <= best->base_z)
+            {
+                const float clamped_z = best->base_z + kMissionPlayerColliderRadius;
+                const auto floor = RaycastWalkableZFloorDown(
+                    {.x = pre_step.position.x, .y = pre_step.position.y, .z = clamped_z + 0.25F},
+                    kMissionPlayerColliderRadius + 0.6F);
+                out_character = pre_step;
+                out_character.position.z = clamped_z;
+                out_character.velocity = {};
+                out_character.grounded = floor.has_value();
+                return true;
+            }
+            out_character = pre_step;
+            out_character.position.z = next_z;
+            out_character.velocity = {.x = 0.0F, .y = 0.0F, .z = -kMissionLadderClimbSpeed};
+            out_character.grounded = false;
+            return true;
+        }
+        const float next_z = pre_step.position.z + kMissionLadderClimbSpeed * dt;
+        if (!std::isfinite(next_z))
+            return false;
+        const float rise_dist = next_z - pre_step.position.z;
+        if (rise_dist > 0.0F)
+        {
+            const asset::Float3IR up_origin{
+                .x = pre_step.position.x,
+                .y = pre_step.position.y,
+                .z = pre_step.position.z + 0.05F,
+            };
+            if (RaycastActiveBvh(
+                    up_origin,
+                    {.x = 0.0F, .y = 0.0F, .z = 1.0F},
+                    rise_dist + kMissionPlayerColliderRadius)
+                    .has_value())
+            {
+                return false;
+            }
+        }
+        const float next_feet = next_z - kMissionPlayerColliderRadius;
+        if (next_feet >= best->top_z - 0.45F)
+        {
+            static constexpr std::array<std::pair<float, float>, 4U> kCardinals{{
+                {1.0F, 0.0F},
+                {-1.0F, 0.0F},
+                {0.0F, 1.0F},
+                {0.0F, -1.0F},
+            }};
+            std::array<std::size_t, 4U> order{0U, 1U, 2U, 3U};
+            if (move_len > 0.1F)
+            {
+                std::sort(order.begin(), order.end(), [&](const std::size_t a, const std::size_t b) {
+                    const float da =
+                        kCardinals[a].first * move_x + kCardinals[a].second * move_y;
+                    const float db =
+                        kCardinals[b].first * move_x + kCardinals[b].second * move_y;
+                    return da > db;
+                });
+            }
+            for (const std::size_t idx : order)
+            {
+                const float dx = kCardinals[idx].first;
+                const float dy = kCardinals[idx].second;
+                for (const float offset : {2.0F, 3.0F, 4.0F})
+                {
+                    const float tx = best->center_x + dx * offset;
+                    const float ty = best->center_y + dy * offset;
+                    const asset::Float3IR probe{.x = tx, .y = ty, .z = best->top_z + 1.8F};
+                    const auto floor_hit = RaycastWalkableZFloorDown(probe, 3.8F);
+                    if (!floor_hit.has_value())
+                        continue;
+                    const float floor_z = probe.z - floor_hit->distance;
+                    if (!std::isfinite(floor_z) || std::fabs(floor_z - best->top_z) > 1.2F)
+                        continue;
+                    const float clear_z = floor_z + 1.5F;
+                    if (IsHorizontalSegmentBlockedByClosedDoor(
+                            pre_step.position.x, pre_step.position.y, tx, ty, clear_z))
+                    {
+                        continue;
+                    }
+                    const float sx = tx - pre_step.position.x;
+                    const float sy = ty - pre_step.position.y;
+                    const float s_len = std::hypot(sx, sy);
+                    if (s_len > 0.1F &&
+                        RaycastActiveBvh(
+                            {.x = pre_step.position.x, .y = pre_step.position.y, .z = clear_z},
+                            {.x = sx / s_len, .y = sy / s_len, .z = 0.0F},
+                            s_len)
+                            .has_value())
+                    {
+                        continue;
+                    }
+                    if (!HasClearFloorHeadroom(tx, ty, floor_z))
+                        continue;
+                    bool radial_clear = true;
+                    static constexpr std::array<std::pair<float, float>, 8U> kHeadroomRing{{
+                        {1.0F, 0.0F},
+                        {0.70710678F, 0.70710678F},
+                        {0.0F, 1.0F},
+                        {-0.70710678F, 0.70710678F},
+                        {-1.0F, 0.0F},
+                        {-0.70710678F, -0.70710678F},
+                        {0.0F, -1.0F},
+                        {0.70710678F, -0.70710678F},
+                    }};
+                    const float ring_r = 0.75F * kMissionPlayerColliderRadius;
+                    for (const auto& [rx, ry] : kHeadroomRing)
+                    {
+                        if (!HasClearFloorHeadroom(tx + rx * ring_r, ty + ry * ring_r, floor_z))
+                        {
+                            radial_clear = false;
+                            break;
+                        }
+                    }
+                    if (!radial_clear)
+                        continue;
+                    out_character = pre_step;
+                    out_character.position = {
+                        .x = tx, .y = ty, .z = floor_z + kMissionPlayerColliderRadius};
+                    out_character.velocity = {};
+                    out_character.grounded = true;
+                    return true;
+                }
+            }
+            const float top_center_z = best->top_z + kMissionPlayerColliderRadius;
+            const auto fallback_floor = RaycastWalkableZFloorDown(
+                {.x = pre_step.position.x, .y = pre_step.position.y, .z = top_center_z + 0.25F},
+                kMissionPlayerColliderRadius + 0.6F);
+            out_character = pre_step;
+            out_character.position.z = top_center_z;
+            out_character.velocity = {};
+            out_character.grounded = fallback_floor.has_value();
+            return true;
+        }
+        out_character = pre_step;
+        out_character.position.z = next_z;
+        out_character.velocity = {.x = 0.0F, .y = 0.0F, .z = kMissionLadderClimbSpeed};
+        out_character.grounded = false;
+        return true;
+    }
+
+    void TryMantleReachableLedge(
+        const gameplay::CharacterState& pre_step,
+        const float dir_x,
+        const float dir_y,
+        gameplay::CharacterState& out_character) const noexcept
+    {
+        if (bvh_.empty() || !IsFiniteFloat3(pre_step.position))
+            return;
+        const float dir_len = std::hypot(dir_x, dir_y);
+        if (!std::isfinite(dir_len) || dir_len <= 1.0e-4F)
+            return;
+        const float ux = dir_x / dir_len;
+        const float uy = dir_y / dir_len;
+        const float feet_z = pre_step.position.z - kMissionPlayerColliderRadius;
+        const float max_probe = kMissionPlayerColliderRadius + 1.8F;
+        std::optional<gameplay::SpatialRaycastHit> wall_hit;
+        for (const float dz : {1.5F, 2.8F})
+        {
+            const auto hit = RaycastActiveBvh(
+                {.x = pre_step.position.x, .y = pre_step.position.y, .z = feet_z + dz},
+                {.x = ux, .y = uy, .z = 0.0F},
+                max_probe);
+            if (hit.has_value() && std::fabs(hit->normal.z) < 0.55F &&
+                (!wall_hit.has_value() || hit->distance < wall_hit->distance))
+            {
+                wall_hit = hit;
+            }
+        }
+        if (!wall_hit.has_value())
+            return;
+        const float tx = pre_step.position.x + ux * (wall_hit->distance + 1.2F);
+        const float ty = pre_step.position.y + uy * (wall_hit->distance + 1.2F);
+        if (IsHorizontalSegmentBlockedByClosedDoor(
+                pre_step.position.x, pre_step.position.y, tx, ty, feet_z + 1.5F))
+        {
+            return;
+        }
+        const float probe_top = feet_z + kMissionMantleMaxHeight + 0.6F;
+        const asset::Float3IR down_origin{.x = tx, .y = ty, .z = probe_top};
+        const auto floor_hit = RaycastWalkableZFloorDown(down_origin, kMissionMantleMaxHeight + 0.1F);
+        if (!floor_hit.has_value() || !(floor_hit->normal.z >= 0.70F))
+            return;
+        const float floor_z = probe_top - floor_hit->distance;
+        const float gain = floor_z - feet_z;
+        if (!std::isfinite(gain) || gain < 1.0F || gain > kMissionMantleMaxHeight)
+            return;
+        if (const auto ceil_hit = RaycastActiveBvh(
+                {.x = pre_step.position.x, .y = pre_step.position.y, .z = feet_z + 1.8F},
+                {.x = 0.0F, .y = 0.0F, .z = 1.0F},
+                gain + 1.4F))
+        {
+            if (ceil_hit->distance >= 0.0F)
+                return;
+        }
+        if (IsHorizontalSegmentBlockedByClosedDoor(
+                pre_step.position.x, pre_step.position.y, tx, ty, floor_z + 1.5F))
+        {
+            return;
+        }
+        const auto top_wall = RaycastActiveBvh(
+            {.x = pre_step.position.x, .y = pre_step.position.y, .z = floor_z + 1.5F},
+            {.x = ux, .y = uy, .z = 0.0F},
+            wall_hit->distance + 1.2F);
+        if (top_wall.has_value() || !HasClearFloorHeadroom(tx, ty, floor_z))
+            return;
+        out_character.position = {.x = tx, .y = ty, .z = floor_z + kMissionPlayerColliderRadius};
+        out_character.velocity = {};
+        out_character.grounded = true;
+    }
+
     void ExtractCoverSegmentsFromTriangles(
         const std::span<const gameplay::CollisionTriangle> triangles)
     {
@@ -3524,7 +4814,29 @@ private:
         return false;
     }
 
-    void QueryNearbyTriangles(const asset::Float3IR& center, const float pad)
+    [[nodiscard]] bool HasPlayerGroundContact(gameplay::CharacterState probe) const noexcept
+    {
+        gameplay::CharacterControllerParams params{};
+        params.radius = kMissionPlayerColliderRadius;
+        probe.position.z -= 0.01F;
+        return gameplay::StepCharacter(probe, {}, params, nearby_triangles_, 0.0F).grounded;
+    }
+
+    void QueryActorTriangles(gameplay::CharacterState& actor, float pad, float dt)
+    {
+        // At the maximum 250 ms tick even a fast restored fall must travel
+        // less than one collider radius per substep (32 substeps including gravity).
+        constexpr float max_fall_speed = 150.0F;
+        if (!bvh_.empty() && actor.velocity.z < -max_fall_speed)
+            actor.velocity.z = -max_fall_speed;
+        // The same candidate list serves every substep, including landings
+        // on a lower floor outside the horizontal search radius.
+        const float fall = std::max(0.0F, kMissionActorGravity * dt - actor.velocity.z) * dt;
+        QueryNearbyTriangles(actor.position, pad, std::max(0.0F, fall + kMissionPlayerColliderRadius - pad));
+    }
+
+    void QueryNearbyTriangles(const asset::Float3IR& center, const float pad,
+        const float extra_below = 0.0F)
     {
         nearby_triangles_.clear();
         if (bvh_.empty() || !IsFiniteFloat3(center) || !std::isfinite(pad) || !(pad > 0.0F))
@@ -3533,18 +4845,32 @@ private:
         const asset::Float3IR minimum{
             .x = center.x - pad,
             .y = center.y - pad,
-            .z = center.z - pad,
+            .z = center.z - pad - extra_below,
         };
         const asset::Float3IR maximum{
             .x = center.x + pad,
             .y = center.y + pad,
             .z = center.z + pad,
         };
+        if (any_door_opened_ && !active_bvh_.empty())
+        {
+            active_bvh_.QueryAabb(minimum, maximum, nearby_triangle_indices_);
+            const auto active_tris = active_bvh_.triangles();
+            nearby_triangles_.reserve(nearby_triangle_indices_.size());
+            for (const std::uint32_t idx : nearby_triangle_indices_)
+            {
+                if (idx < active_tris.size())
+                    nearby_triangles_.push_back(active_tris[idx]);
+            }
+            return;
+        }
         bvh_.QueryAabb(minimum, maximum, nearby_triangle_indices_);
         const auto all_triangles = bvh_.triangles();
         nearby_triangles_.reserve(nearby_triangle_indices_.size());
         for (const std::uint32_t idx : nearby_triangle_indices_)
         {
+            if (idx < exempt_triangle_flags_.size() && exempt_triangle_flags_[idx] != 0U)
+                continue;
             if (idx < all_triangles.size())
                 nearby_triangles_.push_back(all_triangles[idx]);
         }
@@ -3605,7 +4931,8 @@ private:
     [[nodiscard]] static bool IsSegmentBlockedByPopCoverBox(
         const asset::Float3IR& from,
         const asset::Float3IR& to,
-        const PopCoverBox& box) noexcept
+        const PopCoverBox& box,
+        const bool check_height = false) noexcept
     {
         if (!IsFiniteFloat3(from) || !IsFiniteFloat3(to))
             return false;
@@ -3628,6 +4955,8 @@ private:
         if (!slab(from.x, dx, box.min.x, box.max.x))
             return false;
         if (!slab(from.y, dy, box.min.y, box.max.y))
+            return false;
+        if (check_height && !slab(from.z, to.z - from.z, box.min.z, box.max.z))
             return false;
         return tmax > 0.0F && tmin < 1.0F;
     }
@@ -3791,9 +5120,138 @@ private:
         }
     }
 
+    // An upright capsule is the union of equal spheres along its axis.
+    // At entry into its infinite cylinder, the ray height picks the first
+    // sphere touched. Clamp to the end caps for steep shots. This lets the
+    // shared hitscan resolver order contacts and clip them to the wall range.
+    [[nodiscard]] static asset::Float3IR ManualAimSphereCentre(const MissionNpcEntry& npc,
+        const asset::Float3IR& origin, const asset::Float3IR& direction) noexcept
+    {
+        constexpr double radius = kMissionPlayerColliderRadius;
+        const auto& base = npc.character.position;
+        const double x = static_cast<double>(base.x) - origin.x;
+        const double y = static_cast<double>(base.y) - origin.y;
+        const double dx = direction.x;
+        const double dy = direction.y;
+        const double a = dx * dx + dy * dy;
+        const double b = x * dx + y * dy;
+        const double c = x * x + y * y - radius * radius;
+        double entry = 0.0;
+        if (c > 0.0 && a > 0.0 && b > 0.0)
+        {
+            // A horizontal miss is rejected by the sphere test as well.
+            const double discriminant = std::max(0.0, b * b - a * c);
+            entry = c / (b + std::sqrt(discriminant));
+        }
+        const double low = base.z;
+        const double high = npc.upper_cap_centre_z();
+        return {base.x, base.y,
+            static_cast<float>(std::clamp(origin.z + entry * direction.z, low, high))};
+    }
+
+    [[nodiscard]] asset::Float3IR PlayerMuzzle(
+        const TacticalGameplaySession& session) const noexcept
+    {
+        const float player_feet_z = session.character.position.z - kMissionPlayerColliderRadius;
+        const float muzzle_height =
+            (session.crouching || in_cover_)
+                ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
+                : kMissionPlayerStandingMuzzleHeightAboveFeet;
+        return {
+            .x = session.character.position.x,
+            .y = session.character.position.y,
+            .z = player_feet_z + muzzle_height,
+        };
+    }
+
+    [[nodiscard]] static std::optional<asset::Float3IR> SightDirection(
+        const asset::Float3IR& shot_origin, const asset::Float3IR& aim_dir,
+        std::optional<asset::Float3IR> sight_point) noexcept
+    {
+        if (sight_point)
+        {
+            // A camera collision behind the muzzle must never turn a shot
+            // backwards. Keep the input direction for invalid or near-zero rays.
+            const std::array<float, 3> delta{sight_point->x - shot_origin.x,
+                sight_point->y - shot_origin.y, sight_point->z - shot_origin.z};
+            const float ahead = delta[0] * aim_dir.x + delta[1] * aim_dir.y + delta[2] * aim_dir.z;
+            const float length = std::hypot(delta[0], delta[1], delta[2]);
+            if (std::isfinite(length) && std::isfinite(ahead) && ahead > 0.001F && length > 0.001F)
+            {
+                return asset::Float3IR{delta[0] / length, delta[1] / length, delta[2] / length};
+            }
+        }
+        return std::nullopt;
+    }
+
+    struct PlayerShotTrace
+    {
+        float wall_range;
+        gameplay::HitscanResult npc;
+    };
+
+    [[nodiscard]] PlayerShotTrace TracePlayerShot(const asset::Float3IR& shot_origin,
+        const asset::Float3IR& aim_dir, float max_range, bool manual_aim) const noexcept
+    {
+        const float npc_torso_offset =
+            kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
+
+        float effective_max_range = max_range;
+        if (!bvh_.empty())
+        {
+            if (const auto wall_hit =
+                    RaycastActiveBvh(shot_origin, aim_dir, effective_max_range))
+            {
+                effective_max_range = wall_hit->distance;
+            }
+        }
+
+        if (npcs_.empty())
+            return {effective_max_range, {}};
+        std::array<asset::Float3IR, kMaxMissionNpcs> positions{};
+        std::array<bool, kMaxMissionNpcs> alive{};
+        const std::size_t count = std::min(npcs_.size(), kMaxMissionNpcs);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            if (!npcs_[i].is_alive())
+                continue;
+            alive[i] = true;
+            if (manual_aim)
+                positions[i] = ManualAimSphereCentre(npcs_[i], shot_origin, aim_dir);
+            else
+            {
+                positions[i] = npcs_[i].character.position;
+                positions[i].z += npc_torso_offset;
+            }
+        }
+
+        const float hit_radius = manual_aim ? kMissionPlayerColliderRadius : kMissionNpcHitRadius;
+        // A hit volume can protrude through a thin wall. Check the
+        // selected centre and retry without it if the level hides it.
+        gameplay::HitscanResult hit{};
+        for (;;)
+        {
+            hit = gameplay::ResolveHitscan(
+                shot_origin,
+                aim_dir,
+                std::span<const asset::Float3IR>(positions.data(), count),
+                std::span<const bool>(alive.data(), count),
+                hit_radius,
+                effective_max_range,
+                {});
+            if (!hit.hit || hit.target >= count ||
+                !IsSegmentOccludedByBvh(shot_origin, positions[hit.target]))
+                break;
+            alive[hit.target] = false;
+        }
+        return {effective_max_range, hit};
+    }
+
     void ResolvePlayerShot(
         const TacticalGameplaySession& session,
         const std::array<float, 3>& aim_forward,
+        std::optional<asset::Float3IR> sight_point,
+        const MissionSightMode sight_mode,
         TacticalWorldStepResult& result) noexcept
     {
         asset::Float3IR aim_dir = NormalizeDirectionOrDefault(aim_forward);
@@ -3819,6 +5277,12 @@ private:
                     equipped->spec.effective_range, 0.1F, gameplay::kMaxEffectiveRange);
             }
         }
+
+        const auto shot_origin = PlayerMuzzle(session);
+        const auto sight = SightDirection(shot_origin, aim_dir, sight_point);
+        if (sight)
+            aim_dir = *sight;
+        const bool manual_aim = sight && sight_mode == MissionSightMode::Manual;
 
         if (weapon_spread_radians > 0.0F)
         {
@@ -3859,106 +5323,116 @@ private:
             }
         }
 
-        const float player_feet_z = session.character.position.z - kMissionPlayerColliderRadius;
-        const float muzzle_height =
-            (session.crouching || in_cover_)
-                ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
-                : kMissionPlayerStandingMuzzleHeightAboveFeet;
-        const asset::Float3IR shot_origin{
-            .x = session.character.position.x,
-            .y = session.character.position.y,
-            .z = player_feet_z + muzzle_height,
-        };
-        const float npc_torso_offset =
-            kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
-
-        float effective_max_range = weapon_effective_range;
-        if (!bvh_.empty())
+        const auto [wall_range, hit] =
+            TracePlayerShot(shot_origin, aim_dir, weapon_effective_range, manual_aim);
+        float visual_distance = std::clamp(wall_range, 0.0F, 25.4F);
+        bool consumed_by_door = false;
+        if (!doors_.empty())
         {
-            if (const auto wall_hit =
-                    bvh_.Raycast(shot_origin, aim_dir, effective_max_range))
+            if (const auto door_hit =
+                    RaycastLockedDoorPadlock(shot_origin, aim_dir, weapon_effective_range))
             {
-                effective_max_range = wall_hit->distance;
-            }
-        }
-
-        if (!npcs_.empty())
-        {
-            std::array<asset::Float3IR, kMaxMissionNpcs> positions{};
-            std::array<bool, kMaxMissionNpcs> alive{};
-            const std::size_t count = std::min(npcs_.size(), kMaxMissionNpcs);
-            for (std::size_t i = 0U; i < count; ++i)
-            {
-                positions[i] = asset::Float3IR{
-                    .x = npcs_[i].character.position.x,
-                    .y = npcs_[i].character.position.y,
-                    .z = npcs_[i].character.position.z + npc_torso_offset,
-                };
-                alive[i] = !npcs_[i].defeated && npcs_[i].health.alive;
-            }
-
-            const gameplay::HitscanResult hit = gameplay::ResolveHitscan(
-                shot_origin,
-                aim_dir,
-                std::span<const asset::Float3IR>(positions.data(), count),
-                std::span<const bool>(alive.data(), count),
-                kMissionNpcHitRadius,
-                effective_max_range,
-                {});
-
-            if (hit.hit && hit.target < count)
-            {
-                MissionNpcEntry& target = npcs_[hit.target];
-                if (!target.defeated && target.health.alive)
+                DestructibleDoorBarrier& door = doors_[door_hit->first];
+                const float door_dist = door_hit->second;
+                const bool npc_closer = hit.hit && hit.target < npcs_.size() &&
+                    hit.distance + 1.0e-2F < door_dist;
+                if (!npc_closer && IsPortalClearForPlayer(door) &&
+                    !IsSegmentOccludedByNonDoorWall(shot_origin, aim_dir, door_dist, door))
                 {
-                    float applied_damage = weapon_damage;
-                    if (target.in_cover && !target.peeking_from_cover &&
-                        target.cover_box_index >= 0 &&
-                        static_cast<std::size_t>(target.cover_box_index) < pop_cover_boxes_.size())
+                    door.padlock_hp = gameplay::ApplyDamage(door.padlock_hp, weapon_damage);
+                    if (!(door.padlock_hp > 0.0F))
                     {
-                        const PopCoverBox& npc_box =
-                            pop_cover_boxes_[static_cast<std::size_t>(target.cover_box_index)];
-                        const bool hits_cover_box = IsSegmentBlockedByPopCoverBox(
-                            session.character.position, target.character.position, npc_box);
-                        const float impact_z = shot_origin.z + aim_dir.z * hit.distance;
-                        const float target_torso_z =
-                            target.character.position.z + npc_torso_offset;
-                        const bool is_exposed_head =
-                            !hits_cover_box &&
-                            (impact_z > target_torso_z + (kMissionNpcHitRadius * 0.65F));
-                        if (!is_exposed_head)
-                            applied_damage *= kMissionNpcCoverDamageScale;
+                        door.padlock_hp = 0.0F;
+                        door.unlocked = true;
+                        door.opened = true;
+                        RefreshDoorExemptions();
+                        result.door_opened = true;
+                        result.opened_door_id = door.id;
                     }
-
-                    const bool was_alive = target.health.alive;
-                    target.health = gameplay::ApplyDamageToHealth(target.health, applied_damage);
-                    result.hit_npc = true;
-                    result.player_hit_enemy = true;
-                    if (shots_hit_ < std::numeric_limits<std::uint32_t>::max())
-                        ++shots_hit_;
-                    if (was_alive && !target.health.alive)
-                    {
-                        target.defeated = true;
-                        ReleaseNpcCover(target);
-                        result.defeated_npc = true;
-                        result.player_eliminated_enemy = true;
-                        if (npcs_neutralized_ < std::numeric_limits<std::uint32_t>::max())
-                            ++npcs_neutralized_;
-                    }
-                    else
-                    {
-                        if (target.in_cover && target.peeking_from_cover)
-                        {
-                            target.peeking_from_cover = false;
-                            target.cover_cycle_seconds = 0.0F;
-                            target.burst_shots_remaining = 0U;
-                            result.npc_suppressed = true;
-                        }
-                        AlertNpcToPosition(target, session.character.position, result);
-                    }
+                    visual_distance = std::min(visual_distance, std::max(door_dist, 0.0F));
+                    consumed_by_door = true;
                 }
             }
         }
+        if (!consumed_by_door && hit.hit && hit.target < npcs_.size())
+        {
+            visual_distance = std::min(visual_distance, std::max(hit.distance, 0.0F));
+            MissionNpcEntry& target = npcs_[hit.target];
+            if (!target.defeated && target.health.alive)
+            {
+                float applied_damage = weapon_damage;
+                if (target.in_cover && !target.peeking_from_cover &&
+                    target.cover_box_index >= 0 &&
+                    static_cast<std::size_t>(target.cover_box_index) < pop_cover_boxes_.size())
+                {
+                    const PopCoverBox& npc_box =
+                        pop_cover_boxes_[static_cast<std::size_t>(target.cover_box_index)];
+                    const asset::Float3IR impact{
+                        shot_origin.x + aim_dir.x * hit.distance,
+                        shot_origin.y + aim_dir.y * hit.distance,
+                        shot_origin.z + aim_dir.z * hit.distance};
+                    // Manual fire can clear low cover. Apply the same upper
+                    // cap fraction to the crouched body instead of the
+                    // much taller assisted sphere.
+                    const bool hits_cover_box = manual_aim
+                        ? IsSegmentBlockedByPopCoverBox(shot_origin, impact, npc_box,
+                              /*check_height=*/true)
+                        : IsSegmentBlockedByPopCoverBox(
+                              session.character.position, target.character.position, npc_box);
+                    const float npc_torso_offset =
+                        kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
+                    const float hit_radius = manual_aim ? kMissionPlayerColliderRadius : kMissionNpcHitRadius;
+                    const float top_centre = manual_aim
+                        ? target.upper_cap_centre_z()
+                        : target.character.position.z + npc_torso_offset;
+                    const bool is_exposed_head =
+                        !hits_cover_box && impact.z > top_centre + hit_radius * 0.65F;
+                    if (!is_exposed_head)
+                        applied_damage *= kMissionNpcCoverDamageScale;
+                }
+
+                const bool was_alive = target.health.alive;
+                target.health = gameplay::ApplyDamageToHealth(target.health, applied_damage);
+                result.hit_npc = true;
+                result.player_hit_enemy = true;
+                if (shots_hit_ < std::numeric_limits<std::uint32_t>::max())
+                    ++shots_hit_;
+                if (was_alive && !target.health.alive)
+                {
+                    target.defeated = true;
+                    ReleaseNpcCover(target);
+                    result.defeated_npc = true;
+                    result.player_eliminated_enemy = true;
+                    if (npcs_neutralized_ < std::numeric_limits<std::uint32_t>::max())
+                        ++npcs_neutralized_;
+                }
+                else
+                {
+                    if (target.in_cover && target.peeking_from_cover)
+                    {
+                        target.peeking_from_cover = false;
+                        target.cover_cycle_seconds = 0.0F;
+                        target.burst_shots_remaining = 0U;
+                        result.npc_suppressed = true;
+                    }
+                    AlertNpcToPosition(target, session.character.position, result);
+                }
+            }
+        }
+
+        const float visual_start = std::min(1.4F, visual_distance * 0.5F);
+        result.player_shot = PlayerShotSegment{
+            .start = {
+                shot_origin.x + aim_dir.x * visual_start,
+                shot_origin.y + aim_dir.y * visual_start,
+                shot_origin.z + aim_dir.z * visual_start,
+            },
+            .end = {
+                shot_origin.x + aim_dir.x * visual_distance,
+                shot_origin.y + aim_dir.y * visual_distance,
+                shot_origin.z + aim_dir.z * visual_distance,
+            },
+        };
 
         // Propagate unsuppressed shot auditory stimulus to live NPCs.
         const gameplay::StealthNoiseEvent shot_noise{
@@ -4019,7 +5493,8 @@ private:
 
     [[nodiscard]] bool IsSegmentOccludedByBvh(
         const asset::Float3IR& from,
-        const asset::Float3IR& to) const noexcept
+        const asset::Float3IR& to,
+        asset::Float3IR* const impact = nullptr) const noexcept
     {
         if (bvh_.empty())
             return false;
@@ -4030,13 +5505,16 @@ private:
         if (!std::isfinite(dist) || dist <= 1.0e-3F)
             return false;
         const asset::Float3IR dir{.x = dx / dist, .y = dy / dist, .z = dz / dist};
-        const auto hit = bvh_.Raycast(from, dir, dist - 1.0e-3F);
+        const auto hit = RaycastActiveBvh(from, dir, dist - 1.0e-3F);
+        if (hit && impact)
+            *impact = {from.x + dir.x * hit->distance, from.y + dir.y * hit->distance,
+                from.z + dir.z * hit->distance};
         return hit.has_value();
     }
 
-    [[nodiscard]] std::optional<asset::Float3IR> NearestAliveNpcPosition() const noexcept
+    [[nodiscard]] std::optional<MissionWaypoint> NearestAliveNpcWaypoint() const noexcept
     {
-        std::optional<asset::Float3IR> best;
+        std::optional<MissionWaypoint> best;
         double best_dist_sq = std::numeric_limits<double>::infinity();
         const asset::Float3IR ref_pos =
             IsFiniteFloat3(last_player_position_) ? last_player_position_ : asset::Float3IR{};
@@ -4044,14 +5522,12 @@ private:
         {
             if (npc.defeated || !npc.health.alive || !IsFiniteFloat3(npc.character.position))
                 continue;
-            const double dx = static_cast<double>(npc.character.position.x) - ref_pos.x;
-            const double dy = static_cast<double>(npc.character.position.y) - ref_pos.y;
-            const double dz = static_cast<double>(npc.character.position.z) - ref_pos.z;
-            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double d2 = npc.distance_squared_to(ref_pos);
             if (std::isfinite(d2) && (!best.has_value() || d2 < best_dist_sq))
             {
                 best_dist_sq = d2;
-                best = npc.character.position;
+                best = MissionWaypoint{npc.character.position,
+                    npc.upper_cap_centre_z() + kMissionPlayerColliderRadius, npc.id};
             }
         }
         return best;
@@ -4119,6 +5595,96 @@ private:
             next = std::max(clean_target, clean_current - (kMissionDangerDecayRate * dt));
         }
         danger_level_ = std::isfinite(next) ? std::clamp(next, 0.0F, 1.0F) : 0.0F;
+    }
+
+    // NPCs use the same horizontal footprint as the terrain controller.
+    // Resolve in roster order, so each guard sees the positions already
+    // accepted this step. No extra separation state is needed in a save.
+    [[nodiscard]] gameplay::CharacterState SpaceNpcStep(
+        std::size_t index, const gameplay::CharacterState& proposed,
+        gameplay::CharacterControllerParams params, float dt) const noexcept
+    {
+        const auto& npc = npcs_[index];
+        const auto& before = npc.character;
+        if (!(dt > 0.0F) || !before.grounded || npc.cover_box_index >= 0 ||
+            (!bvh_.empty() && !proposed.grounded))
+            return proposed;
+
+        constexpr float diameter = 2.0F * kMissionPlayerColliderRadius;
+        const float travel = params.move_speed * dt;
+        const auto& p = before.position;
+        float dx = proposed.position.x - p.x;
+        float dy = proposed.position.y - p.y;
+        // Compare the entire horizontal segment with each footprint so
+        // even the longest simulation tick cannot skip over a neighbour.
+        const auto intersects = [&](std::size_t j, float mx, float my, bool final_check) {
+            const auto& other = npcs_[j];
+            if (index == j || !other.is_alive() || !other.character.grounded)
+                return false;
+            const auto& q = other.character.position;
+            const float x = p.x - q.x, y = p.y - q.y;
+            if (std::fabs(x) > diameter + std::fabs(mx) ||
+                std::fabs(y) > diameter + std::fabs(my) || std::fabs(p.z - q.z) >= diameter)
+                return false;
+            const float length_sq = mx * mx + my * my;
+            const float t = length_sq > 0.0F
+                ? std::clamp(-(x * mx + y * my) / length_sq, 0.0F, 1.0F) : 0.0F;
+            const float sx = x + t * mx, sy = y + t * my;
+            // An existing overlap may take several ticks to clear. Never
+            // deepen it or introduce a new one while resolving another pair.
+            const float limit_sq = final_check
+                ? std::min(diameter * diameter, x * x + y * y) - 0.001F
+                : diameter * diameter;
+            return sx * sx + sy * sy < limit_sq && !IsSegmentOccludedByBvh(p, q);
+        };
+        bool adjusted = false;
+        for (std::size_t j = 0; j < npcs_.size(); ++j)
+        {
+            if (!intersects(j, dx, dy, false))
+                continue;
+            const auto& q = npcs_[j].character.position;
+            const float x = p.x - q.x, y = p.y - q.y;
+
+            // Keep tangential motion. A pair already inside the footprint
+            // separates at no more than walking speed, even at a shared spawn.
+            const float gap = std::hypot(x, y);
+            const float nx = gap > 0.0001F ? x / gap : (index < j ? -1.0F : 1.0F);
+            const float ny = gap > 0.0001F ? y / gap : 0.0F;
+            const float correction = diameter - gap - (nx * dx + ny * dy);
+            if (correction <= 0.0001F)
+                continue;
+            dx += nx * correction;
+            dy += ny * correction;
+            const float length = std::hypot(dx, dy);
+            if (length > travel)
+            {
+                dx *= travel / length;
+                dy *= travel / length;
+            }
+            adjusted = true;
+        }
+        if (!adjusted)
+            return proposed;
+
+        // Re-run the controller from the original pose, never push through
+        // a wall by editing a position after collision resolution.
+        params.move_speed = std::min(params.move_speed, std::hypot(dx, dy) / dt);
+        const auto candidate = StepCharacterSubstepped(before,
+            gameplay::CharacterInput{.move = {dx, dy, 0.0F}}, params, nearby_triangles_, dt);
+        const auto& to = candidate.position;
+        auto stopped = before;
+        stopped.velocity = {};
+        if (!bvh_.empty() &&
+            (!candidate.grounded || std::fabs(to.z - p.z) > kMissionSpawnSameLevelMaxStepZ ||
+                !RaycastWalkableZFloorDown(to, params.radius + kMissionSpawnSameLevelMaxStepZ) ||
+                !HasClearFloorHeadroom(to.x, to.y, to.z - params.radius) ||
+                IsSegmentOccludedByBvh(p, to)))
+            return stopped;
+        // A later neighbour or a wall slide may have redirected the move.
+        for (std::size_t j = 0; j < npcs_.size(); ++j)
+            if (intersects(j, to.x - p.x, to.y - p.y, true))
+                return stopped;
+        return candidate;
     }
 
     void StepNpcs(
@@ -4364,7 +5930,13 @@ private:
                 }
             }
 
+            // Stop for a suppressive shot at weapon range, then close the
+            // remaining gap during cooldown. Once close enough to deal
+            // damage, hold position through the whole firing cycle.
+            const float hold_range = npc.weapon.cooldown_seconds > 0.0F
+                ? kMissionNpcDirectHitRange : kMissionNpcWeaponRange;
             asset::Float3IR desired_move{};
+            float move_speed = kMissionNpcMoveSpeed;
             if (npc.cover_box_index >= 0)
             {
                 if (npc.in_cover)
@@ -4386,7 +5958,9 @@ private:
                     desired_move = plan.move;
                 }
             }
-            else if (gameplay::NpcHoldsPositionToAim(npc.ai.state, sees_player))
+            else if (gameplay::NpcHoldsPositionToAim(npc.ai.state, sees_player) &&
+                     (npc.ai.state != gameplay::NpcState::Chasing ||
+                         npc.distance_squared_to(session.character.position) <= hold_range * hold_range))
             {
                 const float dx = session.character.position.x - npc.character.position.x;
                 const float dy = session.character.position.y - npc.character.position.y;
@@ -4411,12 +5985,23 @@ private:
                     ToFloat3(npc.patrol_b),
                 }};
                 const std::uint32_t target_wp = npc.patrol_to_b ? 1U : 0U;
+                // Keep the two arrival areas apart on short horizontal legs.
+                // Allow at least a second for a normal traverse between them.
+                const float span = std::hypot(waypoints[1].x - waypoints[0].x,
+                    waypoints[1].y - waypoints[0].y);
+                const float arrival = std::min(kMissionNpcArriveRadius, span * 0.125F);
                 const gameplay::NpcPatrolPlan plan = gameplay::PlanNpcPatrol(
-                    npc.character.position,
-                    waypoints,
-                    target_wp,
-                    kMissionNpcArriveRadius,
-                    npc.facing);
+                    npc.character.position, waypoints, target_wp, arrival, npc.facing);
+                if (span > 1.0e-4F && npc.ai.state == gameplay::NpcState::Patrol)
+                {
+                    const auto& target = waypoints[plan.waypoint];
+                    const float distance = std::hypot(target.x - npc.character.position.x,
+                        target.y - npc.character.position.y);
+                    constexpr float min_leg_seconds = 1.0F;
+                    // A guard returning from a chase can still close a long gap.
+                    if (distance <= span + arrival)
+                        move_speed = std::min(move_speed, (span - 2.0F * arrival) / min_leg_seconds);
+                }
                 npc.patrol_to_b = (plan.waypoint == 1U);
                 npc.facing = plan.facing;
                 desired_move = plan.move;
@@ -4424,22 +6009,24 @@ private:
 
             const float npc_query_pad =
                 kMissionPlayerColliderRadius + (kMissionNpcMoveSpeed * dt) + 8.0F;
-            QueryNearbyTriangles(npc.character.position, npc_query_pad);
+            QueryActorTriangles(npc.character, npc_query_pad, dt);
 
             gameplay::CharacterControllerParams npc_params{};
             npc_params.radius = kMissionPlayerColliderRadius;
-            npc_params.move_speed = kMissionNpcMoveSpeed;
-            npc_params.gravity = nearby_triangles_.empty() ? 0.0F : 30.0F;
+            npc_params.move_speed = move_speed;
+            npc_params.gravity = bvh_.empty() ? 0.0F : kMissionActorGravity;
             npc_params.jump_speed = 0.0F;
 
             const gameplay::CharacterInput npc_input{
                 .move = desired_move,
                 .jump_requested = false,
             };
-            npc.character = StepCharacterSubstepped(
+            const auto proposed = StepCharacterSubstepped(
                 npc.character, npc_input, npc_params, nearby_triangles_, dt);
+            npc.character = SpaceNpcStep(npc_idx, proposed, npc_params, dt);
             if (nearby_triangles_.empty())
-                npc.character.grounded = true;
+                npc.character.grounded = bvh_.empty() && npc.character.velocity.z == 0.0F;
+            RecoverFallenPatrol(npc_idx, npc);
 
             if (npc.cover_box_index >= 0 && !npc.in_cover && active_cover_spot.has_value())
             {
@@ -4557,15 +6144,22 @@ private:
             if (shot_fired)
             {
                 result.npc_fired = true;
-                if (!result.firing_npc_muzzle_pos.has_value() &&
-                    IsFiniteFloat3(npc.character.position))
+                // Vision can clear a barrier while the weapon is still behind it.
+                const asset::Float3IR muzzle{npc.character.position.x, npc.character.position.y,
+                    npc.character.position.z + kMissionNpcMuzzleHeightOffset};
+                if (!IsFiniteFloat3(muzzle))
+                    continue;
+                auto endpoint = player_los_target;
+                const bool blocked = IsSegmentOccludedByBvh(muzzle, player_los_target, &endpoint);
+                const bool first_shot = !result.firing_npc_index.has_value();
+                if (first_shot)
                 {
-                    result.firing_npc_muzzle_pos = asset::Float3IR{
-                        .x = npc.character.position.x,
-                        .y = npc.character.position.y,
-                        .z = npc.character.position.z + kMissionNpcMuzzleHeightOffset,
-                    };
+                    result.firing_npc_index = npc_idx;
+                    result.firing_npc_muzzle_pos = muzzle;
+                    result.firing_npc_endpoint = endpoint;
                 }
+                if (blocked)
+                    continue;
                 const bool cover_blocked = IsFireBlockedByActiveCover(
                     npc.character.position,
                     session.character.position,
@@ -4588,6 +6182,8 @@ private:
                     {
                         ApplyNpcDamageToPlayer(session, applied_damage);
                         result.player_hit = true;
+                        if (first_shot)
+                            result.firing_npc_hit_player = true;
                     }
                 }
             }
@@ -4600,15 +6196,17 @@ private:
         UpdateDangerLevel(threat_target, dt);
     }
 
-    void EvaluateActiveTriggers(const asset::Float3IR& player_pos) noexcept
+    void EvaluateActiveTriggers(const gameplay::CharacterState& player) noexcept
     {
         if (!mission_graph_.has_value())
             return;
 
+        const auto& player_pos = player.position;
         for (MissionTriggerEntry& trigger : triggers_)
         {
             if (trigger.triggered)
                 continue;
+
             const auto state = mission_graph_->StateOf(trigger.objective_id);
             if (!state.has_value() || *state != gameplay::MissionObjectiveState::Active)
                 continue;
@@ -4621,6 +6219,10 @@ private:
             if (std::isfinite(horiz_dist) && horiz_dist <= trigger.radius &&
                 std::fabs(dz) <= vertical_limit)
             {
+                // Keep the zone armed while jumping or falling through it.
+                if (trigger.objective_id == kMissionExtractObjectiveId && !player.grounded)
+                    continue;
+
                 trigger.triggered = true;
                 (void)mission_graph_->NotifyZoneReached(trigger.zone_id);
                 (void)mission_graph_->NotifyInteracted(trigger.zone_id);
@@ -4653,7 +6255,7 @@ private:
             }
         }
 
-        EvaluateActiveTriggers(session.character.position);
+        EvaluateActiveTriggers(session.character);
 
         if (const auto neutralize_state = mission_graph_->StateOf(kMissionNeutralizeObjectiveId);
             neutralize_state.has_value() &&
@@ -4663,7 +6265,7 @@ private:
             (void)mission_graph_->NotifyGroupEliminated(kMissionHostileGroupId);
             // Re-evaluate triggers in case a downstream stage became active while the
             // player is already standing inside its zone.
-            EvaluateActiveTriggers(session.character.position);
+            EvaluateActiveTriggers(session.character);
         }
 
         (void)mission_graph_->Step(dt);
@@ -4737,14 +6339,23 @@ private:
 
     gameplay::SpatialBvh bvh_{};
     std::vector<gameplay::CoverSegment> cover_segments_;
+    std::vector<LadderVolume> ladders_;
     std::vector<PopCoverBox> pop_cover_boxes_;
     std::vector<MissionNpcEntry> npcs_;
+    struct PatrolRecovery
+    {
+        std::array<float, 3> start{};
+        bool repaired = false;
+    };
+    std::array<std::optional<PatrolRecovery>, kMaxMissionNpcs> patrol_recovery_{};
     std::vector<MissionTriggerEntry> triggers_;
     std::vector<MissionPickupState> pickups_;
     std::optional<gameplay::MissionGraphRuntime> mission_graph_{};
     bool in_cover_ = false;
     std::optional<std::uint32_t> active_cover_segment_index_{};
     std::optional<std::uint32_t> active_pop_cover_box_index_{};
+    // Level-owned, so loading an airborne checkpoint cannot replace the recovery point.
+    std::optional<asset::Float3IR> supported_player_spawn_;
     asset::Float3IR last_player_position_{};
     std::uint32_t player_armor_ = kMaxMissionPlayerArmor;
     float danger_level_ = 0.0F;
@@ -4785,6 +6396,406 @@ private:
     TransientSessionBinding bound_session_{};
     std::optional<PendingWeaponSpecs> pending_weapon_specs_{};
     std::vector<std::uint32_t> nearby_triangle_indices_;
+    static bool FilterOpenDoorTriangle(
+        const void* const context,
+        const std::uint32_t triangle_index,
+        const float /*u*/,
+        const float /*v*/) noexcept
+    {
+        const auto* self = static_cast<const TacticalMissionWorld*>(context);
+        if (self == nullptr || triangle_index >= self->exempt_triangle_flags_.size())
+            return true;
+        return self->exempt_triangle_flags_[triangle_index] == 0U;
+    }
+
+    struct NonDoorWallFilterContext final
+    {
+        const TacticalMissionWorld* world = nullptr;
+        const DestructibleDoorBarrier* target_door = nullptr;
+    };
+
+    static bool FilterNonDoorWallTriangle(
+        const void* const context,
+        const std::uint32_t triangle_index,
+        const float /*u*/,
+        const float /*v*/) noexcept
+    {
+        const auto* ctx = static_cast<const NonDoorWallFilterContext*>(context);
+        if (ctx == nullptr || ctx->world == nullptr)
+            return true;
+        if (triangle_index < ctx->world->exempt_triangle_flags_.size() &&
+            ctx->world->exempt_triangle_flags_[triangle_index] != 0U)
+        {
+            return false;
+        }
+        if (ctx->target_door != nullptr &&
+            std::binary_search(ctx->target_door->blocked_triangle_indices.begin(),
+                ctx->target_door->blocked_triangle_indices.end(), triangle_index))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool IsSegmentOccludedByNonDoorWall(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& dir,
+        const float door_dist,
+        const DestructibleDoorBarrier& target_door) const noexcept
+    {
+        if (bvh_.empty() || !(door_dist > 1.0e-3F))
+            return false;
+        const NonDoorWallFilterContext ctx{.world = this, .target_door = &target_door};
+        const auto wall = bvh_.RaycastFiltered(
+            origin, dir, door_dist - 1.0e-3F, &FilterNonDoorWallTriangle, &ctx);
+        return wall.has_value();
+    }
+
+    void RefreshDoorExemptions() noexcept
+    {
+        any_door_opened_ = false;
+        active_bvh_ = {};
+        if (exempt_triangle_flags_.empty())
+            return;
+        std::fill(exempt_triangle_flags_.begin(), exempt_triangle_flags_.end(), std::uint8_t{0U});
+        for (const DestructibleDoorBarrier& door : doors_)
+        {
+            if (!door.opened)
+                continue;
+            any_door_opened_ = true;
+            for (const std::uint32_t tri_idx : door.blocked_triangle_indices)
+            {
+                if (tri_idx < exempt_triangle_flags_.size())
+                    exempt_triangle_flags_[tri_idx] = std::uint8_t{1U};
+            }
+        }
+        if (!any_door_opened_ || bvh_.empty())
+            return;
+        try
+        {
+            const auto all_tris = bvh_.triangles();
+            std::vector<gameplay::CollisionTriangle> filtered;
+            filtered.reserve(all_tris.size());
+            for (std::size_t i = 0U; i < all_tris.size(); ++i)
+            {
+                if (i < exempt_triangle_flags_.size() && exempt_triangle_flags_[i] != 0U)
+                    continue;
+                filtered.push_back(all_tris[i]);
+            }
+            if (auto rebuilt = gameplay::BuildSpatialBvh(filtered))
+                active_bvh_ = std::move(*rebuilt);
+        }
+        catch (...)
+        {
+            // Fail-safe: RaycastActiveBvh and QueryNearbyTriangles fall back to exempt_triangle_flags_.
+            active_bvh_ = {};
+        }
+    }
+
+    template <typename PopType>
+    void BuildDestructibleDoorsFromPop(const PopType& pop)
+    {
+        doors_.clear();
+        exempt_triangle_flags_.clear();
+        active_bvh_ = {};
+        any_door_opened_ = false;
+        if constexpr (requires { pop.game_objects; pop.game_objects.front().object_id; })
+        {
+            if (bvh_.empty() || pop.game_objects.empty())
+                return;
+            struct LeafRef final
+            {
+                std::uint32_t object_id = 0U;
+                asset::Float3IR pos{};
+                bool used = false;
+            };
+            std::vector<LeafRef> leaves;
+            for (const auto& gob : pop.game_objects)
+            {
+                if (leaves.size() >= 2U * kMaxMissionDoors)
+                    break;
+                if (!pop_objects::IsInteractiveGlassMallDoorName(gob.name) ||
+                    !IsFiniteFloat3(gob.position))
+                    continue;
+                leaves.push_back(LeafRef{
+                    .object_id = gob.object_id,
+                    .pos = gob.position,
+                });
+            }
+            if (leaves.size() < 2U)
+                return;
+            const auto all_triangles = bvh_.triangles();
+            for (std::size_t i = 0U; i < leaves.size() && doors_.size() < kMaxMissionDoors; ++i)
+            {
+                if (leaves[i].used)
+                    continue;
+                std::optional<std::size_t> best_j;
+                float best_dist = 8.01F;
+                for (std::size_t j = i + 1U; j < leaves.size(); ++j)
+                {
+                    if (leaves[j].used)
+                        continue;
+                    const float dz = std::fabs(leaves[j].pos.z - leaves[i].pos.z);
+                    if (dz > 1.0F)
+                        continue;
+                    const float d = std::hypot(
+                        leaves[j].pos.x - leaves[i].pos.x, leaves[j].pos.y - leaves[i].pos.y);
+                    if (d >= 2.0F && d <= 8.0F && d < best_dist)
+                    {
+                        best_dist = d;
+                        best_j = j;
+                    }
+                }
+                if (!best_j)
+                    continue;
+                leaves[i].used = true;
+                leaves[*best_j].used = true;
+                const asset::Float3IR a = leaves[i].pos;
+                const asset::Float3IR b = leaves[*best_j].pos;
+                const float dx = b.x - a.x;
+                const float dy = b.y - a.y;
+                const float inv_len = 1.0F / best_dist;
+                DestructibleDoorBarrier door{};
+                door.id = std::min(leaves[i].object_id, leaves[*best_j].object_id);
+                door.pair_object_id_a = leaves[i].object_id;
+                door.pair_object_id_b = leaves[*best_j].object_id;
+                door.center = {
+                    .x = 0.5F * (a.x + b.x),
+                    .y = 0.5F * (a.y + b.y),
+                    .z = 0.5F * (a.z + b.z),
+                };
+                door.axis_u = {.x = dx * inv_len, .y = dy * inv_len, .z = 0.0F};
+                door.normal_n = {.x = -door.axis_u.y, .y = door.axis_u.x, .z = 0.0F};
+                door.half_span = std::clamp(best_dist - 0.15F, 0.5F * best_dist, 4.90F);
+                door.slab_half_thickness = 0.70F;
+                door.sill_min_z = door.center.z - 4.55F;
+                door.head_max_z = door.center.z + 4.55F;
+                door.padlock_min_z = door.center.z - 2.75F;
+                door.padlock_max_z = door.center.z - 0.20F;
+                door.padlock_half_width = 1.35F;
+                door.padlock_hp = kMissionDoorPadlockMaxHp;
+
+                const float query_r = door.half_span + door.slab_half_thickness + 0.5F;
+                std::vector<std::uint32_t> candidates;
+                bvh_.QueryAabb(
+                    {door.center.x - query_r, door.center.y - query_r, door.sill_min_z - 0.5F},
+                    {door.center.x + query_r, door.center.y + query_r, door.head_max_z + 0.5F},
+                    candidates);
+                for (const std::uint32_t idx : candidates)
+                {
+                    if (idx >= all_triangles.size())
+                        continue;
+                    const gameplay::CollisionTriangle& tri = all_triangles[idx];
+                    const asset::Float3IR centroid{
+                        .x = (tri.a.x + tri.b.x + tri.c.x) / 3.0F,
+                        .y = (tri.a.y + tri.b.y + tri.c.y) / 3.0F,
+                        .z = (tri.a.z + tri.b.z + tri.c.z) / 3.0F,
+                    };
+                    const float rx = centroid.x - door.center.x;
+                    const float ry = centroid.y - door.center.y;
+                    const float du = rx * door.axis_u.x + ry * door.axis_u.y;
+                    const float dn = rx * door.normal_n.x + ry * door.normal_n.y;
+                    const float du_a = (tri.a.x - door.center.x) * door.axis_u.x +
+                        (tri.a.y - door.center.y) * door.axis_u.y;
+                    const float du_b = (tri.b.x - door.center.x) * door.axis_u.x +
+                        (tri.b.y - door.center.y) * door.axis_u.y;
+                    const float du_c = (tri.c.x - door.center.x) * door.axis_u.x +
+                        (tri.c.y - door.center.y) * door.axis_u.y;
+                    const float max_abs_du =
+                        std::max({std::fabs(du_a), std::fabs(du_b), std::fabs(du_c)});
+                    if (std::fabs(du) > door.half_span || max_abs_du > door.half_span + 0.65F ||
+                        std::fabs(dn) > door.slab_half_thickness ||
+                        centroid.z < door.sill_min_z || centroid.z > door.head_max_z)
+                    {
+                        continue;
+                    }
+                    const float ex1 = tri.b.x - tri.a.x;
+                    const float ey1 = tri.b.y - tri.a.y;
+                    const float ez1 = tri.b.z - tri.a.z;
+                    const float ex2 = tri.c.x - tri.a.x;
+                    const float ey2 = tri.c.y - tri.a.y;
+                    const float ez2 = tri.c.z - tri.a.z;
+                    const float nx = ey1 * ez2 - ez1 * ey2;
+                    const float ny = ez1 * ex2 - ex1 * ez2;
+                    const float nz = ex1 * ey2 - ey1 * ex2;
+                    const float n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (!(n_len > 1.0e-5F))
+                        continue;
+                    const bool is_horizontal = std::fabs(nz / n_len) >= 0.85F;
+                    if (is_horizontal)
+                    {
+                        // Preserve walkable floor polygons below/around the threshold; exempt
+                        // thin elevated door-hardware caps (sill, push-bars, padlock handles)
+                        // inside the doorway slab above the floor.
+                        const float tri_z_min = std::min({tri.a.z, tri.b.z, tri.c.z});
+                        const float dn_a = (tri.a.x - door.center.x) * door.normal_n.x +
+                            (tri.a.y - door.center.y) * door.normal_n.y;
+                        const float dn_b = (tri.b.x - door.center.x) * door.normal_n.x +
+                            (tri.b.y - door.center.y) * door.normal_n.y;
+                        const float dn_c = (tri.c.x - door.center.x) * door.normal_n.x +
+                            (tri.c.y - door.center.y) * door.normal_n.y;
+                        const float dn_span =
+                            std::max({dn_a, dn_b, dn_c}) - std::min({dn_a, dn_b, dn_c});
+                        if (tri_z_min <= door.center.z - 4.48F || dn_span > 0.85F)
+                        {
+                            continue;
+                        }
+                    }
+                    door.blocked_triangle_indices.push_back(idx);
+                }
+                std::sort(door.blocked_triangle_indices.begin(),
+                    door.blocked_triangle_indices.end());
+                doors_.push_back(std::move(door));
+            }
+            if (!doors_.empty())
+                exempt_triangle_flags_.assign(all_triangles.size(), std::uint8_t{0U});
+        }
+    }
+
+    [[nodiscard]] std::optional<std::pair<std::size_t, float>> RaycastLockedDoorPadlock(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& dir,
+        const float max_range) const noexcept
+    {
+        if (doors_.empty() || !IsFiniteFloat3(origin) || !IsFiniteFloat3(dir) ||
+            !(max_range > 0.0F) || !std::isfinite(max_range))
+        {
+            return std::nullopt;
+        }
+        std::optional<std::pair<std::size_t, float>> best;
+        for (std::size_t i = 0U; i < doors_.size(); ++i)
+        {
+            const DestructibleDoorBarrier& door = doors_[i];
+            if (door.opened || door.is_interact_door)
+                continue;
+            const float ox = origin.x - door.center.x;
+            const float oy = origin.y - door.center.y;
+            const float local_o[3]{
+                ox * door.axis_u.x + oy * door.axis_u.y,
+                ox * door.normal_n.x + oy * door.normal_n.y,
+                origin.z,
+            };
+            const float local_d[3]{
+                dir.x * door.axis_u.x + dir.y * door.axis_u.y,
+                dir.x * door.normal_n.x + dir.y * door.normal_n.y,
+                dir.z,
+            };
+            const float bmin[3]{
+                -door.padlock_half_width, -door.slab_half_thickness, door.padlock_min_z};
+            const float bmax[3]{
+                door.padlock_half_width, door.slab_half_thickness, door.padlock_max_z};
+            float tmin = 0.0F;
+            float tmax = max_range;
+            bool hit = true;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (std::fabs(local_d[axis]) < 1.0e-6F)
+                {
+                    if (local_o[axis] < bmin[axis] || local_o[axis] > bmax[axis])
+                    {
+                        hit = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    const float inv_d = 1.0F / local_d[axis];
+                    float t0 = (bmin[axis] - local_o[axis]) * inv_d;
+                    float t1 = (bmax[axis] - local_o[axis]) * inv_d;
+                    if (t0 > t1)
+                        std::swap(t0, t1);
+                    tmin = std::max(tmin, t0);
+                    tmax = std::min(tmax, t1);
+                    if (tmin > tmax)
+                    {
+                        hit = false;
+                        break;
+                    }
+                }
+            }
+            if (hit && tmin >= 0.0F && tmin <= max_range &&
+                (!best.has_value() || tmin < best->second))
+            {
+                best = std::make_pair(i, tmin);
+            }
+        }
+        return best;
+    }
+
+    void TryInteractNearestDoor(
+        const TacticalGameplaySession& session,
+        TacticalWorldStepResult& result) noexcept
+    {
+        if (doors_.empty() || !IsFiniteFloat3(session.character.position))
+            return;
+        std::optional<std::size_t> best_idx;
+        float best_score = std::numeric_limits<float>::max();
+        const asset::Float3IR pos = session.character.position;
+        for (std::size_t i = 0U; i < doors_.size(); ++i)
+        {
+            const DestructibleDoorBarrier& door = doors_[i];
+            if (!door.is_interact_door || door.opened ||
+                !IsPortalClearForPlayer(door) || door.blocked_triangle_indices.empty())
+            {
+                continue;
+            }
+            const float rx = pos.x - door.center.x;
+            const float ry = pos.y - door.center.y;
+            const float du = rx * door.axis_u.x + ry * door.axis_u.y;
+            const float dn = rx * door.normal_n.x + ry * door.normal_n.y;
+            const float dz = std::fabs(pos.z - door.center.z);
+            if (std::fabs(du) > door.half_span + 1.5F || std::fabs(dn) > 5.5F || dz > 6.0F)
+                continue;
+
+            const float clamped_du = door.half_span > 0.8F
+                ? std::clamp(du, -(door.half_span - 0.8F), door.half_span - 0.8F)
+                : 0.0F;
+            const float probe_lo = door.sill_min_z + 1.0F;
+            const float probe_hi = door.head_max_z - 0.5F;
+            const float mid_z = 0.5F * door.sill_min_z + 0.5F * door.head_max_z;
+            const float probe_z =
+                (std::isfinite(probe_lo) && std::isfinite(probe_hi) && probe_lo <= probe_hi)
+                    ? std::clamp(pos.z + 1.0F, probe_lo, probe_hi)
+                    : mid_z;
+            if (!std::isfinite(probe_z))
+                continue;
+            const asset::Float3IR origin{pos.x, pos.y, probe_z};
+            const asset::Float3IR target{
+                door.center.x + door.axis_u.x * clamped_du,
+                door.center.y + door.axis_u.y * clamped_du,
+                probe_z,
+            };
+            const float dx = target.x - origin.x;
+            const float dy = target.y - origin.y;
+            const float dist = std::hypot(dx, dy);
+            if (dist > 0.1F)
+            {
+                const asset::Float3IR dir{dx / dist, dy / dist, 0.0F};
+                if (IsSegmentOccludedByNonDoorWall(origin, dir, dist, door))
+                    continue;
+            }
+            const float score = std::fabs(dn) + 0.25F * std::fabs(du);
+            if (score < best_score)
+            {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        if (!best_idx.has_value())
+            return;
+        DestructibleDoorBarrier& door = doors_[*best_idx];
+        door.padlock_hp = 0.0F;
+        door.unlocked = true;
+        door.opened = true;
+        RefreshDoorExemptions();
+        result.door_opened = true;
+        result.opened_door_id = door.id;
+    }
+
+    std::vector<DestructibleDoorBarrier> doors_{};
+    std::vector<std::uint8_t> exempt_triangle_flags_{};
+    gameplay::SpatialBvh active_bvh_{};
+    bool any_door_opened_ = false;
     std::vector<gameplay::CollisionTriangle> nearby_triangles_;
 };
 } // namespace omega::app

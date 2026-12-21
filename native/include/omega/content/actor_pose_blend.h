@@ -2,6 +2,7 @@
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/model_ir.h"
+#include "omega/content/player_clip_roles.h"
 
 #include <algorithm>
 #include <array>
@@ -296,8 +297,8 @@ namespace detail
         "dead", "death", "die", "fall"};
     static constexpr std::array<std::string_view, 4U> kReloadKeys{
         "reload", "reloading", "clip", "mag"};
-    static constexpr std::array<std::string_view, 5U> kAimKeys{
-        "aim", "fire", "shoot", "combat", "ready"};
+    static constexpr std::array<std::string_view, 7U> kAimKeys{
+        "aim", "fire", "firing", "shoot", "combat", "ready", "held_at_shoulder"};
     static constexpr std::array<std::string_view, 4U> kWeaponAimFallbackKeys{
         "gun", "rifle", "pistol", "weapon"};
     static constexpr std::array<std::string_view, 3U> kCrouchKeys{
@@ -453,6 +454,78 @@ namespace detail
     return 0U;
 }
 
+// Mounted players have a small, validated role table. Generic clips and
+// incomplete mounts retain the normal stance and locomotion fallbacks.
+[[nodiscard]] inline std::size_t SelectPlayerClipIndex(
+    std::span<const asset::CookedAnimationClipIR> clips,
+    const content::PlayerClipSlots& slots, const ActorClipQuery& query) noexcept
+{
+    using Role = content::PlayerClipRole;
+    if (slots.stride_begin && *slots.stride_begin < clips.size())
+        clips = clips.first(*slots.stride_begin);
+    if (std::none_of(slots.indices.begin(), slots.indices.end(),
+            [](const auto& index) { return index.has_value(); }))
+        return SelectActorClipIndex(clips, query);
+    const auto valid = [&](Role role) {
+        auto index = slots.Find(role);
+        if (index && *index >= clips.size())
+            index.reset();
+        return index;
+    };
+    const auto state = ClassifyActorLocomotionState(query);
+    if (state == ActorLocomotionState::Reload)
+    {
+        // The reservation guarantees space for a reload. The generic matcher
+        // already prefers a matching weapon and crouch over a standing reload.
+        return SelectActorClipIndex(clips, query);
+    }
+    if (state == ActorLocomotionState::Aim && (query.moving || query.crouching))
+    {
+        // A combined pose takes precedence over the stationary reservation.
+        static constexpr std::array<std::string_view, 7> aim{
+            "aim", "fire", "firing", "shoot", "combat", "ready", "held_at_shoulder"};
+        static constexpr std::array<std::string_view, 3> crouch{"crouch", "duck", "kneel"};
+        static constexpr std::array<std::string_view, 4> move{"walk", "run", "move", "jog"};
+        static constexpr std::array<std::string_view, 9> exclude{
+            "dead", "death", "die", "fall", "prone", "crawl", "crouch", "duck", "kneel"};
+        const auto stance = detail::StanceKeywords(query.weapon_stance);
+        const auto combo = query.crouching
+            ? detail::FindMatchingClipIndexBoth(clips, aim, crouch, stance,
+                  std::span{exclude}.first<6>())
+            : detail::FindMatchingClipIndexBoth(clips, aim, move, stance, exclude);
+        if (combo)
+            return *combo;
+    }
+    Role role = Role::Idle;
+    switch (state)
+    {
+    case ActorLocomotionState::Downed: role = Role::Downed; break;
+    case ActorLocomotionState::Aim:
+        if (query.crouching)
+            role = Role::CrouchAim;
+        else if (query.weapon_stance == ActorWeaponStance::Sidearm)
+            role = Role::SidearmAim;
+        else if (query.weapon_stance != ActorWeaponStance::Gadget)
+            role = Role::RifleAim;
+        else
+            return SelectActorClipIndex(clips, query);
+        break;
+    case ActorLocomotionState::Crouch:
+        if (query.moving)
+        {
+            if (const auto walk = valid(Role::CrouchMove))
+                return *walk;
+        }
+        role = Role::Crouch;
+        break;
+    case ActorLocomotionState::Move: role = Role::Move; break;
+    default: break;
+    }
+    if (const auto selected = valid(role))
+        return *selected;
+    return SelectActorClipIndex(clips, query);
+}
+
 // Compact zero-heap crossfade state between two animation clips.
 struct ActorPoseBlendState final
 {
@@ -464,6 +537,8 @@ struct ActorPoseBlendState final
     float blend_duration_seconds = kDefaultActorPoseBlendSeconds;
     bool has_previous = false;
     bool initialized = false;
+    bool active_mirrored = false;
+    bool previous_mirrored = false;
 
     [[nodiscard]] friend constexpr bool operator==(
         const ActorPoseBlendState&, const ActorPoseBlendState&) noexcept = default;
@@ -484,12 +559,13 @@ struct ActorPoseBlendState final
 }
 
 // [any thread; reentrant] Advances active/previous clip clocks and initiates a
-// smooth crossfade whenever `target_clip_index` changes.
+// smooth crossfade whenever the clip or its reflection changes.
 inline void StepActorPoseBlend(
     ActorPoseBlendState& state,
     const std::size_t target_clip_index,
     const float dt_seconds,
-    const float blend_duration_seconds = kDefaultActorPoseBlendSeconds) noexcept
+    const float blend_duration_seconds = kDefaultActorPoseBlendSeconds,
+    const bool mirrored = false) noexcept
 {
     const float safe_dt =
         (std::isfinite(dt_seconds) && dt_seconds > 0.0F) ? dt_seconds : 0.0F;
@@ -503,6 +579,8 @@ inline void StepActorPoseBlend(
         state.active_clip_index = target_clip_index;
         state.active_time_seconds = 0.0F;
         state.previous_clip_index = target_clip_index;
+        state.active_mirrored = mirrored;
+        state.previous_mirrored = mirrored;
         state.previous_time_seconds = 0.0F;
         state.blend_elapsed_seconds = safe_duration;
         state.blend_duration_seconds = safe_duration;
@@ -511,9 +589,11 @@ inline void StepActorPoseBlend(
         return;
     }
 
-    if (target_clip_index != state.active_clip_index)
+    if (target_clip_index != state.active_clip_index || state.active_mirrored != mirrored)
     {
         state.previous_clip_index = state.active_clip_index;
+        state.previous_mirrored = state.active_mirrored;
+        state.active_mirrored = mirrored;
         state.previous_time_seconds = state.active_time_seconds;
         state.active_clip_index = target_clip_index;
         state.active_time_seconds = 0.0F;
@@ -833,7 +913,8 @@ inline void EvaluateBlendedLocalMatrices(
     const asset::CookedAnimationClipIR* const to_clip,
     const float to_time_seconds,
     const float blend_alpha_raw,
-    const std::span<asset::Matrix4x4IR> out_local_matrices) noexcept
+    const std::span<asset::Matrix4x4IR> out_local_matrices,
+    const bool mirror_from_legs = false, const bool mirror_to_legs = false) noexcept
 {
     const std::size_t joint_count = std::min<std::size_t>({
         skeleton.joints.size(),
@@ -881,11 +962,31 @@ inline void EvaluateBlendedLocalMatrices(
         use_to ? detail::WrapClipTimeSeconds(to_time_seconds, to_clip->duration_seconds)
                : 0.0F;
 
+    // Only the verified player leg layer requests reflection. Sample
+    // the opposite limb with its own bind fallback before blending so
+    // the outgoing and incoming poses can use different orientations.
+    constexpr std::array<std::size_t, 21> opposite{
+        0, 3, 2, 1, 6, 5, 4, 11, 8, 9, 10, 7, 16, 13, 14, 15, 12, 17, 18, 19, 20};
     for (std::size_t j = 0U; j < joint_count; ++j)
     {
+        const auto partner = joint_count == opposite.size() ? opposite[j] : j;
         const asset::Matrix4x4IR& bind_local = skeleton.joints[j].local_bind_transform;
-        const std::int32_t fi = from_track_by_joint[j];
-        const std::int32_t ti = to_track_by_joint[j];
+        const std::int32_t fi = from_track_by_joint[mirror_from_legs ? partner : j];
+        const std::int32_t ti = to_track_by_joint[mirror_to_legs ? partner : j];
+        const auto sample = [&](const asset::CookedAnimationTrackIR& track,
+                                float time, bool reflect) noexcept {
+            auto pose = SampleTrackJointTrs(track,
+                skeleton.joints[track.joint_index].local_bind_transform, time);
+            if (reflect && joint_count == opposite.size() && (j == 0U || partner != j))
+            {
+                // Conjugating the rotation by an X reflection negates
+                // the Y and Z quaternion components, preserving scale.
+                pose.translation[0] = -pose.translation[0];
+                pose.rotation_xyzw[1] = -pose.rotation_xyzw[1];
+                pose.rotation_xyzw[2] = -pose.rotation_xyzw[2];
+            }
+            return pose;
+        };
         if (fi < 0 && ti < 0)
         {
             out_local_matrices[j] = bind_local;
@@ -893,28 +994,28 @@ inline void EvaluateBlendedLocalMatrices(
         }
         if (fi >= 0 && ti < 0 && blend_alpha <= 0.0F)
         {
-            const JointTrsPose trs = SampleTrackJointTrs(
-                from_clip->tracks[static_cast<std::size_t>(fi)], bind_local, from_sample_t);
+            const JointTrsPose trs = sample(
+                from_clip->tracks[static_cast<std::size_t>(fi)], from_sample_t, mirror_from_legs);
             out_local_matrices[j] = ComposeTrsMatrix4x4(trs);
             continue;
         }
         if (ti >= 0 && fi < 0 && blend_alpha >= 1.0F)
         {
-            const JointTrsPose trs = SampleTrackJointTrs(
-                to_clip->tracks[static_cast<std::size_t>(ti)], bind_local, to_sample_t);
+            const JointTrsPose trs = sample(
+                to_clip->tracks[static_cast<std::size_t>(ti)], to_sample_t, mirror_to_legs);
             out_local_matrices[j] = ComposeTrsMatrix4x4(trs);
             continue;
         }
 
         const JointTrsPose from_trs =
-            (fi >= 0) ? SampleTrackJointTrs(
+            (fi >= 0) ? sample(
                             from_clip->tracks[static_cast<std::size_t>(fi)],
-                            bind_local, from_sample_t)
+                            from_sample_t, mirror_from_legs)
                       : DecomposeBindTransformTrs(bind_local);
         const JointTrsPose to_trs =
-            (ti >= 0) ? SampleTrackJointTrs(
+            (ti >= 0) ? sample(
                             to_clip->tracks[static_cast<std::size_t>(ti)],
-                            bind_local, to_sample_t)
+                            to_sample_t, mirror_to_legs)
                       : DecomposeBindTransformTrs(bind_local);
 
         const JointTrsPose blended{
@@ -936,5 +1037,226 @@ inline void EvaluateBlendedLocalMatrices(
         };
         out_local_matrices[j] = ComposeTrsMatrix4x4(blended);
     }
+}
+// The observed player rig has two independent hip-to-toe chains. Its
+// upper-body actions have exactly the complementary 13 tracks, including
+// the root. Never infer missing legs from the track count alone.
+inline constexpr std::array<std::size_t, 8> kPlayerLegJoints{1, 3, 4, 6, 7, 11, 12, 16};
+
+[[nodiscard]] inline bool HasPlayerTracks(
+    const asset::CookedAnimationClipIR& clip, const bool with_legs) noexcept
+{
+    if (clip.tracks.size() != (with_legs ? 21U : 13U) ||
+        !std::isfinite(clip.duration_seconds) || clip.duration_seconds <= 0.0F)
+        return false;
+    std::uint32_t mask = 0;
+    for (const auto& track : clip.tracks)
+    {
+        if (track.joint_index >= 21U || track.keyframes.empty())
+            return false;
+        mask |= 1U << track.joint_index;
+    }
+    std::uint32_t expected = (1U << 21U) - 1U;
+    if (!with_legs)
+        for (const auto j : kPlayerLegJoints)
+            expected &= ~(1U << j);
+    return mask == expected;
+}
+
+// The generic movement selector may return a positional fallback. Only
+// explicitly upright locomotion with a complete rig can donate leg tracks.
+[[nodiscard]] inline std::optional<std::size_t> SelectNpcAimStride(
+    std::span<const asset::CookedAnimationClipIR> clips) noexcept
+{
+    static constexpr std::array<std::string_view, 4> move{"walk", "run", "jog", "move"};
+    static constexpr std::array<std::string_view, 13> exclude{
+        "dead", "death", "die", "fall", "prone", "crawl", "crouch",
+        "duck", "kneel", "backward", "strafe", "turn", "ladder"};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        const auto& clip = clips[i];
+        if (clip.joint_count == 21U && HasPlayerTracks(clip, true) &&
+            detail::ContainsAnyAsciiInsensitive(clip.clip_name, move) &&
+            !detail::ContainsAnyAsciiInsensitive(clip.clip_name, exclude))
+            return i;
+    }
+    return std::nullopt;
+}
+
+struct PlayerTravel
+{
+    float forward = 0.0F;
+    float right = 0.0F;
+    float speed = 0.0F;
+};
+
+// Use only the accepted planar movement of this physics step. Ignore tiny
+// contact corrections and discontinuities larger than a plausible step.
+[[nodiscard]] inline PlayerTravel MeasurePlayerTravel(float dx, float dy, float dt,
+    float fx, float fy, float max_speed) noexcept
+{
+    if (!(dt > 0.0F && dt <= 0.25F && max_speed > 0.0F) ||
+        !std::isfinite(max_speed) || !std::isfinite(fx) || !std::isfinite(fy))
+        return {};
+    const float speed = std::hypot(dx, dy) / dt;
+    if (!(speed > 0.35F && speed <= max_speed * 1.1F + 0.35F))
+        return {};
+    return {(dx * fx + dy * fy) / dt, (dx * fy - dy * fx) / dt, speed};
+}
+
+[[nodiscard]] inline content::PlayerClipRole StrideRole(const PlayerTravel& travel,
+    bool low, const content::PlayerClipSlots& slots, std::size_t previous) noexcept
+{
+    using Role = content::PlayerClipRole;
+    const auto left = low ? Role::CrouchLeft : Role::Left;
+    const auto right = low ? Role::CrouchRight : Role::Right;
+    const bool lateral = slots.Find(left) == previous || slots.Find(right) == previous;
+    // A small hysteresis band keeps sliding diagonally along a wall from
+    // alternating clips on every simulation step.
+    if (std::fabs(travel.right) > std::fabs(travel.forward) * (lateral ? 0.85F : 1.15F))
+        return travel.right < 0.0F ? left : right;
+    if (travel.forward < 0.0F)
+        return low ? Role::CrouchReverse : Role::Reverse;
+    if (!low && travel.speed >= (slots.Find(Role::Run) == previous ? 8.0F : 10.0F))
+        return Role::Run;
+    return low ? Role::CrouchMove : Role::Move;
+}
+
+// Keep the stride running when only the upper action changes. When
+// returning to a full-body walk, resume that same point in the cycle.
+[[nodiscard]] inline bool StepPlayerLegPose(ActorPoseBlendState& legs,
+    ActorPoseBlendState& upper, std::span<const asset::CookedAnimationClipIR> clips,
+    const content::PlayerClipSlots& slots, const bool moving, const bool crouching,
+    const float dt, const PlayerTravel travel = {}) noexcept
+{
+    using Role = content::PlayerClipRole;
+    const auto active = upper.active_clip_index;
+    if (active >= clips.size() || !slots.Find(Role::Idle))
+    {
+        legs = {};
+        return false;
+    }
+    const auto partial = [&](std::size_t index) {
+        return index < clips.size() && (slots.Find(Role::RifleAim) == index ||
+            slots.Find(Role::CrouchAim) == index || slots.Find(Role::SidearmAim) == index ||
+            slots.Find(Role::Reload) == index) && HasPlayerTracks(clips[index], false);
+    };
+    const bool split = partial(active);
+    auto donor = split
+        ? slots.Find(crouching ? (moving ? Role::CrouchMove : Role::Crouch)
+                               : (moving ? Role::Move : Role::Idle))
+        : std::optional<std::size_t>{active};
+    const auto usable = [&](std::optional<std::size_t> index) {
+        return index && *index < clips.size() && HasPlayerTracks(clips[*index], true);
+    };
+    const bool stride = moving && travel.speed > 0.0F && std::isfinite(travel.speed) &&
+        (split || slots.Find(Role::Move) == active || slots.Find(Role::CrouchMove) == active);
+    bool mirrored = false;
+    const auto slow = slots.Find(Role::Left);
+    const auto fast = slots.Find(Role::Right);
+    if (stride)
+    {
+        const auto role = StrideRole(travel, crouching, slots, legs.active_clip_index);
+        // The mounted upright pair consists of a walking left strafe and
+        // a running right strafe. Match gait by speed, then choose the side.
+        if ((role == Role::Left || role == Role::Right) &&
+            slow != fast && usable(slow) && usable(fast))
+        {
+            const bool running = travel.speed >=
+                (legs.initialized && fast == legs.active_clip_index ? 8.0F : 10.0F);
+            donor = running ? fast : slow;
+            mirrored = running ? role == Role::Left : role == Role::Right;
+        }
+        else if (const auto requested = slots.Find(role); usable(requested))
+            donor = requested;
+    }
+    if (split && moving && !usable(donor))
+        donor = slots.Find(crouching ? Role::Crouch : Role::Idle);
+    if (!usable(donor))
+    {
+        legs = {};
+        return false;
+    }
+
+    const auto was = legs.active_clip_index;
+    const auto time = legs.active_time_seconds;
+    const bool initialized = legs.initialized;
+    StepActorPoseBlend(legs, *donor, dt, kDefaultActorPoseBlendSeconds, mirrored);
+    if (stride && initialized && std::isfinite(dt) && dt > 0.0F &&
+        slots.Find(Role::Idle) != *donor && slots.Find(Role::Crouch) != *donor)
+    {
+        // Approximate ground travel per cycle in actor units. Cap cadence
+        // independently of movement physics and keep the fade in real time.
+        const float distance = slots.Find(Role::Run) == *donor ? 4.0F : 3.2F;
+        const float cycles = std::clamp(travel.speed / distance, 0.15F, 2.5F);
+        const float period = clips[*donor].duration_seconds;
+        float phase = 0.0F;
+        if (was < clips.size() && (slots.Find(Role::Move) == was ||
+                slots.Find(Role::CrouchMove) == was || slow == was || fast == was ||
+                (slots.stride_begin && was >= *slots.stride_begin)))
+        {
+            const float old_period = clips[was].duration_seconds;
+            if (old_period > 0.0F)
+                phase = detail::WrapClipTimeSeconds(time, old_period) / old_period;
+        }
+        legs.active_time_seconds = std::fmod(phase + dt * cycles, 1.0F) * period;
+    }
+    if (!split && active == *donor)
+        upper.active_time_seconds = legs.active_time_seconds;
+    return split || active != *donor ||
+        (legs.has_previous && legs.previous_clip_index != upper.previous_clip_index) ||
+        (upper.has_previous && partial(upper.previous_clip_index));
+}
+
+[[nodiscard]] inline bool HasPlayerHierarchy(const asset::SkeletonIR& skeleton) noexcept
+{
+    // Check the entire hierarchy: no torso or socket may inherit from a
+    // replaced chain, even if every leg parent by itself looks correct.
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    if (skeleton.joints.size() != 21U || skeleton.joints[0].parent_index)
+        return false;
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        if (skeleton.joints[i + 1].parent_index != parents[i])
+            return false;
+    return true;
+}
+
+inline void ApplyPlayerLegPose(const asset::SkeletonIR& skeleton,
+    std::span<const asset::CookedAnimationClipIR> clips, const ActorPoseBlendState& legs,
+    std::span<asset::Matrix4x4IR> local) noexcept
+{
+    if (!legs.initialized || legs.active_clip_index >= clips.size() ||
+        (legs.has_previous && legs.previous_clip_index >= clips.size()) ||
+        local.size() != 21U || !HasPlayerHierarchy(skeleton))
+        return;
+    std::array<asset::Matrix4x4IR, 21> lower{};
+    EvaluateBlendedLocalMatrices(skeleton,
+        legs.has_previous ? &clips[legs.previous_clip_index] : nullptr,
+        legs.previous_time_seconds, &clips[legs.active_clip_index],
+        legs.active_time_seconds, ComputeActorBlendAlpha(legs), lower,
+        legs.previous_mirrored, legs.active_mirrored);
+
+    // Express the walking hips in the action root's frame. Keep all upper
+    // transforms, including the weapon sockets and root translation, intact.
+    const auto& root = local[0].row_major;
+    const auto& walk = lower[0].row_major;
+    for (const auto hip : {1U, 3U})
+    {
+        const auto original = lower[hip].row_major;
+        for (std::size_t r = 0; r < 3; ++r)
+        {
+            for (std::size_t c = 0; c < 4; ++c)
+            {
+                float value = 0.0F;
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    for (std::size_t k = 0; k < 3; ++k)
+                        value += root[4 * axis + r] * walk[4 * axis + k] * original[4 * k + c];
+                lower[hip].row_major[4 * r + c] = value;
+            }
+        }
+    }
+    for (auto j : kPlayerLegJoints)
+        local[j] = lower[j];
 }
 } // namespace omega::gameplay

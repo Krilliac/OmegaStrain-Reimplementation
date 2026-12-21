@@ -105,6 +105,13 @@ def _checked_level(level: str | None) -> str:
     return level.upper()
 
 
+def _checked_agent_variant(spec: str) -> list[int]:
+    """Validate a borrowed canonical pair and return owned zero-based components."""
+    if not isinstance(spec, str) or re.fullmatch(r"(0|[1-9]|1[01]):(0|[1-9]|1[01])", spec) is None:
+        raise SmokeHarnessError("--agent-variant requires canonical BODY:HEAD in 0..11")
+    return [int(component) for component in spec.split(":")]
+
+
 def _checked_data_root(data_root: Path | None) -> Path:
     """Check a borrowed input path without reading its owner-supplied contents."""
     if data_root is None:
@@ -635,6 +642,7 @@ def run_mode_smoke(
     hires: bool = False,
     windowed: bool = False,
     diagnostic_summary: bool = False,
+    agent_variant: str | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     min_distinct_colors: int = 2,
     min_luma_stddev: float = 1.0,
@@ -663,6 +671,12 @@ def run_mode_smoke(
         return ModeSmokeResult(**values, diagnostic=diagnostic)
 
     try:
+        requested_variant = None
+        if agent_variant is not None:
+            requested_variant = _checked_agent_variant(agent_variant)
+            if not uses_native_root:
+                raise SmokeHarnessError("--agent-variant requires native-level or native-play mode")
+        require_summary = diagnostic_summary or requested_variant is not None
         safe_exe = ensure_no_symlink_in_chain(exe_path, require_exists=True)
         if not safe_exe.is_file():
             raise SmokeHarnessError("--exe must point to a regular executable file")
@@ -709,8 +723,12 @@ def run_mode_smoke(
                 child_env.pop("OPENOMEGA_HEADLESS", None)
             else:
                 child_env["OPENOMEGA_HEADLESS"] = "1"
-            if diagnostic_summary:
+            if requested_variant is not None:
+                child_env["OPENOMEGA_AGENT_VARIANT"] = agent_variant
+            if require_summary:
                 child_env["OPENOMEGA_DIAGNOSTIC_SUMMARY"] = "1"
+            else:
+                child_env.pop("OPENOMEGA_DIAGNOSTIC_SUMMARY", None)
             if hires:
                 child_env["OPENOMEGA_HIRES_SCREENSHOT"] = "1"
 
@@ -746,7 +764,18 @@ def run_mode_smoke(
                     fixed_capture_step=fixed_capture_step)
             elif native_play:
                 _validate_native_play_launch(proc.stdout, frames)
-            diagnostic = _parse_diagnostic_summary(proc.stdout)
+            candidate_diagnostic = _parse_diagnostic_summary(proc.stdout)
+            if require_summary and candidate_diagnostic is None:
+                raise SmokeHarnessError("requested diagnostic summary missing")
+            if requested_variant is not None:
+                assert candidate_diagnostic is not None
+                for key in ("selected_agent_variant", "loaded_agent_variant"):
+                    value = candidate_diagnostic.get(key)
+                    if (not isinstance(value, list) or len(value) != 2
+                            or any(type(component) is not int for component in value)
+                            or value != requested_variant):
+                        raise SmokeHarnessError("requested agent variant not confirmed")
+            diagnostic = candidate_diagnostic
 
             bmp_path = _find_captured_bmp(tmp_root)
             if bmp_path.stat().st_size > MAX_BMP_BYTES:
@@ -883,6 +912,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run with a visible window instead of default OPENOMEGA_HEADLESS=1.",
     )
     parser.add_argument(
+        "--agent-variant",
+        help="Require canonical zero-based BODY:HEAD in 0..11 for native-level or native-play.",
+    )
+    parser.add_argument(
         "--diagnostic-summary",
         action="store_true",
         help="Request single-line structured JSON diagnostic summary (sets OPENOMEGA_DIAGNOSTIC_SUMMARY=1).",
@@ -924,6 +957,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     modes = args.modes if args.modes else ["menu", "sandbox"]
+    if args.agent_variant is not None:
+        try:
+            _checked_agent_variant(args.agent_variant)
+        except SmokeHarnessError as exc:
+            parser.error(str(exc))
+        if len(modes) != 1 or modes[0] not in ("native-level", "native-play"):
+            parser.error("--agent-variant requires only native-level or native-play mode")
     if args.fixed_capture_step and modes != ["native-level"]:
         parser.error("--fixed-capture-step requires only --mode native-level")
     native_modes = [m for m in modes if m in ("native-level", "native-play")]
@@ -968,6 +1008,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hires=args.hires,
             windowed=args.windowed,
             diagnostic_summary=args.diagnostic_summary,
+            agent_variant=args.agent_variant,
             timeout_seconds=args.timeout,
             min_distinct_colors=args.min_distinct_colors,
             min_luma_stddev=args.min_luma_stddev,

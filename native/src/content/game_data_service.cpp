@@ -41,6 +41,50 @@ namespace omega::content
 {
 namespace
 {
+// Mounted stems are normalized to upper case. Broad substring matching alone
+// lets a grab containing STAND or a backward jog containing COMBAT win by order.
+[[nodiscard]] PlayerClipRole PlayerRoleForStem(const std::string_view stem) noexcept
+{
+    using Role = PlayerClipRole;
+    const auto has = [stem](std::string_view token) { return stem.contains(token); };
+    if (has("DEATH") || has("DEAD") || stem.starts_with("DIE"))
+        return Role::Downed;
+    if (has("BACKWARD") || has("STRAFE") || has("TURN") || has("GRAB") ||
+        has("KNIFE") || has("PEEK") || has("THROW") || has("PRONE") ||
+        has("CRAWL") || has("LADDER") || has("HURT") || has("CLIMB"))
+        return Role::Count;
+    const bool crouch = has("CROUCH") || has("KNEEL") || has("DUCK");
+    const bool pistol = has("PISTOL") || has("SIDEARM") || has("HANDGUN");
+    if (has("RELOAD"))
+        return !crouch && !pistol ? Role::Reload : Role::Count;
+    if (has("WALK") || has("JOG") || has("RUN"))
+        return crouch ? Role::CrouchMove : Role::Move;
+    if (has("AIM") || has("FIRING") || has("SHOOT") || has("HELD_AT_SHOULDER"))
+    {
+        if (crouch)
+            return Role::CrouchAim;
+        return pistol ? Role::SidearmAim : Role::RifleAim;
+    }
+    if (has("IDLE") && (crouch || stem.starts_with("STAND") || stem.starts_with("IDLE")))
+        return crouch ? Role::Crouch : Role::Idle;
+    return Role::Count;
+}
+
+// Use complete movement stems for the directional bank. Several backward
+// labels actually describe a lateral cycle, and other matches are stunts.
+[[nodiscard]] PlayerClipRole DirectionalRole(std::string_view stem) noexcept
+{
+    using Role = PlayerClipRole;
+    if (stem == "WALK_COMBAT_BACKWARDS") return Role::Reverse;
+    if (stem == "SLOW_STRAFE_LEFT") return Role::Left;
+    if (stem == "FAST_STRAFE_RIGHT") return Role::Right;
+    if (stem == "COMBAT_RUN") return Role::Run;
+    if (stem == "CROUCHING_WALK_BACKWARDS") return Role::CrouchReverse;
+    if (stem == "BACKWARDS_CROUCH_STRAFE_LEFT") return Role::CrouchLeft;
+    if (stem == "CROUCHING_WALK_RIGHT_STRAFE") return Role::CrouchRight;
+    return Role::Count;
+}
+
 constexpr std::string_view kExpectedBootExecutable = "SCUS_972.64";
 constexpr std::string_view kExpectedBootValue = "CDROM0:\\SCUS_972.64;1";
 constexpr std::string_view kOpeningMovieArchiveGamePath = "ZMEDIA/ZMOVIES.HOG";
@@ -1690,6 +1734,11 @@ template <typename Map>
 
 struct GameDataService::Impl
 {
+    [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError> LoadActorFromScopes(
+        const std::string& level, std::string_view model_stem,
+        std::uint32_t variant, std::string_view creation_preset,
+        ActorClipSource clips = ActorClipSource::Gameplay) const;
+
     GameDataIdentity identity;
     vfs::VirtualFileSystem files;
     GameDataServiceConfig config;
@@ -5256,7 +5305,7 @@ std::expected<LevelAudioCatalogIR, GameDataError> GameDataService::ScanLevelAudi
 
 std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkinnedActorBundle(
     const std::string_view level_code, const std::string_view model_stem,
-    const std::uint32_t agent_variant_index) const
+    const std::uint32_t agent_variant_index, const ActorClipSource clip_source) const
 {
     if (!impl_)
     {
@@ -5268,6 +5317,28 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     if (!normalized_level)
         return std::unexpected(normalized_level.error());
 
+    // Use the complete starting outfits for both automatic creation bodies.
+    // Named actors and other bodies retain the shared catalog.
+    const auto body = UnpackAgentBodyVariant(agent_variant_index);
+    const auto head = UnpackAgentHeadVariant(agent_variant_index);
+    if (model_stem.empty() && body <= 1U && head < kMaxAgentHeadVariants &&
+        agent_variant_index == PackAgentVariant(body, head))
+    {
+        const auto preset = body == 0U ? "MALE" : "FEMALE";
+        auto actor = impl_->LoadActorFromScopes(
+            *normalized_level, model_stem, agent_variant_index, preset, clip_source);
+        if (actor || actor.error().code != GameDataErrorCode::MissingRequiredFile)
+            return actor;
+    }
+    return impl_->LoadActorFromScopes(
+        *normalized_level, model_stem, agent_variant_index, {}, clip_source);
+}
+
+std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::LoadActorFromScopes(
+    const std::string& level, const std::string_view model_stem,
+    const std::uint32_t agent_variant_index, const std::string_view creation_preset,
+    const ActorClipSource clip_source) const
+{
     constexpr std::uint32_t kMaxHogDepth = 3U;
     constexpr std::size_t kMaxScopeFiles = 8192U;
     constexpr std::size_t kMaxIndexedMembers = 32768U;
@@ -5343,6 +5414,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     std::unordered_map<std::string, std::size_t> tdx_by_stem;
     std::size_t total_indexed = 0U;
 
+    bool reading_creation = !creation_preset.empty();
     auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
                              const std::uint64_t sz, const std::string_view member_name,
                              const bool from_shared_scope) {
@@ -5353,6 +5425,20 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
         extract_stem_and_ext(member_name, stem, ext);
         if (stem.empty())
             return;
+        if (!creation_preset.empty())
+        {
+            // The turntable may use a dedicated idle. Keep it out of gameplay
+            // and never fill missing creation parts from a level member.
+            if (reading_creation && ext == ".SKA" &&
+                (clip_source != ActorClipSource::CreationPreview || !stem.ends_with("IDLE")))
+                return;
+            if (!reading_creation && ext != ".SKA")
+                return;
+            if (ext == ".SKL" && (stem != creation_preset || vfs_path != member_name))
+                return;
+            if (ext == ".SKEL" && stem != creation_preset)
+                return;
+        }
         if (ext == ".SKL")
         {
             skl_refs.push_back(MemberRef{
@@ -5438,7 +5524,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
     };
 
     auto scan_scope = [&](const std::string& scope_prefix, const bool from_shared_scope) {
-        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        const auto listed = files.ListFileEntries(scope_prefix, kMaxScopeFiles);
         if (!listed)
             return;
         for (const vfs::VfsFileEntry& entry : *listed)
@@ -5455,7 +5541,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             extract_stem_and_ext(entry.game_path, estem, eext);
             if (eext == ".HOG")
             {
-                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
+                VfsReadContext ctx{.files = &files, .path = entry.game_path};
                 scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
                     0U, from_shared_scope);
             }
@@ -5469,9 +5555,22 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 
     try
     {
+        if (reading_creation)
+        {
+            scan_scope("GAMEDATA/FRONTEND", true);
+            reading_creation = false;
+            if (skl_refs.size() != 1U || skel_refs.size() != 1U)
+                return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                    "no unique front-end preset and skeleton"));
+        }
+        // Do not guess between ambiguous menu clips. Ordinary gameplay clips
+        // remain available if the unique idle is missing or incompatible.
+        if (ska_refs.size() > 1U)
+            ska_refs.clear();
+        const bool has_creation_idle = !ska_refs.empty();
         // Level scope first (highest precedence for explicit model_stem overrides), then shared
         // scopes (COMMON on retail disc, SHARED for synthetic fixtures).
-        scan_scope("GAMEDATA/" + *normalized_level, false);
+        scan_scope("GAMEDATA/" + level, false);
         scan_scope("GAMEDATA/COMMON", true);
         scan_scope("GAMEDATA/SHARED", true);
 
@@ -5479,7 +5578,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (ref.size == 0U || ref.size > kMaxMemberReadBytes)
                 return std::nullopt;
             std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
-            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+            if (!files.ReadRange(ref.vfs_path, ref.offset, buf))
                 return std::nullopt;
             return buf;
         };
@@ -5491,7 +5590,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             extract_stem_and_ext(model_stem, target_stem, ignored_ext);
         }
 
-        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        const asset::DecodeLimits decode_limits = config.decode_limits;
 
         auto try_decode_tdx = [&](const std::string_view raw_tdx_name)
             -> std::optional<OwnedRgba8Texture> {
@@ -5873,8 +5972,12 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             std::vector<std::uint8_t> ska_selected(ska_refs.size(), std::uint8_t{0U});
             std::vector<std::uint8_t> ska_invalid(ska_refs.size(), std::uint8_t{0U});
             auto try_load_ska_index = [&](const std::size_t si,
-                                          const bool require_upright) -> bool {
-                if (bundle.clips.size() >= kMaxActorClips || si >= ska_refs.size() ||
+                                          const bool require_upright,
+                                          const bool crouch_stride = false,
+                                          const bool directional = false) -> bool {
+                const auto limit = directional ? PlayerClipSlots::count :
+                    kMaxActorClips + (crouch_stride ? 1U : 0U);
+                if (bundle.clips.size() >= limit || si >= ska_refs.size() ||
                     ska_selected[si] != 0U || ska_invalid[si] != 0U)
                 {
                     return false;
@@ -5905,6 +6008,9 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 {
                     return false;
                 }
+                if (directional && (clip_joint_count != 21U ||
+                        ska->active_bone_indices.size() != 21U))
+                    return false;
                 ska_selected[si] = 1U;
                 const std::string clip_name =
                     sref.stem.empty() ? ("actor_clip_" + std::to_string(bundle.clips.size()))
@@ -5913,6 +6019,70 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     ska->ToCookedAnimationClipIR(clip_name, clip_joint_count, true));
                 return true;
             };
+
+            if (has_creation_idle && try_load_ska_index(0U, false))
+                return bundle;
+
+            // Reserve distinct actions for gameplay actors before filling
+            // duplicate roles. Broad name matching can give a standing guard
+            // a backward jog for aim and a grab for idle. Only the player
+            // publishes a role table or adds strides beyond the base bank.
+            if (clip_source == ActorClipSource::Gameplay)
+            {
+                using Role = PlayerClipRole;
+                constexpr auto base_roles = static_cast<std::size_t>(Role::Reverse);
+                static_assert(base_roles == kMaxActorClips + 1U);
+                std::array<std::vector<std::size_t>, base_roles> candidates;
+                for (std::size_t si = 0; si < ska_refs.size(); ++si)
+                {
+                    const Role role = PlayerRoleForStem(ska_refs[si].stem);
+                    if (role < Role::Reverse)
+                        candidates[static_cast<std::size_t>(role)].push_back(si);
+                }
+                const bool player = model_stem.empty();
+                const auto role_count = player ? candidates.size() : kMaxActorClips;
+                for (std::size_t i = 0; i < role_count; ++i)
+                {
+                    const auto role = static_cast<Role>(i);
+                    const auto preferred = [&](const std::size_t si) {
+                        const std::string_view stem = ska_refs[si].stem;
+                        switch (role)
+                        {
+                        case Role::Move: return stem.starts_with("WALK");
+                        case Role::CrouchMove: return stem.starts_with("CROUCHING_WALK");
+                        case Role::RifleAim: return stem.contains("SHOULDER") && stem.contains("COMBAT");
+                        case Role::CrouchAim: return stem.contains("RIFLE");
+                        case Role::Reload: return stem.contains("RIFLE");
+                        case Role::Idle: return stem.starts_with("STAND_IDLE");
+                        default: return true;
+                        }
+                    };
+                    const bool upright = role != Role::Crouch && role != Role::CrouchAim &&
+                        role != Role::Downed && role != Role::CrouchMove;
+                    std::optional<std::size_t> slot;
+                    for (const bool require_upright : {true, false})
+                    {
+                        if (slot || (require_upright && !upright))
+                            continue;
+                        for (const bool first : {true, false})
+                        {
+                            if (slot)
+                                break;
+                            for (const auto si : candidates[i])
+                            {
+                                if (preferred(si) == first &&
+                                    try_load_ska_index(si, require_upright, role == Role::CrouchMove))
+                                {
+                                    slot = bundle.clips.size() - 1U;
+                                    if (player)
+                                        bundle.player_clips.indices[i] = slot;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim, downed).
             // Standing roles (0, 1, 3) require upright frame-0 FK posture first, falling back
@@ -5959,6 +6129,26 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                         if (bundle.clips.size() >= kMaxActorClips)
                             break;
                         (void)try_load_ska_index(si, false);
+                    }
+                }
+            }
+
+            // Append, never displace a base action. One validated stride per
+            // direction, for anonymous mounted gameplay players only.
+            if (model_stem.empty() && clip_source == ActorClipSource::Gameplay &&
+                bundle.player_clips.Find(PlayerClipRole::Move))
+            {
+                const auto base_count = bundle.clips.size();
+                for (std::size_t si = 0; si < ska_refs.size(); ++si)
+                {
+                    const auto role = DirectionalRole(ska_refs[si].stem);
+                    if (role == PlayerClipRole::Count || bundle.player_clips.Find(role))
+                        continue;
+                    if (try_load_ska_index(si, false, false, true))
+                    {
+                        bundle.player_clips.stride_begin = base_count;
+                        bundle.player_clips.indices[static_cast<std::size_t>(role)] =
+                            bundle.clips.size() - 1U;
                     }
                 }
             }
@@ -6018,6 +6208,52 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 });
         }
 
+        // A torso and detached boots can pass the joint checks even when the
+        // middle of the standing mesh is absent. Count triangle spans, not just
+        // vertices, so a sparse but continuous mesh still qualifies. Keep
+        // explicit part lookups and small diagnostic skeletons unchanged.
+        const auto has_vertical_coverage = [](const LoadedSkinnedActorBundle& bundle) noexcept {
+            if (!bundle.model.skeleton || bundle.model.skeleton->joints.size() < 21U)
+                return true;
+            const auto& mesh = bundle.model.mesh;
+            const auto& indices = mesh.triangle_indices;
+            if (indices.empty() || indices.size() % 3U != 0U)
+                return false;
+            double low = std::numeric_limits<double>::infinity();
+            double high = -low;
+            for (const auto index : indices)
+            {
+                if (index >= mesh.positions.size() || !std::isfinite(mesh.positions[index].z))
+                    return false;
+                const double z = mesh.positions[index].z;
+                low = std::min(low, z);
+                high = std::max(high, z);
+            }
+            if (!(high > low))
+                return false;
+            constexpr std::size_t kBands = 16U;
+            std::array<bool, kBands> occupied{};
+            const auto band = [&](const std::size_t i) {
+                const double t = (mesh.positions[indices[i]].z - low) / (high - low);
+                return std::min(kBands - 1U, static_cast<std::size_t>(t * kBands));
+            };
+            for (std::size_t i = 0U; i < indices.size(); i += 3U)
+            {
+                const auto [first, last] = std::minmax({band(i), band(i + 1U), band(i + 2U)});
+                for (std::size_t j = first; j <= last; ++j)
+                    occupied[j] = true;
+            }
+            // Tolerate seams. Five consecutive empty bands exceed 30% of the height.
+            unsigned gap = 0U;
+            for (const bool present : occupied)
+            {
+                gap = present ? 0U : gap + 1U;
+                if (gap >= 5U)
+                    return false;
+            }
+            return true;
+        };
+
         auto is_headed_full_body = [](const LoadedSkinnedActorBundle& bundle) noexcept -> bool {
             if (!bundle.model.skeleton.has_value() || bundle.model.skeleton->joints.size() < 21U)
                 return true;
@@ -6066,6 +6302,91 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             return has_head && has_torso && has_arms && has_feet;
         };
 
+        // Called only after validating the one-to-one manifest/range mapping.
+        // Ignore ambiguous declarations and atlases also used by other parts.
+        auto creation_hair_slot = [&](const retail::SklManifestIR& manifest,
+                                      const LoadedSkinnedActorBundle& actor)
+            -> std::optional<std::size_t> {
+            std::optional<std::size_t> result;
+            for (std::size_t i = 0U; i < manifest.parts.size(); ++i)
+            {
+                std::string mesh, material, ext;
+                extract_stem_and_ext(manifest.parts[i].skm_name, mesh, ext);
+                if (!mesh.starts_with("1HAIR_") && !mesh.starts_with("2HAIR_"))
+                    continue;
+                extract_stem_and_ext(manifest.parts[i].tdx_name, material, ext);
+                if (result || mesh.size() <= 6U || material.size() <= 6U ||
+                    material.compare(0U, 6U, mesh, 0U, 6U) != 0)
+                    return std::nullopt;
+                const auto slot = actor.part_ranges[i].texture_index;
+                if (std::count_if(actor.part_ranges.begin(), actor.part_ranges.end(),
+                        [slot](const auto& part) { return part.texture_index == slot; }) != 1)
+                    return std::nullopt;
+                result = slot;
+            }
+            return result;
+        };
+
+        // The observed face family varies two digits in a three-digit
+        // suffix. Keep the complete prefix (including skin group) and
+        // final digit fixed. The rotation is native, not a retail menu ID.
+        auto select_creation_face = [&](const retail::SklManifestIR& manifest,
+                                        LoadedSkinnedActorBundle& actor) {
+            const auto head = UnpackAgentHeadVariant(agent_variant_index);
+            if (head == 0U)
+                return true;
+            const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+            for (std::size_t i = 0U; i < manifest.parts.size(); ++i)
+            {
+                std::string mesh, material, ext;
+                extract_stem_and_ext(manifest.parts[i].skm_name, mesh, ext);
+                if (mesh.size() < 6U || !digit(mesh[0]) || mesh.compare(1U, 5U, "HEAD_") != 0)
+                    continue;
+                extract_stem_and_ext(manifest.parts[i].tdx_name, material, ext);
+                if (material.size() < 9U || material.compare(0U, 6U, mesh, 0U, 6U) != 0 ||
+                    !std::all_of(material.end() - 3, material.end(), digit))
+                    continue;
+
+                // Never recolor a slot used by the body or another binding.
+                const auto slot = actor.part_ranges[i].texture_index;
+                if (std::count_if(actor.part_ranges.begin(), actor.part_ranges.end(),
+                        [slot](const auto& part) { return part.texture_index == slot; }) != 1)
+                    return true;
+
+                const std::size_t field = material.size() - 3U;
+                const std::string_view prefix{material.data(), field};
+                std::vector<std::string_view> alternatives;
+                for (const auto& entry : tdx_by_stem)
+                {
+                    const auto& stem = entry.first;
+                    if (stem.size() == material.size() && stem.starts_with(prefix) &&
+                        stem.back() == material.back() && digit(stem[field]) &&
+                        digit(stem[field + 1U]) && stem != material)
+                        alternatives.push_back(stem);
+                }
+                if (alternatives.empty())
+                    return true;
+                std::sort(alternatives.begin(), alternatives.end());
+                const auto start = std::upper_bound(
+                    alternatives.begin(), alternatives.end(), std::string_view{material});
+                const auto offset = static_cast<std::size_t>(start - alternatives.begin());
+                const auto choice = (offset + head - 1U) % alternatives.size();
+                auto texture = try_decode_tdx(alternatives[choice]);
+                auto& original = actor.part_textures[slot];
+                // A broken choice keeps the original face and outfit together.
+                if (texture && texture->width == original.width && texture->height == original.height)
+                {
+                    original = std::move(*texture);
+                    if (slot == 0U)
+                        actor.texture = original;
+                }
+                return true;
+            }
+            // Older fixtures and mounts without a numbered head use the
+            // existing modular selection when an alternate was requested.
+            return false;
+        };
+
         auto try_assemble_skl = [&](const MemberRef& skl_ref,
                                     const bool require_full_multipart)
             -> std::optional<LoadedSkinnedActorBundle> {
@@ -6076,6 +6397,14 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (!manifest)
                 return std::nullopt;
 
+            if (!creation_preset.empty())
+            {
+                std::string rig;
+                std::string ext;
+                extract_stem_and_ext(manifest->skel_filename, rig, ext);
+                if (rig != creation_preset || manifest->parts.size() > kMaxActorParts)
+                    return std::nullopt;
+            }
             if (require_full_multipart)
             {
                 std::size_t resolvable_parts = 0U;
@@ -6113,6 +6442,18 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             if (auto assembled =
                     assemble_from_skm_list(skm_names, tdx_names, skeleton, manifest->bon_stem))
             {
+                if (!creation_preset.empty() &&
+                    (!assembled->model.skeleton || assembled->model.skeleton->joints.size() < 21U ||
+                        assembled->decoded_part_count != manifest->parts.size() ||
+                        assembled->part_ranges.size() != manifest->parts.size() ||
+                        std::any_of(assembled->part_ranges.begin(), assembled->part_ranges.end(),
+                            [&](const auto& part) {
+                                return part.texture_index >= assembled->part_textures.size();
+                            }) ||
+                        !select_creation_face(*manifest, *assembled)))
+                    return std::nullopt;
+                if (!creation_preset.empty())
+                    assembled->creation_hair_slot = creation_hair_slot(*manifest, *assembled);
                 if (!require_full_multipart ||
                     (assembled->decoded_part_count >= 9U && assembled->part_textures.size() >= 4U &&
                      is_headed_full_body(*assembled)))
@@ -6130,6 +6471,15 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             }
             return std::nullopt;
         };
+
+        if (!creation_preset.empty())
+        {
+            if (auto actor = try_assemble_skl(skl_refs.front(), true);
+                actor && has_vertical_coverage(*actor))
+                return std::move(*actor);
+            return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                "front-end preset is incomplete"));
+        }
 
         if (target_stem.empty())
         {
@@ -6150,7 +6500,12 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     if (auto assembled = try_assemble_skl(skl_ref, true))
                     {
                         if (matched_headed_indices.size() == target_variant)
-                            return assembled;
+                        {
+                            // Do not renumber later selections when one is incomplete.
+                            if (has_vertical_coverage(*assembled))
+                                return assembled;
+                            continue;
+                        }
                         matched_headed_indices.push_back(idx);
                         if (matched_headed_indices.size() >= kMaxCheckedHeadedVariants)
                             break;
@@ -6161,7 +6516,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     const std::size_t wrapped_idx =
                         matched_headed_indices[static_cast<std::size_t>(body_idx) %
                                                matched_headed_indices.size()];
-                    if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true))
+                    if (auto assembled = try_assemble_skl(skl_refs[wrapped_idx], true);
+                        assembled && has_vertical_coverage(*assembled))
                         return assembled;
                 }
                 return std::nullopt;
@@ -6182,10 +6538,20 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             struct SkmPartSummary
             {
                 bool valid = false;
-                bool uses_joint_14 = false;
+                // A garment can follow the neck at its seam. A single shared
+                // vertex must not cause the whole garment to move with a head.
+                double head_weight = 0.0;
+                double other_weight = 0.0;
                 bool has_torso = false;
                 bool has_arms = false;
                 bool has_feet_joint = false;
+
+                [[nodiscard]] bool retain_on_body() const noexcept
+                {
+                    return head_weight > 0.0 && head_weight <= other_weight &&
+                        (has_arms || has_feet_joint || (has_torso && max_z < 1.75F));
+                }
+
                 float min_z = std::numeric_limits<float>::infinity();
                 float max_z = -std::numeric_limits<float>::infinity();
             };
@@ -6229,9 +6595,13 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                         }
                                         const std::uint32_t j = inf.joint_indices[k];
                                         if (j == 14U)
-                                            summary.uses_joint_14 = true;
-                                        else if (j == 2U || j == 5U || j == 8U || j == 9U ||
-                                                 j == 10U)
+                                        {
+                                            summary.head_weight += inf.weights[k];
+                                            continue;
+                                        }
+                                        summary.other_weight += inf.weights[k];
+                                        if (j == 2U || j == 5U || j == 8U || j == 9U ||
+                                            j == 10U)
                                         {
                                             summary.has_torso = true;
                                         }
@@ -6249,18 +6619,32 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 return inserted_it->second;
             };
 
+            // Identify only the bindings actually swapped. A retained collar
+            // cannot make an otherwise identical head into another choice.
+            using HeadKey = std::vector<std::pair<std::string, std::string>>;
+            // Numeric saves used sorted mesh stems, including blended seams.
+            // Keep that identity for slot ordering only, never for assembly.
+            using LegacyHeadKey = std::set<std::string>;
             struct ModularBodyEntry
             {
                 std::string skel_key;
                 std::string skel_filename;
                 std::string bon_stem;
                 std::vector<retail::SklPartBinding> parts;
-                std::string origin_head_sig;
+                LegacyHeadKey origin_head_sig;
             };
             struct ModularHeadCluster
             {
-                std::string head_sig;
+                HeadKey head_sig;
                 std::vector<retail::SklPartBinding> parts;
+            };
+
+            struct HeadCatalog
+            {
+                std::map<LegacyHeadKey, std::size_t> positions;
+                std::vector<ModularHeadCluster> slots;
+                std::vector<ModularHeadCluster> additional;
+                std::set<HeadKey> seen;
             };
 
             auto try_compose_modular = [&](const bool require_full_multipart,
@@ -6275,9 +6659,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 std::vector<ModularBodyEntry> headed_derived_bodies;
                 std::vector<ModularBodyEntry> headless_bodies;
                 std::set<std::string> seen_body_sigs;
-                std::unordered_map<std::string, std::vector<ModularHeadCluster>>
-                    head_pools_by_skel;
-                std::unordered_map<std::string, std::set<std::string>> seen_head_sigs_by_skel;
+                std::unordered_map<std::string, HeadCatalog> head_pools_by_skel;
 
                 std::size_t inspected_manifests = 0U;
                 for (const std::size_t idx : skl_order)
@@ -6308,13 +6690,29 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     std::vector<retail::SklPartBinding> body_parts;
                     std::vector<retail::SklPartBinding> head_parts;
                     std::vector<std::string> body_sig_tokens;
-                    std::vector<std::string> head_sig_stems;
+                    HeadKey head_sig;
+                    LegacyHeadKey legacy_head_sig;
                     std::set<std::string> unique_tdx;
                     bool body_has_torso = false;
                     bool body_has_arms = false;
                     bool body_has_feet_joint = false;
                     float body_min_z = std::numeric_limits<float>::infinity();
                     float head_max_z = -std::numeric_limits<float>::infinity();
+
+                    // Keep the original catalog entry when no independent
+                    // head can meet the height gate. In particular, a blended
+                    // one-piece model must not become a headless base suit.
+                    const bool has_separate_head = std::any_of(
+                        manifest->parts.begin(), manifest->parts.end(), [&](const auto& part) {
+                            std::string stem;
+                            std::string ext;
+                            extract_stem_and_ext(part.skm_name, stem, ext);
+                            if (stem.empty())
+                                return false;
+                            const auto& sum = inspect_skm_part(stem);
+                            return sum.valid && sum.head_weight > 0.0 && !sum.retain_on_body() &&
+                                sum.max_z >= 1.75F;
+                        });
 
                     for (const retail::SklPartBinding& part : manifest->parts)
                     {
@@ -6336,11 +6734,19 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                 unique_tdx.insert(tstem);
                         }
 
-                        if (sum.uses_joint_14)
+                        if (sum.head_weight > 0.0)
                         {
-                            head_parts.push_back(part);
-                            head_sig_stems.push_back(std::move(mstem));
-                            head_max_z = std::max(head_max_z, sum.max_z);
+                            legacy_head_sig.insert(mstem);
+                            if (!has_separate_head || !sum.retain_on_body())
+                            {
+                                head_sig.emplace_back(std::move(mstem), std::move(tstem));
+                                head_parts.push_back(part);
+                                head_max_z = std::max(head_max_z, sum.max_z);
+                            }
+                            else
+                            {
+                                body_parts.push_back(part);
+                            }
                         }
                         else
                         {
@@ -6392,26 +6798,16 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     }
                     else if (head_max_z >= 1.75F)
                     {
-                        std::sort(head_sig_stems.begin(), head_sig_stems.end());
-                        head_sig_stems.erase(
-                            std::unique(head_sig_stems.begin(), head_sig_stems.end()),
-                            head_sig_stems.end());
-                        std::string head_sig;
-                        for (const std::string& hstem : head_sig_stems)
+                        auto& catalog = head_pools_by_skel[skel_key];
+                        const bool first_binding = catalog.seen.insert(head_sig).second;
+                        if (catalog.slots.size() < kMaxHeadPoolCapPerSkel &&
+                            catalog.positions.emplace(legacy_head_sig, catalog.slots.size()).second)
                         {
-                            if (!head_sig.empty())
-                                head_sig.push_back('+');
-                            head_sig += hstem;
+                            catalog.slots.push_back({std::move(head_sig), std::move(head_parts)});
                         }
-
-                        auto& skel_heads = head_pools_by_skel[skel_key];
-                        if (skel_heads.size() < kMaxHeadPoolCapPerSkel &&
-                            seen_head_sigs_by_skel[skel_key].insert(head_sig).second)
+                        else if (first_binding && catalog.additional.size() < kMaxHeadPoolCapPerSkel)
                         {
-                            skel_heads.push_back(ModularHeadCluster{
-                                .head_sig = head_sig,
-                                .parts = std::move(head_parts),
-                            });
+                            catalog.additional.push_back({std::move(head_sig), std::move(head_parts)});
                         }
 
                         if (headed_derived_bodies.size() < kMaxBodyPoolCap &&
@@ -6422,7 +6818,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                                 .skel_filename = manifest->skel_filename,
                                 .bon_stem = manifest->bon_stem,
                                 .parts = std::move(body_parts),
-                                .origin_head_sig = std::move(head_sig),
+                                .origin_head_sig = std::move(legacy_head_sig),
                             });
                         }
                     }
@@ -6436,7 +6832,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 body_pool.reserve(kMaxBodyPoolCap);
                 auto has_compatible_heads = [&](const ModularBodyEntry& entry) -> bool {
                     const auto it = head_pools_by_skel.find(entry.skel_key);
-                    return it != head_pools_by_skel.end() && !it->second.empty();
+                    return it != head_pools_by_skel.end() && !it->second.slots.empty();
                 };
 
                 constexpr std::size_t kPrimaryHeadedBodySlice = 8U;
@@ -6475,41 +6871,46 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                 const ModularBodyEntry& chosen_body =
                     body_pool[static_cast<std::size_t>(body_idx) % body_pool.size()];
                 const auto head_it = head_pools_by_skel.find(chosen_body.skel_key);
-                if (head_it == head_pools_by_skel.end() || head_it->second.empty())
+                if (head_it == head_pools_by_skel.end() || head_it->second.slots.empty())
                     return std::nullopt;
-                const std::vector<ModularHeadCluster>& head_pool = head_it->second;
+                auto& catalog = head_it->second;
+                auto& head_pool = catalog.slots;
 
-                std::optional<std::size_t> orig_head_pos;
-                if (!chosen_body.origin_head_sig.empty())
+                // Saved head numbers are relative to this body's own head.
+                // Rotate before appending choices so the original wrap across
+                // the end of the catalog still precedes any new materials.
+                const auto origin = catalog.positions.find(chosen_body.origin_head_sig);
+                const bool relative = head_idx > 0U && origin != catalog.positions.end();
+                if (relative)
                 {
-                    for (std::size_t hi = 0U; hi < head_pool.size(); ++hi)
-                    {
-                        if (head_pool[hi].head_sig == chosen_body.origin_head_sig)
-                        {
-                            orig_head_pos = hi;
-                            break;
-                        }
-                    }
+                    std::rotate(head_pool.begin(),
+                        head_pool.begin() + static_cast<std::ptrdiff_t>(origin->second),
+                        head_pool.end());
                 }
 
-                const std::uint32_t effective_head_idx = head_idx > 0U ? head_idx : 1U;
-                std::size_t base_head_slot = 0U;
-                if (head_pool.size() > 1U)
+                // Preserve the first slot of each distinct face. Only redundant
+                // seam aliases can be reused for additional material bindings.
+                std::set<HeadKey> reserved;
+                std::vector<std::size_t> aliases;
+                for (std::size_t hi = 0U; hi < head_pool.size(); ++hi)
                 {
-                    if (orig_head_pos.has_value() && head_idx > 0U)
-                    {
-                        const std::size_t alt_count = head_pool.size() - 1U;
-                        base_head_slot =
-                            (*orig_head_pos + 1U +
-                                (static_cast<std::size_t>(effective_head_idx - 1U) % alt_count)) %
-                            head_pool.size();
-                    }
-                    else
-                    {
-                        base_head_slot =
-                            static_cast<std::size_t>(effective_head_idx - 1U) % head_pool.size();
-                    }
+                    if (!reserved.insert(head_pool[hi].head_sig).second)
+                        aliases.push_back(hi);
                 }
+                auto alias = aliases.begin();
+                for (auto& extra : catalog.additional)
+                {
+                    if (!reserved.insert(extra.head_sig).second)
+                        continue;
+                    if (alias != aliases.end())
+                        head_pool[*alias++] = std::move(extra);
+                    else if (head_pool.size() < kMaxHeadPoolCapPerSkel)
+                        head_pool.push_back(std::move(extra));
+                }
+
+                const std::size_t first = relative && head_pool.size() > 1U ? 1U : 0U;
+                const std::size_t offset = head_idx > 0U ? head_idx - 1U : 0U;
+                const std::size_t base_head_slot = first + offset % (head_pool.size() - first);
 
                 const auto skeleton = load_skeleton_by_name(chosen_body.skel_filename);
                 for (std::size_t attempt = 0U; attempt < head_pool.size(); ++attempt)
@@ -6540,7 +6941,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
                     if (auto assembled = assemble_from_skm_list(
                             skm_names, tdx_names, skeleton, chosen_body.bon_stem))
                     {
-                        if (is_headed_full_body(*assembled))
+                        if (is_headed_full_body(*assembled) && has_vertical_coverage(*assembled))
                             return assembled;
                     }
                 }
@@ -6561,14 +6962,24 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
             }
         }
         // Pass B: explicit target_stem lookup or general fallback across ranked .SKL manifests.
+        // Prefer vertically continuous figures during automatic fallback, but retain the first
+        // assembled .SKL rather than downgrading to a standalone .SKM without .BON scales.
+        std::optional<LoadedSkinnedActorBundle> first_assembled_skl;
         for (const std::size_t idx : skl_order)
         {
             const MemberRef& skl_ref = skl_refs[idx];
             if (!target_stem.empty() && skl_ref.stem != target_stem)
                 continue;
             if (auto assembled = try_assemble_skl(skl_ref, false))
-                return std::move(*assembled);
+            {
+                if (!target_stem.empty() || has_vertical_coverage(*assembled))
+                    return std::move(*assembled);
+                if (!first_assembled_skl)
+                    first_assembled_skl = std::move(*assembled);
+            }
         }
+        if (first_assembled_skl)
+            return std::move(*first_assembled_skl);
 
         // 2. Fallback: standalone .SKM (matching target_stem when requested, else first valid).
         const auto fallback_skel = load_skeleton_by_name({});
@@ -6958,6 +7369,10 @@ GameDataService::LoadWeaponPreviewMeshes(
         std::set<std::string> humanoid_skm_stems;
         std::vector<GunSklCandidate> gun_skl_candidates;
         std::unordered_map<std::string, std::vector<std::string>> skm_bound_tdx_stems;
+        // Differently named wrappers can still identify the material for an
+        // exact rig-backed part. Bound the map by the existing rig index.
+        // An empty value marks a conflict and cannot be revived by later rows.
+        std::unordered_map<std::string, std::string> wrapper_tdx_by_part;
         auto record_skm_tdx_binding = [&](const std::string& pstem, const std::string& tstem) {
             if (pstem.empty() || tstem.empty())
                 return;
@@ -6996,18 +7411,31 @@ GameDataService::LoadWeaponPreviewMeshes(
             if (!bytes)
                 continue;
             const auto manifest = retail::DecodeSklManifest(*bytes, decode_limits);
-            if (!manifest || manifest->parts.size() < 3U)
+            if (!manifest)
                 continue;
 
+            const bool multipart = manifest->parts.size() >= 3U;
             for (const retail::SklPartBinding& part : manifest->parts)
             {
                 std::string pstem;
                 std::string pext;
                 extract_stem_and_ext(part.skm_name, pstem, pext);
-                if (!pstem.empty())
+                if (gun_exact_by_stem.contains(pstem))
+                {
+                    std::string material;
+                    std::string ext;
+                    extract_stem_and_ext(part.tdx_name, material, ext);
+                    if (!material.empty() && (ext.empty() || ext == ".TDX"))
+                    {
+                        const auto [it, added] = wrapper_tdx_by_part.try_emplace(pstem, material);
+                        if (!added && it->second != material)
+                            it->second.clear();
+                    }
+                }
+                if (multipart && !pstem.empty())
                     humanoid_skm_stems.insert(std::move(pstem));
             }
-            if (!manifest->shadow_skm.empty())
+            if (multipart && !manifest->shadow_skm.empty())
             {
                 std::string sstem;
                 std::string sext;
@@ -7508,6 +7936,7 @@ GameDataService::LoadWeaponPreviewMeshes(
         struct CandidateWeapon
         {
             LoadedWeaponMesh mesh;
+            bool standalone = false;
             bool is_gun_backed = false;
             bool from_level_scope = false;
             bool has_texture = false;
@@ -7742,6 +8171,7 @@ GameDataService::LoadWeaponPreviewMeshes(
                 }
                 item.texture = std::move(resolved_tex.texture);
                 item.stem = ref.stem;
+                item.standalone_exact_rig = is_gun_tier && gun_exact_by_stem.contains(ref.stem);
                 item.archetype =
                     (cand.gun != nullptr && cand.gun->archetype != WeaponMeshArchetype::Unknown)
                         ? cand.gun->archetype
@@ -7758,6 +8188,7 @@ GameDataService::LoadWeaponPreviewMeshes(
                 const std::size_t order = candidates.size();
                 candidates.push_back(CandidateWeapon{
                     .mesh = std::move(item),
+                    .standalone = true,
                     .is_gun_backed = is_gun_tier,
                     .from_level_scope = !ref.from_shared_scope,
                     .has_texture = has_tex,
@@ -7853,7 +8284,33 @@ GameDataService::LoadWeaponPreviewMeshes(
             if (!best_idx.has_value())
                 return false;
             used[*best_idx] = 1U;
-            weapons.push_back(std::move(candidates[*best_idx].mesh));
+            // Resolve only after ranking. A newly found material must not
+            // change the selected model, slot or candidate budget.
+            auto& selected = candidates[*best_idx];
+            auto& mesh = selected.mesh;
+            if (selected.standalone && selected.is_gun_backed && !mesh.texture)
+            {
+                const auto binding = wrapper_tdx_by_part.find(mesh.stem);
+                if (binding != wrapper_tdx_by_part.end() && !binding->second.empty())
+                {
+                    // Only the exact declared name is evidence for this
+                    // fallback. Do not expand prefixes or LOD suffixes here.
+                    const auto matches = tdx_indices_by_stem.find(binding->second);
+                    if (matches != tdx_indices_by_stem.end())
+                    {
+                        for (const auto index : matches->second)
+                        {
+                            auto texture = decode_tdx_at_index(index);
+                            if (texture && validate_weapon_texture(*texture, mesh.uvs, true))
+                            {
+                                mesh.texture = std::move(texture);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            weapons.push_back(std::move(mesh));
             return true;
         };
 
@@ -9040,6 +9497,393 @@ GameDataService::LoadLevelSoundBankCues(
     {
         return std::unexpected(Error(
             GameDataErrorCode::ReadFailed, "allocation failed while loading sound bank cues"));
+    }
+}
+
+std::expected<LevelObjectsBundleIR, GameDataError> GameDataService::LoadLevelObjectsBundle(
+    const std::string_view level_code, const std::size_t max_nested_archives) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_nested_archives == 0U)
+        return LevelObjectsBundleIR{};
+
+    const std::string objects_hog_path = "GAMEDATA/" + *normalized_level + "/OBJECTS.HOG";
+    if (!impl_->files.Contains(objects_hog_path))
+        return LevelObjectsBundleIR{};
+
+    const auto file_size = impl_->files.FileSize(objects_hog_path);
+    if (!file_size)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ReadFailed, "unable to inspect level OBJECTS.HOG size"));
+    }
+    if (*file_size > impl_->config.maximum_data_hog_bytes)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to open level OBJECTS.HOG",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                       "OBJECTS.HOG exceeds maximum_data_hog_bytes")));
+    }
+
+    const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+    if (sizeof(LevelObjectsBundleIR) > decode_limits.maximum_output_bytes)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to initialize OBJECTS.HOG bundle decode",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                       "OBJECTS.HOG bundle exceeds maximum_output_bytes")));
+    }
+
+    constexpr std::size_t kHardMaxNestedArchives = 256U;
+    constexpr std::size_t kMaxObjectMeshes = 512U;
+    constexpr std::size_t kMaxObjectTextures = 1024U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::uint32_t kObjectsArchiveDepth = 2U;
+    const std::size_t nested_cap = std::min(max_nested_archives, kHardMaxNestedArchives);
+
+    std::uint64_t remaining_input_bytes = decode_limits.maximum_input_bytes;
+    std::uint64_t remaining_output_bytes =
+        decode_limits.maximum_output_bytes - sizeof(LevelObjectsBundleIR);
+    std::uint64_t remaining_items = decode_limits.maximum_items;
+
+    auto consume_budget = [&](const std::uint64_t input_cost, const std::uint64_t item_cost,
+                              const std::uint64_t output_cost,
+                              const std::string_view context) -> std::expected<void, GameDataError> {
+        if (input_cost > remaining_input_bytes)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load OBJECTS.HOG bundle",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                           std::string(context) + " exceeds shared maximum_input_bytes")));
+        }
+        if (item_cost > remaining_items)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load OBJECTS.HOG bundle",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                           std::string(context) + " exceeds shared maximum_items")));
+        }
+        if (output_cost > remaining_output_bytes)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load OBJECTS.HOG bundle",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                           std::string(context) + " exceeds shared maximum_output_bytes")));
+        }
+        remaining_input_bytes -= input_cost;
+        remaining_items -= item_cost;
+        remaining_output_bytes -= output_cost;
+        return {};
+    };
+
+    auto make_child_limits = [&]() noexcept {
+        asset::DecodeLimits child = decode_limits;
+        child.maximum_input_bytes = remaining_input_bytes;
+        child.maximum_output_bytes = remaining_output_bytes;
+        child.maximum_items = remaining_items;
+        child.maximum_nesting_depth =
+            kObjectsArchiveDepth > decode_limits.maximum_nesting_depth
+                ? 0U
+                : decode_limits.maximum_nesting_depth - kObjectsArchiveDepth;
+        return child;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_lower_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+                out.push_back(static_cast<char>(ch - 'A' + 'a'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    try
+    {
+        VfsReadContext ctx{.files = &impl_->files, .path = objects_hog_path};
+        const archive::HogReadSource read_src{
+            .size = *file_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto outer_idx = archive::HogIndex::Open(read_src);
+        if (!outer_idx)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                                         "invalid level OBJECTS.HOG: " + outer_idx.error()));
+        }
+        if (auto dir_budget = consume_budget(0U, outer_idx->entries().size(), 0U,
+                                             "OBJECTS.HOG directory");
+            !dir_budget)
+        {
+            return std::unexpected(dir_budget.error());
+        }
+
+        LevelObjectsBundleIR result{};
+        std::set<std::string> seen_vums;
+        std::set<std::string> seen_tdxs;
+
+        for (const archive::HogEntry& outer_entry : outer_idx->entries())
+        {
+            if (result.nested_hog_count >= nested_cap)
+                break;
+            const std::string outer_lower = to_lower_ascii(outer_entry.name);
+            if (!outer_lower.ends_with(".hog"))
+                continue;
+            if (decode_limits.maximum_nesting_depth < kObjectsArchiveDepth)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to open nested OBJECTS.HOG archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                               "OBJECTS.HOG nesting depth exceeds maximum_nesting_depth")));
+            }
+            if (outer_entry.offset > *file_size ||
+                outer_entry.size > *file_size - outer_entry.offset)
+            {
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                                             "OBJECTS.HOG nested entry extends past archive EOF"));
+            }
+            if (outer_entry.size > impl_->config.maximum_nested_hog_bytes)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to open nested OBJECTS.HOG archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                               "nested OBJECTS.HOG entry exceeds maximum_nested_hog_bytes")));
+            }
+
+            auto nested_idx = archive::HogIndex::OpenRange(
+                read_src,
+                archive::HogFileRange{.offset = outer_entry.offset, .size = outer_entry.size},
+                impl_->config.maximum_nested_hog_bytes);
+            if (!nested_idx)
+            {
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                                             "invalid nested OBJECTS.HOG archive: " +
+                                                 nested_idx.error()));
+            }
+            if (auto nested_dir_budget = consume_budget(
+                    0U, nested_idx->entries().size(), 0U, "nested OBJECTS.HOG directory");
+                !nested_dir_budget)
+            {
+                return std::unexpected(nested_dir_budget.error());
+            }
+            ++result.nested_hog_count;
+
+            for (const archive::HogEntry& member : nested_idx->entries())
+            {
+                if (member.offset > outer_entry.size ||
+                    member.size > outer_entry.size - member.offset)
+                {
+                    return std::unexpected(
+                        Error(GameDataErrorCode::MalformedArchive,
+                              "nested OBJECTS.HOG member extends past container EOF"));
+                }
+                if (member.size == 0U)
+                    continue;
+
+                const std::string member_lower = to_lower_ascii(member.name);
+                const bool is_vum = member_lower.ends_with(".vum");
+                const bool is_tdx = !is_vum && member_lower.ends_with(".tdx");
+                if (!is_vum && !is_tdx)
+                    continue;
+                if (is_vum && (result.meshes.size() >= kMaxObjectMeshes ||
+                               seen_vums.contains(member_lower)))
+                {
+                    continue;
+                }
+                if (is_tdx && (result.textures.size() >= kMaxObjectTextures ||
+                               seen_tdxs.contains(member_lower)))
+                {
+                    continue;
+                }
+                if (member_lower.size() > decode_limits.maximum_string_bytes)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to load OBJECTS.HOG member",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded,
+                                   "OBJECTS.HOG member name exceeds maximum_string_bytes")));
+                }
+                if (member.size > kMaxMemberReadBytes || member.size > remaining_input_bytes)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to load OBJECTS.HOG member",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded,
+                                   "OBJECTS.HOG member exceeds shared input budget")));
+                }
+                if (member.size > decode_limits.maximum_scratch_bytes)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to load OBJECTS.HOG member",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded,
+                                   "OBJECTS.HOG member exceeds maximum_scratch_bytes")));
+                }
+
+                std::vector<std::byte> buf(static_cast<std::size_t>(member.size));
+                if (!impl_->files.ReadRange(
+                        objects_hog_path, outer_entry.offset + member.offset, buf))
+                {
+                    if (is_vum)
+                        ++result.skipped_vum_count;
+                    else
+                        ++result.skipped_tdx_count;
+                    continue;
+                }
+
+                if (is_vum)
+                {
+                    const asset::DecodeLimits child_limits = make_child_limits();
+                    auto geom = retail::DecodeVumVisualGeometry(buf, child_limits);
+                    if (!geom)
+                    {
+                        if (geom.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                            geom.error().code == asset::DecodeErrorCode::Overflow)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to decode OBJECTS.HOG visual geometry", geom.error()));
+                        }
+                        ++result.skipped_vum_count;
+                        continue;
+                    }
+
+                    std::uint64_t geom_items = 0U;
+                    std::uint64_t geom_output = sizeof(LevelObjectMeshEntry) + member_lower.size();
+                    for (const auto& mesh : geom->meshes)
+                    {
+                        std::uint64_t pos_b = 0U;
+                        std::uint64_t uv_b = 0U;
+                        std::uint64_t col_b = 0U;
+                        std::uint64_t idx_b = 0U;
+                        if (!Add(geom_items, 1U, geom_items) ||
+                            !Add(geom_items, mesh.positions.size(), geom_items) ||
+                            !Add(geom_items, mesh.uvs.size(), geom_items) ||
+                            !Add(geom_items, mesh.colors.size(), geom_items) ||
+                            !Add(geom_items, mesh.triangle_indices.size(), geom_items) ||
+                            !Multiply(mesh.positions.size(), sizeof(asset::Float3IR), pos_b) ||
+                            !Multiply(mesh.uvs.size(), sizeof(std::array<float, 2>), uv_b) ||
+                            !Multiply(mesh.colors.size(), sizeof(asset::Float3IR), col_b) ||
+                            !Multiply(mesh.triangle_indices.size(), sizeof(std::uint32_t), idx_b) ||
+                            !Add(geom_output, sizeof(retail::VumVisualMeshIR), geom_output) ||
+                            !Add(geom_output, pos_b, geom_output) ||
+                            !Add(geom_output, uv_b, geom_output) ||
+                            !Add(geom_output, col_b, geom_output) ||
+                            !Add(geom_output, idx_b, geom_output))
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to account OBJECTS.HOG visual geometry",
+                                AssetError(asset::DecodeErrorCode::Overflow,
+                                           "OBJECTS.HOG mesh size overflows")));
+                        }
+                    }
+
+                    auto catalog = retail::DecodeVumMaterialCatalogMeasured(buf, child_limits);
+                    if (!catalog)
+                    {
+                        if (catalog.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                            catalog.error().code == asset::DecodeErrorCode::Overflow)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to decode OBJECTS.HOG material catalog",
+                                catalog.error()));
+                        }
+                        ++result.skipped_vum_count;
+                        continue;
+                    }
+
+                    std::uint64_t total_items = 0U;
+                    std::uint64_t total_output = 0U;
+                    if (!Add(geom_items, catalog->decoded_items, total_items) ||
+                        !Add(total_items, 1U, total_items) ||
+                        !Add(geom_output, catalog->logical_output_bytes, total_output))
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to account OBJECTS.HOG mesh entry",
+                            AssetError(asset::DecodeErrorCode::Overflow,
+                                       "OBJECTS.HOG mesh entry size overflows")));
+                    }
+                    if (auto charged = consume_budget(
+                            member.size, total_items, total_output, "OBJECTS.HOG .VUM entry");
+                        !charged)
+                    {
+                        return std::unexpected(charged.error());
+                    }
+
+                    seen_vums.insert(member_lower);
+                    result.meshes.push_back(LevelObjectMeshEntry{
+                        .vum_name = member_lower,
+                        .geometry = std::move(*geom),
+                        .material_catalog = std::move(catalog->catalog),
+                    });
+                }
+                else
+                {
+                    auto tex = retail::DecodeTdxTextureStorageMeasured(buf, make_child_limits());
+                    if (!tex)
+                    {
+                        if (tex.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                            tex.error().code == asset::DecodeErrorCode::Overflow)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to decode OBJECTS.HOG texture", tex.error()));
+                        }
+                        ++result.skipped_tdx_count;
+                        continue;
+                    }
+
+                    std::uint64_t total_items = 0U;
+                    std::uint64_t total_output = 0U;
+                    if (!Add(tex->decoded_items, 1U, total_items) ||
+                        !Add(tex->logical_output_bytes,
+                             sizeof(LevelObjectTextureEntry) + member_lower.size(),
+                             total_output))
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to account OBJECTS.HOG texture entry",
+                            AssetError(asset::DecodeErrorCode::Overflow,
+                                       "OBJECTS.HOG texture entry size overflows")));
+                    }
+                    if (auto charged = consume_budget(
+                            member.size, total_items, total_output, "OBJECTS.HOG .TDX entry");
+                        !charged)
+                    {
+                        return std::unexpected(charged.error());
+                    }
+
+                    seen_tdxs.insert(member_lower);
+                    result.textures.push_back(LevelObjectTextureEntry{
+                        .tdx_name = member_lower,
+                        .texture = std::move(tex->storage),
+                    });
+                }
+            }
+        }
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading OBJECTS.HOG bundle"));
     }
 }
 } // namespace omega::content

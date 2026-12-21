@@ -280,6 +280,80 @@ void TestStealthCoverSnapReleaseAndAuditoryAlertPropagation()
         "standing up behind LowCover exposes player to direct NPC sightline");
 }
 
+void TestExtractionWaitsForLanding()
+{
+    TacticalMissionWorld world;
+    const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(false, false)};
+    world.BuildCollisionFromSpatialMeshes(meshes);
+    world.ConfigureDefaultMissionGraph(
+        {0, 0, kMissionPlayerColliderRadius}, {0, 20, kMissionPlayerColliderRadius});
+    TacticalGameplaySession session;
+    session.Initialize({0, 0, kMissionPlayerColliderRadius});
+    const auto step = [&](const TacticalStepInput& input) {
+        return world.StepWorld(session, input, {0, 1, 0}, false);
+    };
+
+    // Cross the extraction boundary while airborne on the same tick as
+    // infiltration and neutralization. Neither trigger pass may award a win.
+    const auto entered = step({.move_forward = 1.0F, .jump_pressed = true, .step_ms = 100U});
+    Check(entered.player_jumped && !session.character.grounded &&
+              session.character.position.y > 2.0F && world.active_checkpoint_mask() == 0x3U &&
+              !entered.mission_just_completed && !session.mission_completed,
+        "airborne entry can advance infiltration but cannot complete extraction");
+    const auto airborne = world.CaptureCheckpoint(session);
+    const auto land = [&] {
+        TacticalWorldStepResult result{};
+        for (int i = 0; i < 70 && !session.character.grounded; ++i)
+        {
+            result = step({.step_ms = 16U});
+            if (session.mission_completed)
+                break;
+        }
+        Check(result.player_landed && result.mission_just_completed &&
+                  session.mission_completed && world.active_checkpoint_mask() == 0x7U,
+            "landing inside the extraction zone completes the mission exactly on contact");
+        return world.CaptureCheckpoint(session);
+    };
+    const auto finished = land();
+    Check(world.RestoreCheckpoint(session, airborne) && land() == finished,
+        "airborne extraction checkpoint replays the same landing and completion");
+
+    // A cover snap runs after physics and may have moved the player beyond
+    // the end of the floor. The pre-snap contact cannot authorize extraction.
+    auto ledge = MakeArenaSpatialMesh(true, false);
+    ledge.vertices[1].x = ledge.vertices[2].x = 20.0F;
+    for (bool lower_floor : {false, true})
+    {
+        if (lower_floor)
+        {
+            const auto n = static_cast<std::uint32_t>(ledge.vertices.size());
+            ledge.vertices.insert(ledge.vertices.end(),
+                {{20, -20, -1}, {50, -20, -1}, {50, 20, -1}, {20, 20, -1}});
+            ledge.triangles.push_back({{n, n + 1U, n + 2U}});
+            ledge.triangles.push_back({{n, n + 2U, n + 3U}});
+        }
+        TacticalMissionWorld ledge_world;
+        ledge_world.BuildCollisionFromSpatialMeshes(std::span{&ledge, 1U});
+        ledge_world.ConfigureDefaultMissionGraph(
+            {15, 0, kMissionPlayerColliderRadius}, {39, 0, kMissionPlayerColliderRadius});
+        session.Initialize({15, 0, kMissionPlayerColliderRadius});
+        const auto snapped = ledge_world.StepWorld(
+            session, TacticalStepInput{.step_ms = 16U}, {0, 1, 0}, true);
+        Check(snapped.cover_snapped && session.character.position.x > 22.0F &&
+                  !session.character.grounded && ledge_world.active_checkpoint_mask() == 0x3U &&
+                  !session.mission_completed,
+            "a cover snap past the ledge cannot reuse the previous floor for extraction");
+        if (lower_floor)
+        {
+            TacticalWorldStepResult landing{};
+            for (int i = 0; i < 30 && !session.mission_completed; ++i)
+                landing = ledge_world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false);
+            Check(landing.player_landed && landing.mission_just_completed,
+                "extraction waits until the player lands on the lower floor");
+        }
+    }
+}
+
 void TestFullThreePhaseObjectiveDagAndCampaignPersistence()
 {
     const std::array<SpatialMeshIR, 1U> meshes{MakeArenaSpatialMesh(false, false)};
@@ -712,6 +786,12 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
         "fresh mission starts Hidden with zero defeated NPCs and zero collected pickups");
 
     const auto phase1_target = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase1_target && marker->position == *phase1_target &&
+                  !marker->npc_top_z,
+            "trigger waypoint has no actor clearance");
+    }
     Check(phase1_target.has_value() && std::fabs(phase1_target->x - 10.0F) <= 1.0e-3F &&
               std::fabs(phase1_target->y - 12.0F) <= 1.0e-3F,
         "Phase 1 active_objective_target points to un-fired Infiltrate zone");
@@ -723,6 +803,13 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
         "reaching Infiltrate advances to Neutralize elimination phase");
 
     const auto phase2_target_initial = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase2_target_initial && marker->position == *phase2_target_initial &&
+                  marker->npc_top_z == world.npcs()[0].upper_cap_centre_z() +
+                      kMissionPlayerColliderRadius,
+            "waypoint height belongs to the currently selected guard");
+    }
     Check(phase2_target_initial.has_value() &&
               std::fabs(phase2_target_initial->x - world.npcs()[0].character.position.x) <=
                   1.0e-3F &&
@@ -778,6 +865,13 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
             session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
     }
     const auto phase2_target_second = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase2_target_second && marker->position == *phase2_target_second &&
+                  marker->npc_top_z == world.npcs()[1].upper_cap_centre_z() +
+                      kMissionPlayerColliderRadius,
+            "waypoint height belongs to the currently selected guard");
+    }
     Check(world.defeated_npc_count() == 1U && world.live_npc_count() == 1U &&
               phase2_target_second.has_value() &&
               std::fabs(phase2_target_second->x - world.npcs()[1].character.position.x) <=
@@ -793,6 +887,12 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
             session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
     }
     const auto phase3_target = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase3_target && marker->position == *phase3_target &&
+                  !marker->npc_top_z,
+            "trigger waypoint has no actor clearance");
+    }
     Check(world.defeated_npc_count() == 2U && world.live_npc_count() == 0U &&
               phase3_target.has_value() && std::fabs(phase3_target->x - 10.0F) <= 1.0e-3F &&
               std::fabs(phase3_target->y - (-40.0F)) <= 1.0e-3F,
@@ -805,6 +905,50 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
     Check(complete_step.mission_just_completed && world.mission_completed() &&
               !world.active_objective_target().has_value(),
         "completed mission clears active_objective_target to nullopt");
+}
+
+void TestNpcMuzzleBlockedBelowSightline()
+{
+    auto barrier = MakeArenaSpatialMesh(true, false);
+    for (std::size_t i = 4; i < barrier.vertices.size(); ++i)
+    {
+        barrier.vertices[i].x = 5.0F;
+        barrier.vertices[i].z = std::min(5.0F, barrier.vertices[i].z);
+    }
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(std::span{&barrier, 1U});
+    const std::array<float, 3> guard{0, 0, kMissionPlayerColliderRadius};
+    world.AddPatrolNpc(guard, guard, 100.0F);
+    TacticalGameplaySession session;
+    session.Initialize({18, 0, kMissionPlayerColliderRadius});
+    TacticalWorldStepResult shot{};
+    for (int i = 0; i < 30 && !shot.npc_fired; ++i)
+        shot = world.StepWorld(session, {.step_ms = 50U}, {-1, 0, 0}, false);
+    Check(shot.npc_fired && shot.firing_npc_index == 0U && !world.in_cover(),
+        "guard sees over the barrier and fires without an explicit cover action");
+    Check(!shot.player_hit && world.player_armor() == 100U &&
+              session.health.hitpoints == 100.0F,
+        "a barrier between the muzzle and player blocks damage even with clear vision");
+    Check(!shot.firing_npc_hit_player && std::fabs(shot.firing_npc_endpoint.x - 5.0F) < 0.001F &&
+              shot.firing_npc_endpoint.z > 0.0F && shot.firing_npc_endpoint.z < 5.0F,
+        "the displayed shot terminates at the barrier");
+
+    // One beam is drawn per step. A second guard on the player's side of
+    // the barrier can hit without changing the first guard's beam.
+    TacticalMissionWorld pair;
+    pair.BuildCollisionFromSpatialMeshes(std::span{&barrier, 1U});
+    pair.AddPatrolNpc(guard, guard, 100.0F);
+    const std::array<float, 3> exposed{10, 0, kMissionPlayerColliderRadius};
+    pair.AddPatrolNpc(exposed, exposed, 100.0F);
+    session.Initialize({18, 0, kMissionPlayerColliderRadius});
+    TacticalWorldStepResult volley{};
+    for (int i = 0; i < 30 && !volley.npc_fired; ++i)
+        volley = pair.StepWorld(session, {.step_ms = 50U}, {-1, 0, 0}, false);
+    Check(volley.npc_fired && volley.player_hit && pair.player_armor() == 92U &&
+              !volley.firing_npc_hit_player && volley.firing_npc_index == 0U &&
+              volley.firing_npc_muzzle_pos == shot.firing_npc_muzzle_pos &&
+              volley.firing_npc_endpoint == shot.firing_npc_endpoint,
+        "the second guard's hit does not replace the first guard's blocked tracer");
 }
 
 void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
@@ -835,6 +979,8 @@ void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
         }
     }
     Check(shot_frame >= 0 && first_shot_result.npc_fired && first_shot_result.player_hit &&
+              first_shot_result.firing_npc_hit_player &&
+              first_shot_result.firing_npc_endpoint.x == combat_session.character.position.x &&
               combat_world.player_armor() == 92U && combat_world.player_armor_percent() == 92U &&
               combat_session.health.hitpoints == 100.0F && combat_world.danger_level() >= 0.99F &&
               combat_world.npcs()[0].weapon.cooldown_seconds > 0.0F &&
@@ -1634,6 +1780,23 @@ void TestInlNpcCoverClaimHideMitigationPeekBurstAndFlankRelease()
               world.npcs()[0].character.position.x < 10.0F,
         "alerted NPC claims nearby INL: cover box on opposite side from player and enters Hide phase on arrival");
 
+    // Manual aim uses the crouched body height. The head clears this low
+    // box, a lower hit is mitigated, and the air above the guard is clear.
+    const auto hidden = world.CaptureCheckpoint(session);
+    for (const auto& [height, hp] :
+        std::array<std::pair<float, float>, 3>{{{3.3F, 78.0F}, {2.0F, 89.0F}, {4.5F, 100.0F}}})
+    {
+        auto point = world.npcs()[0].character.position;
+        point.z += height - kMissionPlayerColliderRadius;
+        const auto aimed = world.StepWorld(session,
+            TacticalStepInput{.fire_pressed = true, .step_ms = 16U},
+            {-1.0F, 0.0F, 0.0F}, false, point);
+        Check(aimed.player_result.fired && aimed.hit_npc == (hp < 100.0F) &&
+                  std::fabs(world.npcs()[0].health.hitpoints - hp) < 1.0e-3F,
+            "manual aim distinguishes the exposed head, covered torso and clear air over low cover");
+        Check(world.RestoreCheckpoint(session, hidden), "reset the same hidden guard between shots");
+    }
+
     // Player shot hitting NPC during Hide phase across active PopCoverBox is mitigated by 50% (22 -> 11 dmg).
     const std::array<float, 3> aim_at_hidden =
         AimFromTo(session.character.position, world.npcs()[0].character.position);
@@ -1971,13 +2134,13 @@ void TestFiringNpcMuzzlePosAndObjectiveStageLabels()
             {
                 if (world.npcs()[1].in_cover && !world.npcs()[1].peeking_from_cover)
                     saw_hide_nullopt = !step.firing_npc_muzzle_pos.has_value();
-                Check(!step.firing_npc_muzzle_pos.has_value(),
-                    "non-firing step keeps firing_npc_muzzle_pos at std::nullopt");
+                Check(!step.firing_npc_muzzle_pos && !step.firing_npc_index,
+                    "non-firing steps report neither a muzzle nor a shooter");
             }
             else if (!saw_peek_muzzle)
             {
                 saw_peek_muzzle = step.firing_npc_muzzle_pos.has_value() &&
-                                  world.npcs()[1].peeking_from_cover;
+                                  step.firing_npc_index == 1U && world.npcs()[1].peeking_from_cover;
                 if (step.firing_npc_muzzle_pos.has_value())
                 {
                     recorded_muzzle = *step.firing_npc_muzzle_pos;
@@ -3520,6 +3683,169 @@ void TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity()
         "Wave 62 Y-up synthetic fixture (normal.z == 0) leaves NPC spawn and patrol Z untouched");
 }
 
+void TestBuriedNpcSpawnUsesSupportedPatrolFloor()
+{
+    const auto pop_at = [](float authored_z) {
+        omega::retail::PopGameObjectsIR pop{};
+        omega::retail::PopPlayerSpawn player{};
+        player.id = 1U;
+        player.position = {0, 0, 0};
+        player.basis_3x3 = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        pop.player_spawns.push_back(player);
+        pop.plr_section_count = 1U;
+        pop.npc_spawns.push_back(omega::retail::PopNpcSpawn{
+            .id = 100U, .model = "supported_patrol_guard.skl", .position = {18, 0, authored_z}});
+        pop.npc_section_count = 1U;
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 10U, .position = {18, 0, 0},
+            .links = {omega::retail::PopNavLink{.neighbor = 1U, .weight = 1U}}});
+        pop.nav_nodes.push_back(omega::retail::PopNavNode{
+            .id = 11U, .position = {28, 10, 0},
+            .links = {omega::retail::PopNavLink{.neighbor = 0U, .weight = 1U}}});
+        pop.nav_node_count = 2U;
+        return pop;
+    };
+    const auto quad = [](SpatialMeshIR& mesh, float x0, float y0, float x1, float y1, float z) {
+        AppendQuadToSpatialMesh(mesh, {x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z});
+    };
+    const auto near = [](float actual, float expected) { return std::fabs(actual - expected) <= 1e-4F; };
+    SpatialMeshIR floor{};
+    quad(floor, -60, -60, 60, 60, 0);
+    const std::array<SpatialMeshIR, 1> meshes{floor};
+    for (const float authored_z : {-3.8F, 0.0F})
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop_at(authored_z), meshes, Float3IR{}, session);
+        Check(world.npcs().size() == 1U && world.nav_linked_npc_count() == 1U,
+            "a buried NPC retains its distinct authored neighbor within the nav range");
+        if (world.npcs().size() != 1U)
+            continue;
+        const auto& npc = world.npcs()[0];
+        Check(near(npc.character.position.x, 18) && near(npc.character.position.y, 0) &&
+                  near(npc.character.position.z, kMissionPlayerColliderRadius) &&
+                  near(npc.patrol_a[0], 18) && near(npc.patrol_a[1], 0) &&
+                  near(npc.patrol_a[2], kMissionPlayerColliderRadius) &&
+                  near(npc.patrol_b[0], 28) && near(npc.patrol_b[1], 10) &&
+                  near(npc.patrol_b[2], kMissionPlayerColliderRadius),
+            "an NPC authored 3.8 units under a broad floor joins its supported patrol with feet on the surface");
+    }
+    {
+        // The lower room lies beyond the normal snap probe and covers only
+        // the far side of the test map.
+        auto layers = floor;
+        quad(layers, -55, -55, -15, -15, -30.0F);
+        const std::array<SpatialMeshIR, 1> layered{layers};
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop_at(-3.8F), layered, Float3IR{}, session);
+        auto saved = world.CaptureCheckpoint(session);
+        if (saved.npcs.size() != 1U)
+        {
+            Check(false, "buried guard fixture loaded");
+            return;
+        }
+        auto& guard = saved.npcs.front();
+        guard.character.position.z = -400.0F;
+        guard.character.velocity.z = -25.0F;
+        guard.health.hitpoints = 61.0F;
+        guard.weapon.cooldown_seconds = 0.4F;
+        Check(world.RestoreCheckpoint(session, saved) &&
+                  near(world.npcs().front().character.position.z, kMissionPlayerColliderRadius) &&
+                  world.npcs().front().character.grounded &&
+                  near(world.npcs().front().character.velocity.z, 0.0F) &&
+                  near(world.npcs().front().health.hitpoints, 61.0F) &&
+                  near(world.npcs().front().weapon.cooldown_seconds, 0.4F) &&
+                  near(guard.character.position.z, -400.0F),
+            "a fallen guard recovers without healing, resetting weapon timers or modifying the input");
+        // Just touching the underside is not below the recovery threshold.
+        // The next physics step crosses it over a column without a lower floor.
+        guard.character.position = {18, 0, -kMissionPlayerColliderRadius};
+        guard.character.grounded = false;
+        Check(world.RestoreCheckpoint(session, saved) &&
+                  world.npcs().front().character.position == guard.character.position,
+            "a guard at the boundary is not prematurely moved");
+        static_cast<void>(world.StepWorld(session, {.step_ms = 16U}, {1, 0, 0}, false));
+        const auto& recovered = world.npcs().front().character;
+        Check(recovered.grounded && near(recovered.velocity.z, 0.0F) &&
+                  near(recovered.position.z, kMissionPlayerColliderRadius),
+            "a live downward step below the repaired floor recovers from the void");
+
+        guard.character.grounded = true;
+        guard.character.position = {-25, -25, -30.0F + kMissionPlayerColliderRadius};
+        guard.character.velocity = {};
+        Check(world.RestoreCheckpoint(session, saved) && world.npcs().front() == guard,
+            "a guard standing on an actual lower floor stays in place");
+        guard.character.position.z = -12.0F;
+        guard.character.grounded = false;
+        guard.character.velocity.z = -10.0F;
+        Check(world.RestoreCheckpoint(session, saved) && world.npcs().front() == guard,
+            "a falling guard with a landing surface below stays airborne");
+        guard.character.position = {18, 0, -400};
+        guard.health = {.hitpoints = 0, .alive = false};
+        guard.defeated = true;
+        Check(world.RestoreCheckpoint(session, saved) && world.npcs().front() == guard,
+            "recovery does not move or revive a defeated guard");
+    }
+    {
+        auto overhang = floor;
+        quad(overhang, 16, -3, 20, 3, 3.8F);
+        const std::array<SpatialMeshIR, 1> overhang_meshes{overhang};
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop_at(0), overhang_meshes, Float3IR{}, session);
+        Check(world.npcs().size() == 1U &&
+                  near(world.npcs()[0].character.position.z, kMissionPlayerColliderRadius) &&
+                  near(world.npcs()[0].patrol_a[2], kMissionPlayerColliderRadius) &&
+                  near(world.npcs()[0].patrol_b[2], kMissionPlayerColliderRadius),
+            "a valid lower floor keeps the guard beneath the overhead deck");
+    }
+    {
+        // Both endpoints missed the ordinary probe and share a supported deck.
+        auto buried = pop_at(-4.5F);
+        buried.nav_nodes.clear();
+        buried.nav_node_count = 0U;
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(buried, meshes, Float3IR{}, session);
+        Check(world.npcs().size() == 1U &&
+                  near(world.npcs()[0].patrol_a[2], kMissionPlayerColliderRadius) &&
+                  near(world.npcs()[0].patrol_b[2], kMissionPlayerColliderRadius),
+            "a continuous deck above both patrol points supports the default route");
+    }
+    {
+        // A same-level route starts just outside its deck. The near quarter
+        // of the segment lies inside it and has room for the collider.
+        SpatialMeshIR edge{};
+        quad(edge, -5, -5, 5, 5, 0);
+        quad(edge, 18.6F, -8, 48, 34, 0);
+        const std::array<SpatialMeshIR, 1> ledge{edge};
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop_at(kMissionPlayerColliderRadius), ledge, Float3IR{}, session);
+        Check(world.npcs().size() == 1U && near(world.npcs()[0].patrol_a[0], 20.5F) &&
+                  near(world.npcs()[0].patrol_a[1], 2.5F) &&
+                  near(world.npcs()[0].patrol_a[2], kMissionPlayerColliderRadius) &&
+                  near(world.npcs()[0].patrol_b[0], 28.0F),
+            "a supported point slightly inward rescues an otherwise unsupported ledge start");
+    }
+    {
+        SpatialMeshIR shelf{};
+        quad(shelf, -5, -5, 5, 5, 0); // Supported player start.
+        quad(shelf, 25, 7, 31, 13, 0); // Supported linked endpoint.
+        quad(shelf, 17.8F, -0.2F, 18.2F, 0.2F, 0); // No capsule-sized support at the NPC.
+        const std::array<SpatialMeshIR, 1> shelf_meshes{shelf};
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        world.InitializeFromPop(pop_at(-3.8F), shelf_meshes, Float3IR{}, session);
+        Check(world.npcs().size() == 1U &&
+                  near(world.npcs()[0].character.position.z, -3.8F) &&
+                  near(world.npcs()[0].patrol_a[2], -3.8F) &&
+                  near(world.npcs()[0].patrol_b[2], kMissionPlayerColliderRadius),
+            "an isolated overhead shelf too narrow for the collider cannot lift a buried guard");
+    }
+}
+
 void TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance()
 {
     // Large flat Z-up floor [-80, 80] x [-80, 80] at z = 0, plus a 4-walled
@@ -3911,6 +4237,171 @@ void TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak()
         "Wave 64 re-detection after Patrol cooldown sets npc_re_alerted without re-firing npc_alerted");
 }
 
+void TestShortGuardPatrolAndSparseFalls()
+{
+    const std::array<SpatialMeshIR, 1> floor{MakeArenaSpatialMesh(false, false)};
+    constexpr float radius = kMissionPlayerColliderRadius;
+    for (const float span : {3.0F, 8.0F, 10.5F, 40.0F})
+    {
+        TacticalMissionWorld world;
+        world.BuildCollisionFromSpatialMeshes(floor);
+        world.AddPatrolNpc({0, 0, radius}, {span, 0, radius}, 100.0F);
+        TacticalGameplaySession session;
+        session.Initialize({-150, 150, radius});
+        const auto start = world.CaptureCheckpoint(session);
+        const auto run = [&] {
+            int turns = 0;
+            float furthest = 0.0F;
+            bool bounded = true;
+            for (int i = 0; i < 240; ++i)
+            {
+                const auto facing = world.npcs().front().facing.x;
+                static_cast<void>(world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false));
+                const auto& guard = world.npcs().front();
+                if (guard.facing.x * facing < 0.0F)
+                    ++turns;
+                const float x = guard.character.position.x;
+                furthest = std::max(furthest, x);
+                bounded = bounded && x >= -0.001F && x <= span + 0.001F;
+                if (span == 40.0F && i == 0)
+                    Check(std::fabs(x - 0.384F) < 0.001F, "long patrol keeps its existing pace");
+            }
+            Check(bounded && furthest >= span * 0.8F && turns >= 1 && turns <= 4,
+                "short patrol traverses the route without reversing every few ticks");
+            return world.CaptureCheckpoint(session);
+        };
+        const auto finished = run();
+        Check(world.RestoreCheckpoint(session, start) && run() == finished,
+            "patrol motion replays from the original checkpoint");
+    }
+
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(floor);
+    world.AddPatrolNpc({0, 0, radius}, {0, 0, radius}, 100.0F);
+    TacticalGameplaySession session;
+    session.Initialize({-150, 150, radius});
+    auto saved = world.CaptureCheckpoint(session);
+    auto& guard = saved.npcs.front();
+    guard.character.position = {5, 0, 36};
+    guard.character.grounded = false;
+    guard.health.hitpoints = 61.0F;
+    Check(world.RestoreCheckpoint(session, saved), "restore ordinary guard over a lower floor");
+    const auto step = [&](std::uint32_t ms) {
+        static_cast<void>(world.StepWorld(session, {.step_ms = ms}, {0, 1, 0}, false));
+    };
+    step(16U);
+    const auto& live = world.npcs().front().character;
+    Check(!live.grounded && live.position.z < 36.0F && live.velocity.z < 0.0F,
+        "an ordinary guard does not hover during an empty local query");
+    for (int i = 0; i < 120; ++i)
+        step(16U);
+    Check(live.grounded && std::fabs(live.position.z - radius) < 0.001F,
+        "guard falls across a sparse gap and lands on a real floor");
+    guard.character.position = {30, 0, 30};
+    guard.character.velocity.z = -1000.0F;
+    Check(world.RestoreCheckpoint(session, saved), "restore fast guard fall");
+    step(250U);
+    Check(world.npcs().front().character.grounded &&
+              world.npcs().front().character.position.x > 20.0F &&
+              std::fabs(world.npcs().front().character.position.z - radius) < 0.001F,
+        "fast guard fall hits the lower floor rather than tunneling past it");
+    guard.character.position = {200, 0, 3};
+    guard.character.velocity.z = -30.0F;
+    Check(world.RestoreCheckpoint(session, saved), "restore ordinary guard at an open edge");
+    step(250U);
+    const auto& recovered = world.npcs().front();
+    Check(recovered.character.position == Float3IR{0, 0, radius} &&
+              recovered.character.velocity == Float3IR{} && recovered.character.grounded &&
+              recovered.health.hitpoints == 61.0F,
+        "a live guard below the whole level returns to its supported patrol without healing");
+}
+
+void TestPlayerFallAcrossSparseCollision()
+{
+    SpatialMeshIR mesh{};
+    AppendQuadToSpatialMesh(mesh, {-40, -40, 0}, {40, -40, 0}, {40, 40, 0}, {-40, 40, 0});
+    const std::array<SpatialMeshIR, 1> decks{mesh};
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(omega::retail::PopGameObjectsIR{}, decks, {0, 0, 0}, session);
+    const Float3IR spawn{8, 0, kMissionPlayerColliderRadius};
+    world.ConfirmPlayerSpawnFloor(spawn);
+    world.ConfirmPlayerSpawnFloor({80, 0, 35});
+    const auto step = [&](std::uint32_t ms) {
+        return world.StepWorld(session, TacticalStepInput{.step_ms = ms}, {0, 1, 0}, false);
+    };
+
+    // A local query can be empty between a cliff edge and the lower storey.
+    session.character.position = {5, 0, 36};
+    session.character.velocity.z = -2.0F;
+    session.character.grounded = false;
+    const auto falling = step(16U);
+    Check(!falling.player_landed && !session.character.grounded &&
+              session.character.velocity.z < -2.0F && session.character.position.z < 36.0F,
+        "an empty query above a lower deck keeps gravity and airborne state");
+    for (int i = 0; i < 120; ++i)
+        static_cast<void>(step(16U));
+    Check(session.character.grounded && session.character.position.x == 5.0F &&
+              std::fabs(session.character.position.z - kMissionPlayerColliderRadius) < 0.001F,
+        "a long fall lands on the lower deck without returning to spawn");
+
+    session.character.position = {5, 0, 30};
+    session.character.velocity.z = -125.0F;
+    session.character.grounded = false;
+    const auto landing = step(250U);
+    Check(landing.player_landed && session.character.grounded &&
+              std::fabs(session.character.position.z - kMissionPlayerColliderRadius) < 0.001F,
+        "the player query includes the vertical path of a fast fall");
+
+    // A distant floor inside the sweep is not contact at the start of the tick.
+    for (const float vz : {-125.0F, -1000.0F})
+    {
+        session.character.position = {5, 0, 30};
+        session.character.velocity.z = vz;
+        session.character.grounded = true;
+        const auto restored = world.CaptureCheckpoint(session);
+        Check(world.RestoreCheckpoint(session, restored), "restore unsupported jump case");
+        const auto drop = world.StepWorld(session,
+            TacticalStepInput{.jump_pressed = true, .step_ms = 250U}, {0, 1, 0}, false);
+        Check(!drop.player_jumped && drop.player_landed && session.character.grounded &&
+                  session.character.position.x == 5.0F &&
+                  std::fabs(session.character.position.z - kMissionPlayerColliderRadius) < 0.001F,
+            "a restored fast drop cannot jump in air or tunnel through the lower floor");
+    }
+
+    // A legacy slot can claim the player is grounded in open air.
+    session.character.position = {80, 0, 35};
+    session.character.velocity.z = -1.36F;
+    session.character.grounded = true;
+    const auto slot = world.CaptureCheckpoint(session);
+    const auto recover = [&] {
+        const auto first = world.StepWorld(session,
+            TacticalStepInput{.jump_pressed = true, .step_ms = 16U}, {0, 1, 0}, false);
+        Check(!session.character.grounded && !first.player_jumped &&
+                  session.character.velocity.z < -1.36F,
+            "unsupported saved ground contact cannot launch a jump");
+        for (int i = 0; i < 130; ++i)
+        {
+            const auto result = step(16U);
+            if (session.character.grounded)
+            {
+                Check(result.player_recovered && !result.player_landed &&
+                          result.player_travel == std::array<float, 2>{},
+                    "void recovery does not emit landing or walking motion");
+                break;
+            }
+        }
+        Check(session.character.grounded && session.character.position == spawn &&
+                  session.character.velocity == Float3IR{} && session.loadout == slot.loadout &&
+                  session.mission_elapsed_ms > slot.mission_elapsed_ms,
+            "a fall past the level returns the player to the supported spawn without reset");
+        return world.CaptureCheckpoint(session);
+    };
+    const auto recovered = recover();
+    Check(world.RestoreCheckpoint(session, slot) && recover() == recovered,
+        "void recovery replays from the saved state");
+}
+
 void TestWave65StairRampGroundingAndAiSuppressionCoverTransitions()
 {
     // 1. ~29 deg downhill stair-ramp (slope = 0.55, normal.z ~ 0.876 >= 0.85) retains ground
@@ -4076,16 +4567,308 @@ void TestWave65StairRampGroundingAndAiSuppressionCoverTransitions()
               cover_world.npcs()[0U].cover_box_index == -1,
         "Wave 65 flanking cover NPC sets transient npc_flanked_out_of_cover");
 }
+
+void AppendBoxTop(
+    SpatialMeshIR& mesh,
+    const float x0,
+    const float x1,
+    const float y0,
+    const float y1,
+    const float z)
+{
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.push_back(Float3IR{.x = x0, .y = y0, .z = z});
+    mesh.vertices.push_back(Float3IR{.x = x1, .y = y0, .z = z});
+    mesh.vertices.push_back(Float3IR{.x = x1, .y = y1, .z = z});
+    mesh.vertices.push_back(Float3IR{.x = x0, .y = y1, .z = z});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 1U, base + 2U}});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 2U, base + 3U}});
+}
+
+void AppendVerticalWallX(
+    SpatialMeshIR& mesh,
+    const float x,
+    const float y0,
+    const float y1,
+    const float z0,
+    const float z1)
+{
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y0, .z = z0});
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y1, .z = z0});
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y1, .z = z1});
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y0, .z = z1});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 1U, base + 2U}});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 2U, base + 3U}});
+}
+
+void TestLadderRungStackLedgeMantleAndShortPortalInteract()
+{
+    SpatialMeshIR mesh = MakeArenaSpatialMesh(false, false);
+
+    // 1. Climbable 11-rung vertical ladder at x=[10.0, 10.5], y=[-1.0, 1.0], z=1.0..11.0
+    //    leading to an upper walkable deck at x=[10.5, 20.0], y=[-3.0, 3.0], z=11.0.
+    for (int i = 0; i < 11; ++i)
+        AppendBoxTop(mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(mesh, 10.5F, 20.0F, -3.0F, 3.0F, 11.0F);
+
+    // 2. Non-ladder 3-rung stack (must be rejected: < 4 rungs).
+    for (int i = 0; i < 3; ++i)
+        AppendBoxTop(mesh, 30.0F, 30.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+
+    // 3. Sloped 5-step staircase (must be rejected: horizontal drift > 1.0).
+    for (int i = 0; i < 5; ++i)
+    {
+        const float x0 = 40.0F + static_cast<float>(i) * 1.2F;
+        AppendBoxTop(mesh, x0, x0 + 0.8F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    }
+
+    // 4. Vaultable dumpster-height box (z=4.2) and too-tall wall (z=8.5).
+    AppendVerticalWallX(mesh, -10.0F, -3.0F, 3.0F, 0.0F, 4.2F);
+    AppendBoxTop(mesh, -15.0F, -10.0F, -3.0F, 3.0F, 4.2F);
+    AppendVerticalWallX(mesh, -30.0F, -3.0F, 3.0F, 0.0F, 8.5F);
+    AppendBoxTop(mesh, -35.0F, -30.0F, -3.0F, 3.0F, 8.5F);
+
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1U));
+    Check(world.ladders().size() == 1U,
+        "only the 11-rung vertical stack is detected as a ladder (3-rung and stairs rejected)");
+    if (world.ladders().size() == 1U)
+    {
+        const auto& lad = world.ladders()[0U];
+        Check(lad.rung_count == 11U && std::fabs(lad.base_z - 1.0F) < 0.05F &&
+                  std::fabs(lad.top_z - 11.0F) < 0.05F,
+            "detected ladder matches exact rung count and vertical span");
+    }
+
+    // Live climb up to upper deck.
+    TacticalGameplaySession session;
+    session.Initialize({8.3F, 0.0F, kMissionPlayerColliderRadius});
+    session.character.grounded = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session,
+            TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+            {1.0F, 0.0F, 0.0F},
+            false));
+        if (session.character.grounded && session.character.position.x > 10.5F)
+            break;
+    }
+    Check(session.character.grounded && session.character.position.x > 10.5F &&
+              std::fabs((session.character.position.z - kMissionPlayerColliderRadius) - 11.0F) < 0.5F,
+        "player climbs 11-rung ladder and steps cleanly onto the upper deck");
+
+    // Controlled descent back down when airborne adjacent to ladder pushing away.
+    // Assert exact constant ladder velocity and step size (distinguishing from free-fall gravity).
+    session.character.position = {.x = 8.3F, .y = 0.0F, .z = 6.0F + kMissionPlayerColliderRadius};
+    session.character.grounded = false;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(std::fabs(session.character.velocity.z + omega::app::kMissionLadderClimbSpeed) < 1.0e-3F &&
+              std::fabs(session.character.position.z -
+                        (6.0F + kMissionPlayerColliderRadius - 0.9F)) < 0.05F &&
+              !session.character.grounded,
+        "pulling away mid-ladder performs exact constant-speed controlled descent");
+    for (int i = 0; i < 8; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session,
+            TacticalStepInput{.move_right = -1.0F, .step_ms = 50U},
+            {1.0F, 0.0F, 0.0F},
+            false));
+        if (session.character.velocity.z == 0.0F)
+            break;
+    }
+    Check(std::fabs(session.character.position.z - (1.0F + kMissionPlayerColliderRadius)) < 0.05F &&
+              !session.character.grounded,
+        "unsupported ladder base stops cleanly without fabricating grounded=true");
+
+    // Ceiling above ladder blocks vertical climb-up.
+    SpatialMeshIR blocked_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(blocked_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(blocked_mesh, 7.0F, 10.0F, -2.0F, 2.0F, 4.0F);
+    TacticalMissionWorld blocked_world;
+    blocked_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&blocked_mesh, 1U));
+    TacticalGameplaySession blocked_session;
+    blocked_session.Initialize({8.3F, 0.0F, kMissionPlayerColliderRadius});
+    blocked_session.character.grounded = true;
+    static_cast<void>(blocked_world.StepWorld(
+        blocked_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(blocked_session.character.velocity.z <= 0.0F &&
+              std::fabs(blocked_session.character.position.z - kMissionPlayerColliderRadius) < 0.05F,
+        "ceiling slab above climber blocks ladder climb-up");
+
+    // Wall between ladder and deck blocks horizontal top dismount.
+    SpatialMeshIR walled_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(walled_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(walled_mesh, 10.5F, 18.0F, -3.0F, 3.0F, 6.0F);
+    AppendVerticalWallX(walled_mesh, 10.6F, -3.0F, 3.0F, 6.0F, 10.0F);
+    TacticalMissionWorld walled_world;
+    walled_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&walled_mesh, 1U));
+    TacticalGameplaySession walled_session;
+    walled_session.Initialize({8.3F, 0.0F, 5.6F + kMissionPlayerColliderRadius});
+    walled_session.character.grounded = false;
+    static_cast<void>(walled_world.StepWorld(
+        walled_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(walled_session.character.position.x < 10.5F && !walled_session.character.grounded,
+        "wall between ladder top and deck blocks top dismount and avoids floating grounded");
+
+    // Mantle onto 4.2-unit ledge succeeds on jump + forward.
+    session.character.position = {.x = -7.8F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    session.character.grounded = true;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .jump_pressed = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F},
+        false));
+    Check(session.character.grounded && session.character.position.x < -10.0F &&
+              std::fabs((session.character.position.z - kMissionPlayerColliderRadius) - 4.2F) < 0.25F,
+        "jump+forward mantles onto reachable 4.2-unit ledge");
+
+    // Mantle onto 8.5-unit tall wall is rejected.
+    session.character.position = {.x = -27.8F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    session.character.grounded = true;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .jump_pressed = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F},
+        false));
+    Check(session.character.position.x > -30.0F &&
+              (session.character.position.z - kMissionPlayerColliderRadius) < 4.0F,
+        "jump+forward rejects mantling an out-of-reach 8.5-unit wall");
+
+    // Short framed portal (head_max_z - sill_min_z < 1.5F) + overflow-safe midpoint.
+    SpatialMeshIR door_mesh = MakeArenaSpatialMesh(false, false);
+    AppendVerticalWallX(door_mesh, 5.0F, -2.0F, 2.0F, 0.0F, 1.0F);
+    TacticalMissionWorld door_world;
+    door_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&door_mesh, 1U));
+    const std::array<omega::app::pop_objects::FramedCellPortalSpec, 1U> portals{{
+        omega::app::pop_objects::FramedCellPortalSpec{
+            .portal_id = 0x80000001U,
+            .leaf_mesh_index = 0U,
+            .center = {5.0F, 0.0F, 0.5F},
+            .axis_u = {0.0F, 1.0F, 0.0F},
+            .normal_n = {1.0F, 0.0F, 0.0F},
+            .half_span = 2.0F,
+            .sill_min_z = 0.0F,
+            .head_max_z = 1.0F,
+        },
+    }};
+    door_world.RegisterFramedCellPortals(portals);
+    TacticalGameplaySession door_session;
+    door_session.Initialize({2.0F, 0.0F, kMissionPlayerColliderRadius});
+    door_session.character.grounded = true;
+    const TacticalWorldStepResult door_res = door_world.StepWorld(
+        door_session,
+        TacticalStepInput{.interact_pressed = true, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false);
+    Check(door_res.door_opened && door_res.opened_door_id == 0x80000001U,
+        "short framed portal opens safely via overflow-safe midpoint probe without clamp assert");
+
+    // Inner-rung descent: airborne player inside ladder XY footprint (offset slightly from center
+    // so pulling away has dot_toward=-1.0F) must not snag on an inner rung at z=6.0F.
+    session.character.position = {.x = 10.10F, .y = 0.0F, .z = 6.0F + kMissionPlayerColliderRadius};
+    session.character.grounded = false;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(std::fabs(session.character.velocity.z + omega::app::kMissionLadderClimbSpeed) < 1.0e-3F &&
+              std::fabs(session.character.position.z -
+                        (6.0F + kMissionPlayerColliderRadius - 0.9F)) < 0.05F &&
+              !session.character.grounded,
+        "inner-rung descent skips intermediate rungs inside ladder XY footprint");
+
+    // Radial top-dismount headroom: off-center low overhang at x=[12.8, 13.6], z=8.0 leaves
+    // tx=12.25 directly clear overhead while clipping tx+1.2=13.45 (and blocks offsets 3/4 too).
+    SpatialMeshIR overhang_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(overhang_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(overhang_mesh, 10.5F, 18.0F, -3.0F, 3.0F, 6.0F);
+    AppendBoxTop(overhang_mesh, 12.8F, 13.6F, -1.5F, 1.5F, 8.0F);
+    TacticalMissionWorld overhang_world;
+    overhang_world.BuildCollisionFromSpatialMeshes(
+        std::span<const SpatialMeshIR>(&overhang_mesh, 1U));
+    TacticalGameplaySession overhang_session;
+    overhang_session.Initialize({8.3F, 0.0F, 5.6F + kMissionPlayerColliderRadius});
+    overhang_session.character.grounded = false;
+    static_cast<void>(overhang_world.StepWorld(
+        overhang_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(overhang_session.character.position.x < 10.5F && !overhang_session.character.grounded,
+        "off-center low overhang rejects top dismount via radial headroom check");
+
+    // Positive control: overhang far past dismount spot allows clean top dismount.
+    SpatialMeshIR clear_oh_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(clear_oh_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(clear_oh_mesh, 10.5F, 18.0F, -3.0F, 3.0F, 6.0F);
+    AppendBoxTop(clear_oh_mesh, 16.0F, 17.0F, -1.5F, 1.5F, 8.0F);
+    TacticalMissionWorld clear_oh_world;
+    clear_oh_world.BuildCollisionFromSpatialMeshes(
+        std::span<const SpatialMeshIR>(&clear_oh_mesh, 1U));
+    TacticalGameplaySession clear_oh_session;
+    clear_oh_session.Initialize({8.3F, 0.0F, 5.6F + kMissionPlayerColliderRadius});
+    clear_oh_session.character.grounded = false;
+    static_cast<void>(clear_oh_world.StepWorld(
+        clear_oh_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(clear_oh_session.character.position.x > 10.5F && clear_oh_session.character.grounded,
+        "distant overhang clear of radial dismount ring allows top dismount");
+
+    // Spatial-hash rung clustering: centroid drifting across integer cell x=10.0 + >4096 disjoint
+    // single rungs stay bounded and preserve the real multi-rung ladder.
+    SpatialMeshIR hash_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+    {
+        const float cx = (i < 2) ? 9.75F : 10.25F;
+        AppendBoxTop(hash_mesh, cx - 0.25F, cx + 0.25F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    }
+    for (int i = 0; i < 4200; ++i)
+    {
+        const float bx = 100.0F + static_cast<float>(i % 200) * 3.0F;
+        const float by = 100.0F + static_cast<float>(i / 200) * 3.0F;
+        AppendBoxTop(hash_mesh, bx, bx + 0.5F, by, by + 2.0F, 2.0F);
+    }
+    TacticalMissionWorld hash_world;
+    hash_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&hash_mesh, 1U));
+    Check(hash_world.ladders().size() == 1U && hash_world.ladders()[0U].rung_count == 6U,
+        "spatial-hash clustering tracks cell boundary drift and caps disjoint clusters cleanly");
+}
 } // namespace
 
 int main()
 {
     TestCollisionBvhBuildWallBlockingAndHitscanOcclusion();
     TestStealthCoverSnapReleaseAndAuditoryAlertPropagation();
+    TestExtractionWaitsForLanding();
     TestFullThreePhaseObjectiveDagAndCampaignPersistence();
     TestGoldenCheckpointCaptureDivergeRestoreAndBitExactReplay();
     TestPopDrivenWorldAndCheckpointReplay();
     TestNpcAwarenessProgressionAndObjectiveTarget();
+    TestNpcMuzzleBlockedBelowSightline();
     TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism();
     TestPopCoverVolumesHitMarkersAndGroundSteps();
     TestPlayerArmorAbsorptionPickupRefillDangerMeterAndCheckpoint();
@@ -4101,9 +4884,13 @@ int main()
     TestWave52NonSandboxThrowablesBounceSplashAndCheckpoint();
     TestWave60DownhillGroundContactRetentionJumpDropAndCheckpointReplay();
     TestWave62PopNpcZUpFloorSnapGroundingAndCheckpointParity();
+    TestBuriedNpcSpawnUsesSupportedPatrolFloor();
     TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance();
     TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak();
+    TestShortGuardPatrolAndSparseFalls();
+    TestPlayerFallAcrossSparseCollision();
     TestWave65StairRampGroundingAndAiSuppressionCoverTransitions();
+    TestLadderRungStackLedgeMantleAndShortPortalInteract();
 
     if (g_failures != 0)
     {

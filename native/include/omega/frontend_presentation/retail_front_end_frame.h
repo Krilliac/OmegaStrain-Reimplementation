@@ -144,6 +144,9 @@ struct RetailFrontEndFrameDiagnostics final
 // see the selection. It is a bounded project-owned affordance (the retail
 // selected-button visual is not yet reverse-engineered); an empty value or an
 // identifier no widget carries simply draws every label in its normal colour.
+// In Create Agent controller mode, a nonempty selection also limits row
+// markers to the bound, visible and enabled button. An empty selection
+// retains the original diagnostic visual walk.
 //
 // On Load Agent only, pc_profile_labels supplies optional display text by
 // visible, enabled button ordinal, matching navigation. Only buttons with an

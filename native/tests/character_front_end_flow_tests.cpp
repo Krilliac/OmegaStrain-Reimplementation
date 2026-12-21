@@ -458,6 +458,12 @@ void CheckModularAgentVariantCyclingAndSlotPersistence()
                   UnpackAgentHeadVariant(*next) == 7U,
               "CreateAgent body/suit/armor/gear/style/model controls advance ONLY body while preserving head");
     }
+    const auto first = PackAgentVariant(0U, 7U);
+    const auto second = PackAgentVariant(1U, 7U);
+    Check(OmegaApp::CycleCreateAgentControlIdentifier(first, "Gender") == second &&
+              OmegaApp::CycleCreateAgentControlIdentifier(second, "GENDER") == first &&
+              OmegaApp::CycleCreateAgentControlIdentifier(seed, "gender") == first,
+          "gender toggles creation presets, keeps the head choice and exits the shared catalog");
     const auto rnd = OmegaApp::CycleCreateAgentControlIdentifier(seed, "RandomizeAgent");
     Check(rnd.has_value() &&
               UnpackAgentBodyVariant(*rnd) != UnpackAgentBodyVariant(seed) &&

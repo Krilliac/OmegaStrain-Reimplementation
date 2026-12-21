@@ -1,7 +1,12 @@
+#include "create_agent_framing.h"
+#include "support_hand.h"
+#include "mounted_draw_budget.h"
+#include "pop_level_objects.h"
 #include "ipca_ui_theme.h"
 #include "level_details_view.h"
 #include "level_scene_framing.h"
 #include "omega_app.h"
+#include "virtual_pad_fixture.h"
 #include "pc_controls_view.h"
 #include "pc_debrief_view.h"
 #include "pc_pause_menu_view.h"
@@ -443,6 +448,120 @@ struct OmegaAppTestAccess final
                    : 0U;
     }
 
+    [[nodiscard]] static std::uint32_t LevelObjectsLoadedCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_objects_loaded_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t LevelObjectsPlacedCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_objects_placed_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t LevelObjectsPvsCulledCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_objects_pvs_culled_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::vector<
+        std::vector<OmegaApp::DiagnosticScenePresentation::PlacedLevelObjectGpuSubmesh>>
+    LevelObjectGpuMeshes(const OmegaApp& app)
+    {
+        std::vector<std::vector<OmegaApp::DiagnosticScenePresentation::PlacedLevelObjectGpuSubmesh>>
+            out;
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return out;
+        for (const auto& m : app.diagnostic_scene_presentation_->level_object_gpu_meshes)
+            out.push_back(m.submeshes);
+        return out;
+    }
+
+    [[nodiscard]] static std::vector<runtime::RenderTextureHandle> LevelObjectTextures(
+        const OmegaApp& app)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return {};
+        return app.diagnostic_scene_presentation_->level_object_texture_handles;
+    }
+
+    [[nodiscard]] static std::vector<pop_objects::PlacedLevelObjectInstance> LevelObjectInstances(
+        const OmegaApp& app)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return {};
+        return app.diagnostic_scene_presentation_->level_object_instances;
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle MuzzleFlashMesh(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->muzzle_flash_mesh
+                   : runtime::RenderMeshHandle{};
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle ContactShadowMesh(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->contact_shadow_mesh
+                   : runtime::RenderMeshHandle{};
+    }
+
+    static void TriggerMuzzleFlashForTest(OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        app.muzzle_flash_remaining_seconds_ = 0.50F;
+        app.muzzle_flash_world_pos_ = rt.session.character.position;
+        rt.flash_shooter = OmegaApp::MountedShooter::Player;
+        app.next_run_elapsed_override_for_testing_ = std::chrono::milliseconds(34);
+    }
+
+    static bool FireSinglePlayerShotForTest(
+        OmegaApp& app, const std::array<float, 3>& aim_forward) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.mission_world == nullptr)
+            return false;
+        TacticalStepInput fire{};
+        fire.step_ms = 16U;
+        fire.fire_pressed = true;
+        const TacticalWorldStepResult res =
+            rt.mission_world->StepWorld(rt.session, fire, aim_forward, false);
+        app.next_run_elapsed_override_for_testing_ = std::chrono::milliseconds(34);
+        return res.door_opened;
+    }
+
+    static bool PadVisibleLevelObjectsAheadOfHiddenForTest(
+        OmegaApp& app, const std::size_t copies)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            app.diagnostic_scene_presentation_->level_object_instances.empty())
+        {
+            return false;
+        }
+        auto& instances = app.diagnostic_scene_presentation_->level_object_instances;
+        for (const auto& inst : instances)
+        {
+            if (!inst.is_interactive_door && inst.object_id == 9001U)
+            {
+                const pop_objects::PlacedLevelObjectInstance visible_sample = inst;
+                instances.insert(instances.begin(), copies, visible_sample);
+                app.next_run_elapsed_override_for_testing_ = std::chrono::milliseconds(34);
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] static asset::SceneCameraIR SceneCamera(const OmegaApp& app) noexcept
     {
         return app.diagnostic_scene_presentation_ != nullptr
@@ -511,6 +630,14 @@ struct OmegaAppTestAccess final
         app.ReleaseDiagnosticScenePresentation();
     }
 
+    static void ClickNextMission(OmegaApp& app) noexcept
+    {
+        app.HandleNonSandboxDebriefMouseClick(PreviewPointerSample{
+            .position = {.x = 160U * runtime::kNormalizedInputExtent / 640U,
+                         .y = 390U * runtime::kNormalizedInputExtent / 448U},
+            .width_pixels = 640U, .height_pixels = 448U, .pressed = true});
+    }
+
     static void TriggerNonSandboxDebrief(OmegaApp& app) noexcept
     {
         if (app.diagnostic_scene_presentation_ != nullptr &&
@@ -543,7 +670,8 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->tactical_runtime->next_subtitle_index;
     }
 
-    [[nodiscard]] static bool ExerciseCreateAgentTurntable(OmegaApp& app) noexcept
+    [[nodiscard]] static bool ExerciseCreateAgentTurntable(
+        OmegaApp& app, const bool expect_hair = false) noexcept
     {
         if (!app.host_)
             return false;
@@ -603,20 +731,63 @@ struct OmegaAppTestAccess final
             front_cmds[0U].destination.bottom == ((56U + 20U) * kFull + 224U) / 448U;
         const auto& mesh_cmds = app.CurrentFrontEndMeshDrawList().commands();
         const std::size_t mesh_count = mesh_cmds.size();
+        const bool hair_order_ok = !expect_hair ||
+            (mesh_count == 5U && mesh_cmds.back().texture.valid() &&
+                mesh_cmds.back().blend_mode == runtime::RenderMeshBlendMode::AlphaBlend &&
+                std::all_of(mesh_cmds.begin(), mesh_cmds.end() - 1, [](const auto& cmd) {
+                    return cmd.blend_mode == runtime::RenderMeshBlendMode::OpaqueCutout;
+                }));
         const bool backdrop_cmd_ok =
             mesh_count >= 2U &&
             mesh_cmds[0U].texture == *uploaded &&
             mesh_cmds[0U].object_to_clip == asset::kIdentityMatrix4x4IR &&
-            !mesh_cmds[0U].fog_enabled &&
+            !mesh_cmds[0U].fog_enabled && mesh_cmds[0U].disable_alpha_cutout &&
+            !mesh_cmds[1U].disable_alpha_cutout &&
             std::isfinite(mesh_cmds[1U].normal_yaw_radians);
         const auto atm = app.CurrentRenderAtmosphere();
         const bool atm_neutral =
             atm.enhanced_lighting_strength == 0.0F &&
             atm.filmic_tonemap_strength == 0.0F &&
             atm.point_light_count == 0U &&
-            atm.alpha_cutout_threshold == 0.0F;
+            atm.alpha_cutout_threshold == 0.50F;
         const bool clear_default =
             app.CurrentRenderClearColor() == runtime::kDefaultRenderClearColor;
+
+        // Inspect actual draw commands across a full revolution. The camera
+        // fit and GPU geometry must stay fixed while the actor basis rotates.
+        const bool rotation_ok = [&]() {
+            if (!active_v0 || mesh_count < 2U)
+                return false;
+            const auto first = mesh_cmds[1U];
+            const auto projection =
+                app.telemetry_and_panel_state_->create_agent_turntable->preview_projection;
+            const auto resident = app.host_->MeshSnapshot().resident_slots;
+            for (int quarter = 1; quarter <= 4; ++quarter)
+            {
+                app.UpdateCreateAgentTurntable(0.0F, 1.57079633F);
+                if (!app.CreateAgentTurntableActive() ||
+                    app.telemetry_and_panel_state_->create_agent_turntable->preview_projection != projection ||
+                    app.host_->MeshSnapshot().resident_slots != resident)
+                    return false;
+                const auto draws = app.CurrentFrontEndMeshDrawList().commands();
+                if (draws.size() != mesh_count || draws[1U].mesh != first.mesh)
+                    return false;
+                const auto& matrix = draws[1U].object_to_clip.row_major;
+                if (!(matrix[15] > 0.0F) ||
+                    std::abs(320.0F * (1.0F + matrix[3] / matrix[15]) - 448.0F) > 0.01F)
+                    return false;
+                float delta = 0.0F;
+                for (std::size_t i = 0; i < matrix.size(); ++i)
+                {
+                    if (!std::isfinite(matrix[i]))
+                        return false;
+                    delta = std::max(delta, std::abs(matrix[i] - first.object_to_clip.row_major[i]));
+                }
+                if (quarter < 4 ? delta < 0.1F : delta > 0.001F)
+                    return false;
+            }
+            return true;
+        }();
 
         // Cycle variant and verify turntable stays valid with rotated transform.
         app.active_agent_variant_index_ = 1U;
@@ -639,7 +810,7 @@ struct OmegaAppTestAccess final
         static_cast<void>(app.host_->ReleaseTexture(*uploaded));
 
         return active_v0 && active_v1 && released_clean &&
-            pill_cmd_ok && backdrop_cmd_ok && atm_neutral && clear_default;
+            pill_cmd_ok && backdrop_cmd_ok && hair_order_ok && rotation_ok && atm_neutral && clear_default;
     }
 
     [[nodiscard]] static const runtime::RenderDrawList& ActiveFrontEndDrawList(
@@ -680,18 +851,98 @@ struct OmegaAppTestAccess final
             ->npcs().front().character.position;
     }
 
-    [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(OmegaApp& app) noexcept
+    [[nodiscard]] static bool CheckVariantDiagnostics(OmegaApp& app)
     {
+        if (!app.diagnostic_scene_presentation_ || !app.diagnostic_scene_presentation_->tactical_runtime)
+            return false;
+        auto& gpu = app.diagnostic_scene_presentation_->tactical_runtime->iso_actor_gpu;
+        const auto loaded = gpu.player_variant;
+        const auto selected = app.active_agent_variant_index_;
+        const auto match = app.BuildDiagnosticSummaryJson({});
+        app.active_agent_variant_index_ = content::PackAgentVariant(0U, 2U);
+        const auto changed = app.BuildDiagnosticSummaryJson({});
+        gpu.player_variant.reset();
+        const auto unknown = app.BuildDiagnosticSummaryJson({});
+        app.active_agent_variant_index_ = selected;
+        gpu.player_variant = loaded;
+        return match.find("\"selected_agent_variant\":[1,3]") != std::string::npos &&
+            match.find("\"loaded_agent_variant\":[1,3]") != std::string::npos &&
+            changed.find("\"selected_agent_variant\":[0,2]") != std::string::npos &&
+            changed.find("\"loaded_agent_variant\":[1,3]") != std::string::npos &&
+            unknown.find("\"loaded_agent_variant\":null") != std::string::npos;
+    }
+
+    [[nodiscard]] static std::string_view ActivePcName(const OmegaApp& app) noexcept
+    {
+        return app.active_pc_agent_name_.View();
+    }
+
+    [[nodiscard]] static bool LaunchSavedAgent(OmegaApp& app, const std::uint8_t index) noexcept
+    {
+        return app.TryLaunchPcSaveSlotFromLoadAgent(index);
+    }
+
+    template <typename TapKeyFn>
+    [[nodiscard]] static bool ExerciseCreationDeployKey(OmegaApp& app, TapKeyFn&& tap)
+    {
+        // Seed a coherent preview on the isolated persistence fixture. The
+        // transition itself must come from the normal SDL key path.
+        if (!app.host_ || app.retail_front_end_texture_.valid())
+            return false;
+        constexpr std::array<std::byte, 64U> pixels{};
+        auto texture = app.host_->UploadRgba8Texture(runtime::Rgba8TextureUploadView{
+            .width = 4U, .height = 4U, .pixels = pixels});
+        if (!texture)
+            return false;
+        constexpr auto edge = runtime::kNormalizedRenderExtent;
+        const std::array commands{runtime::RenderTextureBlitCommand{
+            .texture = *texture, .source = {0U, 0U, edge, edge},
+            .destination = {0U, 0U, edge, edge}}};
+        auto list = runtime::RenderDrawList::Create(commands);
+        if (!list)
+        {
+            static_cast<void>(app.host_->ReleaseTexture(*texture));
+            return false;
+        }
+        app.retail_front_end_texture_ = *texture;
+        app.retail_front_end_texture_valid_ = true;
+        app.retail_front_end_draw_list_ = std::move(*list);
+        app.retail_front_end_ready_ = true;
+        app.retail_front_end_suppressed_ = false;
+        app.front_end_state_.mode = FrontEndMode::Title;
+        app.CommitPublishedRetailNavigation({.screen = content::FrontEndScreenKey::Title});
+        app.CommitPublishedRetailNavigation({.screen = content::FrontEndScreenKey::CreateAgent});
         app.active_agent_variant_index_ = 2U;
-        app.retail_nav_ = {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U};
+        app.creation_name_.accepted.Assign("ECHO-4");
+        const bool deployed = app.RetailPreviewActive() && tap(SDL_SCANCODE_F4) &&
+            !app.RetailPreviewActive() && !app.variant_before_new_agent_ &&
+            app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
+            app.active_agent_variant_index() == 2U && app.textured_level_scene_active();
+        app.retail_front_end_draw_list_ = {};
+        app.retail_front_end_texture_valid_ = false;
+        app.retail_front_end_texture_ = {};
+        static_cast<void>(app.host_->ReleaseTexture(*texture));
+        return deployed;
+    }
+
+    [[nodiscard]] static bool ExerciseCreateAgentSaveAndDeploy(
+        OmegaApp& app, const std::uint32_t selected = 2U,
+        const CreationStart start = CreationStart::Closed) noexcept
+    {
+        app.retail_nav_ = {.screen = content::FrontEndScreenKey::Title, .selected = 0U};
         app.retail_composed_nav_ = app.retail_nav_;
+        app.CommitPublishedRetailNavigation(
+            {.screen = content::FrontEndScreenKey::CreateAgent, .selected = 0U});
+        app.active_agent_variant_index_ = selected;
+        app.creation_start_ = start;
         app.retail_front_end_ready_ = true;
         app.front_end_state_.mode = FrontEndMode::Title;
         if (!app.TryCreateAndDeployAgentFromCreateScreen())
             return false;
         return !app.RetailPreviewActive() &&
             app.front_end_state_.mode == FrontEndMode::DiagnosticPlay &&
-            app.active_agent_variant_index() == 2U &&
+            app.active_agent_variant_index() == selected &&
+            !app.variant_before_new_agent_.has_value() &&
             app.textured_level_scene_active();
     }
 
@@ -862,6 +1113,12 @@ struct OmegaAppTestAccess final
         return app.telemetry_and_panel_state_->enhanced_hud->last_state_hash;
     }
 
+    [[nodiscard]] static bool HasLocalPlayerProjection(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app) &&
+            app.diagnostic_scene_presentation_->local_player_clip.has_value();
+    }
+
     static void RefreshEnhancedHudDirect(OmegaApp& app) noexcept
     {
         app.RefreshEnhancedTacticalHud();
@@ -938,6 +1195,20 @@ struct OmegaAppTestAccess final
             return {};
         }
         return app.telemetry_and_panel_state_->enhanced_hud->pixels;
+    }
+
+    [[nodiscard]] static bool MountedMouseCaptured(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app) &&
+            app.diagnostic_scene_presentation_->tactical_runtime->mouse_look_captured;
+    }
+
+    [[nodiscard]] static bool MountedTracerRises(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        return rt.tracer_count != 0U && rt.tracers[0].end.z > rt.tracers[0].start.z;
     }
 
     [[nodiscard]] static bool SetNonSandboxAimForward(
@@ -1239,6 +1510,282 @@ struct OmegaAppTestAccess final
         return HasNonSandboxTacticalRuntime(app)
             ? app.diagnostic_scene_presentation_->tactical_runtime->tracer_count
             : 0U;
+    }
+
+    // Last frame in the two-weapon fixture, before scene teardown.
+    [[nodiscard]] static bool MountedShotUsesFiringPose(OmegaApp& app)
+    {
+        auto& scene = *app.diagnostic_scene_presentation_;
+        auto& rt = *scene.tactical_runtime;
+        if (!rt.mission_world || scene.player_weapon_count < 2U ||
+            !SetNonSandboxAimForward(app, {-1, 0, 0}))
+            return false;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Primary;
+        rt.iso_actor_gpu.hand_grip_transform = asset::kIdentityMatrix4x4IR;
+        auto& rifle = scene.player_weapons[0];
+        rifle.wrist_local = false;
+        rifle.rifle_tip = asset::Float3IR{0.25F, 2, 3};
+        const auto p = rt.session.character.position;
+        const float z = p.z - kMissionPlayerColliderRadius + 3.0F;
+        const asset::Float3IR start{p.x - 1, p.y, z};
+        const asset::Float3IR tip{p.x - 2, p.y + 0.25F, z};
+        const asset::Float3IR end{p.x - 9, p.y, z};
+        const asset::Float3IR npc{p.x + 3, p.y + 2, z};
+        const auto near = [](auto a, auto b) {
+            return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 0.0001F;
+        };
+        const auto fire = [&](asset::Float3IR hit) {
+            rt.tracer_count = 0;
+            app.SpawnNonSandboxTracer(rt, start, hit, true, OmegaApp::MountedShooter::Player);
+            app.SpawnNonSandboxTracer(rt, npc, start, false, OmegaApp::MountedShooter::Npc);
+            return app.ApplyTexturedLevelSceneCamera(scene.camera).has_value();
+        };
+        if (!fire(end) || rt.tracers[0].pending_rifle_muzzle ||
+            !near(rt.tracers[0].start, tip) || rt.tracers[0].end != end ||
+            rt.tracers[1].start != npc || !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+        const auto lights = app.ActiveRenderAtmosphere();
+        bool lit = false;
+        for (std::size_t i = 0; i < lights.point_light_count; ++i)
+            lit |= near(lights.point_lights[i].position, tip);
+        if (!lit)
+            return false;
+
+        // Compare actual cube face centers, flash center and posed weapon
+        // tip in homogeneous clip coordinates, including depth and w.
+        const auto draws = scene.draw_list.commands();
+        const auto find = [&](auto mesh) {
+            return std::find_if(draws.begin(), draws.end(),
+                [mesh](const auto& command) { return command.mesh == mesh; });
+        };
+        const auto weapon = find(rifle.mesh);
+        const auto flash = find(scene.muzzle_flash_mesh);
+        const auto beam = find(rt.tracer_mesh_handle);
+        if (weapon == draws.end() || flash == draws.end() || beam == draws.end())
+            return false;
+        const auto& w = weapon->object_to_clip.row_major;
+        const auto& b = beam->object_to_clip.row_major;
+        const auto& f = flash->object_to_clip.row_major;
+        for (std::size_t r = 0; r < 16; r += 4)
+        {
+            const float muzzle = w[r] * 0.25F + w[r + 1] * 2 + w[r + 2] * 3 + w[r + 3];
+            if (std::fabs(muzzle - f[r + 3]) > 0.0001F ||
+                std::fabs(muzzle - (b[r + 3] - 0.5F * b[r])) > 0.0001F)
+                return false;
+        }
+        // A replay after switching slots must not move a shot in flight.
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Sidearm;
+        if (!app.ApplyTexturedLevelSceneCamera(scene.camera) ||
+            !near(rt.tracers[0].start, tip) || !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+        if (!fire(end) || rt.tracers[0].start != start || rt.tracers[0].pending_rifle_muzzle)
+            return false;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Primary;
+        const asset::Float3IR close{p.x - 1.25F, p.y, z};
+        if (!fire(close) || rt.tracers[0].start != start || rt.tracers[0].end != close)
+            return false;
+        // With -X aim, local X points along world Y. Put the tip on
+        // the far side of this level's y=-3.6 rear wall.
+        rifle.rifle_tip = asset::Float3IR{-5, 2, 3};
+        if (!fire(end) || rt.tracers[0].start != start || app.muzzle_flash_world_pos_ != start)
+            return false;
+        rifle.rifle_tip.reset();
+        return fire(end) && rt.tracers[0].start == start && app.muzzle_flash_world_pos_ == start;
+    }
+
+    [[nodiscard]] static bool CloseCameraPreservesIncomingFire(OmegaApp& app)
+    {
+        auto& scene = *app.diagnostic_scene_presentation_;
+        auto& rt = *scene.tactical_runtime;
+        if (!SetNonSandboxAimForward(app, {0, 1, 0}) || scene.local_player_clip)
+            return false;
+        const auto p = rt.session.character.position;
+        const asset::Float3IR start{p.x, p.y + 1, p.z + 1};
+        const asset::Float3IR end{p.x, p.y + 9, p.z + 1};
+        const asset::Float3IR npc{p.x + 2, p.y + 8, p.z + 1};
+        const auto draws = [&](int beams, int flashes) {
+            if (!app.ApplyTexturedLevelSceneCamera(scene.camera))
+                return false;
+            const auto cmds = scene.draw_list.commands();
+            const auto count = [&](auto mesh) {
+                return std::count_if(cmds.begin(), cmds.end(),
+                    [mesh](const auto& cmd) { return cmd.mesh == mesh; });
+            };
+            return count(rt.tracer_mesh_handle) == beams &&
+                count(scene.muzzle_flash_mesh) == flashes;
+        };
+
+        // Simultaneous local and incoming shots. Hit/miss and weapon slot
+        // cannot identify the shooter. Rebuilding the same view must be stable.
+        rt.tracer_count = 0;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Sidearm;
+        app.SpawnNonSandboxTracer(rt, start, end, false, OmegaApp::MountedShooter::Player);
+        app.SpawnNonSandboxTracer(rt, npc, start, true, OmegaApp::MountedShooter::Npc);
+        if (!draws(1, 0) || !draws(1, 0) || rt.tracer_count != 2 ||
+            rt.tracers[0].end != end || rt.tracers[1].start != npc)
+            return false;
+        const auto cmds = scene.draw_list.commands();
+        const auto incoming = std::find_if(cmds.begin(), cmds.end(),
+            [&](const auto& cmd) { return cmd.mesh == rt.tracer_mesh_handle; });
+        if (incoming == cmds.end() || incoming->color.green != 110U)
+            return false;
+
+        // An NPC can own the flash after the previous flash expires.
+        app.muzzle_flash_remaining_seconds_ = 0.0F;
+        app.SpawnNonSandboxTracer(rt, npc, start, false, OmegaApp::MountedShooter::Npc);
+        return draws(2, 1) && app.muzzle_flash_world_pos_ == npc;
+    }
+
+    [[nodiscard]] static bool IncomingShotUsesGuardPose(OmegaApp& app)
+    {
+        using Point = asset::Float3IR;
+        using Shooter = OmegaApp::MountedShooter;
+        auto& scene = *app.diagnostic_scene_presentation_;
+        auto& rt = *scene.tactical_runtime;
+        if (!rt.mission_world || !rt.npc_actor_variant_count || scene.player_weapon_count < 2U ||
+            !SetNonSandboxAimForward(app, {-1, 0, 0}))
+            return false;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Sidearm;
+        auto state = rt.mission_world->CaptureCheckpoint(rt.session);
+        if (state.npcs.size() != 3U)
+            return false;
+        const auto p = rt.session.character.position;
+        const float z = p.z - kMissionPlayerColliderRadius + 3.0F;
+        const Point start{p.x - 9, p.y, z}, end{p.x, p.y, z};
+        const Point tip{start.x + 2, start.y - 0.25F, z};
+        auto& guard = state.npcs[1];
+        guard.character.position = {start.x, start.y, p.z};
+        guard.facing = {1, 0, 0};
+        if (!rt.mission_world->RestoreCheckpoint(rt.session, state))
+            return false;
+        auto& variant = rt.npc_actor_variants[0];
+        variant.actor_gpu.hand_grip_transform = asset::kIdentityMatrix4x4IR;
+        for (auto& pose : variant.extra_pose_gpus)
+            pose.hand_grip_transform = asset::kIdentityMatrix4x4IR;
+        auto& rifle = scene.player_weapons[0];
+        rifle.wrist_local = false;
+        rifle.rifle_tip = Point{0.25F, 2, 3};
+        const auto near = [](Point a, Point b) {
+            return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 0.0001F;
+        };
+        const auto refresh = [&] { return app.ApplyTexturedLevelSceneCamera(scene.camera).has_value(); };
+        const auto incoming = [&] {
+            app.SpawnNonSandboxTracer(rt, start, end, false, Shooter::Npc, 1U);
+        };
+        rt.tracer_count = 0;
+        app.muzzle_flash_remaining_seconds_ = 0.0F;
+        incoming();
+        if (!refresh() || !near(rt.tracers[0].start, tip) || rt.tracers[0].end != end ||
+            !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+        const auto draws = scene.draw_list.commands();
+        const auto find = [&](auto mesh) {
+            return std::find_if(draws.begin(), draws.end(),
+                [mesh](const auto& cmd) { return cmd.mesh == mesh; });
+        };
+        const auto gun = std::find_if(draws.begin(), draws.end(), [&](const auto& cmd) {
+            return cmd.mesh == rifle.mesh && std::fabs(cmd.world_origin.x - start.x) < 0.001F;
+        });
+        const auto beam = find(rt.tracer_mesh_handle);
+        const auto flash = find(scene.muzzle_flash_mesh);
+        if (gun == draws.end() || beam == draws.end() || flash == draws.end())
+            return false;
+        const auto& w = gun->object_to_clip.row_major;
+        const auto& b = beam->object_to_clip.row_major;
+        const auto& f = flash->object_to_clip.row_major;
+        for (std::size_t r = 0; r < 16; r += 4)
+        {
+            const float muzzle = w[r] * 0.25F + w[r + 1] * 2 + w[r + 2] * 3 + w[r + 3];
+            if (std::fabs(muzzle - f[r + 3]) > 0.0001F ||
+                std::fabs(muzzle - (b[r + 3] - 0.5F * b[r])) > 0.0001F)
+                return false;
+        }
+        // No snapping an in-flight shot to the next pose, or through the rear wall.
+        rifle.rifle_tip = Point{5, 2, 3};
+        incoming();
+        if (!refresh() || !near(rt.tracers[0].start, tip) || rt.tracers[1].start != start ||
+            !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+        // A simultaneous local shot owns the shared flash in either firing order.
+        rifle.rifle_tip = Point{0.25F, 2, 3};
+        for (bool local_first : {false, true})
+        {
+            rt.tracer_count = 0;
+            app.muzzle_flash_remaining_seconds_ = 0.0F;
+            if (!local_first)
+                incoming();
+            app.SpawnNonSandboxTracer(rt, end, start, true, Shooter::Player);
+            if (local_first)
+                incoming();
+            if (!refresh() || !near(rt.tracers[local_first ? 1 : 0].start, tip) ||
+                app.muzzle_flash_world_pos_ != end)
+                return false;
+        }
+        rifle.rifle_tip.reset();
+        incoming();
+        if (!refresh() || rt.tracers[2].start != start)
+            return false;
+        rifle.rifle_tip = Point{0.25F, 2, 3};
+        if (!refresh() || rt.tracers[2].start != start)
+            return false;
+
+        // The pending shot moves one slot when the oldest beam is evicted.
+        // Neither the older beams nor the new arrival may steal its flash.
+        rt.tracer_count = 0;
+        for (std::size_t i = 1; i < rt.tracers.size(); ++i)
+            app.SpawnNonSandboxTracer(rt, end, start, false, Shooter::Npc);
+        app.muzzle_flash_remaining_seconds_ = 0.0F;
+        incoming();
+        app.SpawnNonSandboxTracer(rt, end, start, false, Shooter::Npc);
+        const auto last = rt.tracers.size() - 1U;
+        if (!refresh() || rt.tracer_count != rt.tracers.size() ||
+            !near(rt.tracers[last - 1U].start, tip) || rt.tracers[last].start != end ||
+            !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+
+        // A scout uses the sidearm. A tip belonging to the primary weapon
+        // must not reposition a shot from another guard or another slot.
+        const Point scout{start.x + 1, start.y, p.z};
+        rt.mission_world->AddPatrolNpc({scout.x, scout.y, scout.z}, {scout.x + 1, scout.y, scout.z});
+        rt.iso_actor_gpu.hand_grip_transform = asset::kIdentityMatrix4x4IR;
+        rt.tracer_count = 0;
+        app.muzzle_flash_remaining_seconds_ = 0.0F;
+        const Point scout_start{scout.x, scout.y, z};
+        app.SpawnNonSandboxTracer(rt, scout_start, end, false, Shooter::Npc, 3U);
+        app.SpawnNonSandboxTracer(rt, start, end, false, Shooter::Npc, 0U);
+        return refresh() && rt.tracers[0].start == scout_start &&
+            rt.tracers[1].start == start && app.muzzle_flash_world_pos_ == scout_start;
+    }
+
+    [[nodiscard]] static bool CrowdedFramePreservesShot(OmegaApp& app)
+    {
+        auto& scene = *app.diagnostic_scene_presentation_;
+        const auto& rt = *scene.tactical_runtime;
+        if (rt.tracer_count == 0 || scene.environment_draw_list.empty() ||
+            !scene.muzzle_flash_mesh.valid() || !rt.tracer_mesh_handle.valid())
+            return false;
+        const auto original = std::make_unique<runtime::RenderMeshDrawList>(scene.environment_draw_list);
+        const auto camera = scene.camera;
+        // Fill every slot except sky, active beams and flash. Repeated
+        // commands have no bounds and must be retained conservatively.
+        const auto count = runtime::kMaximumRenderMeshDrawsPerFrame - rt.tracer_count - 2U;
+        std::vector<runtime::RenderMeshDrawCommand> crowd(count, original->commands().front());
+        if (!scene.environment_draw_list.Assign(crowd))
+            return false;
+        scene.environment_command_count = count;
+        const bool built = app.ApplyTexturedLevelSceneCamera(camera).has_value();
+        const auto draws = scene.draw_list.commands();
+        const auto submitted = [&](runtime::RenderMeshHandle mesh) {
+            return static_cast<std::size_t>(std::count_if(draws.begin(), draws.end(),
+                [mesh](const auto& command) { return command.mesh == mesh; }));
+        };
+        const bool complete = built && draws.size() == runtime::kMaximumRenderMeshDrawsPerFrame &&
+            submitted(crowd.front().mesh) == count &&
+            submitted(rt.tracer_mesh_handle) == rt.tracer_count &&
+            submitted(scene.muzzle_flash_mesh) == 1U;
+        scene.environment_draw_list = *original;
+        scene.environment_command_count = original->size();
+        return app.ApplyTexturedLevelSceneCamera(camera).has_value() && complete;
     }
 
     [[nodiscard]] static float NonSandboxMuzzleFlashRemainingSeconds(
@@ -1611,7 +2158,7 @@ struct OmegaAppTestAccess final
         return (npc_index < states.size()) ? states[npc_index].reload_remaining_seconds : 0.0F;
     }
 
-    [[nodiscard]] static std::optional<std::array<std::uint8_t, 6U>>
+    [[nodiscard]] static std::optional<std::array<std::uint8_t, 7U>>
     NonSandboxNpcVariantBucketToSlot(const OmegaApp& app, const std::size_t variant_index) noexcept
     {
         if (!HasNonSandboxTacticalRuntime(app))
@@ -4905,6 +5452,381 @@ void TestNonSandboxPopAtmosphereAndWorldWiring(const std::filesystem::path& work
         "POP-wired non-sandbox level teardown releases all meshes with zero leaks");
 }
 
+void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "objects_hog_e2e_root";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false),
+        "OBJECTS.HOG e2e base mounted level writes cleanly");
+
+    // Build synthetic OBJECTS.HOG with 7 props:
+    //  1) PROP_OPAQUE.VUM (OpaqueCutout, PROP_A.TDX) -> in front of camera, visible zone 281
+    //  2) PROP_GLASS.VUM (AlphaBlend gs_fixed_alpha=64, PROP_B.TDX) -> in front, visible zone 281
+    //  3) PROP_BEHIND.VUM (OpaqueCutout, PROP_A.TDX) -> behind camera, visible zone 281 (frustum-culled)
+    //  4) PROP_HIDDEN.VUM (OpaqueCutout, PROP_A.TDX) -> in front of camera, hidden zone 999 (PVS-culled)
+    //  5) PROP_ADD.VUM (Additive 0x68, PROP_A.TDX) -> in front of camera, visible zone 281
+    //  6) PROP_SUB.VUM (Subtractive 0x62, PROP_A.TDX) -> in front of camera, visible zone 281
+    //  7) GLASS_MALLDOOR.VUM (AlphaBlend, PROP_B.TDX) -> paired interactive door in zone 281
+    const auto vum_opaque = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, false, 0U, true);
+    auto vum_glass = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_B.TDX", -1.0F, 1.0F, -1.0F, 1.0F, true, 0x64U, false);
+    // Set ALPHA_1.FIX (upper dword at payload_a + 0x24U) = 64 so opacity_alpha < 255.
+    // Find payload_a from header offset 92? In MakeVumMaterialMatchedUsn1WithBlend:
+    // names_end = 112 + 24 = 136, materials_end = 136 + 184 = 320, metadata_end = 368, payload_a = 368.
+    WriteU32(vum_glass, 368U + 0x24U, 64U);
+    const auto vum_add = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, true, 0x68U, false);
+    const auto vum_sub = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, true, 0x62U, false);
+
+    const auto tdx_a = MakeDirect24Tdx8x8(32U);
+    const auto tdx_b = MakeDirect24Tdx8x8(160U);
+    const std::array<HogMember, 2U> opaque_members{{
+        {.name = "PROP_OPAQUE.VUM", .payload = vum_opaque},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> glass_members{{
+        {.name = "PROP_GLASS.VUM", .payload = vum_glass},
+        {.name = "PROP_B.TDX", .payload = tdx_b},
+    }};
+    const std::array<HogMember, 2U> behind_members{{
+        {.name = "PROP_BEHIND.VUM", .payload = vum_opaque},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> hidden_members{{
+        {.name = "PROP_HIDDEN.VUM", .payload = vum_opaque},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> add_members{{
+        {.name = "PROP_ADD.VUM", .payload = vum_add},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> sub_members{{
+        {.name = "PROP_SUB.VUM", .payload = vum_sub},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> door_members{{
+        {.name = "GLASS_MALLDOOR.VUM", .payload = vum_glass},
+        {.name = "PROP_B.TDX", .payload = tdx_b},
+    }};
+    const std::array<HogMember, 7U> outer_members{{
+        {.name = "PROP_OPAQUE.HOG", .payload = MakeHog(opaque_members)},
+        {.name = "PROP_GLASS.HOG", .payload = MakeHog(glass_members)},
+        {.name = "PROP_BEHIND.HOG", .payload = MakeHog(behind_members)},
+        {.name = "PROP_HIDDEN.HOG", .payload = MakeHog(hidden_members)},
+        {.name = "PROP_ADD.HOG", .payload = MakeHog(add_members)},
+        {.name = "PROP_SUB.HOG", .payload = MakeHog(sub_members)},
+        {.name = "GLASS_MALLDOOR.HOG", .payload = MakeHog(door_members)},
+    }};
+    const auto objects_hog = MakeHog(outer_members);
+    Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "OBJECTS.HOG", objects_hog),
+        "OBJECTS.HOG e2e archive writes cleanly");
+
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+
+    auto append_gob = [&](const std::uint32_t oid, const std::string_view vum_name,
+                          const float x, const float y, const float z,
+                          const std::uint32_t link_zone) {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, oid);
+        AppendText(pop, vum_name);
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0xFFFFFF00U);
+        AppendF32(pop, x);
+        AppendF32(pop, y);
+        AppendF32(pop, z);
+        constexpr std::array<float, 9U> kId{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId)
+            AppendF32(pop, v);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, link_zone);
+        AppendU32(pop, 0U);
+    };
+
+    AppendText(pop, "GOB:");
+    AppendU32(pop, 8U);
+    append_gob(9001U, "PROP_OPAQUE.VUM", 0.0F, 8.0F, 1.0F, 281U);
+    append_gob(9002U, "PROP_GLASS.VUM", 2.0F, 12.0F, 1.0F, 281U);
+    append_gob(9003U, "PROP_BEHIND.VUM", 0.0F, -90.0F, 1.0F, 281U);
+    append_gob(9004U, "PROP_HIDDEN.VUM", -2.0F, 10.0F, 1.0F, 999U);
+    append_gob(9005U, "PROP_ADD.VUM", -1.0F, 14.0F, 1.0F, 281U);
+    append_gob(9006U, "PROP_SUB.VUM", 1.0F, 16.0F, 1.0F, 281U);
+    append_gob(9007U, "GLASS_MALLDOOR.VUM", -2.49F, 4.0F, 5.0F, 281U);
+    append_gob(9008U, "GLASS_MALLDOOR.VUM", 2.49F, 4.0F, 5.0F, 281U);
+
+    // ACL: 2 entries; ACL[0] lists only zone 281 (note 281 > acl_count=2!).
+    AppendText(pop, "ACL:");
+    AppendU32(pop, 2U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 281U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 999U);
+
+    // INL: 2 boxes (param1 = zone_id, param2 = acl_index), followed by NPC: 0 (LocateSectionBody).
+    AppendText(pop, "INL:");
+    AppendU32(pop, 2U);
+    auto append_inl = [&](const std::uint32_t id, const std::uint32_t p1, const std::uint32_t p2,
+                          const float minx, const float miny, const float minz,
+                          const float maxx, const float maxy, const float maxz) {
+        AppendU32(pop, id);
+        AppendU32(pop, p1);
+        AppendU32(pop, p2);
+        AppendF32(pop, minx);
+        AppendF32(pop, miny);
+        AppendF32(pop, minz);
+        AppendF32(pop, maxx);
+        AppendF32(pop, maxy);
+        AppendF32(pop, maxz);
+    };
+    append_inl(2U, 281U, 0U, -50.0F, -50.0F, -10.0F, 50.0F, 50.0F, 20.0F);
+    append_inl(2U, 999U, 1U, 100.0F, 100.0F, -10.0F, 120.0F, 120.0F, 20.0F);
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 0U);
+
+    // PLR: at (0, -10, 0) facing +Y, followed by SKY: 0 (LocateSectionBody).
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7001U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, -10.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId)
+            AppendF32(pop, v);
+    }
+    AppendText(pop, "SKY:");
+    AppendU32(pop, 0U);
+
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+    Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", pop),
+        "OBJECTS.HOG e2e DATA.POP writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(),
+        "OBJECTS.HOG e2e mounted level content starts cleanly");
+    if (!started || !config)
+        return;
+
+    omega::runtime::RuntimeSettings obj_settings = settings;
+    obj_settings.graphics.enhanced_lighting = true;
+    obj_settings.graphics.actor_contact_shadows = true;
+    std::size_t startup_mesh_slots = 0U;
+    std::size_t startup_tex_slots = 0U;
+    {
+        auto created = Access::CreateNonSandbox(
+            std::move(*config), obj_settings, std::move(*started));
+        Check(created.has_value(), "OBJECTS.HOG e2e non-sandbox app boots cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        startup_mesh_slots = Access::HostMeshSnapshot(app).resident_slots;
+        startup_tex_slots = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "OBJECTS.HOG e2e renders cleanly through DiagnosticPlay");
+        Access::TriggerMuzzleFlashForTest(app);
+        Check(app.Run(1).has_value(),
+            "OBJECTS.HOG e2e renders frame with muzzle flash and contact shadow cleanly");
+
+        const auto gpu_meshes = Access::LevelObjectGpuMeshes(app);
+        const auto gpu_textures = Access::LevelObjectTextures(app);
+        const auto instances = Access::LevelObjectInstances(app);
+        Check(Access::LevelObjectsLoadedCount(app) == 7U &&
+                  Access::LevelObjectsPlacedCount(app) == 8U &&
+                  Access::LevelObjectsPvsCulledCount(app) == 1U &&
+                  gpu_meshes.size() == 7U && gpu_textures.size() == 2U &&
+                  instances.size() == 8U,
+            "OBJECTS.HOG e2e loads 7 meshes, places 8 GOBs (incl. paired MallDoor), uploads 7 unique meshes/2 textures, and PVS-culls 1 hidden zone");
+
+        if (gpu_meshes.size() == 7U && instances.size() == 8U)
+        {
+            auto mesh_for_object_id = [&](const std::uint32_t oid)
+                -> omega::runtime::RenderMeshHandle {
+                for (const auto& inst : instances)
+                {
+                    if (inst.object_id == oid && inst.mesh_slot < gpu_meshes.size() &&
+                        !gpu_meshes[inst.mesh_slot].empty())
+                    {
+                        return gpu_meshes[inst.mesh_slot][0].mesh;
+                    }
+                }
+                return {};
+            };
+            auto find_mesh_idx = [&](const omega::runtime::RenderMeshHandle h)
+                -> std::optional<std::size_t> {
+                if (!h.valid())
+                    return std::nullopt;
+                const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+                for (std::size_t i = 0U; i < cmds.size(); ++i)
+                {
+                    if (cmds[i].mesh == h)
+                        return i;
+                }
+                return std::nullopt;
+            };
+            auto count_mesh_draws = [&](const omega::runtime::RenderMeshHandle h) -> std::size_t {
+                std::size_t count = 0U;
+                const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+                for (const auto& cmd : cmds)
+                {
+                    if (cmd.mesh == h)
+                        ++count;
+                }
+                return count;
+            };
+            const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+            const auto opaque_mesh = mesh_for_object_id(9001U);
+            const auto glass_mesh = mesh_for_object_id(9002U);
+            const auto behind_mesh = mesh_for_object_id(9003U);
+            const auto hidden_mesh = mesh_for_object_id(9004U);
+            const auto add_mesh = mesh_for_object_id(9005U);
+            const auto sub_mesh = mesh_for_object_id(9006U);
+            const auto door_mesh = mesh_for_object_id(9007U);
+            std::optional<std::size_t> opaque_idx;
+            std::optional<std::size_t> glass_idx;
+            std::optional<std::size_t> add_idx;
+            std::optional<std::size_t> sub_idx;
+            std::size_t behind_hits = 0U;
+            std::size_t hidden_hits = 0U;
+            for (std::size_t i = 0U; i < cmds.size(); ++i)
+            {
+                if (cmds[i].mesh == opaque_mesh)
+                    opaque_idx = i;
+                if (cmds[i].mesh == glass_mesh)
+                    glass_idx = i;
+                if (cmds[i].mesh == behind_mesh)
+                    ++behind_hits;
+                if (cmds[i].mesh == hidden_mesh)
+                    ++hidden_hits;
+                if (cmds[i].mesh == add_mesh)
+                    add_idx = i;
+                if (cmds[i].mesh == sub_mesh)
+                    sub_idx = i;
+            }
+            Check(opaque_idx.has_value() && glass_idx.has_value() &&
+                      add_idx.has_value() && sub_idx.has_value() &&
+                      behind_hits == 0U && hidden_hits == 0U &&
+                      count_mesh_draws(door_mesh) == 2U,
+                "OBJECTS.HOG e2e renders opaque/glass/additive/subtractive/locked-door props while culling hidden/behind props");
+            if (opaque_idx && glass_idx && add_idx && sub_idx)
+            {
+                Check(*opaque_idx < *glass_idx && *glass_idx < *add_idx && *glass_idx < *sub_idx &&
+                          cmds[*opaque_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+                          cmds[*glass_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::AlphaBlend &&
+                          cmds[*glass_idx].color.alpha < 255U &&
+                          cmds[*opaque_idx].texture != cmds[*glass_idx].texture &&
+                          cmds[*add_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::Additive &&
+                          cmds[*sub_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::Subtractive,
+                    "OBJECTS.HOG e2e resolves per-submesh textures/fixed-alpha and defers Additive/Subtractive after AlphaBlend");
+                const auto flash_idx = find_mesh_idx(Access::MuzzleFlashMesh(app));
+                const auto shadow_idx = find_mesh_idx(Access::ContactShadowMesh(app));
+                Check(flash_idx.has_value() && shadow_idx.has_value() &&
+                          *glass_idx < *flash_idx && *glass_idx < *shadow_idx,
+                    "OBJECTS.HOG e2e orders AlphaBlend prop ahead of active muzzle flash and contact shadows");
+            }
+
+            // Shooting the paired MallDoor padlock suppresses both door leaf draws on the next frame
+            // without inflating PVS cull counts.
+            Check(Access::FireSinglePlayerShotForTest(app, {0.0F, 1.0F, 0.0F}) &&
+                      app.Run(1).has_value() &&
+                      count_mesh_draws(door_mesh) == 0U &&
+                      Access::LevelObjectsPvsCulledCount(app) == 1U,
+                "OBJECTS.HOG e2e suppresses opened MallDoor draws while preserving PVS cull count");
+
+            // Exhausting the per-frame draw budget with visible non-door props ahead of PROP_HIDDEN
+            // must actually saturate the draw budget and still count PROP_HIDDEN in PVS culls.
+            Check(Access::PadVisibleLevelObjectsAheadOfHiddenForTest(app, 768U) &&
+                      app.Run(1).has_value() &&
+                      count_mesh_draws(opaque_mesh) >= 700U &&
+                      Access::ActiveMeshDrawList(app).commands().size() >=
+                          omega::runtime::kMaximumRenderMeshDrawsPerFrame - 4U &&
+                      Access::LevelObjectsPvsCulledCount(app) == 1U,
+                "OBJECTS.HOG e2e exhausts draw budget and keeps level_objects_pvs_culled_count accurate");
+        }
+
+        const std::size_t tex_slots_before_release =
+            Access::HostGpuSnapshot(app).textures.resident_slots;
+        Access::ReleaseDiagnosticScene(app);
+        Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots + gpu_textures.size() <=
+                      tex_slots_before_release,
+            "OBJECTS.HOG e2e teardown releases all prop meshes and textures with zero leaks");
+    }
+
+    // Tight mesh pool triggers mid-upload OBJECTS.HOG GPU rollback without leaking staged handles.
+    auto started_tight = omega::runtime::StartContent(opts);
+    auto config_tight = omega::runtime::ParseConfigText("");
+    Check(started_tight.has_value() && config_tight.has_value() && startup_mesh_slots >= 6U,
+        "OBJECTS.HOG tight-pool rollback setup resolves baseline mesh count");
+    if (started_tight && config_tight && startup_mesh_slots >= 6U)
+    {
+        omega::runtime::RenderMeshPoolConfig tight_pool{};
+        // Synthetic level uploads 2 terrain draws before OBJECTS.HOG; capacity=5 allows 3 of 7
+        // prop meshes to stage before slot exhaustion triggers LIFO rollback of staged meshes+textures.
+        tight_pool.slot_capacity = 5U;
+        auto created_tight = Access::CreateNonSandbox(
+            std::move(*config_tight), obj_settings, std::move(*started_tight),
+            false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, tight_pool);
+        Check(created_tight.has_value(),
+            "OBJECTS.HOG tight-pool app boots cleanly while failing mid-upload on props");
+        if (created_tight)
+        {
+            auto tight_app = std::move(*created_tight);
+            Check(tight_app.textured_level_scene_active() &&
+                      Access::LevelObjectsLoadedCount(tight_app) == 0U &&
+                      Access::LevelObjectGpuMeshes(tight_app).empty() &&
+                      Access::LevelObjectTextures(tight_app).empty() &&
+                      Access::HostGpuSnapshot(tight_app).textures.resident_slots + 2U <=
+                          startup_tex_slots,
+                "OBJECTS.HOG e2e mid-upload failure rolls back staged prop meshes, textures, and loaded count cleanly");
+            Access::ReleaseDiagnosticScene(tight_app);
+            Check(Access::HostMeshSnapshot(tight_app).resident_slots == 0U,
+                "OBJECTS.HOG e2e upload-failure rollback leaves zero resident mesh slots");
+        }
+    }
+}
+
 void TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(
     const omega::runtime::RuntimeSettings& settings,
     const std::filesystem::path& work_dir)
@@ -6482,6 +7404,8 @@ void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
             "CloseSaveSlotsPanel releases panel texture cleanly with zero leaks");
 
         // Move player and save via F6 (CaptureNonSandboxCheckpoint -> Disk Slot 0).
+        Check(Access::SetNonSandboxAimForward(app, {0.8F, 0.48F, 0.36F}),
+            "set a distinct angled look before capturing the mission");
         Access::SetNonSandboxPlayerPosition(app, omega::asset::Float3IR{.x = 9.5F, .y = -4.25F, .z = 4.0F});
         Check(app.CaptureNonSandboxCheckpoint().has_value(),
             "Wave 23 F6 CaptureNonSandboxCheckpoint writes disk Slot 0 QUICKSAVE");
@@ -6516,6 +7440,13 @@ void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
                   std::fabs(restored_session->character.position.x - 9.5F) < 0.05F &&
                   std::fabs(restored_session->character.position.y + 4.25F) < 0.05F,
             "cross-restart F7 restores persisted player coordinates accurately");
+        const std::array<float, 3> saved_aim{0.8F, 0.48F, 0.36F};
+        Check(Access::NonSandboxAimForward(app) == saved_aim,
+            "a fresh session restores saved yaw and pitch instead of spawn yaw");
+        Check(Access::SetNonSandboxAimForward(app, {0, -1, 0}) &&
+                  app.RestoreNonSandboxCheckpoint() &&
+                  Access::NonSandboxAimForward(app) == saved_aim,
+            "the session copy retains the saved view after an intervening turn");
 
         const auto step_one = [&]() {
             Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
@@ -7034,6 +7965,24 @@ void TestWave26CrossLevelPcSaveResumeAndAgentVariant(
               std::fabs(restored_session->character.position.x - 7.25F) < 0.05F &&
               std::fabs(restored_session->character.position.y + 3.5F) < 0.05F,
         "LoadFromPcSlot auto-switches ITALY -> MINSK and restores agent_variant_index=2 and saved coordinates");
+
+    // A valid record envelope with a malformed checkpoint must not replace the live actor.
+    if (auto* db = Access::PersistenceDatabase(app))
+    {
+        omega::persistence::PcSaveSlotStore store(*db);
+        omega::persistence::PcSaveSlotRecord bad{};
+        bad.summary.occupied = true;
+        bad.summary.label = "BAD SNAPSHOT";
+        bad.summary.level_code = "MINSK";
+        bad.summary.agent_variant_index = 0U;
+        bad.checkpoint_blob = {std::byte{1U}};
+        bad.summary.checkpoint_blob_bytes = 1U;
+        Check(store.WriteSlot(3U, bad).has_value(), "seed malformed same-level checkpoint");
+        const auto before = Access::HostGpuSnapshot(app);
+        Check(!app.LoadFromPcSlot(3U) && app.active_agent_variant_index() == 2U &&
+                  Access::HostGpuSnapshot(app) == before,
+            "rejected same-level checkpoint preserves appearance and GPU state");
+    }
 
     // Unknown level_code in a save slot must fail closed without altering active level.
     if (auto* db = Access::PersistenceDatabase(app))
@@ -7619,6 +8568,8 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                   has_additive_flash &&
                   app.hit_marker_active(),
             "Wave 28 player shot spawns non-sandbox tracer beam, additive muzzle-flash star, and active hit marker");
+        Check(Access::CrowdedFramePreservesShot(app),
+            "a crowded mounted draw list preserves every tracer and the muzzle flash");
         Check(PushKey(SDL_SCANCODE_F, false) && step_one(), "Wave 28 F key releases cleanly");
 
         // Second INS reverts to PS2 Classic and frees Enhanced HUD, sky dome, shadow, tracer, and flash GPU resources with zero leaks!
@@ -7651,6 +8602,71 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                       (*slot0)->summary.occupied &&
                       (*slot0)->summary.agent_variant_index == 2U,
                 "CreateAgent Save -> Deploy persists occupied PC Save Slot 0 with agent variant 2");
+            if (slot0 && *slot0)
+            {
+                Check(Access::ExerciseCreationDeployKey(app, tap),
+                    "F4 deploys the selected appearance through SDL");
+                const auto via_key = store.ReadSlot(1U);
+                Check(via_key && *via_key && (*via_key)->summary.occupied &&
+                          (*via_key)->summary.agent_variant_index == 2U &&
+                          (*via_key)->summary.agent_name == "ECHO-4" &&
+                          (*via_key)->summary.label == "ECHO-4" &&
+                          Access::ActivePcName(app) == "ECHO-4",
+                    "F4 creates the next synthetic save with the selected appearance and name");
+                Check(app.LoadFromPcSlot(0U) &&
+                          Access::ActivePcName(app) == (*slot0)->summary.agent_name &&
+                          app.LoadFromPcSlot(1U) && Access::ActivePcName(app) == "ECHO-4",
+                    "switching slots restores the saved name without editing the profile");
+                Check(app.SaveToPcSlot(2U, "CHECK").has_value(),
+                    "named agent saves a new checkpoint");
+                const auto saved_again = store.ReadSlot(2U);
+                Check(saved_again && *saved_again && (*saved_again)->summary.label == "CHECK" &&
+                          (*saved_again)->summary.agent_name == "ECHO-4",
+                    "a separate checkpoint label preserves the loaded callsign");
+                // This fixture deliberately has no actor materials. A request for a
+                // different appearance must not claim success on the previous one.
+                omega::persistence::PcSaveSlotStore writer(*db);
+                auto other = **slot0;
+                other.summary.agent_variant_index = 3U;
+                other.summary.label = "OTHER";
+                Check(writer.WriteSlot(1U, other).has_value(), "seed unavailable appearance");
+                Check(!app.LoadFromPcSlot(1U) && app.active_agent_variant_index() == 2U &&
+                          Access::ActivePcName(app) == "ECHO-4",
+                    "same-level load rejects an unavailable requested appearance");
+                other.checkpoint_blob.clear();
+                other.summary.checkpoint_blob_bytes = 0U;
+                Check(writer.WriteSlot(1U, other).has_value() && !Access::LaunchSavedAgent(app, 1U),
+                    "summary-only load cannot silently reuse the previous appearance");
+
+                for (std::size_t i = 2U; i < omega::persistence::kMaxPcSaveSlots; ++i)
+                    Check(writer.WriteSlot(i, other).has_value(), "populate synthetic save catalog");
+                const auto before = store.ListSlots();
+                const auto saved_zero = store.ReadSlot(0U);
+                Check(before && saved_zero && *saved_zero &&
+                          !Access::ExerciseCreateAgentSaveAndDeploy(app),
+                    "creation refuses a full save catalog");
+                const auto after = store.ListSlots();
+                const auto current_zero = store.ReadSlot(0U);
+                Check(before && after && *before == *after && saved_zero && current_zero &&
+                          *saved_zero == *current_zero,
+                    "creation with no free slots preserves slot zero and all summaries");
+                Check(writer.DeleteSlot(5U).value_or(false) &&
+                          Access::ExerciseCreateAgentSaveAndDeploy(app),
+                    "creation succeeds after freeing a nonzero slot");
+                const auto reused = store.ReadSlot(5U);
+                const auto first = store.ReadSlot(0U);
+                Check(reused && *reused && (*reused)->summary.agent_variant_index == 2U &&
+                          first && saved_zero && *first == *saved_zero,
+                    "creation fills the available slot without touching the first record");
+                const std::array damaged_catalog{
+                    omega::persistence::SaveMutation::Put("pc_save_slot_7", 1U, {std::byte{0xFF}})};
+                Check(db->Commit(damaged_catalog).has_value() && !store.ListSlots() &&
+                          !Access::ExerciseCreateAgentSaveAndDeploy(app),
+                    "an unreadable catalog blocks creation instead of selecting slot zero");
+                const auto after_damage = store.ReadSlot(0U);
+                Check(after_damage && saved_zero && *after_damage == *saved_zero,
+                    "unreadable catalog preserves the existing first checkpoint");
+            }
         }
     }
 
@@ -8432,6 +9448,102 @@ void TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(
                 "Wave 30 Primary (carbine 2.40m) and Sidearm (pistol 1.40m) specs match decoded .GUN curves");
         }
 
+        {
+            omega::app::TacticalGameplaySession session{};
+            session.Initialize({0, 0, omega::app::kMissionPlayerColliderRadius});
+            omega::app::TacticalMissionWorld world;
+            world.AddPatrolNpc({60, 60, 2}, {60, 70, 2});
+            world.ConfigureDefaultMissionGraph({0, 0, 0}, {80, 0, 0});
+            auto initial = world.CaptureCheckpoint(session);
+            static_cast<void>(world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false));
+            auto advanced = world.CaptureCheckpoint(session);
+            advanced.mounted_aim = std::array<float, 3>{0.8F, 0.48F, 0.36F};
+            auto& guard = advanced.npcs.front();
+            guard.character.velocity = {2, 3, 4};
+            guard.character.grounded = false;
+            guard.facing = {0, -1, 0};
+            guard.patrol_to_b = false;
+            guard.ai.last_seen_player_pos = {5, 6, 7};
+            guard.ai.has_last_seen = true;
+            guard.ai.timer = 0.3F;
+            guard.weapon.aim_seconds = 0.8F;
+            guard.weapon.cooldown_seconds = 0.514F;
+            const auto bytes = Access::EncodeTacticalWorldSnapshotBlob(advanced);
+            auto loaded = initial;
+            Check(advanced.active_checkpoint_mask == 1U && bytes &&
+                      Access::ApplyTacticalWorldSnapshotBlob(*bytes, loaded) &&
+                      loaded.mission_checkpoint == advanced.mission_checkpoint &&
+                      loaded.mounted_aim == advanced.mounted_aim &&
+                      loaded.triggers == advanced.triggers && loaded.npcs == advanced.npcs &&
+                      world.RestoreCheckpoint(session, loaded) &&
+                      world.active_objective_stage_label() == "NEUTRALIZE",
+                "disk mission graph and triggered zone restore before the first tick");
+            if (bytes && !bytes->empty())
+            {
+                auto truncated = *bytes;
+                truncated.pop_back();
+                const auto prior = loaded;
+                Check(!Access::ApplyTacticalWorldSnapshotBlob(truncated, loaded) && loaded == prior,
+                    "truncated mounted view and mission data cannot replace a valid snapshot");
+
+                // OOTAC01 has a 78-byte header through item_count, 16 bytes per
+                // item, a count, and a 20-byte base record for our one guard.
+                const std::size_t count_at = 78U + 16U * advanced.loadout.count;
+                const std::size_t id_at = count_at + 4U + 20U;
+                constexpr std::size_t extension_size = 66U;
+                Check(bytes->size() >= id_at + extension_size && (*bytes)[8] == std::byte{3},
+                    "mounted slots write the v3 NPC extension");
+                if (bytes->size() >= id_at + extension_size)
+                {
+                    for (const auto offset : {count_at, id_at, id_at + 16U})
+                    {
+                        auto corrupt = *bytes;
+                        corrupt[offset] = std::byte{255};
+                        Check(!Access::ApplyTacticalWorldSnapshotBlob(corrupt, loaded) &&
+                                  loaded == prior,
+                            "invalid NPC count, ID or grounded flag cannot alter a snapshot");
+                    }
+                    // Strip the single extension to reconstruct the v2 wire layout.
+                    auto v2 = *bytes;
+                    v2[8] = std::byte{2};
+                    v2.erase(v2.begin() + static_cast<std::ptrdiff_t>(id_at),
+                        v2.begin() + static_cast<std::ptrdiff_t>(id_at + extension_size));
+                    auto fresh = initial;
+                    Check(Access::ApplyTacticalWorldSnapshotBlob(v2, fresh) &&
+                              Access::ApplyTacticalWorldSnapshotBlob(v2, loaded) &&
+                              loaded.npcs == fresh.npcs && loaded.npcs.front().patrol_to_b &&
+                              loaded.npcs.front().weapon.cooldown_seconds == 0.0F &&
+                              loaded.mounted_aim == advanced.mounted_aim &&
+                              loaded.mission_checkpoint == advanced.mission_checkpoint,
+                        "v2 restores graph and view without inheriting live patrol or weapon state");
+                }
+            }
+            auto covered = advanced;
+            auto& sentry = covered.npcs.front();
+            sentry.cover_box_index = 0;
+            sentry.in_cover = true;
+            sentry.peeking_from_cover = true;
+            sentry.cover_cycle_seconds = 0.25F;
+            sentry.burst_shots_remaining = 1U;
+            const auto cover_bytes = Access::EncodeTacticalWorldSnapshotBlob(covered);
+            Check(cover_bytes && Access::ApplyTacticalWorldSnapshotBlob(*cover_bytes, loaded) &&
+                      loaded.npcs == covered.npcs && !world.RestoreCheckpoint(session, loaded),
+                "NPC cover and burst survive disk, but the destination must contain that cover");
+            sentry.weapon.cooldown_seconds = -1.0F;
+            Check(!Access::EncodeTacticalWorldSnapshotBlob(covered),
+                "invalid NPC timers cannot enter a mounted save");
+            advanced.mounted_aim = std::array<float, 3>{0, 0, 0};
+            Check(!Access::EncodeTacticalWorldSnapshotBlob(advanced),
+                "zero-length mounted view is rejected");
+            auto legacy = initial;
+            Check(world.RestoreLegacyObjectives(legacy, 1U) &&
+                      legacy.triggers.front().triggered && legacy.active_checkpoint_mask == 1U &&
+                      world.RestoreLegacyObjectives(legacy, 0U) &&
+                      !legacy.triggers.front().triggered && legacy.active_checkpoint_mask == 0U &&
+                      !world.RestoreLegacyObjectives(legacy, 2U),
+                "legacy masks advance or rewind triggers and reject missing prerequisite bits");
+        }
+
         // Verify OOTAC01 optional Wave 30 telemetry tail round-trip + fail-closed validation.
         omega::app::TacticalWorldSnapshot tel_src{};
         tel_src.health.hitpoints = 76.0F;
@@ -9114,6 +10226,414 @@ void TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(
     return bytes;
 }
 
+void TestCreateAgentFraming()
+{
+    using Frame = omega::app::CreateAgentFraming;
+    using Point = omega::asset::Float3IR;
+    Frame empty;
+    Check(!empty.Projection(), "empty preview has no projection");
+    Check(!empty.Include(std::array{Point{Frame::kDistance, 0.0F, 1.0F}}),
+        "a pose reaching the eye is rejected");
+    Frame invalid;
+    Check(!invalid.Include(std::array{Point{0.0F, 0.0F, std::numeric_limits<float>::infinity()}}),
+        "nonfinite pose height cannot produce a preview");
+
+    // Exercise tall, short and wide poses with an offset foot and head.
+    for (const auto& pose : std::array{
+             std::array{Point{0.35F, 0.15F, 0.0F}, Point{-0.15F, 0.0F, 5.25F},
+                 Point{0.93F, 0.2F, 2.0F}},
+             std::array{Point{0.3F, 0.1F, 0.0F}, Point{0.1F, -0.12F, 4.15F},
+                 Point{-0.7F, 0.0F, 2.0F}},
+             std::array{Point{0.5F, -0.4F, 0.0F}, Point{0.4F, -0.1F, 4.75F},
+                 Point{-2.8F, 0.5F, 3.0F}}})
+    {
+        Frame fit;
+        Check(fit.Include(std::span{pose}.first(1)) &&
+                  fit.Include(std::span{pose}.subspan(1)), "preview includes multiple groups");
+        const auto projection = fit.Projection();
+        Check(projection.has_value(), "finite preview pose has a projection");
+        if (!projection)
+            continue;
+        const auto& m = projection->row_major;
+        Check(std::abs(320.0F * m[0] - 224.0F * m[5]) < 0.001F,
+            "preview uses square pixels on the menu canvas");
+        bool inside = true;
+        float top = 448.0F;
+        float bottom = 0.0F;
+        float widest = 0.0F;
+        for (int step = 0; step < 360; ++step)
+        {
+            const float angle = static_cast<float>(step) * (3.14159265F / 180.0F);
+            const float c = std::cos(angle);
+            const float s = std::sin(angle);
+            for (const auto& p : pose)
+            {
+                const float x = c * p.x + s * p.y;
+                const float depth = Frame::kDistance - s * p.x + c * p.y;
+                const float px = 320.0F * (1.0F + m[2] + m[0] * x / depth);
+                const float py = 224.0F * (1.0F - m[6] - m[5] * (p.z - Frame::kEyeHeight) / depth);
+                const float clip_z = m[10] + m[11] / depth;
+                inside &= omega::app::OmegaApp::CreateAgentTurntableRectContains(px, py) &&
+                          clip_z > 0.0F && clip_z < 0.999F;
+                top = std::min(top, py);
+                bottom = std::max(bottom, py);
+                widest = std::max(widest, std::abs(px - 448.0F));
+            }
+        }
+        Check(inside && top >= 79.99F && bottom <= 404.01F && bottom >= 403.9F &&
+                  widest <= 96.01F && (top < 80.1F || widest > 95.9F),
+            "full yaw stays clear of labels and footer and uses the available height or width");
+    }
+}
+
+void TestMountedDrawBudget()
+{
+    using namespace omega::app::mounted_draw;
+    using Point = omega::asset::Float3IR;
+    const auto opacity = [](Point feet, float height = 5.26F) {
+        return ForegroundOpacity({0, 0, 5}, {0, 8, 3.2F}, feet, height);
+    };
+    Check(opacity({0, 2, 0}) < 0.1F && opacity({0, 2, 0}) > 0.0F &&
+              opacity({1.35F, 2, 0}) > opacity({0, 2, 0}) &&
+              opacity({1.35F, 2, 0}) < 1.0F && opacity({0, 7, 0}) < 1.0F,
+        "a foreground actor fades gradually at the edge of the follow view");
+    Check(opacity({0, 8, 0}) == 1.0F && opacity({0, 12, 0}) == 1.0F &&
+              opacity({0, -2, 0}) == 1.0F && opacity({2, 2, 0}) == 1.0F &&
+              opacity({0, 2, 8}) == 1.0F && opacity({0, 2, 0}, 2.0F) == 1.0F &&
+              opacity({NAN, 2, 0}) == 1.0F && ForegroundOpacity({}, {}, {}, 5) == 1.0F,
+        "actors outside the camera corridor and invalid views retain their material opacity");
+    constexpr std::size_t capacity = omega::runtime::kMaximumRenderMeshDrawsPerFrame;
+    constexpr std::size_t largest = std::numeric_limits<std::size_t>::max();
+    Check(CanFitActor(capacity - 7U, 4U, true, 2U) &&
+              CanFitActor(capacity - 6U, 4U, false, 2U) &&
+              CanFitActor(0U, capacity, false, 0U),
+        "a complete actor fits exactly when its parts, optional weapon and reserve fit");
+    Check(!CanFitActor(capacity - 6U, 4U, true, 2U) &&
+              !CanFitActor(capacity - 5U, 4U, false, 2U) &&
+              CanFitActor(capacity - 4U, 4U, false, 0U) &&
+              !CanFitActor(capacity - 4U, 4U, true, 0U),
+        "an actor cannot consume reserved draws or leave its equipped weapon without room");
+    Check(!CanFitActor(0U, 0U, false, 0U) &&
+              !CanFitActor(0U, 0U, true, 0U) &&
+              !CanFitActor(capacity, 1U, false, 0U) &&
+              !CanFitActor(capacity + 1U, 1U, false, 0U) &&
+              !CanFitActor(0U, 1U, false, capacity + 1U),
+        "empty actors and draw counts beyond capacity are rejected");
+    Check(!CanFitActor(largest, 1U, false, 0U) &&
+              !CanFitActor(0U, largest, true, 0U) &&
+              !CanFitActor(0U, 1U, false, largest) &&
+              !CanFitActor(largest, largest, true, largest),
+        "maximum-size inputs cannot wrap the actor capacity calculation");
+
+    const std::array<Point, 4> points{{
+        {-0.4F, 0.2F, 0.3F}, {0.6F, -0.5F, 0.8F},
+        {0.1F, 0.7F, 0.2F}, {-0.2F, 0.1F, 0.4F},
+    }};
+    const auto measured = MeasureBatch(points);
+    Check(measured.minimum == Point{-0.4F, -0.5F, 0.2F} &&
+              measured.maximum == Point{0.6F, 0.7F, 0.8F},
+        "batch bounds include each position across all three axes");
+    const auto identity = omega::asset::kIdentityMatrix4x4IR;
+    Check(Visible(measured, identity), "a measured actor wholly inside the clip volume remains visible");
+    const BatchBounds centered{{-0.2F, -0.2F, 0.2F}, {0.2F, 0.2F, 0.8F}};
+    for (const std::size_t axis : {0U, 1U, 2U})
+    {
+        for (const float direction : {-1.0F, 1.0F})
+        {
+            auto transform = identity;
+            transform.row_major[axis * 4U + 3U] = 3.0F * direction;
+            Check(!Visible(centered, transform),
+                "an actor completely beyond any one of the six clip planes is culled");
+        }
+    }
+    Check(Visible(BatchBounds{{0.8F, -0.2F, 0.2F}, {1.2F, 0.2F, 0.8F}}, identity) &&
+              Visible(BatchBounds{{-0.2F, -0.2F, -0.1F}, {0.2F, 0.2F, 0.1F}}, identity) &&
+              Visible(BatchBounds{{1.0F, 0.0F, 0.5F}, {1.0F, 0.0F, 0.5F}}, identity),
+        "partly clipped actors and zero-size bounds touching a plane remain visible");
+    auto outside_transform = identity;
+    outside_transform.row_major[3U] = 10.0F;
+    omega::runtime::RenderMeshDrawCommand weapon{};
+    weapon.object_to_clip = outside_transform;
+    Check(!VisibleActor(centered, outside_transform, centered, &weapon, &outside_transform) &&
+              !VisibleActor(centered, outside_transform, {}, nullptr, nullptr),
+        "a whole actor group outside the clip volume needs no commands");
+    Check(VisibleActor(centered, identity, centered, &weapon, &outside_transform) &&
+              VisibleActor(centered, outside_transform, centered, &weapon, &identity),
+        "either the body or its contact shadow can keep the group visible");
+    weapon.object_to_clip = identity;
+    Check(VisibleActor(centered, outside_transform, centered, &weapon, nullptr),
+        "the held mesh can enter the view while the body is offscreen");
+    weapon.object_to_clip = outside_transform;
+    Check(VisibleActor({}, outside_transform, centered, &weapon, nullptr) &&
+              VisibleActor(centered, outside_transform, {}, &weapon, nullptr),
+        "unknown pose or weapon bounds retain the group");
+    const std::array<Point, 1> nonfinite{{{NAN, 0.0F, 0.5F}}};
+    const std::array<Point, 2> partially_nonfinite{{{0.0F, 0.0F, 0.5F}, {0.0F, INFINITY, 0.5F}}};
+    Check(Visible(MeasureBatch({}), outside_transform) &&
+              Visible(MeasureBatch(nonfinite), outside_transform) &&
+              Visible(MeasureBatch(partially_nonfinite), outside_transform) &&
+              Visible(BatchBounds{{NAN, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}}, outside_transform) &&
+              Visible(BatchBounds{{1.0F, 0.0F, 0.0F}, {-1.0F, 1.0F, 1.0F}}, outside_transform),
+        "empty, nonfinite and inverted bounds stay conservatively visible even off screen");
+    auto invalid_transform = outside_transform;
+    invalid_transform.row_major[0U] = INFINITY;
+    Check(Visible(centered, invalid_transform),
+        "nonfinite transforms preserve the actor instead of culling it");
+}
+
+void TestSupportHand()
+{
+    using namespace omega::app::support_hand;
+    Check(BlendWeight(false, true, 0.25F) == 0.25F &&
+              BlendWeight(true, false, 0.25F) == 0.75F &&
+              BlendWeight(true, true, 0.25F) == 1.0F &&
+              BlendWeight(true, false, 1.0F) == 0.0F &&
+              BlendWeight(false, false, 0.5F) == 0.0F,
+        "support follows aim entry, stance changes and aim release");
+    {
+        const auto hand = omega::asset::kIdentityMatrix4x4IR;
+        auto weapon = hand;
+        weapon.row_major[3] = -2.0F;
+        const omega::asset::Matrix4x4IR turned{
+            .row_major = {0, -1, 0, 2, 1, 0, 0, 3, 0, 0, 1, -1, 0, 0, 0, 1}};
+        const auto yawed = Cradle(turned, turned, 1.0F);
+        Check(yawed && Length(Sub(yawed->Rotate({0, -1, 0}), {0, 0, 1})) < 0.0001F &&
+                  Length(Sub(yawed->Rotate({-1, 0, 0}), {0, 1, 0})) < 0.0001F,
+            "support orientation follows rotated weapon axes instead of world axes");
+        const auto full = Cradle(hand, weapon, 1.0F);
+        const auto partial = Cradle(hand, weapon, 0.5F);
+        Check(full && partial && !Cradle(hand, weapon, 0.0F) &&
+                  !Cradle(hand, weapon, NAN) && !Cradle({}, weapon, 1.0F),
+            "support wrist rotation requires two frames and positive crouch weight");
+        if (full && partial)
+        {
+            const Point fingers{-1, 0, 0}, across{0, 1, 0};
+            Check(Length(Sub(full->Rotate(fingers), {0, 0, 1})) < 0.0001F &&
+                      Length(Sub(full->Rotate(across), {1, 0, 0})) < 0.0001F &&
+                      Length(Sub(partial->Rotate(partial->Rotate(fingers)), full->Rotate(fingers))) < 0.0001F &&
+                      std::fabs(Length(full->Rotate(Sub(fingers, across))) -
+                          Length(Sub(fingers, across))) < 0.0001F,
+                "crouch turns the fingers across the fore-end without distorting the hand");
+        }
+    }
+    std::array<Point, 4> barrel{{
+        {2.0F, 0.1F, 0.2F}, {2.0F, 0.3F, -0.2F},
+        {1.95F, 0.2F, 0.1F}, {0.0F, -1.0F, -2.0F}}};
+    const auto rim = MeasureMuzzle(barrel, 2.0F);
+    std::swap(barrel[0], barrel[1]);
+    const auto swapped = MeasureMuzzle(barrel, 2.0F);
+    Check(rim && swapped && rim->center == swapped->center && rim->radius == swapped->radius &&
+              std::fabs(rim->center.y - 0.2F) < 0.001F && rim->center.z == 0.0F &&
+              rim->radius >= Length(Sub(barrel[0], rim->center)) &&
+              !MeasureMuzzle({}, 2.0F) && !MeasureMuzzle(barrel, 3.0F),
+        "the terminal section encloses both edges independently of rim vertex order");
+    const float flat = MuzzleForwardLimit(2, 0, 3, 4.5F, 0, 0, 0.05F);
+    const float leaning = MuzzleForwardLimit(2, 0, 3, 4.5F, 0, 0.1F, 0.05F);
+    Check(std::fabs(flat - 1.88F) < 0.001F && leaning < flat - 0.15F &&
+              std::fabs(leaning - MuzzleForwardLimit(2, 0, 4.5F, 3, 0, -0.1F, 0.05F)) < 0.001F &&
+              MuzzleForwardLimit(2, 0, 3, 4.5F, 0, -0.1F, 0.05F) <= flat &&
+              std::fabs(MuzzleForwardLimit(2, 0.5F, 3, 3, 0.75F, 0, 0.2F) - 2.125F) < 0.001F,
+        "the wall limit covers the animated height span and projects wide tips onto oblique walls");
+    const Point pivot{0.05F, -0.1F, 1.1F}, tip{0.2F, 3, 2.2F};
+    Check(!TurnRifle(pivot, tip, 4, 0, 1) && !TurnRifle(pivot, tip, 1, 0, 0) &&
+              !TurnRifle(pivot, pivot, 1, 0, 1) && !TurnRifle(pivot, tip, NAN, 0, 1),
+        "no clearance correction in open space or for invalid inputs");
+    for (const float lateral : {-0.65F, 0.0F, 0.65F})
+    {
+        const auto turn = TurnRifle(pivot, tip, 1.5F, lateral, 1);
+        const auto entering = TurnRifle(pivot, tip, 1.5F, lateral, 0.5F);
+        Check(turn && entering, "a close wall produces a torso turn");
+        if (turn && entering)
+        {
+            const auto radial = Sub(tip, pivot);
+            const auto moved = Add(pivot, turn->Rotate(radial));
+            const auto partial = Add(pivot, entering->Rotate(radial));
+            Check(std::fabs(moved.y + lateral * moved.x - 1.5F) < 0.001F &&
+                      partial.y + lateral * partial.x > 1.5F &&
+                      std::fabs(Length(Sub(moved, pivot)) - Length(radial)) < 0.001F &&
+                      std::fabs(moved.z - tip.z) < 0.001F &&
+                      (lateral == 0 || lateral * moved.x < 0),
+                "a blended turn clears either wall angle without losing muzzle height or reach");
+        }
+    }
+    const Point before{0.001F, 3, 2}, after{-0.001F, 3, 2};
+    const auto first = TurnRifle({}, before, 1.5F, 0, 1);
+    const auto held = TurnRifle({}, after, 1.5F, 0, 1, first ? first->axis.z : 0.0F);
+    const auto fresh = TurnRifle({}, after, 1.5F, 0, 1);
+    Check(first && held && fresh && first->axis.z * fresh->axis.z < 0.0F &&
+              Length(Sub(first->Rotate(before), held->Rotate(after))) < 0.005F &&
+              !TurnRifle({}, after, 4, 0, 1, held->axis.z),
+        "wall contact retains the chosen side across center and releases in open space");
+    const Point offset_tip{1, 3, 2};
+    const auto edge = TurnRifle({}, offset_tip, 2.999F, 0, 1, 0.1F, 0.016F);
+    Check(edge.has_value(), "the retained turn remains active up to the edge of the wall");
+    if (edge)
+    {
+        float prior = edge->axis.z;
+        for (int step = 0; step < 9; ++step)
+        {
+            const auto unwind = TurnRifle({}, offset_tip, 3.0F, 0, 1, prior, 0.016F);
+            const float next = unwind ? unwind->axis.z : 0.0F;
+            Check(next >= 0.0F && next <= prior &&
+                      std::asin(prior) - std::asin(next) <= 0.1601F,
+                "leaving a wall smoothly unwinds the retained side without flipping");
+            prior = next;
+        }
+        Check(prior == 0.0F, "the side lock fully releases after backing away");
+    }
+    // Rotate the elbow around the fixed shoulder-to-wrist axis. Each
+    // horizontal example needs more than the cap to point toward gravity.
+    for (const auto& arm : std::array<std::array<Point, 3>, 3>{{
+             {{{1, 2, 3}, {2, 3, 3}, {1, 4, 3}}},
+             {{{-2, 1, 4}, {-1, 0, 4}, {0, 1, 4}}},
+             {{{1, 2, 3}, {2, 3, 2.6F}, {1, 4, 3}}},
+         }})
+    {
+        const auto s = arm[0], e = arm[1], w = arm[2];
+        const auto full = TuckElbow(s, e, w, 1.0F);
+        const auto partial = TuckElbow(s, e, w, 0.5F);
+        Check(full && partial, "a bent horizontal or lowered arm can tuck toward gravity");
+        if (!full || !partial)
+            continue;
+        const auto rotate = [&](const Bend& bend, Point point) {
+            return Add(s, bend.Rotate(Sub(point, s)));
+        };
+        const auto tucked = rotate(*full, e), halfway = rotate(*partial, e);
+        const auto axis = Scale(Sub(w, s), 1.0F / Length(Sub(w, s)));
+        const auto along = Scale(axis, Dot(Sub(e, s), axis));
+        const auto radial = Sub(Sub(e, s), along);
+        const auto turned_radial = Sub(Sub(tucked, s), along);
+        const auto half_radial = Sub(Sub(halfway, s), along);
+        const auto angle = [&](Point p) {
+            return std::acos(std::clamp(Dot(radial, p) / (Length(radial) * Length(p)),
+                -1.0F, 1.0F));
+        };
+        Check(tucked.z < halfway.z && halfway.z < e.z &&
+                  std::fabs(angle(turned_radial) - 0.58F) < 0.001F &&
+                  std::fabs(angle(half_radial) - 0.29F) < 0.001F,
+            "elbow tucking follows gravity with the full angular cap and half-weight blend");
+        Check(Length(Sub(rotate(*full, w), w)) < 0.0001F &&
+                  rotate(*full, s) == s &&
+                  std::fabs(Length(Sub(tucked, s)) - Length(Sub(e, s))) < 0.0001F &&
+                  std::fabs(Length(Sub(w, tucked)) - Length(Sub(w, e))) < 0.0001F,
+            "tucking preserves both arm lengths and keeps the shoulder and weapon wrist fixed");
+    }
+    const Point tuck_shoulder{0, 0, 0}, tuck_elbow{1, 1, 0}, tuck_wrist{0, 2, 0};
+    Check(!TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, 0) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, -0.1F) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, NAN) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, INFINITY) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_shoulder, 1) &&
+              !TuckElbow(tuck_shoulder, {0, 1, 0}, tuck_wrist, 1) &&
+              !TuckElbow(tuck_shoulder, {1, 0, 1}, {0, 0, 2}, 1),
+        "zero weight, invalid weights, collapsed, straight and vertical arm axes bypass tucking");
+    for (const auto bad : {NAN, INFINITY, -INFINITY})
+    {
+        Check(!TuckElbow({bad, 0, 0}, tuck_elbow, tuck_wrist, 1) &&
+                  !TuckElbow(tuck_shoulder, {1, bad, 0}, tuck_wrist, 1) &&
+                  !TuckElbow(tuck_shoulder, tuck_elbow, {0, 2, bad}, 1),
+            "nonfinite shoulder, elbow and wrist inputs cannot produce a tuck");
+    }
+    const std::array<Point, 4> sleeve{{
+        {0.8F, 0.20F, -0.18F}, {1.4F, 0.20F, -0.18F},
+        {0.8F, 0.40F, 0.02F}, {1.4F, 0.40F, 0.02F},
+    }};
+    const std::array<std::uint32_t, 6> faces{0, 1, 2, 2, 1, 3};
+    const auto rest = ForeEnd(sleeve, faces);
+    Check(rest && std::fabs(rest->y - 0.135F) < 0.0001F &&
+              std::fabs(rest->z + 0.08F) < 0.0001F,
+        "fore-end uses the lower edge and lateral center in wrist coordinates");
+    auto short_mesh = sleeve;
+    for (auto& p : short_mesh)
+        p.x *= 0.5F;
+    Check(!ForeEnd(short_mesh, faces) && !ForeEnd(sleeve, std::span{faces}.first<5>()) &&
+              !ForeEnd(sleeve, std::array<std::uint32_t, 3>{0, 1, 99}),
+        "short, incomplete and invalid surfaces provide no support correction");
+
+    const Point shoulder{0, 0, 0}, elbow{1, 0, 0}, wrist{1, 1, 0};
+    const Point shift{0, 0.12F, -0.21F};
+    const auto limited = Approach(shoulder, elbow, wrist, {0.7F, 0, 0});
+    Check(limited && limited->shift.x > 0.48F && limited->shift.x <= 0.5F &&
+              !Approach(shoulder, shoulder, wrist, shift),
+        "a transition retains reachable displacement and rejects degenerate arms");
+    const auto result = Solve(shoulder, elbow, wrist, shift);
+    Check(result.has_value(), "reachable support pose solves");
+    if (result)
+    {
+        const Arm arm{shoulder, elbow, *result};
+        const auto move = [&](Point p, std::uint32_t joint) {
+            Point normal{0, 0, 1};
+            arm.Apply(p, normal, omega::asset::SkinInfluenceIR{
+                .joint_indices = {joint}, .weights = {1.0F}, .used_influences = 1U});
+            Check(std::fabs(Length(normal) - 1.0F) < 0.0001F,
+                "corrected authored normal remains unit length");
+            return p;
+        };
+        const Point target = Add(wrist, shift);
+        Check(std::fabs(Length(Sub(result->elbow, shoulder)) - 1.0F) < 0.0001F &&
+                  std::fabs(Length(Sub(target, result->elbow)) - 1.0F) < 0.0001F &&
+                  Length(Sub(move(elbow, 13), move(elbow, 17))) < 0.0001F &&
+                  Length(Sub(move(wrist, 17), target)) < 0.0001F &&
+                  Length(Sub(move(wrist, 19), target)) < 0.0001F,
+            "both support segments retain length and meet at the elbow and wrist");
+        Point seam = elbow;
+        Point normal{0, 0, 1};
+        arm.Apply(seam, normal, omega::asset::SkinInfluenceIR{
+            .joint_indices = {13U, 17U}, .weights = {0.4F, 0.6F}, .used_influences = 2U});
+        Check(Length(Sub(seam, result->elbow)) < 0.0001F &&
+                  std::fabs(Length(normal) - 1.0F) < 0.0001F,
+            "a shared elbow vertex follows its two weighted segments");
+        Check(move(shoulder, 13) == shoulder && move(wrist, 20) == wrist &&
+                  move(elbow, 18) == elbow,
+            "the support shoulder, opposite wrist and trigger forearm stay fixed");
+    }
+    Check(!Solve(shoulder, elbow, wrist, {1, 0, 0}) &&
+              !Solve(shoulder, shoulder, wrist, shift) &&
+              !Solve(shoulder, elbow, wrist, {NAN, 0, 0}) &&
+              !Solve(shoulder, elbow, {2, 0, 0}, {0.1F, 0, 0}),
+        "invalid, excessive or unreachable adjustments preserve the authored pose");
+}
+
+void TestMountedWristAttachment()
+{
+    using Actor = omega::app::OmegaApp::UploadedIsoActorGpu;
+    using Item = omega::app::OmegaApp::UploadedIsoWeaponGpu;
+    using Point = omega::asset::Float3IR;
+    constexpr Point low{0.10F, -0.15F, -0.12F};
+    constexpr Point high{1.50F, 0.25F, 0.02F};
+    Check(Item::UsesWristSpace(true, low, high) &&
+              Item::UsesWristSpace(true, {-0.60F, -0.15F, -0.12F}, high),
+        "forward standalone rigs can have a stock extending behind the wrist");
+    Check(!Item::UsesWristSpace(false, low, high) &&
+              !Item::UsesWristSpace(true, {2.0F, -0.15F, -0.12F}, {3.4F, 0.25F, 0.02F}) &&
+              !Item::UsesWristSpace(true, low, {0.20F, 1.25F, 0.02F}) &&
+              !Item::UsesWristSpace(true, low, {8.0F, 0.25F, 0.02F}) &&
+              !Item::UsesWristSpace(true, low, {1.50F, 0.25F, -0.12F}) &&
+              !Item::UsesWristSpace(true, low, {std::numeric_limits<float>::infinity(), 0.25F, 0.02F}),
+        "unmatched, translated, off-axis, oversized or invalid meshes retain the preview transform");
+
+    Actor actor{};
+    actor.hand_unit_scale = 0.75F;
+    actor.hand_grip_transform = omega::asset::Matrix4x4IR{.row_major = {
+        0.0F, -1.0F, 0.0F, 2.0F,
+        1.0F,  0.0F, 0.0F, 3.0F,
+        0.0F,  0.0F, 1.0F, 4.0F,
+        0.0F,  0.0F, 0.0F, 1.0F,
+    }};
+    const auto wrist = actor.GripFor(true);
+    Check(wrist.row_major == std::array<float, 16U>{
+              0.0F, -0.75F, 0.0F, 2.0F,
+              0.75F, 0.0F, 0.0F, 3.0F,
+              0.0F, 0.0F, 0.75F, 4.0F,
+              0.0F, 0.0F, 0.0F, 1.0F} &&
+              actor.GripFor(false).row_major == actor.hand_grip_transform->row_major,
+        "rotated wrist scales the item once, preserving the animated origin and fallback basis");
+    actor.hand_grip_transform->row_major[7U] = -2.0F;
+    Check(actor.GripFor(true).row_major[7U] == -2.0F &&
+              actor.GripFor(true).row_major[4U] == 0.75F,
+        "subsequent poses retain scale without accumulating it");
+}
+
 void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
     const omega::runtime::RuntimeSettings& settings,
     const std::filesystem::path& work_dir)
@@ -9207,7 +10727,8 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
         push_u8(b, static_cast<std::uint8_t>(v & 0xFFU));
         push_u8(b, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
     };
-    auto make_skm_quads = [&](const std::size_t quad_count, const std::int16_t extent) {
+    auto make_skm_quads = [&](const std::size_t quad_count, const std::int16_t extent,
+                                const std::uint16_t joint = 1U) {
         std::vector<std::byte> chunk;
         auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
             AppendU32(chunk, static_cast<std::uint32_t>(imm) |
@@ -9223,7 +10744,7 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
         push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
         push_u16(chunk, 0U);
         push_u16(chunk, vcount);
-        push_u16(chunk, 140U);
+        push_u16(chunk, static_cast<std::uint16_t>(133U + joint * 7U));
         push_u16(chunk, 0U);
         push_u16(chunk, vcount);
         push_u16(chunk, vcount);
@@ -9435,6 +10956,78 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
               WriteFileBytes(shared_dir / "COMMON.HOG", MakeHog(shared_members)),
         "Wave 31 synthetic glass + reflection + cover + pickup fixture writes cleanly");
 
+    // A separate synthetic mount puts the hair group first, ahead of
+    // three depth-writing groups. Exercise the actual upload and draws.
+    {
+        const auto hair_root = work_dir / "creation_hair";
+        const auto front = hair_root / "GAMEDATA" / "FRONTEND";
+        constexpr std::string_view manifest =
+            "NONE_BON\r\nPRESET\r\nNONE_SHADOW\r\nMALE.SKEL\r\n"
+            "1HAIR_TEST\r\n1HAIR_A\r\nFACE\r\nSKIN\r\nARM\r\nSHIRT\r\n"
+            "ARM\r\nSHIRT\r\nTORSO\r\nSHIRT\r\nTORSO\r\nSHIRT\r\n"
+            "LEG\r\nPANTS\r\nLEG\r\nPANTS\r\nLEG\r\nPANTS\r\n";
+        const std::vector<HogMember> parts{
+            {"MALE.SKEL", skel_file}, {"1HAIR_TEST.SKM", make_skm_quads(1U, 512, 14U)},
+            {"FACE.SKM", make_skm_quads(1U, 512, 14U)}, {"ARM.SKM", make_skm_quads(1U, 256, 17U)},
+            {"TORSO.SKM", make_skm_quads(1U, 256, 2U)}, {"LEG.SKM", make_skm_quads(1U, 256, 12U)},
+            {"1HAIR_A.TDX", MakeTranslucent32Tdx8x8(50U, 48U)},
+            {"SKIN.TDX", MakeDirect24Tdx8x8(70U)}, {"SHIRT.TDX", MakeDirect24Tdx8x8(90U)},
+            {"PANTS.TDX", MakeDirect24Tdx8x8(110U)},
+        };
+        const auto level = hair_root / "GAMEDATA" / "MINSK";
+        Check(WriteMountedRootHeader(hair_root) &&
+                  WriteFileBytes(level / "DATA.POP", pop) &&
+                  WriteFileBytes(level / "DATA.HOG", MakeHog(data_members)) &&
+                  WriteFileBytes(level / "TEX.HOG", MakeHog(tex_members)) &&
+                  WriteFileBytes(level / "MAPTEX.HOG", MakeHog({})) &&
+                  WriteFileBytes(hair_root / "GAMEDATA/SHARED/COMMON.HOG", MakeHog(shared_members)) &&
+                  WriteFileText(front / "MALE.SKL", manifest) &&
+                  WriteFileBytes(front / "PARTS.HOG", MakeHog(parts)),
+            "synthetic creation hair mount writes cleanly");
+        omega::runtime::LaunchOptions launch{};
+        launch.data_root = hair_root;
+        launch.level_code = "MINSK";
+        auto content = omega::runtime::StartContent(launch);
+        auto config = omega::runtime::ParseConfigText("");
+        Check(content && config, "creation hair mount opens");
+        if (content && config)
+        {
+            auto hair_settings = settings;
+            hair_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            auto run = Access::CreateNonSandbox(
+                std::move(*config), hair_settings, std::move(*content));
+            Check(run && run->Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay),
+                "creation hair scene starts");
+            if (run)
+            {
+                const auto hair_last = [&]() {
+                    std::size_t count = 0U;
+                    for (const auto& cmd : Access::ActiveMeshDrawList(*run).commands())
+                    {
+                        // The NPC starts behind the player on the same sightline.
+                        // A later opaque draw could overwrite the blended hair.
+                        if (count == 4U && cmd.blend_mode == omega::runtime::RenderMeshBlendMode::OpaqueCutout)
+                            return false;
+                        if (!Access::MatchesNonSandboxPlayerActorMesh(*run, cmd.mesh))
+                            continue;
+                        ++count;
+                        const auto expected = count == 4U ? omega::runtime::RenderMeshBlendMode::AlphaBlend
+                                                          : omega::runtime::RenderMeshBlendMode::OpaqueCutout;
+                        if (!cmd.texture.valid() || cmd.blend_mode != expected)
+                            return false;
+                    }
+                    return count == 4U;
+                };
+                Check(hair_last(), "creation hair draws after the depth-writing player groups");
+                Check(Access::ExerciseCreateAgentTurntable(*run, true),
+                    "turntable draws only hair with alpha blending and releases resources");
+                Access::ReleaseDiagnosticScene(*run);
+                Check(Access::HostMeshSnapshot(*run).resident_slots == 0U,
+                    "creation hair scene releases all meshes");
+            }
+        }
+    }
+
     omega::runtime::RuntimeSettings w31_settings = settings;
     w31_settings.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
     w31_settings.accessibility.audio_cue_captions = true;
@@ -9550,6 +11143,27 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
             "Wave 31 collecting INV: pickup enqueues audio cue, pulses objective banner, and publishes SUPPLY ACQUIRED caption");
     }
 
+    // A second HUD refresh against the submitted camera must not move the
+    // marker. Projecting before the final simulation step leaves it one turn behind.
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto before = Access::EnhancedHudStateHash(app);
+        const auto initial = Access::NonSandboxAimForward(app);
+        Access::SetNextRunElapsedOverride(app, w31_settings.frame.simulation_step * 2);
+        Check(PushKey(SDL_SCANCODE_L, true) && app.Run(1).has_value(),
+            "Two-step mounted turn completes");
+        const auto rendered = Access::EnhancedHudStateHash(app);
+        const auto turned = Access::NonSandboxAimForward(app);
+        Access::RefreshEnhancedHudDirect(app);
+        Check(before && rendered && *rendered != *before && initial != turned &&
+                  Access::EnhancedHudStateHash(app) == rendered,
+            "The rendered HUD already uses the final turned camera");
+        Access::SetNextRunElapsedOverride(app, w31_settings.frame.simulation_step);
+        Check(PushKey(SDL_SCANCODE_L, false) && app.Run(1).has_value(),
+            "Mounted turn releases");
+    }
+
     // Verify CreateAgent modular "BODY X/12  //  HEAD Y/12" pill 0-leak teardown!
     Check(Access::ExerciseCreateAgentTurntable(app),
         "Wave 31 CreateAgent turntable renders translucent BODY/HEAD pill at {348,56,264,20} and releases with 0 GPU leaks");
@@ -9560,7 +11174,8 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
 }
 
 [[nodiscard]] std::vector<std::byte> MakeVerticalWallCol(
-    const float wall_y, const float half_width_x, const float wall_height_z)
+    const float wall_y, const float half_width_x, const float wall_height_z,
+    const float base_z = 0.0F)
 {
     std::vector<std::byte> bytes(208U, std::byte{0U});
     bytes[0U] = std::byte{'C'};
@@ -9581,7 +11196,7 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
 
     WriteF32(bytes, 48U, -half_width_x);
     WriteF32(bytes, 52U, wall_y);
-    WriteF32(bytes, 56U, 0.0F);
+    WriteF32(bytes, 56U, base_z);
     WriteF32(bytes, 60U, 1.0F);
     WriteF32(bytes, 64U, half_width_x);
     WriteF32(bytes, 68U, wall_y);
@@ -9603,8 +11218,8 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
         WriteF32(bytes, off + 8U, z);
         WriteF32(bytes, off + 12U, 1.0F);
     };
-    write_vtx(128U, -half_width_x, wall_y, 0.0F);
-    write_vtx(144U, half_width_x, wall_y, 0.0F);
+    write_vtx(128U, -half_width_x, wall_y, base_z);
+    write_vtx(144U, half_width_x, wall_y, base_z);
     write_vtx(160U, half_width_x, wall_y, wall_height_z);
     write_vtx(176U, -half_width_x, wall_y, wall_height_z);
 
@@ -10182,6 +11797,8 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         Check(clamped_eye.y > -3.55F && clamped_eye.y < -1.20F &&
                   clamped_eye.x > 0.90F && clamped_eye.x < 1.35F,
             "Wave 32 Track A BVH right-shoulder (+1.15m) spring-arm pulls follow camera in front of y=-3.6F rear wall");
+        Check(!Access::HasLocalPlayerProjection(app),
+            "Suppressed actors leave no stale waypoint exclusion");
         Check(count_local_player_draws() == 0U,
             "Wave 32 Track A suppresses local player body/weapon draws when rear wall clamps camera closer than 3.4m");
 
@@ -10190,6 +11807,8 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         Check(Access::SetNonSandboxAimForward(app, {-1.0F, 0.0F, 0.0F}),
             "Wave 32 Track A rotates player aim toward -X");
         const auto open_eye = Access::CurrentRenderAtmosphere(app).camera_world_position;
+        Check(Access::HasLocalPlayerProjection(app),
+            "The restored player publishes its current projection for waypoint layout");
         Check(open_eye.x > 6.5F && count_local_player_draws() > 0U,
             "Wave 32 Track A follow camera extends to full unclamped 8.0m distance and restores local player draw when unobstructed");
 
@@ -10483,6 +12102,12 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         ext_host.Stop(ext_host.current_time_ms());
     }
 
+    Check(Access::MountedShotUsesFiringPose(app),
+        "Mounted shot uses the rifle pose once and preserves NPC, slot-switch and close-hit origins");
+    Check(Access::CloseCameraPreservesIncomingFire(app),
+        "Close camera hides detached local shot effects and keeps incoming beams and flashes");
+    Check(Access::IncomingShotUsesGuardPose(app),
+        "Incoming beam and flash use the firing guard's visible rifle tip once and respect walls and local fire");
     Access::ReleaseDiagnosticScene(app);
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 32 teardown stops co-op runner and releases all GPU meshes with zero leaks");
@@ -12379,10 +14004,22 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
         if (slot_copy_ec)
             return;
 
+        // Add a training stage and a campaign opening to this synthetic
+        // mount. An unrelated later entry catches alphabetical advancement.
+        for (const auto* code : {"TRAINING", "TORONTO1", "UKRAINE"})
+        {
+            std::filesystem::copy(slot_src / "GAMEDATA/MINSK", slot_root / "GAMEDATA" / code,
+                std::filesystem::copy_options::recursive, slot_copy_ec);
+            Check(!slot_copy_ec, "synthetic starting levels are available");
+            if (slot_copy_ec)
+                return;
+        }
+
         const std::uint32_t packed_1_3 = omega::content::PackAgentVariant(1U, 3U);
         omega::persistence::SaveDatabaseLimits wide_limits{};
         wide_limits.max_key_bytes = omega::profiles::kCampaignProgressRecommendedMaxKeyBytes;
 
+        std::uint32_t saved_triangles = 0U;
         // Lifetime 1: apply packed (1, 3), persist to Slot 2 ("W41_CROSS"), tear down cleanly.
         {
             auto db1 = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
@@ -12410,6 +14047,8 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                     Check(app1.ApplyPlayerAgentVariantLive(packed_1_3) &&
                               app1.active_agent_variant_index() == packed_1_3,
                         "Wave 41 Part A lifetime 1 applies packed modular (body=1, head=3) variant");
+                    saved_triangles = app1.NonSandboxIsoActorTriangles();
+                    Check(saved_triangles > 0U, "the saved modular actor has live triangles");
                     Check(app1.SaveToPcSlot(2U, "W41_CROSS").has_value(),
                         "Wave 41 Part A lifetime 1 persists OOSLOT02 slot 2 cleanly");
                     Access::ReleaseDiagnosticScene(app1);
@@ -12452,13 +14091,105 @@ void TestWave41CreateAgentVariantPersistenceAndPickupCaptionParity(
                                   app2.active_agent_variant_index()) == 1U &&
                               omega::content::UnpackAgentHeadVariant(
                                   app2.active_agent_variant_index()) == 3U &&
-                              app2.NonSandboxIsoActorTriangles() != default_tris,
-                        "Wave 41 Part A cross-lifetime OOSLOT02 reload restores exact (body=1, head=3) and live GPU actor geometry");
+                              app2.NonSandboxIsoActorTriangles() != default_tris &&
+                              app2.NonSandboxIsoActorTriangles() == saved_triangles,
+                        "Wave 41 Part A OOSLOT02 reload restores (body=1, head=3) and the saved triangle count");
+                    Check(Access::CheckVariantDiagnostics(app2),
+                        "diagnostics distinguish selected, loaded and unavailable variant metadata");
+                    Access::ReleaseDiagnosticScene(app2);
+                    if (auto* db = Access::PersistenceDatabase(app2))
+                    {
+                        omega::persistence::PcSaveSlotStore store(*db);
+                        const auto original = store.ReadSlot(2U);
+                        if (original && *original)
+                        {
+                            auto damaged = **original;
+                            damaged.summary.agent_variant_index = 0U;
+                            damaged.checkpoint_blob = {std::byte{1U}};
+                            damaged.summary.checkpoint_blob_bytes = 1U;
+                            Check(store.WriteSlot(3U, damaged).has_value() &&
+                                      !Access::LaunchSavedAgent(app2, 3U) &&
+                                      !app2.textured_level_scene_active() &&
+                                      app2.active_agent_variant_index() == packed_1_3 &&
+                                      Access::HostMeshSnapshot(app2).resident_slots == 0U,
+                                "a rejected cold load leaves the prior selection and no active scene");
+                            Check(Access::LaunchSavedAgent(app2, 2U) &&
+                                      app2.active_agent_variant_index() == packed_1_3 &&
+                                      app2.NonSandboxIsoActorTriangles() != default_tris,
+                                "Load Agent restores saved appearance after a rejected launch");
+                            Check(Access::ExerciseCreateAgentSaveAndDeploy(app2, 0U, omega::app::CreationStart::Training) &&
+                                      app2.NonSandboxIsoActorTriangles() == default_tris,
+                                "Create Agent deploys the default selection to the chosen training level");
+                            // The first deployment can switch levels. Only the second one is
+                            // guaranteed to reuse the scene, so it must replace the mesh itself.
+                            const auto deployed_level = Access::NonSandboxActiveLevelCode(app2);
+                            Check(deployed_level == "TRAINING" &&
+                                      Access::ExerciseCreateAgentSaveAndDeploy(app2, packed_1_3, omega::app::CreationStart::Training) &&
+                                      Access::NonSandboxActiveLevelCode(app2) == deployed_level &&
+                                      app2.NonSandboxIsoActorTriangles() != default_tris,
+                                "same-scene Create Agent replaces the live mesh with the selected variant");
+                            Check(Access::LaunchSavedAgent(app2, 0U) &&
+                                      Access::NonSandboxActiveLevelCode(app2) == deployed_level &&
+                                      app2.active_agent_variant_index() == 0U &&
+                                      app2.NonSandboxIsoActorTriangles() == default_tris,
+                                "same-scene Load Agent restores the earlier default appearance");
+                            Check(Access::LaunchSavedAgent(app2, 2U) &&
+                                      app2.active_agent_variant_index() == packed_1_3 &&
+                                      app2.NonSandboxIsoActorTriangles() != default_tris,
+                                "Load Agent switches back to the saved modular appearance");
+                        }
+                        else
+                            Check(false, "cross-lifetime saved agent remains readable");
+                    }
+                    else
+                        Check(false, "cross-lifetime native persistence remains available");
                     Access::ReleaseDiagnosticScene(app2);
                     Check(Access::HostMeshSnapshot(app2).resident_slots == 0U,
                         "Wave 41 Part A lifetime 2 tears down with 0 GPU mesh leaks");
                 }
             }
+        }
+
+        // A cold PC slot must survive the next reducer tick without ever
+        // confirming a profile. Compare both debrief command paths.
+        for (bool mouse : {false, true})
+        {
+            auto db = omega::app::NativePersistence::Bootstrap(save_dir, wide_limits);
+            omega::runtime::LaunchOptions opts{};
+            opts.data_root = slot_root;
+            opts.level_code = "MINSK";
+            auto content = omega::runtime::StartContent(opts);
+            auto cfg = omega::runtime::ParseConfigText("");
+            Check(db && content && cfg, "start-route cold fixture opens");
+            if (!db || !content || !cfg)
+                continue;
+            auto setup = settings;
+            setup.graphics = omega::runtime::GraphicsSettings::MakeEnhancedPc();
+            setup.graphics.ui_style = omega::runtime::UiThemeStyle::CustomIpca;
+            auto app = Access::CreateNonSandbox(std::move(*cfg), setup, std::move(*content), false,
+                omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics, {},
+                std::nullopt, std::nullopt,
+                std::make_unique<omega::app::NativePersistence>(std::move(*db)));
+            Check(app && Access::LaunchSavedAgent(*app, 0U), "cold training slot loads");
+            if (!app || !app->textured_level_scene_active())
+                continue;
+            const auto before = Access::NonSandboxMissionElapsedMs(*app);
+            Access::SetNextRunElapsedOverride(*app, std::chrono::milliseconds{50});
+            Check(app->Run(1) && Access::NonSandboxActiveLevelCode(*app) == "TRAINING" &&
+                      !Access::ActiveProfileConfirmed(*app) &&
+                      Access::NonSandboxMissionElapsedMs(*app) > before,
+                "cold training resume advances without creating a campaign owner");
+            Access::TriggerNonSandboxDebrief(*app);
+            if (mouse)
+                Access::ClickNextMission(*app);
+            else
+                Check(PushKey(SDL_SCANCODE_RETURN, true) && app->Run(1) &&
+                          PushKey(SDL_SCANCODE_RETURN, false) && app->Run(1),
+                    "keyboard Next Mission input completes");
+            Check(Access::NonSandboxActiveLevelCode(*app) == "TORONTO1" &&
+                      !app->non_sandbox_debrief_open(),
+                "both training debrief paths select the campaign opening");
+            Access::ReleaseDiagnosticScene(*app);
         }
     }
 
@@ -16717,68 +18448,7 @@ void TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(
 
     // 2. Track C: Non-sandbox unbound R3 controller checkpoint prompt (pause, Save, Load, Cancel, Focus-Loss).
     {
-        struct Wave60VirtualPadFixture final
-        {
-            std::optional<std::string> previous_filter{};
-            std::optional<std::string> previous_background{};
-            SDL_JoystickID id = 0U;
-            bool initialized = false;
-
-            Wave60VirtualPadFixture()
-            {
-                if (const char* value = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT))
-                    previous_filter = value;
-                if (const char* value = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS))
-                    previous_background = value;
-                SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
-                    "0xF00D/0x0001", SDL_HINT_OVERRIDE);
-                SDL_SetHintWithPriority(
-                    SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
-                initialized = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-                if (!initialized)
-                    return;
-                SDL_VirtualJoystickDesc desc{};
-                SDL_INIT_INTERFACE(&desc);
-                desc.type = static_cast<Uint16>(SDL_JOYSTICK_TYPE_GAMEPAD);
-                desc.vendor_id = static_cast<Uint16>(0xF00DU);
-                desc.product_id = static_cast<Uint16>(0x0001U);
-                desc.naxes = static_cast<Uint16>(SDL_GAMEPAD_AXIS_COUNT);
-                desc.nbuttons = static_cast<Uint16>(SDL_GAMEPAD_BUTTON_COUNT);
-                desc.name = "OpenOmega Wave 60 virtual gamepad";
-                id = SDL_AttachVirtualJoystick(&desc);
-            }
-
-            ~Wave60VirtualPadFixture()
-            {
-                if (SDL_WasInit(SDL_INIT_GAMEPAD) != 0U)
-                {
-                    if (id != 0U && SDL_IsJoystickVirtual(id))
-                        SDL_DetachVirtualJoystick(id);
-                    if (initialized)
-                        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-                }
-                if (previous_filter)
-                {
-                    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,
-                        previous_filter->c_str(), SDL_HINT_OVERRIDE);
-                }
-                else
-                {
-                    SDL_ResetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
-                }
-                if (previous_background)
-                {
-                    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,
-                        previous_background->c_str(), SDL_HINT_OVERRIDE);
-                }
-                else
-                {
-                    SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
-                }
-            }
-        };
-
-        Wave60VirtualPadFixture pad;
+        omega::test::VirtualPadFixture pad;
         Check(pad.initialized && pad.id != 0U,
             "Wave 60 Track C isolated virtual gamepad initializes cleanly");
         if (pad.initialized && pad.id != 0U)
@@ -16883,6 +18553,117 @@ void TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(
                     Check(focus_pushed && focus_stepped &&
                               !Access::NonSandboxCheckpointPromptOpen(app),
                         "Wave 60 Track C window focus loss cancels open non-sandbox R3 prompt");
+
+                    const auto motion = [](float dx, float dy) {
+                        SDL_Event ev{};
+                        ev.type = SDL_EVENT_MOUSE_MOTION;
+                        ev.motion.xrel = dx;
+                        ev.motion.yrel = dy;
+                        return SDL_PushEvent(&ev);
+                    };
+                    const auto axis = [&](SDL_GamepadAxis control, Sint16 value) {
+                        SDL_Event ev{};
+                        ev.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+                        ev.gaxis.which = pad.id;
+                        ev.gaxis.axis = static_cast<Uint8>(control);
+                        ev.gaxis.value = value;
+                        return SDL_PushEvent(&ev);
+                    };
+                    const auto stick_y = [&](Sint16 value) {
+                        return axis(SDL_GAMEPAD_AXIS_RIGHTY, value);
+                    };
+                    const auto aim = [&]() { return Access::NonSandboxAimForward(app); };
+                    const auto pitch = [&]() {
+                        const auto dir = aim();
+                        return std::atan2(dir[2], std::hypot(dir[0], dir[1]));
+                    };
+                    const auto yaw = [&]() {
+                        const auto dir = aim();
+                        return std::atan2(dir[0], dir[1]);
+                    };
+                    const auto turn_delta = [&](float from) {
+                        return std::remainder(yaw() - from, 6.28318530718F);
+                    };
+                    const auto neutral = aim();
+                    const auto neutral_camera = Access::ActiveSceneCamera(app);
+                    Check(motion(23, -42) && step_ms(17) && aim() == neutral,
+                        "A free desktop cursor cannot steer mounted aim");
+                    Check(PushKey(SDL_SCANCODE_I, true) && step_ms(50) &&
+                              PushKey(SDL_SCANCODE_I, false) && step_ms(0) && pitch() > 0.08F,
+                        "I raises mounted aim");
+                    const auto up_camera = Access::ActiveSceneCamera(app);
+                    Check(neutral_camera && up_camera &&
+                              up_camera->world_to_view.row_major[10] >
+                                  neutral_camera->world_to_view.row_major[10],
+                        "The follow camera tilts upward with the shot direction");
+                    Check(PushKey(SDL_SCANCODE_F, true) && step_ms(17) &&
+                              PushKey(SDL_SCANCODE_F, false) && step_ms(0) &&
+                              Access::MountedTracerRises(app),
+                        "The mounted tracer follows upward aim");
+                    const float raised = pitch();
+                    Check(PushKey(SDL_SCANCODE_L, true) && step_ms(34) &&
+                              PushKey(SDL_SCANCODE_L, false) && step_ms(0) &&
+                              std::fabs(raised - pitch()) < 0.0001F,
+                        "Turning preserves vertical aim");
+                    Check(stick_y(32767) && step_ms(50) && step_ms(50) && stick_y(0) &&
+                              step_ms(0) && pitch() < -0.05F,
+                        "Right stick down tilts below level");
+                    const float lowered = pitch();
+                    Check(stick_y(-32767) && step_ms(34) && stick_y(0) && step_ms(0) &&
+                              pitch() > lowered + 0.05F,
+                        "Right stick up immediately reverses pitch");
+                    const float prior_yaw = yaw();
+                    const float prior_pitch = pitch();
+                    Check(PushKey(SDL_SCANCODE_T, true) && motion(150, 150) && step_ms(17) &&
+                              motion(12, -10) && step_ms(0) && motion(8, -20) && step_ms(50) &&
+                              std::fabs(turn_delta(prior_yaw) - 0.07F) < 0.001F &&
+                              std::fabs(pitch() - prior_pitch - 0.105F) < 0.001F,
+                        "Target drag drops engagement motion and consumes buffered travel once");
+                    const auto dragged = aim();
+                    Check(PushKey(SDL_SCANCODE_T, false) && motion(25, 25) && step_ms(34) &&
+                              aim() == dragged,
+                        "Releasing target stops drag without lingering motion");
+
+                    const auto toggle_mouse = [&]() {
+                        return PushKey(SDL_SCANCODE_M, true) && step_ms(0) &&
+                            PushKey(SDL_SCANCODE_M, false) && step_ms(0);
+                    };
+                    Check(toggle_mouse() && Access::MountedMouseCaptured(app) &&
+                              motion(0, -250) && step_ms(34) && std::fabs(pitch() - 0.60F) < 0.001F,
+                        "M enables relative look and large upward motion clamps safely");
+                    Check(PushKey(SDL_SCANCODE_K, true) && step_ms(17) &&
+                              PushKey(SDL_SCANCODE_K, false) && step_ms(0) && pitch() < 0.59F,
+                        "K reverses immediately after reaching the pitch limit");
+                    const auto limited = aim();
+                    Check(std::fabs(std::hypot(limited[0], limited[1], limited[2]) - 1.0F) < 0.0001F,
+                        "Pitched shot direction remains unit length");
+                    Check(motion(75, 60) && step_ms(0) && tap_pad(SDL_GAMEPAD_BUTTON_RIGHT_STICK) &&
+                              !Access::MountedMouseCaptured(app) &&
+                              tap_pad(SDL_GAMEPAD_BUTTON_EAST) && step_ms(34) && aim() == limited,
+                        "Checkpoint prompt cancels capture and drops pending mouse travel");
+                    Check(toggle_mouse() && Access::MountedMouseCaptured(app),
+                        "Relative look can be explicitly re-engaged");
+                    SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, true);
+                    const bool lost = SDL_PushEvent(&focus_lost) && step_ms(17);
+                    SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, false);
+                    Check(lost && !Access::MountedMouseCaptured(app) &&
+                              motion(-100, 100) && step_ms(34) && aim() == limited,
+                        "Focus loss releases mounted mouse look and ignores subsequent free motion");
+
+                    Check(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0) &&
+                              axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0) && step_ms(50),
+                        "Release triggers after focus loss");
+                    const auto fired_before = app.NonSandboxTracersSpawned();
+                    Check(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767) && step_ms(50) &&
+                              Access::NonSandboxAimCameraBlend(app) > 0.15F &&
+                              !Access::MountedMouseCaptured(app),
+                        "Left trigger aims without taking the cursor");
+                    Check(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767) && step_ms(34) &&
+                              app.NonSandboxTracersSpawned() > fired_before,
+                        "Right trigger fires during mounted aim");
+                    Check(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0) &&
+                              axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0) && step_ms(17),
+                        "Mounted trigger controls release");
 
                     Access::ReleaseDiagnosticScene(app);
                     Check(!Access::HasCaptionStripTexture(app) &&
@@ -17661,7 +19442,9 @@ void TestWave64FrontEndErgonomicsAudioParityAndDirtyHashes(
               !OmegaApp::CreateAgentTurntableRectContains(347.9, 200.0) &&
               !OmegaApp::CreateAgentTurntableRectContains(612.0, 200.0) &&
               !OmegaApp::CreateAgentTurntableRectContains(480.0, 75.9) &&
-              !OmegaApp::CreateAgentTurntableRectContains(480.0, 390.0) &&
+              OmegaApp::CreateAgentTurntableRectContains(480.0, 390.0) &&
+              OmegaApp::CreateAgentTurntableRectContains(480.0, 407.9) &&
+              !OmegaApp::CreateAgentTurntableRectContains(480.0, 408.0) &&
               !OmegaApp::CreateAgentTurntableRectContains(
                   std::numeric_limits<double>::infinity(), 200.0),
         "Wave 64 CreateAgentTurntableRectContains matches half-open preview rect and rejects Inf");
@@ -18159,6 +19942,74 @@ void TestWave65SpawnFrustumBriefingHoverAndAiSuppression(
         }
     }
 
+    // A closed end leaves space for a compact shoulder view down the hall.
+    // A closer end would put the camera inside the player suppression range.
+    for (const bool compact : {true, false})
+    {
+        const auto root = work_dir / (compact ? "compact_hall" : "short_hall");
+        const float end_y = compact ? 3.95F : 3.15F;
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> vums{
+            {"C000.VUM", MakeVerticalVumQuadUsn1("M000.TGA", -3.0F, 3.0F, end_y, end_y, 0.1F, 8.0F)},
+            {"C001.VUM", MakeVerticalVumQuadUsn1("M001.TGA", -2.6F, -2.6F, -24.0F, end_y, 0.1F, 8.0F)},
+            {"C002.VUM", MakeVerticalVumQuadUsn1("M002.TGA", 2.6F, 2.6F, -24.0F, end_y, 0.1F, 8.0F)},
+        };
+        // Visual geometry alone never shortens an arm below four units.
+        // Constrain the camera above the collision-only spawn yaw probes.
+        const std::vector<std::pair<std::string, std::vector<std::byte>>> cols{
+            {"F000.COL", MakeVerticalWallCol(end_y, 3.0F, 8.0F, 3.6F)},
+            {"F001.COL", floor40},
+        };
+        Check(write_scene(root, "TRAINING", vums, cols, {}, false), "Training hallway written");
+        omega::runtime::LaunchOptions opts{};
+        opts.data_root = root;
+        opts.level_code = "TRAINING";
+        auto started = omega::runtime::StartContent(opts);
+        auto cfg = omega::runtime::ParseConfigText("log.minimum_severity=warning\n");
+        Check(started && cfg, "Training hallway mounted");
+        if (!started || !cfg)
+            continue;
+        auto created = Access::CreateNonSandbox(std::move(*cfg), w65_settings, std::move(*started));
+        Check(created.has_value(), "Training hallway runtime created");
+        if (!created)
+            continue;
+        auto& app = *created;
+        const auto pos = Access::NonSandboxPlayerPosition(app);
+        const auto aim = Access::NonSandboxAimForward(app);
+        Check(std::hypot(pos.x, pos.y) < 0.01F &&
+                  std::fabs(pos.z - omega::app::kMissionPlayerColliderRadius) < 0.05F,
+            "Hallway view adjustment preserves the player spawn");
+        Check(compact ? aim[1] < -0.99F : aim[1] > 0.99F,
+            compact ? "Compact follow view faces down the hall" :
+                      "An arm too short to show the player keeps the original yaw");
+        if (compact)
+        {
+            const ScopedWindowFocusLossDisabled focus_guard;
+            SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            Access::SetNextRunElapsedOverride(app, w65_settings.frame.simulation_step);
+            Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+                "Hallway enters gameplay");
+            const auto step_key = [&](const SDL_Scancode key, const bool held) {
+                Access::SetNextRunElapsedOverride(app, w65_settings.frame.simulation_step);
+                return PushKey(key, held) && app.Run(1).has_value();
+            };
+            const auto before = Access::NonSandboxPlayerPosition(app);
+            Check(step_key(SDL_SCANCODE_W, true), "Forward movement runs");
+            const auto walked = Access::NonSandboxPlayerPosition(app);
+            Check(walked.y < before.y - 0.1F && std::fabs(walked.x - before.x) < 0.01F,
+                "Forward follows the reversed view");
+            Check(step_key(SDL_SCANCODE_W, false) && step_key(SDL_SCANCODE_D, true),
+                "Forward releases and right strafe runs");
+            const auto strafed = Access::NonSandboxPlayerPosition(app);
+            Check(strafed.x < walked.x - 0.1F, "Screen right follows the reversed view");
+            Check(step_key(SDL_SCANCODE_D, false) && step_key(SDL_SCANCODE_L, true) &&
+                      step_key(SDL_SCANCODE_L, false), "Right turn runs and releases");
+            const auto turned = Access::NonSandboxAimForward(app);
+            Check(turned[0] < aim[0] - 0.02F && turned[1] < -0.99F,
+                "Right turn changes heading from a reversed view");
+        }
+        Access::ReleaseDiagnosticScene(app);
+    }
+
     // 3. MNTNEGR1 straddled thin visual-only knee-height .VUM prop nudges <= 1.35m on same .COL floor.
     {
         const std::filesystem::path root = work_dir / "wave65_chair_nudge";
@@ -18516,6 +20367,8 @@ void TestWave65bHeadlessOffscreenAndDiagnosticSummaryJson(
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 65b headless scene tears down with 0 GPU mesh leaks");
     const std::string unmounted_json = app.BuildDiagnosticSummaryJson(*run);
+    Check(unmounted_json.find("\"loaded_agent_variant\":null") != std::string::npos,
+        "an unmounted scene never reports a loaded player variant");
     Check(unmounted_json.find("\"level\":\"\"") != std::string::npos &&
               unmounted_json.find("\"player_pos\":null") != std::string::npos &&
               unmounted_json.find("\"player_yaw\":null") != std::string::npos &&
@@ -18524,6 +20377,498 @@ void TestWave65bHeadlessOffscreenAndDiagnosticSummaryJson(
         "Wave 65b diagnostic JSON emits null spatial fields and empty level when unmounted");
 }
 } // namespace
+
+void TestPopLevelObjectsAndAclPvs()
+{
+    using namespace omega;
+    using namespace omega::app::pop_objects;
+
+    Check(QueryVisibleZones(BuildPopAclPvsIndex({}, {}), {0.0F, 0.0F, 0.0F}).fail_open,
+        "ACL PVS fails open on empty POP data");
+
+    const std::array<PopAclPvsBox, 3U> inl_boxes{{
+        {.level_id = 2U, .zone_id = 281U, .acl_index = 0U,
+         .aabb_min = {-10.0F, -10.0F, -5.0F}, .aabb_max = {10.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_id = 282U, .acl_index = 1U,
+         .aabb_min = {20.0F, -10.0F, -5.0F}, .aabb_max = {40.0F, 10.0F, 10.0F}},
+        {.level_id = 5U, .zone_id = 10U, .acl_index = 2U,
+         .aabb_min = {100.0F, -10.0F, -5.0F}, .aabb_max = {120.0F, 10.0F, 10.0F}},
+    }};
+    // Entry 0 (for zone_id=281) omits self and lists (2, 282) only; note zone_id=281 > acl_count=3.
+    const std::vector<std::vector<PopAclZoneRef>> acl_zones{
+        {{.level_id = 2U, .zone_id = 282U}},
+        {{.level_id = 2U, .zone_id = 281U}},
+        {},
+    };
+
+    const PopAclPvsIndex pvs_index = BuildPopAclPvsIndex(inl_boxes, acl_zones);
+    Check(pvs_index.complete && pvs_index.primary_level_id == 2U,
+        "ACL PVS builds complete index for primary level even when zone_id > acl_count");
+    const PopPvsQueryResult inside = QueryVisibleZones(pvs_index, {0.0F, 0.0F, 0.0F});
+    Check(!inside.fail_open && inside.inl_visible.size() == 3U &&
+              inside.inl_visible[0] == 1U && inside.inl_visible[1] == 1U &&
+              inside.inl_visible[2] == 0U,
+        "ACL PVS keeps self zone even when omitted and resolves ACL[acl_index] -> INL.param1");
+    Check(QueryVisibleZones(pvs_index, {999.0F, 0.0F, 0.0F}).fail_open,
+        "ACL PVS fails open when camera lies outside every INL box");
+
+    const std::array<PopObjectLink, 1U> hidden_link{{{5U, 10U}}};
+    const std::array<PopObjectLink, 1U> visible_link{{{2U, 282U}}};
+    const std::array<PopObjectLink, 1U> foreign_link{{{99U, 2U}}};
+    Check(!IsGobPotentiallyVisible(pvs_index, inside, hidden_link),
+        "ACL PVS culls GOB linked solely to non-visible mapped INL (level_id, param1)");
+    Check(IsGobPotentiallyVisible(pvs_index, inside, visible_link),
+        "ACL PVS keeps GOB linked to visible (level_id, param1)");
+    Check(IsGobPotentiallyVisible(pvs_index, inside, foreign_link),
+        "ACL PVS fails open for unknown/foreign-level GOB link");
+    Check(IsGobPotentiallyVisible(pvs_index, inside, {}),
+        "ACL PVS fails open for unlinked GOB");
+
+    // Out-of-range INL acl_index (param2) forces fail-open index.
+    std::array<PopAclPvsBox, 3U> bad_boxes = inl_boxes;
+    bad_boxes[2].acl_index = 99U;
+    Check(!BuildPopAclPvsIndex(bad_boxes, acl_zones).complete,
+        "ACL PVS marks index incomplete when any INL acl_index exceeds ACL count");
+
+    omega::app::mounted_draw::BatchBounds bounds{};
+    bounds.IncludeFinite({0.0F, 0.0F, 0.0F});
+    bounds.IncludeFinite({1.0F, 1.0F, 0.0F});
+    const std::array<std::string_view, 1U> mat_names{{"CRATE.TDX"}};
+    const std::array<PopBundleMeshCandidate, 1U> bundle_meshes{{
+        {.vum_name = "crate_weapon_dark.vum",
+         .local_bounds = bounds,
+         .material_names = {mat_names.begin(), mat_names.end()}},
+    }};
+    const std::array<std::string_view, 1U> bundle_tex{{"crate.tdx"}};
+    const std::array<float, 9U> id_basis{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    const std::vector<PopObjectCandidate> gobs{
+        {.name = "no_vum", .position = {1.0F, 2.0F, 3.0F}, .basis_3x3 = id_basis},
+        {.name = "CRATE_WEAPON_DARK.VUM",
+         .position = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F},
+         .basis_3x3 = id_basis},
+        {.name = "CRATE_WEAPON_DARK.VUM", .position = {5.0F, 6.0F, 7.0F},
+         .basis_3x3 = id_basis, .links = {{2U, 282U}}},
+        {.name = "CRATE_WEAPON_DARK.VUM", .position = {5.0F, 6.0F, 7.0F},
+         .basis_3x3 = id_basis, .links = {{2U, 282U}}},
+    };
+    const SelectedLevelObjectsPlan plan =
+        SelectPlacedLevelObjects(gobs, bundle_meshes, bundle_tex, 8U, 16U);
+    Check(plan.bundle_mesh_indices.size() == 1U && plan.instances.size() == 1U &&
+              plan.mesh_bundle_texture_indices[0].has_value() &&
+              *plan.mesh_bundle_texture_indices[0] == 0U &&
+              std::fabs(plan.instances[0].local_to_world.row_major[3] - 5.0F) < 1.0e-5F &&
+              std::fabs(plan.instances[0].local_to_world.row_major[7] - 6.0F) < 1.0e-5F &&
+              std::fabs(plan.instances[0].local_to_world.row_major[11] - 7.0F) < 1.0e-5F,
+        "SelectPlacedLevelObjects matches case-insensitively, skips no_vum/NaN, and deduplicates");
+    Check(RemainingObjectDrawBudget(768U) == 0U && RemainingObjectDrawBudget(760U, 4U) == 4U,
+        "RemainingObjectDrawBudget caps placed objects strictly under 768 draws");
+    Check(!IsFiniteTransform({1.0e20F, 0.0F, 0.0F}, id_basis),
+        "IsFiniteTransform rejects out-of-range finite positions before llround");
+    const std::array<float, 9U> rot90{0.0F, 1.0F, 0.0F, -1.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    const asset::Matrix4x4IR rot_m = BuildGobLocalToWorld({10.0F, 0.0F, 0.0F}, rot90);
+    const omega::app::mounted_draw::BatchBounds rot_b =
+        TransformBounds({0.0F, 0.0F, 0.0F}, {2.0F, 0.0F, 1.0F}, rot_m);
+    Check(std::fabs(rot_b.minimum.x - 10.0F) < 1.0e-5F &&
+              std::fabs(rot_b.maximum.y - 2.0F) < 1.0e-5F,
+        "TransformBounds applies basis rotation and translation in row-major form");
+    const std::array<PopObjectLink, 2U> mixed_links{{{5U, 10U}, {2U, 282U}}};
+    Check(IsGobPotentiallyVisible(pvs_index, inside, mixed_links),
+        "ACL PVS keeps GOB when at least one linked INL is visible");
+
+    // Overlapping boundary boxes: box 0 ACL lists zone 101, box 1 ACL lists zone 102.
+    const std::array<PopAclPvsBox, 3U> boundary_boxes{{
+        {.level_id = 2U, .zone_id = 100U, .acl_index = 0U,
+         .aabb_min = {-10.0F, -10.0F, -5.0F}, .aabb_max = {10.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_id = 101U, .acl_index = 1U,
+         .aabb_min = {0.0F, -10.0F, -5.0F}, .aabb_max = {20.0F, 10.0F, 10.0F}},
+        {.level_id = 2U, .zone_id = 102U, .acl_index = 2U,
+         .aabb_min = {30.0F, -10.0F, -5.0F}, .aabb_max = {40.0F, 10.0F, 10.0F}},
+    }};
+    const std::vector<std::vector<PopAclZoneRef>> boundary_acl{
+        {{.level_id = 2U, .zone_id = 101U}},
+        {{.level_id = 2U, .zone_id = 102U}},
+        {},
+    };
+    const PopAclPvsIndex boundary_index = BuildPopAclPvsIndex(boundary_boxes, boundary_acl);
+    const PopPvsQueryResult on_boundary =
+        QueryVisibleZones(boundary_index, {5.0F, 0.0F, 0.0F});
+    Check(!on_boundary.fail_open && on_boundary.inl_visible.size() == 3U &&
+              on_boundary.inl_visible[0] == 1U && on_boundary.inl_visible[1] == 1U &&
+              on_boundary.inl_visible[2] == 1U,
+        "ACL PVS expands every unique active boundary zone even if listed by another active zone");
+
+    // Priority selection places interactive doors (tier 0), then active-zone props (tier 1)
+    // ahead of closer inactive-zone props (tier 2) inside tight cap.
+    const std::array<PopBundleMeshCandidate, 2U> prio_meshes{{
+        {.vum_name = "prop.vum", .local_bounds = bounds},
+        {.vum_name = "glass_malldoor.vum", .local_bounds = bounds},
+    }};
+    const std::vector<PopObjectCandidate> prio_gobs{
+        {.name = "prop.vum", .position = {1.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{5U, 10U}}, .object_id = 1U},
+        {.name = "prop.vum", .position = {30.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{2U, 282U}}, .object_id = 2U},
+        {.name = "prop.vum", .position = {3.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{2U, 282U}}, .object_id = 3U},
+        {.name = "GLASS_MallDoor.vum", .position = {500.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{5U, 10U}}, .object_id = 101U},
+    };
+    const asset::Float3IR prio_origin{0.0F, 0.0F, 0.0F};
+    const SelectedLevelObjectsPlan prio_plan = SelectPlacedLevelObjects(
+        prio_gobs, prio_meshes, {}, 8U, 3U, &prio_origin, &pvs_index);
+    Check(prio_plan.instances.size() == 3U &&
+              prio_plan.instances[0].is_interactive_door &&
+              prio_plan.instances[0].object_id == 101U &&
+              prio_plan.instances[1].object_id == 3U &&
+              prio_plan.instances[2].object_id == 2U,
+        "SelectPlacedLevelObjects prioritizes interactive doors and active-zone props over closer inactive-zone props");
+}
+
+void TestNonSandboxDestructibleMallDoor()
+{
+    using namespace omega;
+    using namespace omega::app;
+
+    asset::SpatialMeshIR mesh{};
+    mesh.vertices = {
+        // Walkable floor at z = 0.45 (wide in X and Y, preserved when door opens)
+        {-10.0F, -10.0F, 0.45F}, {10.0F, -10.0F, 0.45F},
+        {10.0F, 10.0F, 0.45F}, {-10.0F, 10.0F, 0.45F},
+        // Vertical door leaf slab blocking y = 0.0 across x in [-4.8, 4.8], z in [0.55, 5.50]
+        {-4.8F, 0.0F, 0.55F}, {4.8F, 0.0F, 0.55F},
+        {4.8F, 0.0F, 5.50F}, {-4.8F, 0.0F, 5.50F},
+        // Thin horizontal push-bar cap inside the doorway slab at z = 3.40 (must clear on open)
+        {-4.7F, -0.42F, 3.40F}, {4.7F, -0.42F, 3.40F},
+        {4.7F, -0.10F, 3.40F}, {-4.7F, -0.10F, 3.40F},
+        // Solid non-door wall strictly in front of a second locked door at y = -12.0 (wall-pierce test)
+        {-2.0F, -13.0F, 0.45F}, {2.0F, -13.0F, 0.45F},
+        {2.0F, -13.0F, 6.00F}, {-2.0F, -13.0F, 6.00F},
+    };
+    mesh.triangles = {
+        {{0U, 1U, 2U}}, {{0U, 2U, 3U}},
+        {{4U, 5U, 6U}}, {{4U, 6U, 7U}},
+        {{8U, 9U, 10U}}, {{8U, 10U, 11U}},
+        {{12U, 13U, 14U}}, {{12U, 14U, 15U}},
+    };
+    retail::PopGameObjectsIR pop{};
+    const std::array<float, 9U> id_basis{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.game_objects.push_back(retail::PopGameObject{
+        .kind = 1U, .level_id = 2U, .object_id = 101U, .name = "GLASS_MallDoor.vum",
+        .position = {-2.50F, 0.0F, 5.00F}, .basis_3x3 = id_basis,
+    });
+    pop.game_objects.push_back(retail::PopGameObject{
+        .kind = 1U, .level_id = 2U, .object_id = 102U, .name = "GLASS_MallDoor.vum",
+        .position = {2.50F, 0.0F, 5.00F}, .basis_3x3 = id_basis,
+    });
+    pop.player_spawns.push_back(retail::PopPlayerSpawn{
+        .id = 1U, .name = "START", .position = {0.0F, -4.0F, 2.05F}, .basis_3x3 = id_basis,
+    });
+
+    TacticalGameplaySession session{};
+    TacticalMissionWorld world{};
+    world.InitializeFromPop(pop, std::span<const asset::SpatialMeshIR>{&mesh, 1U},
+        {0.0F, -4.0F, 2.05F}, session);
+    Check(world.doors().size() == 1U &&
+              TacticalMissionWorld::IsPortalClearForPlayer(world.doors()[0]) &&
+              world.opened_door_mask() == 0U,
+        "Destructible MallDoor pairs leaves, validates collider clearance, and starts locked");
+
+    // Wall-piercing check: shooting from behind the solid non-door wall at y = -13.0 must NOT open
+    // the door at y = 0.0 even when aligned with its padlock.
+    {
+        TacticalGameplaySession behind_wall = session;
+        behind_wall.character.position = {0.0F, -14.5F, 2.05F};
+        TacticalStepInput blocked_fire{};
+        blocked_fire.step_ms = 16U;
+        blocked_fire.fire_pressed = true;
+        const TacticalWorldStepResult blocked_res =
+            world.StepWorld(behind_wall, blocked_fire, {0.0F, 1.0F, 0.0F}, false);
+        Check(!blocked_res.door_opened && world.opened_door_mask() == 0U,
+            "Solid non-door wall strictly blocks padlock shots (no wall-piercing)");
+    }
+
+    const auto hit_locked = world.collision_bvh().Raycast(
+        {0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F);
+    Check(hit_locked.has_value() && std::fabs(hit_locked->distance - 4.0F) < 0.05F,
+        "Locked MallDoor blocks collision_bvh().Raycast before padlock is destroyed");
+
+    // Walking forward into the locked door must stop short of y = 0.0.
+    TacticalStepInput walk{};
+    walk.step_ms = 32U;
+    walk.move_forward = 1.0F;
+    for (int i = 0; i < 20; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y < -0.5F,
+        "Locked MallDoor physically blocks kMissionPlayerColliderRadius=1.6F passage");
+
+    // No double-hit check: position player at y = -4.0 and place an unoccluded NPC just in front
+    // of the door glass (y = -0.05, x = 1.50) so ManualAimSphereCentre picks 2D XY entry
+    // 3.95 - sqrt(1.60^2 - 1.50^2) ~= 3.39m and clamps z from 4.45 down to upper_cap_centre_z=4.11
+    // (dz=-0.34m), yielding actual ResolveHitscan 3D sphere entry 3.95 - sqrt(1.60^2 - 1.50^2 -
+    // 0.34^2) ~= 3.51m (strictly behind padlock front face at 3.30m, unoccluded by the y=0 door
+    // slab). Only `consumed_by_door` prevents the padlock-breaking shot from also damaging this NPC.
+    session.character.position = {0.0F, -4.0F, 2.05F};
+    world.AddPatrolNpc({1.50F, -0.05F, 2.05F}, {1.50F, -0.05F, 2.05F}, 100.0F);
+    const std::size_t npc_behind_idx = world.npcs().size() - 1U;
+    const float npc_initial_hp = world.npcs()[npc_behind_idx].health.hitpoints;
+
+    TacticalStepInput fire{};
+    fire.step_ms = 16U;
+    fire.fire_pressed = true;
+    const TacticalWorldStepResult step = world.StepWorld(session, fire, {0.0F, 1.0F, 0.0F}, false,
+        asset::Float3IR{0.0F, 0.0F, 4.45F}, MissionSightMode::Manual);
+    Check(step.door_opened && step.opened_door_id == 101U &&
+              world.opened_door_mask() == 1U &&
+              world.IsDoorObjectOpened(101U) && world.IsDoorObjectOpened(102U) &&
+              !step.hit_npc &&
+              world.npcs()[npc_behind_idx].health.hitpoints == npc_initial_hp,
+        "Shooting MallDoor padlock unlocks both leaf IDs without double-hitting an unoccluded NPC behind the padlock plane");
+
+    // Opened door clears collision_bvh() itself (for projectiles, splash, camera, audio, LOS)
+    // while preserving the walkable floor below.
+    const auto hit_open = world.collision_bvh().Raycast(
+        {0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F);
+    const auto pushbar_hit = world.collision_bvh().Raycast(
+        {0.0F, -0.25F, 4.50F}, {0.0F, 0.0F, -1.0F}, 3.0F);
+    const auto floor_hit = world.collision_bvh().Raycast(
+        {0.0F, 0.0F, 2.05F}, {0.0F, 0.0F, -1.0F}, 5.0F);
+    Check(!hit_open.has_value() && !pushbar_hit.has_value() && floor_hit.has_value() &&
+              std::fabs(floor_hit->distance - 1.60F) < 0.05F,
+        "Opened MallDoor clears active collision_bvh() doorway & push-bar caps while preserving floor");
+
+    // Walking forward through the opened doorway from y = -4.0 carries the player past y = +1.0
+    // while staying inside the [-10, +10] test floor (6 * 0.032s * 40 m/s ~= 7.7m -> y ~= +3.7).
+    for (int i = 0; i < 6; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y > 1.0F && session.character.position.y < 8.0F &&
+              session.character.grounded,
+        "Player with kMissionPlayerColliderRadius=1.6F walks cleanly through opened MallDoor");
+
+    const TacticalWorldSnapshot snap = world.CaptureCheckpoint(session);
+    const auto blob = Access::EncodeTacticalWorldSnapshotBlob(snap);
+    Check(blob.has_value() && blob->size() > 8U,
+        "Opened MallDoor snapshot serializes with door state trailer");
+    if (blob && blob->size() > 8U)
+    {
+        TacticalWorldSnapshot decoded = snap;
+        decoded.opened_door_mask = 0U;
+        Check(Access::ApplyTacticalWorldSnapshotBlob(*blob, decoded) &&
+                  decoded.opened_door_mask == 1U,
+            "Opened MallDoor snapshot trailer round-trips opened_door_mask");
+
+        const std::span<const std::byte> legacy_blob{blob->data(), blob->size() - 8U};
+        TacticalWorldSnapshot legacy_decoded = snap;
+        legacy_decoded.opened_door_mask = 1U;
+        Check(Access::ApplyTacticalWorldSnapshotBlob(legacy_blob, legacy_decoded) &&
+                  legacy_decoded.opened_door_mask == 0U,
+            "Legacy snapshot without door trailer resets stale opened_door_mask to closed");
+
+        // Malformed 8-byte trailer with wrong magic must fail closed.
+        std::vector<std::byte> bad_trailer = *blob;
+        bad_trailer[bad_trailer.size() - 8U] = std::byte{0x00U};
+        TacticalWorldSnapshot bad_decoded = snap;
+        Check(!Access::ApplyTacticalWorldSnapshotBlob(bad_trailer, bad_decoded),
+            "Malformed non-kDoorStateMagic 8-byte snapshot trailer fails closed");
+
+        // RestoreCheckpoint refreshes active_bvh_: closing restores blocking, opening clears it,
+        // and out-of-range high bits fail closed without mutating live door state.
+        Check(world.RestoreCheckpoint(session, legacy_decoded) &&
+                  world.opened_door_mask() == 0U &&
+                  world.collision_bvh().Raycast({0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                      .has_value(),
+            "RestoreCheckpoint with closed mask re-locks door and restores active collision_bvh()");
+        Check(world.RestoreCheckpoint(session, decoded) &&
+                  world.opened_door_mask() == 1U &&
+                  !world.collision_bvh().Raycast({0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                       .has_value(),
+            "RestoreCheckpoint with opened mask re-opens door and refreshes active collision_bvh()");
+        TacticalWorldSnapshot invalid_mask_snap = decoded;
+        invalid_mask_snap.opened_door_mask = 2U;
+        Check(!world.RestoreCheckpoint(session, invalid_mask_snap) &&
+                  world.opened_door_mask() == 1U,
+            "RestoreCheckpoint rejects out-of-range opened_door_mask bits fail-closed");
+    }
+}
+
+void TestFramedCellPortalsAndInteractDoor()
+{
+    using namespace omega::app;
+
+    // 1. DetectFramedCellPortals positive + negative controls (pure bounds + Darktrim01 enclosure).
+    const std::array<pop_objects::CellSubmeshSummary, 7U> summaries{{
+        // Cell 0: valid framed double door (10.7m wide x 7.9m tall, enclosed by Darktrim01).
+        {.cell_index = 0U, .submesh_index = 0U,
+         .bounds_min = {-5.55F, -0.02F, 1.30F}, .bounds_max = {5.55F, 0.02F, 9.57F},
+         .material_name = "Darktrim01"},
+        {.cell_index = 0U, .submesh_index = 1U,
+         .bounds_min = {-5.35F, 0.00F, 1.50F}, .bounds_max = {5.35F, 0.00F, 9.36F},
+         .material_name = "DoorPanelMat"},
+        // Cell 0 negative: M_FloorTile partition enclosed by Darktrim01 must be ignored.
+        {.cell_index = 0U, .submesh_index = 2U,
+         .bounds_min = {19.95F, -5.10F, 1.25F}, .bounds_max = {20.08F, 5.10F, 7.95F},
+         .material_name = "Darktrim01"},
+        {.cell_index = 0U, .submesh_index = 3U,
+         .bounds_min = {20.00F, -4.90F, 1.40F}, .bounds_max = {20.00F, 4.90F, 7.80F},
+         .material_name = "M_FloorTile"},
+        // Cell 1 negative: unframed leaf (frame in wrong cell 2).
+        {.cell_index = 1U, .submesh_index = 4U,
+         .bounds_min = {-5.35F, 29.99F, 1.50F}, .bounds_max = {5.35F, 30.01F, 9.36F},
+         .material_name = "DoorPanelMat"},
+        {.cell_index = 2U, .submesh_index = 5U,
+         .bounds_min = {-5.55F, 29.98F, 1.30F}, .bounds_max = {5.55F, 30.02F, 9.57F},
+         .material_name = "Darktrim01"},
+        // Cell 1 negative: frame not wider than leaf -> rejected.
+        {.cell_index = 1U, .submesh_index = 6U,
+         .bounds_min = {-5.00F, 29.98F, 1.30F}, .bounds_max = {5.00F, 30.02F, 9.57F},
+         .material_name = "Darktrim01"},
+    }};
+    const auto detected = pop_objects::DetectFramedCellPortals(summaries);
+    Check(detected.size() == 1U && detected[0].leaf_mesh_index == 1U &&
+              (detected[0].portal_id & pop_objects::kFramedCellPortalIdFlag) != 0U &&
+              std::fabs(detected[0].half_span - 5.50F) < 0.05F,
+        "DetectFramedCellPortals admits only same-cell Darktrim01-framed non-FloorTile portals");
+
+    // 2. Build a synthetic COL room with:
+    //    - continuous walkable floor z=0.45 across y=[-16, +12], x=[-10, +10]
+    //    - solid divider wall at y=-6.0 (x in [-10, +10], z=[0.45, 9.5]) with NO south floor check?
+    //      Wait: put a blocking wall at y=-6.0 only on x=[3,10] or across y=-8.0 so wall-piercing fails,
+    //      and test a second framed portal candidate at y=+14.0 with NO floor beyond y=+14.0!
+    //    - portal wall at y=0.0: door leaf x=[-5.35, +5.35], z=[1.50, 9.36]; outer piers & lintel.
+    omega::asset::SpatialMeshIR mesh{};
+    mesh.vertices = {
+        // Floor [-10..10] x [-14..10] at z=0.45 (idx 0..3)
+        {-10.0F, -14.0F, 0.45F}, {10.0F, -14.0F, 0.45F},
+        {10.0F, 10.0F, 0.45F}, {-10.0F, 10.0F, 0.45F},
+        // Door leaf quad at y=0.0, x=[-5.35..5.35], z=[1.50..9.36] (idx 4..7)
+        {-5.35F, 0.0F, 1.50F}, {5.35F, 0.0F, 1.50F},
+        {5.35F, 0.0F, 9.36F}, {-5.35F, 0.0F, 9.36F},
+        // Solid unrelated wall at y=-9.0, x=[-10..10], z=[0.45..9.50] (idx 8..11)
+        {-10.0F, -9.0F, 0.45F}, {10.0F, -9.0F, 0.45F},
+        {10.0F, -9.0F, 9.50F}, {-10.0F, -9.0F, 9.50F},
+        // Exterior facade wall at y=14.0 (NO floor on +Y side!) (idx 12..15)
+        {-5.35F, 14.0F, 1.50F}, {5.35F, 14.0F, 1.50F},
+        {5.35F, 14.0F, 9.36F}, {-5.35F, 14.0F, 9.36F},
+    };
+    mesh.triangles = {
+        {{0U, 1U, 2U}}, {{0U, 2U, 3U}},
+        {{4U, 5U, 6U}}, {{4U, 6U, 7U}},
+        {{8U, 9U, 10U}}, {{8U, 10U, 11U}},
+        {{12U, 13U, 14U}}, {{12U, 14U, 15U}},
+    };
+
+    omega::retail::PopGameObjectsIR pop{};
+    const std::array<float, 9U> id_basis{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.player_spawns.push_back(omega::retail::PopPlayerSpawn{
+        .id = 1U, .name = "START", .position = {0.0F, -3.5F, 2.05F}, .basis_3x3 = id_basis,
+    });
+
+    TacticalGameplaySession session{};
+    TacticalMissionWorld world{};
+    world.InitializeFromPop(pop, std::span<const omega::asset::SpatialMeshIR>{&mesh, 1U},
+        {0.0F, -3.5F, 2.05F}, session);
+
+    const std::array<pop_objects::FramedCellPortalSpec, 2U> candidates{{
+        detected[0],
+        pop_objects::FramedCellPortalSpec{
+            .portal_id = pop_objects::kFramedCellPortalIdFlag | 99U,
+            .leaf_mesh_index = 99U,
+            .center = {0.0F, 14.0F, 5.43F},
+            .axis_u = {1.0F, 0.0F, 0.0F},
+            .normal_n = {0.0F, 1.0F, 0.0F},
+            .half_span = 5.50F,
+            .sill_min_z = 1.50F,
+            .head_max_z = 9.36F,
+        },
+    }};
+    world.RegisterFramedCellPortals(candidates);
+    Check(world.doors().size() == 1U && world.doors()[0].id == detected[0].portal_id &&
+              world.doors()[0].is_interact_door && world.opened_door_mask() == 0U,
+        "RegisterFramedCellPortals admits double-sided walkable portal and rejects single-sided facade");
+
+    // Gunfire must NOT open an interact-only steel door.
+    TacticalStepInput fire{};
+    fire.step_ms = 16U;
+    fire.fire_pressed = true;
+    const TacticalWorldStepResult fire_res =
+        world.StepWorld(session, fire, {0.0F, 1.0F, 0.0F}, false);
+    Check(!fire_res.door_opened && world.opened_door_mask() == 0U,
+        "Gunfire does not open I_Door framed cell portal");
+
+    // Wall-piercing interact from behind y=-9.0 wall must NOT open door at y=0.0.
+    {
+        TacticalGameplaySession behind_wall = session;
+        behind_wall.character.position = {0.0F, -11.5F, 2.05F};
+        behind_wall.character.velocity = {};
+        TacticalStepInput interact_blocked{};
+        interact_blocked.step_ms = 16U;
+        interact_blocked.interact_pressed = true;
+        const TacticalWorldStepResult blocked_res =
+            world.StepWorld(behind_wall, interact_blocked, {0.0F, 1.0F, 0.0F}, false);
+        Check(!blocked_res.door_opened && world.opened_door_mask() == 0U,
+            "Interact behind solid wall does not pierce to open framed cell portal");
+    }
+
+    // Locked door blocks walk-through before interaction.
+    TacticalStepInput walk{};
+    walk.step_ms = 32U;
+    walk.move_forward = 1.0F;
+    for (int i = 0; i < 12; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y < -0.5F,
+        "Locked framed cell portal physically blocks kMissionPlayerColliderRadius=1.6F passage");
+
+    // Out-of-reach interact (> 5.5m) must NOT open.
+    {
+        TacticalGameplaySession far_away = session;
+        far_away.character.position = {0.0F, -6.2F, 2.05F};
+        far_away.character.velocity = {};
+        TacticalStepInput interact_far{};
+        interact_far.step_ms = 16U;
+        interact_far.interact_pressed = true;
+        const TacticalWorldStepResult far_res =
+            world.StepWorld(far_away, interact_far, {0.0F, 1.0F, 0.0F}, false);
+        Check(!far_res.door_opened && world.opened_door_mask() == 0U,
+            "Out-of-reach interact does not open framed cell portal");
+    }
+
+    // In-reach interact opens the door, clears BVH, preserves floor, and allows passage.
+    session.character.position = {0.0F, -3.5F, 2.05F};
+    TacticalStepInput interact{};
+    interact.step_ms = 16U;
+    interact.interact_pressed = true;
+    const TacticalWorldStepResult open_res =
+        world.StepWorld(session, interact, {0.0F, 1.0F, 0.0F}, false);
+    Check(open_res.door_opened && open_res.opened_door_id == detected[0].portal_id &&
+              world.opened_door_mask() == 1U && world.IsDoorObjectOpened(detected[0].portal_id),
+        "In-reach interact opens framed cell portal and sets opened_door_mask");
+
+    const auto hit_open = world.collision_bvh().Raycast(
+        {0.0F, -3.5F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F);
+    const auto floor_hit = world.collision_bvh().Raycast(
+        {0.0F, 0.0F, 2.05F}, {0.0F, 0.0F, -1.0F}, 5.0F);
+    Check(!hit_open.has_value() && floor_hit.has_value() &&
+              std::fabs(floor_hit->distance - 1.60F) < 0.05F,
+        "Opened framed cell portal clears active collision_bvh() while preserving threshold floor");
+
+    for (int i = 0; i < 6; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y > 1.0F && session.character.position.y < 8.0F &&
+              session.character.grounded,
+        "Player with kMissionPlayerColliderRadius=1.6F walks cleanly through opened framed cell portal");
+
+    // Checkpoint round-trip re-locks and re-opens framed cell portal cleanly.
+    const TacticalWorldSnapshot open_snap = world.CaptureCheckpoint(session);
+    TacticalWorldSnapshot closed_snap = open_snap;
+    closed_snap.opened_door_mask = 0U;
+    Check(world.RestoreCheckpoint(session, closed_snap) && world.opened_door_mask() == 0U &&
+              world.collision_bvh().Raycast({0.0F, -3.5F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                  .has_value(),
+        "RestoreCheckpoint re-locks framed cell portal in active collision_bvh()");
+    Check(world.RestoreCheckpoint(session, open_snap) && world.opened_door_mask() == 1U &&
+              !world.collision_bvh().Raycast({0.0F, -3.5F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                   .has_value(),
+        "RestoreCheckpoint re-opens framed cell portal in active collision_bvh()");
+}
 
 int main()
 {
@@ -18555,6 +20900,7 @@ int main()
         TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
         TestNonSandboxCaptionStripClearedOnLevelSwitch(work_dir);
         TestNonSandboxPopAtmosphereAndWorldWiring(work_dir);
+        TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(settings, work_dir);
         TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(settings, work_dir);
         TestNonSandboxVumBlendSplitIsoSkmActorAndSpatialSndEmitters(settings, work_dir);
         TestNonSandboxSubtractiveFogVariantsAndClipSwitching(settings, work_dir);
@@ -18567,6 +20913,13 @@ int main()
         TestWave29AuthenticHudAlphaOverlayArmorDangerAndSeamlessCreateAgent(settings, work_dir);
         TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(settings, work_dir);
         TestWave30LowAlphaConePreservationAndIpcaPreviewSeam(settings, work_dir);
+        TestCreateAgentFraming();
+        TestMountedWristAttachment();
+        TestSupportHand();
+        TestMountedDrawBudget();
+        TestPopLevelObjectsAndAclPvs();
+        TestNonSandboxDestructibleMallDoor();
+        TestFramedCellPortalsAndInteractDoor();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);

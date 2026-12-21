@@ -208,7 +208,7 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
                 line.AppendU32(slot.player_health);
                 line.Append(" AMMO:");
                 line.AppendU32(slot.player_ammo);
-                if (!slot.agent_name.empty())
+                if (!slot.agent_name.empty() && slot.agent_name != slot.label)
                 {
                     line.Append(" | ");
                     line.Append(slot.agent_name);
@@ -329,7 +329,7 @@ inline void RasterizePcSaveSlotsPanelRgba8(const PcSaveSlotsRenderData& data,
             line.AppendU32(slot.player_health);
             line.Append(" AMMO:");
             line.AppendU32(slot.player_ammo);
-            if (!slot.agent_name.empty())
+            if (!slot.agent_name.empty() && slot.agent_name != slot.label)
             {
                 line.Append(" | ");
                 line.Append(slot.agent_name);

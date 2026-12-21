@@ -59,6 +59,7 @@ struct PcDebriefSummary
     std::string_view agency_rank_label{};
     std::string_view campaign_progress_line{};
     std::string_view best_time_label{};
+    std::string_view offline_callsign{};
     std::span<const std::string_view> completed_objectives{};
     std::span<const std::string_view> failed_objectives{};
     std::string_view agency_medals_line{};
@@ -263,6 +264,13 @@ struct DebriefRating
     if (total_score >= 50U)
         return DebriefRating{'B', total_score, accuracy_pct, "AGENT CLEARED"};
     return DebriefRating{'C', total_score, accuracy_pct, "MISSION LOGGED"};
+}
+
+// Cumulative armor and health lost, including damage before a refill.
+inline void AppendDamagePoints(ipca_ui::StackText& out, const std::uint32_t points) noexcept
+{
+    out.AppendU32(points);
+    out.Append(" PTS");
 }
 
 inline void AppendDurationMs(ipca_ui::StackText& out, const std::uint32_t ms) noexcept
@@ -501,7 +509,8 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
         ps2_white, true, ps2_glow, 340.0F);
 
     const bool is_new_record =
-        data.elapsed_ms > 0U && (data.best_time_ms == 0U || data.elapsed_ms <= data.best_time_ms);
+        data.offline_callsign.empty() && data.elapsed_ms > 0U &&
+        (data.best_time_ms == 0U || data.elapsed_ms <= data.best_time_ms);
     const std::string_view status_hdr = is_new_record ? "OPS COMPLETE // NEW RECORD" : "OPS COMPLETE";
     const float sh_w = std::min(220.0F, measure_txt(status_hdr, 9.0F));
     DrawVanillaBitmapTextRgba8(s, data.vanilla_font, status_hdr, 602.0F - sh_w, 29.0F, 9.0F,
@@ -723,17 +732,8 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
             draw_bar_row(204.0F, "HOSTILES NEUTRALIZED", npc_val.View(), npc_frac, ps2_white, ps2_ice);
 
             StackText dmg_val;
-            dmg_val.AppendU32(data.damage_taken);
-            dmg_val.Append(" HP");
+            AppendDamagePoints(dmg_val, data.damage_taken);
             const bool untouched = data.damage_taken == 0U;
-            const float integrity_frac =
-                1.0F - static_cast<float>(std::min(data.damage_taken, 100U)) / 100.0F;
-            const Rgba8 dmg_col = untouched
-                ? ps2_green
-                : (data.damage_taken <= 40U ? ps2_armor : ps2_life);
-            draw_bar_row(238.0F, "DAMAGE TAKEN", dmg_val.View(), integrity_frac,
-                untouched ? ps2_green : ps2_white, dmg_col);
-
             const auto draw_kv_row = [&](const float ry, const std::string_view label,
                                          const std::string_view val, const Rgba8 val_col) noexcept {
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label, kLx + 4.0F, ry, 8.5F,
@@ -743,17 +743,26 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
                     val_col, true, {0U, 0U, 0U, 0U}, 166.0F);
             };
 
+            draw_kv_row(238.0F, "DAMAGE TAKEN", dmg_val.View(),
+                untouched ? ps2_green : (data.damage_taken <= 40U ? ps2_armor : ps2_life));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "ARMOR + HEALTH", kLx + 4.0F,
+                252.0F, 7.5F, ps2_muted, true, {0U, 0U, 0U, 0U}, kLr - kLx);
+
             StackText best_str;
-            if (!data.best_time_label.empty())
+            if (!data.offline_callsign.empty())
+                best_str.Append(data.offline_callsign);
+            else if (!data.best_time_label.empty())
                 best_str.Append(data.best_time_label);
             else if (data.best_time_ms > 0U)
                 AppendDurationMs(best_str, data.best_time_ms);
             else
                 best_str.Append("--:--.--");
-            draw_kv_row(274.0F, "BEST SOLO TIME", best_str.View(), ps2_ice);
+            draw_kv_row(274.0F, data.offline_callsign.empty() ? "BEST SOLO TIME" : "AGENT",
+                best_str.View(), ps2_ice);
 
             draw_kv_row(298.0F, "RECORD STATUS",
-                is_new_record ? "NEW AGENCY RECORD" : "TIME LOGGED",
+                !data.offline_callsign.empty() ? "OFFLINE" :
+                    (is_new_record ? "NEW AGENCY RECORD" : "TIME LOGGED"),
                 is_new_record ? ps2_gold : ps2_silver);
 
             const std::string_view contact_note = untouched
@@ -1043,8 +1052,17 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         {
             subtitle.Append("CLASSIFIED OPERATION");
         }
-        DrawIpcaTextRgba8(s, subtitle.View(), 42.0F, 50.5F, 9.0F, p.cyan_bright, 0.15F, false,
-            {0U, 0U, 0U, 0U}, 362.0F);
+        // Keep the mission name intact beside the tabs. Drop the redundant
+        // sector prefix and internal code before reducing the text height.
+        auto label = subtitle.View();
+        constexpr float label_width = 362.0F;
+        if (!data.location_label.empty() && MeasureIpcaTextWidth(label, 9.0F, 0.15F) > label_width)
+            label = data.location_label;
+        const float measured = MeasureIpcaTextWidth(label, 9.0F, 0.15F);
+        const float label_height = measured > label_width
+            ? std::max(6.0F, 9.0F * label_width / measured) : 9.0F;
+        DrawIpcaTextRgba8(s, label, 42.0F, 50.5F + (9.0F - label_height) * 0.5F,
+            label_height, p.cyan_bright, 0.15F, false, {0U, 0U, 0U, 0U}, label_width);
 
         // Interactive 01 COMPLETED / 02 FAILED tab pills inside header right band.
         const auto draw_tab_pill = [&](const float tx, const float tw, const std::string_view lbl,
@@ -1091,20 +1109,26 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         DrawLineAa(s, kTx + 196.0F, kTy + 7.0F, kTx + 196.0F, kTy + kTh - 7.0F, 1.0F,
             WithAlpha(ui_border, 150U));
 
-        DrawIpcaTextRgba8(s, "BEST TIME", kTx + 210.0F, kTy + 5.5F, 7.5F,
+        const bool offline = !data.offline_callsign.empty();
+        DrawIpcaTextRgba8(s, offline ? "AGENT" : "BEST TIME", kTx + 210.0F, kTy + 5.5F, 7.5F,
             ui_muted, 0.14F, false, {0U, 0U, 0U, 0U}, 170.0F);
         StackText best_str;
-        if (!data.best_time_label.empty())
+        if (offline)
+            best_str.Append(data.offline_callsign);
+        else if (!data.best_time_label.empty())
             best_str.Append(data.best_time_label);
         else if (data.best_time_ms > 0U)
             pc_debrief_detail::AppendDurationMs(best_str, data.best_time_ms);
         else
             best_str.Append("--:--.--");
-        DrawIpcaTextRgba8(s, best_str.View(), kTx + 210.0F, kTy + 17.0F, 12.5F,
+        const float name_width = ipca_ui::MeasureIpcaTextWidth(best_str.View(), 12.5F, 0.14F);
+        const float label_height = offline && name_width > 198.0F ? 12.5F * 198.0F / name_width : 12.5F;
+        DrawIpcaTextRgba8(s, best_str.View(), kTx + 210.0F, kTy + 17.0F, label_height,
             ui_accent, 0.14F, false, {0U, 0U, 0U, 0U}, 198.0F);
 
         const bool is_new_record =
-            data.elapsed_ms > 0U && (data.best_time_ms == 0U || data.elapsed_ms <= data.best_time_ms);
+            data.offline_callsign.empty() && data.elapsed_ms > 0U &&
+        (data.best_time_ms == 0U || data.elapsed_ms <= data.best_time_ms);
         const Rgba8 badge_fill = is_new_record
             ? (hc ? Rgba8{40U, 40U, 0U, 245U} : Rgba8{56U, 46U, 16U, 224U})
             : (hc ? Rgba8{16U, 16U, 16U, 240U} : Rgba8{14U, 34U, 54U, 220U});
@@ -1112,7 +1136,7 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         FillRoundedRectAa(s, kTx + 422.0F, kTy + 8.0F, 136.0F, 20.0F, 3.0F,
             badge_fill, badge_border, 1.1F);
         pc_debrief_detail::DrawCenteredText(s,
-            is_new_record ? "NEW RECORD" : "TIME LOGGED",
+            offline ? "OFFLINE" : (is_new_record ? "NEW RECORD" : "TIME LOGGED"),
             kTx + 490.0F, kTy + 13.5F, 8.5F, is_new_record ? ui_gold : ui_accent,
             0.14F, false, {0U, 0U, 0U, 0U}, false, {}, 126.0F);
     }
@@ -1318,16 +1342,12 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
             accent, 0.15F, false, {0U, 0U, 0U, 0U}, 166.0F);
 
         StackText dmg_val;
-        dmg_val.AppendU32(data.damage_taken);
-        dmg_val.Append(" HP");
+        pc_debrief_detail::AppendDamagePoints(dmg_val, data.damage_taken);
         DrawIpcaTextRgba8(s, dmg_val.View(), cx + 12.0F, cy + 27.0F, 16.0F,
             untouched ? p.green_ok : ui_ink, 0.12F, true, {0U, 0U, 0U, 0U}, 166.0F);
 
-        // Integrity remaining gauge (full green when 0 damage taken).
-        const float integrity_frac =
-            1.0F - static_cast<float>(std::min(data.damage_taken, 100U)) / 100.0F;
-        DrawAngledParallelogramBarAa(s, cx + 12.0F, cy + 54.0F, 156.0F, 9.0F, 6.0F, integrity_frac,
-            accent, bar_track, WithAlpha(accent, 195U));
+        DrawIpcaTextRgba8(s, "ARMOR + HEALTH", cx + 12.0F, cy + 54.0F, 8.5F,
+            ui_accent, 0.12F, false, {0U, 0U, 0U, 0U}, 166.0F);
 
         const std::string_view dmg_note = untouched
             ? "UNTOUCHED // GHOST"
@@ -1344,7 +1364,8 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         constexpr float rw = 164.0F;
         constexpr float rh = 230.0F;
         constexpr float mcx = rx + rw * 0.5F;
-        constexpr float mcy = 224.0F;
+        const bool slot_medals = !data.offline_callsign.empty() && !data.agency_medals_line.empty();
+        const float mcy = slot_medals ? 214.0F : 224.0F;
 
         Rgba8 rank_col = p.amber_warn;
         if (rating.rank_letter == 'S')
@@ -1402,22 +1423,36 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         const std::string_view rank_title = !data.agency_rank_label.empty()
             ? data.agency_rank_label
             : rating.designation;
-        pc_debrief_detail::DrawCenteredText(s, rank_title, mcx, 289.0F, 9.0F,
+        pc_debrief_detail::DrawCenteredText(s, rank_title, mcx, slot_medals ? 278.0F : 289.0F, 9.0F,
             rank_col, 0.13F, false, {0U, 0U, 0U, 0U}, false, {}, rw - 14.0F);
 
-        FillRoundedRectAa(s, rx + 12.0F, 309.0F, rw - 24.0F, 22.0F, 3.0F,
+        const float score_y = slot_medals ? 296.0F : 309.0F;
+        FillRoundedRectAa(s, rx + 12.0F, score_y, rw - 24.0F, 22.0F, 3.0F,
             ui_row_bg, WithAlpha(rank_col, 185U), 1.0F);
         StackText score_txt;
         score_txt.Append("RATING ");
         score_txt.AppendU32(rating.score);
         score_txt.Append(" / 100");
-        pc_debrief_detail::DrawCenteredText(s, score_txt.View(), mcx, 315.5F, 8.5F,
+        pc_debrief_detail::DrawCenteredText(s, score_txt.View(), mcx, score_y + 6.5F, 8.5F,
             ui_ink, 0.12F, false, {0U, 0U, 0U, 0U}, false, {}, rw - 30.0F);
 
         const std::string_view badge_footer = !data.campaign_progress_line.empty()
             ? data.campaign_progress_line
             : std::string_view{"IPCA VERIFIED"};
-        if (data.agency_medals_line.empty())
+        if (slot_medals)
+        {
+            // The slot has no campaign line. Give medal names two full
+            // rows instead of squeezing three labels against the border.
+            const auto medals = ipca_ui::MeasureIpcaTextWidth(
+                data.agency_medals_line, 7.5F, 0.08F) <= rw - 20.0F
+                ? pc_debrief_detail::MedalsLineSplit{data.agency_medals_line, {}}
+                : pc_debrief_detail::SplitMedalsLineTwoRows(data.agency_medals_line);
+            pc_debrief_detail::DrawCenteredIpcaFitted(s, medals.first, mcx,
+                medals.second.empty() ? 330.0F : 325.0F, 7.5F, ui_gold, rw - 20.0F, 0.08F);
+            pc_debrief_detail::DrawCenteredIpcaFitted(s, medals.second, mcx,
+                339.0F, 7.5F, ui_gold, rw - 20.0F, 0.08F);
+        }
+        else if (data.agency_medals_line.empty())
         {
             pc_debrief_detail::DrawCenteredIpcaFitted(s, badge_footer, mcx, 339.5F, 7.5F,
                 !data.campaign_progress_line.empty() ? ui_accent : ui_muted,

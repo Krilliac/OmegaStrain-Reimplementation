@@ -1104,11 +1104,13 @@ using omega::retail::RetailStringTableIR;
 // Missing font/atlas exercises the text pass's existing fail-soft path.
 [[nodiscard]] FrontEndScreenBundle MakeGuiTextBundle(
     const FrontEndScreenKey key, std::vector<FrontendWidgetIR> widgets,
-    RetailStringTableIR strings = {}, const bool provide_font = true)
+    RetailStringTableIR strings = {}, const bool provide_font = true,
+    std::vector<FrontendVisualNodeIR> visuals = {})
 {
     FrontendVisualNodeIR root_visual = MakeQuad("ROOT_root", 320.0F, 224.0F,
         FrontendColorRgba8IR{.red = 20U, .green = 40U, .blue = 60U,
             .alpha = 255U});
+    root_visual.children = std::move(visuals);
     omega::asset::FrontendVisualDocumentIR document{
         .root = std::move(root_visual)};
     auto scope = FrontEndScreenBundleTestAccess::MakeScope(std::move(document),
@@ -1164,6 +1166,146 @@ using omega::retail::RetailStringTableIR;
         std::move(strings), provide_font);
 }
 // Project-owned display labels use synthetic text, never claimed retail bytes.
+void CheckCreationControllerMarkers()
+{
+    const FrontendColorRgba8IR red{255U, 0U, 0U, 255U};
+    const FrontendColorRgba8IR green{0U, 255U, 0U, 255U};
+    const auto make_group = [&](const std::string& id, bool shoulders) {
+        auto group = MakeQuad(id, 1.0F, 1.0F, green);
+        group.triangles.clear();
+        auto marker = MakeQuad("center", 4.0F, 4.0F, green);
+        marker.texture_member = "Bracket.TDX";
+        group.children.push_back(marker);
+        auto right = MakeQuad("right", 4.0F, 4.0F, red);
+        right.transform_values[9] = 60.0F;
+        right.texture_member = shoulders ? "R1_test.tdx" : "triangle.tdx";
+        group.children.push_back(right);
+        if (shoulders)
+        {
+            auto left = MakeQuad("left", 4.0F, 4.0F, red);
+            left.transform_values[9] = -60.0F;
+            left.texture_member = "L1_test.tdx";
+            group.children.push_back(left);
+        }
+        return group;
+    };
+    const auto fixture = [&](FrontEndScreenKey key) {
+        auto root = MakeWidget("ROOT");
+        auto visual = MakeQuad("ROOT_root", 320.0F, 224.0F, {0U, 0U, 64U, 255U});
+        FrontEndVisualScope::ResourceSet resources{"ROOT_root"};
+        visual.children.push_back(make_group("UNBOUND", true));
+        for (int i = 0; i < 8; ++i)
+        {
+            const auto id = "ROW" + std::to_string(i);
+            resources.insert(id);
+            auto row = MakeWidget(id);
+            row.kind = FrontendWidgetKind::Button;
+            row.visible = i != 5;
+            row.enabled = i != 6;
+            row.rectangle = {-270.0F, 154.0F - 40.0F * static_cast<float>(i), 100.0F, 20.0F};
+            row.binding->transform_values[9] = -210.0F;
+            row.binding->transform_values[0] = i < 2 ? 1.0F : 0.75F;
+            if (i == 7)
+                row.rectangle.left = std::numeric_limits<float>::quiet_NaN();
+            auto group = make_group(id, i < 2);
+            if (i == 0)
+            {
+                // This marker has its own hidden widget. A parent focus
+                // must not revive it via the unclaimed-template fallback.
+                auto independent = MakeWidget("INDEPENDENT");
+                independent.visible = false;
+                resources.insert(independent.identifier);
+                auto hidden = MakeQuad(independent.identifier, 4.0F, 4.0F, red);
+                hidden.texture_member = "L1_hidden.tdx";
+                hidden.transform_values[9] = 30.0F;
+                row.children.push_back(std::move(independent));
+                group.children.push_back(std::move(hidden));
+            }
+            root.children.push_back(std::move(row));
+            group.transform_values[9] = -210.0F;
+            visual.children.push_back(std::move(group));
+        }
+        auto header = MakeQuad("legend", 5.0F, 5.0F, red);
+        header.texture_member = "L1_header.tdx";
+        header.transform_values[9] = 180.0F;
+        visual.children.push_back(header);
+        FrontEndScreenBundle::VisualScopeMap scopes;
+        scopes.emplace("TITLE", FrontEndScreenBundleTestAccess::MakeScope(
+            omega::asset::FrontendVisualDocumentIR{.root = std::move(visual)},
+            std::move(resources), FrontEndVisualScope::TextureMap{}));
+        return FrontEndScreenBundleTestAccess::MakeBundle(key,
+            omega::asset::FrontendWidgetDocumentIR{.root = std::move(root)},
+            "TITLE", std::move(scopes), RetailFrontEndPresentationCapabilityTestAccess::Make(true));
+    };
+    const auto creation = fixture(FrontEndScreenKey::CreateAgent);
+    const auto baseline = ComposeRetailFrontEndFrame(creation, {}, nullptr, "MISSING");
+    Check(baseline && Pixel(*baseline, 500U, 224U)[0] == 255U &&
+              Pixel(*baseline, 320U, 224U)[1] == 0U,
+        "unclaimed templates stay hidden while standalone legend art remains");
+    if (!baseline)
+        return;
+    for (std::uint32_t i = 0; i < 8U; ++i)
+    {
+        const auto frame = ComposeRetailFrontEndFrame(
+            creation, {}, nullptr, "ROW" + std::to_string(i));
+        bool matches = frame.has_value();
+        if (frame)
+        {
+            for (std::uint32_t row = 0; row < 8U; ++row)
+            {
+                const auto y = 80U + 40U * row;
+                const bool selected = i == row && row < 5U;
+                matches &= (Pixel(*frame, 100U, y)[1] == 255U) == selected;
+                matches &= (Pixel(*frame, row < 2U ? 160U : 145U, y)[0] == 255U) == selected;
+                matches &= (Pixel(*frame, 40U, y)[0] == 255U) == (selected && row < 2U);
+            }
+            matches &= Pixel(*frame, 130U, 80U)[0] == 0U;
+            if (i >= 5U)
+                matches &= frame->pixels == baseline->pixels;
+        }
+        Check(matches, "only the selected visible and enabled row draws its own controller markers");
+    }
+    const auto title = fixture(FrontEndScreenKey::Title);
+    const auto neutral = ComposeRetailFrontEndFrame(title);
+    const auto selected = ComposeRetailFrontEndFrame(title, {}, nullptr, "ROW0");
+    Check(neutral && selected && neutral->pixels == selected->pixels,
+        "other screens retain authored marker placement");
+}
+
+void CheckCreationKeyboardLegend()
+{
+    const FrontendColorRgba8IR color{255U, 20U, 25U, 255U};
+    auto shoulder = MakeQuad("left", 80.0F, 30.0F, color);
+    shoulder.texture_member = "l1_test.tdx";
+    auto footer = MakeQuad("ButtonSquare", 40.0F, 30.0F, color);
+    auto bracket = MakeQuad("bracket", 44.0F, 28.0F, color);
+    bracket.texture_member = "BRACKET.TDX";
+    auto unrelated = MakeQuad("keep", 8.0F, 8.0F, color);
+    unrelated.texture_member = "L10_test.tdx";
+    auto caption = MakePcLabelRow();
+    caption.kind = FrontendWidgetKind::Text;
+    caption.text_reference = "$SAVE";
+    RetailStringTableIR strings;
+    strings.entries.push_back({.key = "save", .value = "Save"});
+    const auto fixture = [&](FrontEndScreenKey key) {
+        return MakeGuiTextBundle(key, {caption}, strings, true, {shoulder, footer, bracket, unrelated});
+    };
+    const auto create = fixture(FrontEndScreenKey::CreateAgent);
+    RetailFrontEndFrameDiagnostics pc{}, original{}, title{};
+    const auto raw = ComposeRetailFrontEndFrame(create, {}, &original, {}, 0U, {}, {}, false);
+    const auto adapted = ComposeRetailFrontEndFrame(create, {}, &pc, {}, 0U, {}, {}, true);
+    const auto other = ComposeRetailFrontEndFrame(
+        fixture(FrontEndScreenKey::Title), {}, &title, {}, 0U, {}, {}, true);
+    const auto again = ComposeRetailFrontEndFrame(create, {}, nullptr, {}, 0U, {}, {}, false);
+    Check(raw && adapted && other && again && raw->pixels == again->pixels &&
+              original.ie_triangles_emitted == 10U && pc.ie_triangles_emitted == 4U &&
+              title.ie_triangles_emitted == original.ie_triangles_emitted,
+        "only adapted creation hides shoulder and footer art, preserving other quads");
+    Check(original.glyph_quads_emitted == 4U && pc.glyph_quads_emitted == 8U &&
+              title.glyph_quads_emitted == 7U && pc.text_layouts_failed == 0U,
+        "creation Save shows a single F4 hint and other screens retain their own binding");
+}
+
 void CheckPcProfileLabels()
 {
     const std::array<std::string_view, 1U> labels{"PC A"};
@@ -2968,7 +3110,11 @@ int main(int argc, char** argv)
     if (group.empty() || group == "--backdrops")
         CheckSharedBackdrops();
     if (group.empty() || group == "--pc-labels")
+    {
         CheckPcProfileLabels();
+        CheckCreationKeyboardLegend();
+        CheckCreationControllerMarkers();
+    }
 
     if (failures != 0)
     {

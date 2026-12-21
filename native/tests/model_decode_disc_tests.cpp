@@ -15,6 +15,7 @@
 #include "omega/retail/skm_visual_mesh_decoder.h"
 #include "omega/vfs/virtual_file_system.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +113,9 @@ struct Totals
 {
     std::uint64_t skm_decoded = 0U;
     std::uint64_t skm_tris = 0U;
+    std::uint64_t skm_uv_raw_256_endpoint = 0U;
+    std::uint64_t skm_uv_raw_4096_endpoint = 0U;
+    std::uint64_t skm_uv_near_unit_span = 0U;
     std::uint64_t skl_decoded = 0U;
     std::uint64_t skel_decoded = 0U;
     std::uint64_t bon_decoded = 0U;
@@ -150,6 +154,15 @@ struct Walker
                 ++totals.errors;
                 return;
             }
+            if (res->uvs.size() != res->vertex_count || res->triangle_indices.empty())
+            {
+                ++totals.errors;
+                return;
+            }
+            float min_u = std::numeric_limits<float>::infinity();
+            float min_v = min_u;
+            float max_u = -min_u;
+            float max_v = -min_v;
             for (const std::uint32_t idx : res->triangle_indices)
             {
                 if (idx >= res->vertex_count)
@@ -157,7 +170,29 @@ struct Walker
                     ++totals.errors;
                     return;
                 }
+                const auto [u, v] = res->uvs[idx];
+                if (!std::isfinite(u) || !std::isfinite(v))
+                {
+                    ++totals.errors;
+                    return;
+                }
+                min_u = std::min(min_u, u);
+                max_u = std::max(max_u, u);
+                min_v = std::min(min_v, v);
+                max_v = std::max(max_v, v);
             }
+            // Count once per mesh. Tiled materials are valid, so these are
+            // observations rather than bounds on any individual coordinate.
+            // Report the two candidate endpoints in original fixed-point
+            // steps and the span in normalized units. Binary scaling is exact.
+            const float raw_u = max_u / retail::kSkmUvFixedScale;
+            const float raw_v = max_v / retail::kSkmUvFixedScale;
+            if (raw_u == 256.0F || raw_v == 256.0F)
+                ++totals.skm_uv_raw_256_endpoint;
+            if (raw_u == 4096.0F || raw_v == 4096.0F)
+                ++totals.skm_uv_raw_4096_endpoint;
+            if (std::abs(std::max(max_u - min_u, max_v - min_v) - 1.0F) <= 0.0625F)
+                ++totals.skm_uv_near_unit_span;
             ++totals.skm_decoded;
             totals.skm_tris += res->triangle_count;
             return;
@@ -346,6 +381,9 @@ int main()
     std::cout << "SUMMARY model_decode_disc_tests: scopes=" << scopes
               << " skm_decoded=" << Shown(totals.skm_decoded)
               << " skm_tris=" << Shown(totals.skm_tris)
+              << " skm_uv_raw_256_endpoint=" << Shown(totals.skm_uv_raw_256_endpoint)
+              << " skm_uv_raw_4096_endpoint=" << Shown(totals.skm_uv_raw_4096_endpoint)
+              << " skm_uv_near_unit_span=" << Shown(totals.skm_uv_near_unit_span)
               << " skl_decoded=" << Shown(totals.skl_decoded)
               << " skel_decoded=" << Shown(totals.skel_decoded)
               << " bon_decoded=" << Shown(totals.bon_decoded)

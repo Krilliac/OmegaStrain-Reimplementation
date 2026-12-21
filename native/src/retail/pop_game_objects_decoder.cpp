@@ -63,6 +63,45 @@ constexpr std::size_t kSndTrailerBytes = 8U;
 constexpr std::uint32_t kMaximumSoundEmitterLinks = 64U;
 constexpr std::size_t kSkyPrefixBytes = 8U;
 constexpr std::size_t kSkyPayloadBytes = 16U;
+constexpr std::size_t kGobPrefixBytes = 12U;
+constexpr std::uint32_t kGobMaxKind = 6U;
+constexpr std::uint32_t kGobMaxLevelId = 64U;
+constexpr std::uint32_t kGobSeparatorWord = 0xFFFFFF00U;
+constexpr std::size_t kGobTransformBytes = 48U;
+constexpr std::uint32_t kGobMaxLinks = 64U;
+constexpr std::uint32_t kGobMaxKeyframes = 256U;
+constexpr std::size_t kGobKeyframeBytes = 28U;
+constexpr std::uint32_t kAclMaxPairsPerEntry = 4096U;
+
+struct GobObjectLayout
+{
+    std::uint32_t kind = 0U;
+    std::uint32_t level_id = 0U;
+    std::uint32_t object_id = 0U;
+    std::size_t name_offset = 0U;
+    std::size_t name_length = 0U;
+    std::size_t secondary_name_offset = 0U;
+    std::size_t secondary_name_length = 0U;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    std::size_t links_offset = 0U;
+    std::uint32_t link_count = 0U;
+    std::size_t extra_links_offset = 0U;
+    std::uint32_t extra_link_count = 0U;
+    std::uint32_t anim_flags = 0U;
+    float anim_param0 = 0.0F;
+    float anim_param1 = 0.0F;
+    std::size_t keyframes_offset = 0U;
+    std::uint32_t keyframe_count = 0U;
+    std::size_t attached_links_offset = 0U;
+    std::uint32_t attached_link_count = 0U;
+};
+
+struct AclEntryLayout
+{
+    std::size_t zones_offset = 0U;
+    std::uint32_t pair_count = 0U;
+};
 
 struct NpcLayout
 {
@@ -119,6 +158,8 @@ struct SkyDescriptorLayout
 
 struct PopLayout
 {
+    std::vector<GobObjectLayout> game_objects;
+    std::vector<AclEntryLayout> acl_entries;
     std::vector<NpcLayout> npc_spawns;
     std::vector<NavNodeLayout> nav_nodes;
     std::vector<PlayerSpawnLayout> player_spawns;
@@ -131,6 +172,8 @@ struct PopLayout
     std::vector<PopInstanceLink> instance_links;
     std::vector<SoundEmitterLayout> sound_emitters;
     std::vector<SkyDescriptorLayout> skies;
+    std::uint32_t gob_section_count = 0U;
+    std::uint32_t acl_section_count = 0U;
     std::uint32_t npc_section_count = 0U;
     std::uint32_t nav_node_count = 0U;
     std::uint32_t hotbox_count = 0U;
@@ -311,6 +354,29 @@ struct SectionBodyView
     const auto end_offset = FindTagFrom(pop_bytes, body_begin, end_tag);
     const std::size_t body_end =
         end_offset && *end_offset >= body_begin ? *end_offset : pop_bytes.size();
+    return SectionBodyView{
+        .begin = body_begin,
+        .body = pop_bytes.subspan(body_begin, body_end - body_begin),
+    };
+}
+
+[[nodiscard]] std::optional<SectionBodyView> LocateSectionBodyBeforeAny(
+    const std::span<const std::byte> pop_bytes, const std::string_view start_tag,
+    const std::span<const std::string_view> end_tags) noexcept
+{
+    const auto start_offset = FindTag(pop_bytes, start_tag);
+    if (!start_offset || pop_bytes.size() - *start_offset < 8U)
+        return std::nullopt;
+    const std::size_t body_begin = *start_offset + 8U;
+    std::size_t body_end = pop_bytes.size();
+    for (const std::string_view end_tag : end_tags)
+    {
+        if (const auto end_offset = FindTagFrom(pop_bytes, body_begin, end_tag);
+            end_offset && *end_offset >= body_begin && *end_offset < body_end)
+        {
+            body_end = *end_offset;
+        }
+    }
     return SectionBodyView{
         .begin = body_begin,
         .body = pop_bytes.subspan(body_begin, body_end - body_begin),
@@ -1269,6 +1335,316 @@ struct ParsedNavRecord
     return {};
 }
 
+[[nodiscard]] asset::DecodeResult<void> PreflightGobSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.gob_section_count == 0U)
+        return {};
+    static constexpr std::array<std::string_view, 17U> kEndTags{
+        "SND:", "ACL:", "INL:", "NPC:", "WPN:", "PLR:", "SKY:", "PNT:", "DIR:",
+        "ENV:", "NOD:", "GEN:", "GRP:", "BOX:", "CAM:", "INV:", "BUG:",
+    };
+    const auto section = LocateSectionBodyBeforeAny(pop_bytes, "GOB:", kEndTags);
+    if (!section || section->body.empty())
+        return {};
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    std::size_t cursor = 0U;
+
+    for (std::uint32_t record = 0U; record < layout.gob_section_count; ++record)
+    {
+        const std::size_t record_offset = cursor;
+        if (cursor > body.size() || body.size() - cursor < kGobPrefixBytes)
+            break;
+
+        const auto kind = ReadU32(body, cursor);
+        const auto level_id = ReadU32(body, cursor + 4U);
+        const auto object_id = ReadU32(body, cursor + 8U);
+        if (!kind || !level_id || !object_id || *kind == 0U || *kind > kGobMaxKind ||
+            *level_id == 0U || *level_id > kGobMaxLevelId)
+        {
+            break;
+        }
+
+        const std::size_t name1_offset = cursor + kGobPrefixBytes;
+        const auto name1_length = ReadAsciiNameLength(body, name1_offset, 1U);
+        if (!name1_length)
+            break;
+        const std::size_t aligned_name1 = Align4(*name1_length + 1U);
+        if (aligned_name1 > body.size() - name1_offset)
+            break;
+        std::size_t q = name1_offset + aligned_name1;
+
+        std::size_t name2_offset = 0U;
+        std::size_t name2_length = 0U;
+        const auto sep_or_pad = ReadU32(body, q);
+        if (!sep_or_pad)
+            break;
+        if (*sep_or_pad == kGobSeparatorWord)
+        {
+            q += 4U;
+        }
+        else if (*sep_or_pad == 0U && ReadU32(body, q + 4U) == kGobSeparatorWord)
+        {
+            q += 8U;
+        }
+        else
+        {
+            const auto parsed_name2 = ReadAsciiNameLength(body, q, 1U);
+            if (!parsed_name2)
+                break;
+            const std::size_t aligned_name2 = Align4(*parsed_name2 + 1U);
+            if (aligned_name2 > body.size() - q)
+                break;
+            name2_offset = q;
+            name2_length = *parsed_name2;
+            q += aligned_name2;
+            if (const auto post_name2 = ReadU32(body, q);
+                post_name2 && *post_name2 == kGobSeparatorWord)
+            {
+                q += 4U;
+            }
+            else if (post_name2 && *post_name2 == 0U &&
+                     ReadU32(body, q + 4U) == kGobSeparatorWord)
+            {
+                q += 8U;
+            }
+        }
+
+        if (body.size() - q < kGobTransformBytes)
+            break;
+        const auto px = ReadF32(body, q);
+        const auto py = ReadF32(body, q + 4U);
+        const auto pz = ReadF32(body, q + 8U);
+        std::array<float, 9U> basis{};
+        bool transform_ok = px && py && pz && IsFiniteCoordinate(*px) &&
+                            IsFiniteCoordinate(*py) && IsFiniteCoordinate(*pz);
+        for (std::size_t b = 0U; b < basis.size() && transform_ok; ++b)
+        {
+            const auto value = ReadF32(body, q + 12U + b * 4U);
+            if (!value || !IsFiniteCoordinate(*value))
+                transform_ok = false;
+            else
+                basis[b] = *value;
+        }
+        q += kGobTransformBytes;
+
+        const auto link_count = ReadU32(body, q);
+        if (!link_count || *link_count > kGobMaxLinks)
+            break;
+        const std::size_t links_offset = q + 4U;
+        const std::size_t links_bytes = static_cast<std::size_t>(*link_count) * 8U;
+        if (links_bytes > body.size() - links_offset)
+            break;
+        q = links_offset + links_bytes;
+
+        const auto extra_count = ReadU32(body, q);
+        if (!extra_count || *extra_count > kGobMaxLinks)
+            break;
+        const std::size_t extra_offset = q + 4U;
+        const std::size_t extra_bytes = static_cast<std::size_t>(*extra_count) * 8U;
+        if (extra_bytes > body.size() - extra_offset)
+            break;
+        q = extra_offset + extra_bytes;
+
+        std::uint32_t anim_flags = 0U;
+        float anim_param0 = 0.0F;
+        float anim_param1 = 0.0F;
+        std::size_t keyframes_offset = 0U;
+        std::uint32_t keyframe_count = 0U;
+        std::size_t attached_offset = 0U;
+        std::uint32_t attached_count = 0U;
+        bool anim_ok = true;
+
+        if (*kind == 2U || *kind == 3U)
+        {
+            const auto flags = ReadU32(body, q);
+            if (!flags || *flags > 3U)
+                break;
+            anim_flags = *flags;
+            q += 4U;
+
+            if (anim_flags >= 1U)
+            {
+                if (body.size() - q < 12U)
+                    break;
+                const auto p0 = ReadF32(body, q);
+                const auto p1 = ReadF32(body, q + 4U);
+                const auto kc = ReadU32(body, q + 8U);
+                if (!p0 || !p1 || !kc || *kc > kGobMaxKeyframes)
+                    break;
+                const std::size_t kf_offset = q + 12U;
+                const std::size_t kf_bytes = static_cast<std::size_t>(*kc) * kGobKeyframeBytes;
+                if (kf_bytes > body.size() - kf_offset)
+                    break;
+                if (!std::isfinite(*p0) || !std::isfinite(*p1))
+                    anim_ok = false;
+                for (std::uint32_t k = 0U; k < *kc && anim_ok; ++k)
+                {
+                    const std::size_t base = kf_offset + static_cast<std::size_t>(k) * kGobKeyframeBytes;
+                    for (std::size_t f = 0U; f < 7U; ++f)
+                    {
+                        const auto v = ReadF32(body, base + f * 4U);
+                        if (!v || !std::isfinite(*v))
+                        {
+                            anim_ok = false;
+                            break;
+                        }
+                    }
+                }
+                anim_param0 = *p0;
+                anim_param1 = *p1;
+                keyframes_offset = kf_offset;
+                keyframe_count = *kc;
+                q = kf_offset + kf_bytes;
+            }
+
+            if (*kind == 3U)
+            {
+                const auto ac = ReadU32(body, q);
+                if (!ac || *ac > kGobMaxLinks)
+                    break;
+                const std::size_t ac_offset = q + 4U;
+                const std::size_t ac_bytes = static_cast<std::size_t>(*ac) * 8U;
+                if (ac_bytes > body.size() - ac_offset)
+                    break;
+                attached_offset = ac_offset;
+                attached_count = *ac;
+                q = ac_offset + ac_bytes;
+            }
+        }
+
+        cursor = q;
+        if (!transform_ok || !anim_ok)
+            continue;
+
+        if (*name1_length > limits.maximum_string_bytes)
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                         "POP GOB object name exceeds the decoder string limit",
+                                         body_begin + name1_offset));
+        }
+        if (name2_length > limits.maximum_string_bytes)
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::LimitExceeded,
+                                         "POP GOB secondary name exceeds the decoder string limit",
+                                         body_begin + name2_offset));
+        }
+
+        const std::uint64_t total_links = static_cast<std::uint64_t>(*link_count) +
+                                          static_cast<std::uint64_t>(*extra_count) +
+                                          static_cast<std::uint64_t>(attached_count);
+        const std::uint64_t item_count = 2ULL + (name2_length > 0U ? 1ULL : 0ULL) +
+                                         total_links + static_cast<std::uint64_t>(keyframe_count);
+
+        std::uint64_t link_bytes = 0U;
+        std::uint64_t keyframe_bytes = 0U;
+        std::uint64_t object_bytes = 0U;
+        if (!Multiply(total_links, sizeof(PopGameObjectLink), link_bytes) ||
+            !Multiply(keyframe_count, sizeof(PopGameObjectKeyframe), keyframe_bytes) ||
+            !Add(sizeof(PopGameObject), *name1_length, object_bytes) ||
+            !Add(object_bytes, name2_length, object_bytes) ||
+            !Add(object_bytes, link_bytes, object_bytes) ||
+            !Add(object_bytes, keyframe_bytes, object_bytes))
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                         "POP GOB object output size overflows",
+                                         body_begin + record_offset));
+        }
+
+        auto charged =
+            ChargeFixedObject(layout, item_count, object_bytes, limits, body_begin + record_offset);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.game_objects.push_back(GobObjectLayout{
+            .kind = *kind,
+            .level_id = *level_id,
+            .object_id = *object_id,
+            .name_offset = body_begin + name1_offset,
+            .name_length = *name1_length,
+            .secondary_name_offset = name2_length > 0U ? body_begin + name2_offset : 0U,
+            .secondary_name_length = name2_length,
+            .position = asset::Float3IR{.x = *px, .y = *py, .z = *pz},
+            .basis_3x3 = basis,
+            .links_offset = body_begin + links_offset,
+            .link_count = *link_count,
+            .extra_links_offset = body_begin + extra_offset,
+            .extra_link_count = *extra_count,
+            .anim_flags = anim_flags,
+            .anim_param0 = anim_param0,
+            .anim_param1 = anim_param1,
+            .keyframes_offset = keyframe_count > 0U ? body_begin + keyframes_offset : 0U,
+            .keyframe_count = keyframe_count,
+            .attached_links_offset = attached_count > 0U ? body_begin + attached_offset : 0U,
+            .attached_link_count = attached_count,
+        });
+    }
+    return {};
+}
+
+[[nodiscard]] asset::DecodeResult<void> PreflightAclSection(
+    const std::span<const std::byte> pop_bytes, PopLayout& layout,
+    const asset::DecodeLimits& limits)
+{
+    if (layout.acl_section_count == 0U)
+        return {};
+    static constexpr std::array<std::string_view, 17U> kEndTags{
+        "GOB:", "SND:", "INL:", "NPC:", "WPN:", "PLR:", "SKY:", "PNT:", "DIR:", "ENV:",
+        "NOD:", "GEN:", "GRP:", "BOX:", "CAM:", "INV:", "BUG:",
+    };
+    const auto section = LocateSectionBodyBeforeAny(pop_bytes, "ACL:", kEndTags);
+    if (!section || section->body.empty())
+        return {};
+
+    const std::span<const std::byte> body = section->body;
+    const std::size_t body_begin = section->begin;
+    std::size_t cursor = 0U;
+
+    for (std::uint32_t entry = 0U; entry < layout.acl_section_count; ++entry)
+    {
+        const std::size_t record_offset = cursor;
+        const auto word_count = ReadU32(body, cursor);
+        if (!word_count || (*word_count % 2U) != 0U)
+            break;
+
+        const std::uint32_t pair_count = *word_count / 2U;
+        if (pair_count > kAclMaxPairsPerEntry)
+            break;
+
+        const std::size_t zones_offset = cursor + 4U;
+        const std::size_t zones_bytes = static_cast<std::size_t>(pair_count) * 8U;
+        if (zones_bytes > body.size() - zones_offset)
+            break;
+
+        cursor = zones_offset + zones_bytes;
+
+        std::uint64_t zone_output_bytes = 0U;
+        std::uint64_t entry_output_bytes = 0U;
+        if (!Multiply(pair_count, sizeof(PopAclVisibleZone), zone_output_bytes) ||
+            !Add(sizeof(PopAclEntry), zone_output_bytes, entry_output_bytes))
+        {
+            return std::unexpected(Error(asset::DecodeErrorCode::Overflow,
+                                         "POP ACL entry output size overflows",
+                                         body_begin + record_offset));
+        }
+
+        auto charged = ChargeFixedObject(
+            layout, 1ULL + static_cast<std::uint64_t>(pair_count), entry_output_bytes, limits,
+            body_begin + record_offset);
+        if (!charged)
+            return std::unexpected(charged.error());
+
+        layout.acl_entries.push_back(AclEntryLayout{
+            .zones_offset = body_begin + zones_offset,
+            .pair_count = pair_count,
+        });
+    }
+    return {};
+}
+
 [[nodiscard]] asset::DecodeResult<PopLayout> Preflight(const std::span<const std::byte> pop_bytes,
                                                        const asset::DecodeLimits limits)
 {
@@ -1277,6 +1653,8 @@ struct ParsedNavRecord
                                      "POP input exceeds the decoder input limit"));
 
     PopLayout layout{
+        .gob_section_count = SectionCount(pop_bytes, "GOB:"),
+        .acl_section_count = SectionCount(pop_bytes, "ACL:"),
         .npc_section_count = SectionCount(pop_bytes, "NPC:"),
         .nav_node_count = SectionCount(pop_bytes, "NOD:"),
         .hotbox_count = SectionCount(pop_bytes, "BOX:"),
@@ -1297,7 +1675,13 @@ struct ParsedNavRecord
 
     try
     {
-        auto decoded = PreflightNpcSection(pop_bytes, layout, limits);
+        auto decoded = PreflightGobSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightAclSection(pop_bytes, layout, limits);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded = PreflightNpcSection(pop_bytes, layout, limits);
         if (!decoded)
             return std::unexpected(decoded.error());
         decoded = PreflightNavSection(pop_bytes, layout, limits);
@@ -1359,6 +1743,8 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
     try
     {
         PopGameObjectsIR result{
+            .gob_section_count = layout->gob_section_count,
+            .acl_section_count = layout->acl_section_count,
             .npc_section_count = layout->npc_section_count,
             .nav_node_count = layout->nav_node_count,
             .hotbox_count = layout->hotbox_count,
@@ -1373,6 +1759,83 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
             .snd_section_count = layout->snd_section_count,
             .sky_section_count = layout->sky_section_count,
         };
+        result.game_objects.reserve(layout->game_objects.size());
+        auto read_links = [&pop_bytes](const std::size_t offset, const std::uint32_t count,
+                                       std::vector<PopGameObjectLink>& out) {
+            out.reserve(count);
+            for (std::uint32_t idx = 0U; idx < count; ++idx)
+            {
+                const std::size_t off = offset + static_cast<std::size_t>(idx) * 8U;
+                out.push_back(PopGameObjectLink{
+                    .level_id = *ReadU32(pop_bytes, off),
+                    .ref_id = *ReadU32(pop_bytes, off + 4U),
+                });
+            }
+        };
+        for (const GobObjectLayout& gob : layout->game_objects)
+        {
+            PopGameObject obj{
+                .kind = gob.kind,
+                .level_id = gob.level_id,
+                .object_id = gob.object_id,
+                .name =
+                    std::string(reinterpret_cast<const char*>(pop_bytes.data() + gob.name_offset),
+                                gob.name_length),
+                .secondary_name =
+                    gob.secondary_name_length > 0U
+                        ? std::string(reinterpret_cast<const char*>(pop_bytes.data() +
+                                                                    gob.secondary_name_offset),
+                                      gob.secondary_name_length)
+                        : std::string(),
+                .position = gob.position,
+                .basis_3x3 = gob.basis_3x3,
+                .anim_flags = gob.anim_flags,
+                .anim_param0 = gob.anim_param0,
+                .anim_param1 = gob.anim_param1,
+            };
+            read_links(gob.links_offset, gob.link_count, obj.links);
+            read_links(gob.extra_links_offset, gob.extra_link_count, obj.extra_links);
+            obj.keyframes.reserve(gob.keyframe_count);
+            for (std::uint32_t idx = 0U; idx < gob.keyframe_count; ++idx)
+            {
+                const std::size_t off =
+                    gob.keyframes_offset + static_cast<std::size_t>(idx) * kGobKeyframeBytes;
+                obj.keyframes.push_back(PopGameObjectKeyframe{
+                    .position =
+                        asset::Float3IR{
+                            .x = *ReadF32(pop_bytes, off),
+                            .y = *ReadF32(pop_bytes, off + 4U),
+                            .z = *ReadF32(pop_bytes, off + 8U),
+                        },
+                    .quaternion =
+                        std::array<float, 4U>{
+                            *ReadF32(pop_bytes, off + 12U),
+                            *ReadF32(pop_bytes, off + 16U),
+                            *ReadF32(pop_bytes, off + 20U),
+                            *ReadF32(pop_bytes, off + 24U),
+                        },
+                });
+            }
+            read_links(gob.attached_links_offset, gob.attached_link_count, obj.attached_links);
+            result.game_objects.push_back(std::move(obj));
+        }
+
+        result.acl_entries.reserve(layout->acl_entries.size());
+        for (const AclEntryLayout& acl : layout->acl_entries)
+        {
+            PopAclEntry entry{};
+            entry.visible_zones.reserve(acl.pair_count);
+            for (std::uint32_t idx = 0U; idx < acl.pair_count; ++idx)
+            {
+                const std::size_t off = acl.zones_offset + static_cast<std::size_t>(idx) * 8U;
+                entry.visible_zones.push_back(PopAclVisibleZone{
+                    .level_id = *ReadU32(pop_bytes, off),
+                    .zone_p2 = *ReadU32(pop_bytes, off + 4U),
+                });
+            }
+            result.acl_entries.push_back(std::move(entry));
+        }
+
         result.npc_spawns.reserve(layout->npc_spawns.size());
         for (const NpcLayout& npc : layout->npc_spawns)
         {

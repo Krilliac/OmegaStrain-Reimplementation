@@ -1,5 +1,6 @@
 // Opt-in private-data aggregate structural verification for extended .POP game-object decoding
-// (NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, INL:). Skips (exit 77) unless
+// (GOB:, ACL:, NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, INL:, SND:, SKY:). Skips
+// (exit 77) unless
 // OPENOMEGA_PRIVATE_RETAIL_DATA names an ISO image or an extracted disc folder. Reads only;
 // never writes disc data.
 //
@@ -93,6 +94,8 @@ int main()
     }
 
     std::uint64_t levels_checked = 0U;
+    std::uint64_t total_gobs = 0U;
+    std::uint64_t total_acls = 0U;
     std::uint64_t total_npcs = 0U;
     std::uint64_t total_nav_nodes = 0U;
     std::uint64_t total_players = 0U;
@@ -118,7 +121,9 @@ int main()
         }
         const retail::PopGameObjectsIR& pop = *loaded;
 
-        if (pop.nav_nodes.size() > pop.nav_node_count ||
+        if (pop.game_objects.size() != pop.gob_section_count ||
+            pop.acl_entries.size() != pop.acl_section_count ||
+            pop.nav_nodes.size() > pop.nav_node_count ||
             pop.player_spawns.size() > pop.plr_section_count ||
             pop.environments.size() > pop.env_section_count ||
             pop.directional_lights.size() > pop.dir_section_count ||
@@ -133,6 +138,28 @@ int main()
             ++errors;
         }
 
+        for (const retail::PopGameObject& gob : pop.game_objects)
+        {
+            if (gob.name.empty() || !IsFinite3(gob.position))
+                ++errors;
+            for (const float v : gob.basis_3x3)
+            {
+                if (!std::isfinite(v))
+                    ++errors;
+            }
+            if (!std::isfinite(gob.anim_param0) || !std::isfinite(gob.anim_param1))
+                ++errors;
+            for (const retail::PopGameObjectKeyframe& kf : gob.keyframes)
+            {
+                if (!IsFinite3(kf.position))
+                    ++errors;
+                for (const float q : kf.quaternion)
+                {
+                    if (!std::isfinite(q))
+                        ++errors;
+                }
+            }
+        }
         for (const retail::PopNpcSpawn& npc : pop.npc_spawns)
         {
             if (npc.model.empty() || !IsFinite3(npc.position))
@@ -216,6 +243,8 @@ int main()
                 ++errors;
         }
 
+        total_gobs += pop.game_objects.size();
+        total_acls += pop.acl_entries.size();
         total_npcs += pop.npc_spawns.size();
         total_nav_nodes += pop.nav_nodes.size();
         total_players += pop.player_spawns.size();
@@ -231,6 +260,8 @@ int main()
     }
 
     std::cout << "SUMMARY pop_objects_disc_tests: levels=" << levels_checked
+              << " gobs=" << Shown(total_gobs)
+              << " acls=" << Shown(total_acls)
               << " npcs=" << Shown(total_npcs)
               << " nav_nodes=" << Shown(total_nav_nodes)
               << " players=" << Shown(total_players)
@@ -246,7 +277,8 @@ int main()
               << " errors=" << errors << "\n";
 
     // Non-vacuity: ensure every major extended .POP family decoded nonzero items across the disc.
-    if (levels_checked == 0U || total_npcs == 0U || total_nav_nodes == 0U ||
+    if (levels_checked == 0U || total_gobs == 0U || total_acls == 0U || total_npcs == 0U ||
+        total_nav_nodes == 0U ||
         total_players == 0U || total_envs == 0U || total_dirs == 0U ||
         total_pnts == 0U || total_invs == 0U || total_wpns == 0U || total_inls == 0U ||
         total_snds == 0U || total_skies == 0U)

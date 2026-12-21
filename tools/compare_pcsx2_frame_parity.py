@@ -430,13 +430,27 @@ class ParityCheck:
     detail: str
 
 
+def _validate_similarity_threshold(minimum: float | None, have_pair: bool) -> None:
+    if minimum is None:
+        return
+    if not math.isfinite(minimum) or not 0.0 <= minimum <= 1.0:
+        raise ParityError("minimum histogram similarity must be finite and in [0, 1]")
+    if not have_pair:
+        raise ParityError("minimum histogram similarity requires both PNG captures")
+
+
 def compare_frame_parity(
     gs_summary: dict[str, Any],
     native_report: dict[str, Any] | None = None,
     gs_image_metrics: dict[str, Any] | None = None,
     native_image_metrics: dict[str, Any] | None = None,
+    *,
+    min_histogram_similarity: float | None = None,
 ) -> dict[str, Any]:
-    """Compare hardware GS summary + optional native smoke report and PNG metrics."""
+    """Compare GS and native metrics, optionally gating on the reported histogram score."""
+    _validate_similarity_threshold(
+        min_histogram_similarity, gs_image_metrics is not None and native_image_metrics is not None
+    )
     checks: list[ParityCheck] = []
 
     checks.append(
@@ -550,15 +564,29 @@ def compare_frame_parity(
                 passed=(
                     gs_image_metrics["non_black_ratio"] >= 0.05
                     and native_image_metrics["non_black_ratio"] >= 0.05
+                    and gs_image_metrics["luma_stddev"] >= 5.0
                     and native_image_metrics["luma_stddev"] >= 5.0
                 ),
                 detail=(
                     f"gs_non_black={gs_image_metrics['non_black_ratio']} "
                     f"native_non_black={native_image_metrics['non_black_ratio']} "
+                    f"gs_stddev={gs_image_metrics['luma_stddev']} "
                     f"native_stddev={native_image_metrics['luma_stddev']}"
                 ),
             )
         )
+
+        if min_histogram_similarity is not None:
+            checks.append(
+                ParityCheck(
+                    name="capture_histogram_similarity_bhattacharyya",
+                    passed=sim["bhattacharyya"] >= min_histogram_similarity,
+                    detail=(
+                        f"bhattacharyya={sim['bhattacharyya']} "
+                        f"minimum={min_histogram_similarity}"
+                    ),
+                )
+            )
 
     all_passed = all(c.passed for c in checks)
     return {
@@ -613,17 +641,28 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Return exit code 2 if any parity check fails",
     )
+    parser.add_argument(
+        "--min-histogram-similarity",
+        type=float,
+        default=None,
+        help="Minimum Bhattacharyya histogram similarity in [0, 1], requiring both PNGs",
+    )
     args = parser.parse_args(argv)
 
     if (args.gs_png is None) != (args.native_png is None):
         raise ParityError("--gs-png and --native-png must either both be provided or both omitted")
+
+    _validate_similarity_threshold(args.min_histogram_similarity, args.gs_png is not None)
 
     gs_summary = summarize_gs_dump(args.gs_dump)
     native_report = _load_json_bounded(args.native_report) if args.native_report else None
     gs_img = decode_png_rgb_metrics(args.gs_png) if args.gs_png else None
     native_img = decode_png_rgb_metrics(args.native_png) if args.native_png else None
 
-    report = compare_frame_parity(gs_summary, native_report, gs_img, native_img)
+    report = compare_frame_parity(
+        gs_summary, native_report, gs_img, native_img,
+        min_histogram_similarity=args.min_histogram_similarity,
+    )
     encoded = json.dumps(report, indent=2) + "\n"
     if args.out is not None:
         _write_output_safe(args.out, encoded)

@@ -21,6 +21,7 @@ overlays, and gameplay. These controls describe the current PC viewer.
 | Reload | R | Unbound |
 | Toggle cover | C | Unbound |
 | Throw projectile | G | Unbound |
+| Interact / Open door | U | Unbound |
 | Toggle mouse look | M | Unbound |
 | Primary weapon slot | 1 | Unbound |
 | Sidearm slot | 2 | Unbound |
@@ -29,7 +30,35 @@ overlays, and gameplay. These controls describe the current PC viewer.
 | Graphics preset toggle | Insert | Unbound |
 | UI style toggle | Home | Unbound |
 
-Hold target and move the mouse to look around, or use M to capture mouse look.
+In mounted tactical play, W/S move along the current heading and A/D
+strafe. J/L turn left and right. I/K look up and down. The right stick
+controls both axes. Looking up or down keeps movement horizontal. In the
+save panel, L loads the selected slot.
+
+In offline follow view, hold the target action (right mouse by default)
+and move the mouse to aim. Press M to steer without holding target, then
+press M again to release. Opening a menu or losing focus releases capture.
+Press M to resume it. The left trigger aims without capturing the mouse
+and the right trigger fires. The vertical angle changes gunfire and
+flashlight direction. Throwables keep their existing arc.
+
+In mounted single-player follow view, hold V to aim without target lock.
+While aiming, the camera center selects a point on the level. Shots travel
+from the player toward that point, so nearby cover can still block them.
+Manual aimed fire uses a narrower hit area that follows the guard's
+standing or crouched height. A shot over low cover can hit an exposed
+head. Weapon spread and recoil still apply. Holding the target action
+keeps the broader hit area, even when V is held. Hip fire, preset camera
+views and live multiplayer also keep the broader hit area.
+
+Hold target to show red brackets and a health bar on the first guard
+in the assisted line of fire. The guard must be within 45 units and
+within weapon reach. In follow view, cover can block the muzzle or the
+camera's view of the guard. Turn away or release target to clear the
+brackets. They do not steer your aim or guarantee a hit. The orange
+objective diamond can still point to a guard behind cover.
+
+In the sandbox, hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
 overrides sprint. Free camera uses E/Q for vertical movement. J/L turn the view
 and I/K change pitch. F also fires, and T or V also targets/aims.
@@ -315,8 +344,10 @@ With a keyboard, use F6 and F7 in play or in the prompt.
 There is one PC slot per recognized level and confirmed profile/character
 pair. A direct diagnostic launch without an active profile has its own
 guest slot. The checkpoint includes the mission graph, player, camera,
-inventory, cover state, triggers and NPCs. Active projectiles, tracers,
-sounds, held inputs and diagnostic counters do not resume.
+inventory, triggers and NPCs. NPCs retain their patrol direction, awareness,
+weapon timing and use of cover. The player resumes outside cover on a disk
+load. Active projectiles, tracers, sounds, held inputs and diagnostic
+counters do not resume.
 
 **NO PC CHECKPOINT** means this slot is empty. **CHECKPOINT INCOMPATIBLE**
 or **CHECKPOINT UNAVAILABLE** leaves the scene in place. **SAVED IN SESSION
@@ -749,6 +780,13 @@ Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
   caption confirmation and cancelling cleanly on window focus loss or
   controller disconnect.
 
+Mounted mission saves use tactical format version 3. Version 2 keeps the
+objectives and look direction. Version 1 recovers objectives from checkpoint
+bits and has no saved view. Both older versions load with default patrol
+direction, awareness timers, weapon timing and NPC cover because those
+fields were never saved. Older builds cannot read version 3. Use a separate
+PC data directory to keep your previous save playable on an older build.
+
 ### Co-Op LAN Lobby (`Shift+F2`) & Live Squad Telemetry
 
 - Press **Shift+F2** (or select **Co-Op LAN** in the Pause Menu) to toggle the
@@ -780,14 +818,68 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
 ### `CreateAgent` Customization, Sandbox Audio/Subtitles & Live Tactical Features
 
 - **Modular agent appearance (`CreateAgent`) & non-sandbox `LoadAgent` paging**:
-  When the decoded `VanillaDisc` `CreateAgent` preview is active, press **Q** /
-  **E** (or gamepad **LB**, or click the left `BODY` half of the top-right pill)
-  to step body variants `1–12`, **R** / **H** / **F** (keyboard fire, gamepad
-  **RB**, or click the right `HEAD` half of the pill) to step head variants
-  `1–12`, hold **Left / Right** or drag across the spotlight viewport with LMB
-  for smooth turntable rotation, and press **F4** to create and deploy. On
-  non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
+  In the decoded Create Agent preview, **W/S** or **Up/Down** select a row.
+  Press **Enter** on **Gender** to switch between BODY 1 and BODY 2 while
+  keeping the HEAD number. From a shared model, the first press returns
+  to BODY 1. Hold **A/D** or **Left/Right** to rotate without moving the selection.
+  **Q/E** step the body, **H** advances the head and **F4** starts deployment.
+  These keys work before the first level loads. Click either half of the
+  top-right BODY / HEAD control to advance its value, or drag the character
+  with the left mouse button to rotate. The drag area includes the boots
+  and ends above the footer. The preview keeps the same zoom through
+  each turn. With tactical bindings installed, **R** and **F** also
+  advance the head.
+  The default gamepad controls follow the highlighted row in both
+  display modes. D-pad Up/Down selects a row. D-pad Left/Right rotates
+  the preview. **LB** steps backward and **RB** steps forward on Body
+  or Head, keeping the other selection. On Gender either button switches
+  presets. On Randomize, RB takes the next pair in the native sequence
+  and LB reverses that step. Name ignores both shoulders. Simultaneous
+  shoulder presses cancel. Navigation, activation and direct appearance
+  shortcuts take priority. Remapped buttons follow the active profile.
+  Select **Name** and press **Enter** or the south button to edit a
+  callsign. Type with the keyboard, click a key, or move with the D-pad
+  and press south to insert. **SP** inserts a space. **Backspace** or
+  west deletes the last character. **Enter** or **Start** applies the
+  draft. **Esc** or east cancels it. Mouse buttons for Erase, Cancel
+  and Apply are also available. The editor accepts up to 24 uppercase
+  ASCII letters, digits, spaces, periods, hyphens and underscores using
+  physical key positions. Leading and trailing spaces are trimmed.
+  Applying the name returns to creation. On a full mount, press **F4**
+  or the unbound west face button to choose **Training** (initial focus)
+  or **First Mission**. Use Up/Down, then Enter, south or F4 to deploy.
+  Clicking an unselected row highlights it. Clicking the highlighted row
+  deploys it. Esc, east or Back to Agent returns to the draft without
+  writing a slot. If only one starting level is available it launches
+  directly. A partial mount without either uses its first complete level.
+  The training debrief's Next Mission leads to the campaign opening when
+  available. Explicit level launches and saved destinations stay independent.
+  With native persistence, deployment creates a slot with the callsign as
+  its initial label and agent name. Later checkpoints may have their own labels.
+  An empty name keeps the generated slot label and existing profile
+  fallback. Editing an agent never renames a profile.
+  On non-sandbox `LoadAgent`, press **Left / Right** or gamepad **LB / RB** to page
   across all 8 PC save slots (`1–3`, `4–6`, `7–8`).
+  Entering New Agent from the title screen starts with the same body and
+  head selection as a fresh launch. Back discards the edits and restores
+  the previous selection. Deploy keeps the chosen appearance.
+  With native persistence enabled, Create Agent uses the first free slot.
+  If all eight are full, free a slot before deploying. A full or unreadable
+  catalog blocks creation and logs a warning. Explicit save commands still
+  use the slot you select.
+  BODY and HEAD are selection numbers. For BODY 1 and BODY 2, HEAD 1
+  uses the mounted creation preset. Higher HEAD values cycle face textures
+  while retaining that preset’s clothes, hair and mesh. If an alternate
+  texture fails to decode or has incompatible dimensions, the original
+  face stays in place. Existing saves use the same mapping on reload.
+  Other bodies and mounts without a compatible creation preset use the
+  level and shared catalog, where changing HEAD can also change clothing.
+  These controls do not represent the original game's Body Shape and Skin
+  Tone options. In the shared catalog, the selector keeps shared shoulder
+  pieces on the body when a separate head is available. The first position
+  for each distinct head in the original rotation stays in place. A position
+  that repeated a head or wrapped around the list can now show a different
+  material. Saved numbers and the save format are unchanged.
 - **Arcing throwables (`G`) & bounce cues**: Pressing **G** in live mounted play
   and `--3d-sandbox` launches an arcing throwable with `.COL` wall-bounce
   distraction noise, non-detonating bounce audio cues and `"SFX"` /
@@ -878,7 +970,30 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   single-line path-free JSON telemetry summary (`OpenOmega diagnostic summary:
   {...}`). `tools/launch_openomega_smoke.py` defaults to `OPENOMEGA_HEADLESS=1`
   (pass `--windowed` to show a visible window, and `--diagnostic-summary` to
-  parse and attach the JSON summary).
+  parse and attach the JSON summary). A missing requested summary fails the
+  smoke run. The harness clears inherited diagnostic opt-in for other runs.
+  The portable package GPU check requires both menu and sandbox runs to report
+  `headless=true`.
+  For a reproducible appearance check, add `--agent-variant 1:2` to
+  `tools/launch_openomega_smoke.py` with either `--mode native-level` or
+  `--mode native-play`. Use zero-based body and head numbers from 0 to 11.
+  The menu displays them as 1 to 12. The option overrides the child process's
+  `OPENOMEGA_AGENT_VARIANT` and requests diagnostics automatically. Without
+  this option the child continues to inherit the environment setting.
+  The harness saves the PNG only if `selected_agent_variant` and
+  `loaded_agent_variant` both match the requested pair. A missing player mesh
+  or unavailable upload metadata produces `null` for the loaded pair. These
+  fields identify the selection used for upload. Automatic fallback can show
+  different clothing or reuse a model for several selections.
+- **Radar** — In mounted missions the 16 slots go to co-op teammates first,
+  then the nearest living enemies, then pickups. Distance includes elevation.
+  On the enhanced radar, a number at the rim counts distant enemies with
+  nearby bearings. Its color shows the highest alert level in that group.
+  The objective diamond can move inward to leave a contact visible. Follow
+  the outer arrow for direction. The classic radar keeps separate markers.
+- **Focus changes** — Losing window focus clears held controls. Later key
+  or mouse events in that same event batch cannot restore a held action.
+  Fresh presses work on the next input pump.
 - **Cleaned `VanillaDisc` modals & `17/17` disc UI coverage**: Decoded
   `NTSC.HOG` and HUD disc chrome with `.FNT` glyph rendering covers all 17
   verified retail UI screens (`CommandCenter`, `InGameBaseShell`,

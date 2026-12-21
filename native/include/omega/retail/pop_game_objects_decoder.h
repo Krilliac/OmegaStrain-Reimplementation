@@ -180,6 +180,8 @@ struct PopSkyDescriptor
 };
 
 // One decoded instance link record from the INL: section (36 bytes / 9 words).
+// `id` = level/sub-map ID, `param1` = unique per-level zone ID (referenced by ACL: and
+// GOB: links), `param2` = index into `acl_entries` (0 .. acl_entries.size() - 1).
 struct PopInstanceLink
 {
     std::uint32_t id = 0U;
@@ -192,11 +194,73 @@ struct PopInstanceLink
     bool operator==(const PopInstanceLink&) const = default;
 };
 
-// Decoded POP game objects across NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:, CAM:, and INL:,
-// plus declared section counts (BOX: remains a count only). Variant/malformed records are skipped
-// fail-soft so decoded vector sizes never exceed declared section counts where bounded.
+// One cross-reference link attached to a POP GOB: record.
+// For `links`, `(level_id, ref_id)` references `(INL::id, INL::param1)`; for
+// `attached_links`, `(level_id, ref_id)` references `(GOB::level_id, GOB::object_id)`.
+struct PopGameObjectLink
+{
+    std::uint32_t level_id = 0U;
+    std::uint32_t ref_id = 0U;
+
+    bool operator==(const PopGameObjectLink&) const = default;
+};
+
+// One decoded animation keyframe from a POP GOB: kind=2/3 record (position + quaternion).
+struct PopGameObjectKeyframe
+{
+    asset::Float3IR position{};
+    std::array<float, 4U> quaternion{};
+
+    bool operator==(const PopGameObjectKeyframe&) const = default;
+};
+
+// One decoded object placement/link record from the GOB: section.
+struct PopGameObject
+{
+    std::uint32_t kind = 0U;
+    std::uint32_t level_id = 0U;
+    std::uint32_t object_id = 0U;
+    std::string name;
+    std::string secondary_name;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    std::vector<PopGameObjectLink> links;
+    std::vector<PopGameObjectLink> extra_links;
+    std::uint32_t anim_flags = 0U;
+    float anim_param0 = 0.0F;
+    float anim_param1 = 0.0F;
+    std::vector<PopGameObjectKeyframe> keyframes;
+    std::vector<PopGameObjectLink> attached_links;
+
+    bool operator==(const PopGameObject&) const = default;
+};
+
+// One (level_id, zone_p2) PVS reference inside `acl_entries[INL::param2]`.
+// Across all 18 retail levels, `zone_p2` references `INL::param1` (the zone ID).
+struct PopAclVisibleZone
+{
+    std::uint32_t level_id = 0U;
+    std::uint32_t zone_p2 = 0U;
+
+    bool operator==(const PopAclVisibleZone&) const = default;
+};
+
+// One decoded PVS visibility list entry from the ACL: section.
+struct PopAclEntry
+{
+    std::vector<PopAclVisibleZone> visible_zones;
+
+    bool operator==(const PopAclEntry&) const = default;
+};
+
+// Decoded POP game objects across GOB:, ACL:, NPC:, NOD:, PLR:, ENV:, DIR:, PNT:, INV:, WPN:,
+// CAM:, INL:, SND:, and SKY:, plus declared section counts (BOX: remains a count only).
+// Variant/malformed records are skipped fail-soft so decoded vector sizes never exceed declared
+// section counts where bounded.
 struct PopGameObjectsIR
 {
+    std::vector<PopGameObject> game_objects;
+    std::vector<PopAclEntry> acl_entries;
     std::vector<PopNpcSpawn> npc_spawns;
     std::vector<PopNavNode> nav_nodes;
     std::vector<PopPlayerSpawn> player_spawns;
@@ -209,6 +273,8 @@ struct PopGameObjectsIR
     std::vector<PopInstanceLink> instance_links;
     std::vector<PopSoundEmitter> sound_emitters;
     std::vector<PopSkyDescriptor> skies;
+    std::uint32_t gob_section_count = 0U;
+    std::uint32_t acl_section_count = 0U;
     std::uint32_t npc_section_count = 0U;
     std::uint32_t nav_node_count = 0U;
     std::uint32_t hotbox_count = 0U;
@@ -227,13 +293,14 @@ struct PopGameObjectsIR
 };
 
 // [any worker thread; reentrant] Decodes the POP file's post-TER GOB game-object sections.
-// Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts NPC: spawns,
-// NOD: nav-graph nodes, PLR: player spawns, ENV: environment/fog params, DIR: directional lights,
-// PNT: point lights, INV: inventory placements, WPN: weapon loadout entries, CAM: camera records,
-// and INL: instance links, plus declared section counts (including BOX:). Missing or variant
-// sections fail soft without aborting already-valid sections; caller DecodeLimits can only tighten
-// the fixed decoder ceilings (the asset::DecodeLimits defaults) and fail closed on LimitExceeded
-// or Overflow. Errors never include input-derived text.
+// Locates the fixed typed sections (each: 4-char tag + u32 count) and extracts GOB: objects,
+// ACL: PVS entries, NPC: spawns, NOD: nav-graph nodes, PLR: player spawns, ENV: environment/fog
+// params, DIR: directional lights, PNT: point lights, INV: inventory placements, WPN: weapon
+// loadout entries, CAM: camera records, INL: instance links, SND: sound emitters, and SKY:
+// descriptors, plus declared section counts (including BOX:). Missing or variant sections fail
+// soft without aborting already-valid sections; caller DecodeLimits can only tighten the fixed
+// decoder ceilings (the asset::DecodeLimits defaults) and fail closed on LimitExceeded or
+// Overflow. Errors never include input-derived text.
 [[nodiscard]] asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
     std::span<const std::byte> pop_bytes, asset::DecodeLimits limits = {});
 } // namespace omega::retail

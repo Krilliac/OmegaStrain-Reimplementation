@@ -3,6 +3,8 @@
 #include "omega/runtime/input_bindings.h"
 #include "omega/runtime/input_tracker.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -24,7 +26,7 @@ class SdlPlatformService;
 enum class ControlsInputMode
 {
     Disabled, Gameplay, Browsing, Capturing, Checkpoint, MovieBrowser, TitleBrowsing,
-    LobbyMenu, LobbyTextEdit,
+    LobbyMenu, LobbyTextEdit, AgentNameEdit,
 };
 
 // Value-only main-thread modal result; freely copyable/movable, owns no resources.
@@ -58,6 +60,25 @@ struct PreviewPointerSample
     bool pressed = false;
 };
 
+enum class NameAction : std::uint8_t
+{
+    Type, Erase, Left, Right, Up, Down, Insert, Confirm, Cancel
+};
+
+// One pump may contain several printable key presses followed by Enter.
+struct AgentNameInput
+{
+    struct Event { NameAction action{}; char character{}; };
+    std::array<Event, 64U> events{};
+    std::size_t count = 0U;
+
+    void Push(const NameAction action, const char character = 0) noexcept
+    {
+        if (count < events.size())
+            events[count++] = {action, character};
+    }
+};
+
 struct InputPumpResult
 {
     // Opt-in, current-pump only: latest motion or the first profile Fire press.
@@ -77,8 +98,11 @@ struct InputPumpResult
     // Fresh physical primary-pad West, only while Gameplay inspection panel collection
     // is armed. Consumes that press independently of the active binding profile.
     bool level_browser_view_pressed = false;
+    // Fresh primary-pad West on an interactive preview, only if unbound.
+    bool preview_west_pressed = false;
     ControlsCommand controls_command = ControlsCommand::None;
     CheckpointCommand checkpoint_command = CheckpointCommand::None;
+    AgentNameInput agent_name{};
     LobbyCommand lobby_command = LobbyCommand::None;
     char lobby_text_char = '\0';
     runtime::NeutralControlBinding captured_binding{};

@@ -3602,7 +3602,7 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
     auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
                               const float z0, const float z1,
                               const std::int16_t nx_fp = 0, const std::int16_t ny_fp = 256,
-                              const std::int16_t nz_fp = 0) {
+                              const std::int16_t nz_fp = 0, const bool neck_seam = false) {
         const auto to_fp = [](const float v) -> std::int16_t {
             return static_cast<std::int16_t>(std::lround(v * 256.0F));
         };
@@ -3621,11 +3621,21 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         push_f32(chunk, -1.0F);
         push_f32(chunk, 16.0F);
 
-        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | (104U - 2U)));
+        const std::uint8_t header_count = neck_seam ? 3U : 2U;
+        push_vif(chunk, 0x6DU, header_count,
+            static_cast<std::uint16_t>(0x4000U | (104U - header_count)));
         push_u16(chunk, 0U);
-        push_u16(chunk, 4U);
+        push_u16(chunk, neck_seam ? 3U : 4U);
         push_u16(chunk, vu1_reg);
         push_u16(chunk, 0U);
+        if (neck_seam)
+        {
+            // Only the last shoulder vertex follows the head.
+            push_u16(chunk, 3U);
+            push_u16(chunk, 1U);
+            push_u16(chunk, 133U + 14U * 7U);
+            push_u16(chunk, 0U);
+        }
         push_u16(chunk, 4U);
         push_u16(chunk, 4U);
         push_u16(chunk, 1U);
@@ -3639,8 +3649,8 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1]) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2]) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + (pt[0] == pts[0][0] ? -128 : 256)));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + (pt[2] == pts[0][2] ? 0 : 256)));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
         }
@@ -3767,10 +3777,13 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         HogMember{.name = "TEX1.TDX", .payload = MakeDirect24Tdx(0x30U)},
         HogMember{.name = "TEX2.TDX", .payload = MakeDirect24Tdx(0x50U)},
         HogMember{.name = "TEX3.TDX", .payload = MakeDirect24Tdx(0x70U)},
-        // Suit A body parts (8 parts, !uses_joint_14, x = 0.0)
+        // Suit A body parts (8 parts, one shared neck vertex, x = 0.0)
         HogMember{.name = "SA_TORSO1.SKM", .payload = build_quad_skm(2U, 0.0F, 0.0F, 0.6F)},
         HogMember{.name = "SA_TORSO2.SKM", .payload = build_quad_skm(5U, 0.0F, 0.6F, 1.1F)},
-        HogMember{.name = "SA_SHL.SKM", .payload = build_quad_skm(8U, 0.0F, 1.1F, 1.4F)},
+        HogMember{.name = "SA_SHL.SKM",
+            .payload = build_quad_skm(8U, 0.0F, 1.1F, 1.4F, 0, 256, 0, true)},
+        HogMember{.name = "SA_ALT.SKM",
+            .payload = build_quad_skm(8U, -0.5F, 1.1F, 1.4F, 0, 256, 0, true)},
         HogMember{.name = "SA_SHR.SKM", .payload = build_quad_skm(10U, 0.0F, 1.1F, 1.4F)},
         HogMember{.name = "SA_ARML.SKM", .payload = build_quad_skm(17U, 0.0F, 0.2F, 1.0F)},
         HogMember{.name = "SA_ARMR.SKM", .payload = build_quad_skm(18U, 0.0F, 0.2F, 1.0F)},
@@ -3806,6 +3819,30 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                     {"HEAD_A", "TEX0"},
                 }),
         },
+        // A material option preceding B must not displace its saved selection.
+        HogMember{
+            .name = "A_AGENT2.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX1"},
+                }),
+        },
+        // A second material needs a new slot after the existing choices.
+        HogMember{
+            .name = "A_AGENT3.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_A", "TEX2"},
+                }),
+        },
         // 2. AGENT_B.SKL (headed on HERO_0.SKEL: 8 Suit A + 2 HEAD_B* = 10 parts)
         HogMember{
             .name = "B_AGENT2.SKL",
@@ -3813,6 +3850,18 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                 {
                     {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
                     {"SA_SHL", "TEX1"},    {"SA_SHR", "TEX1"},
+                    {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
+                    {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
+                    {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
+                }),
+        },
+        // A distinct body with a different retained shoulder still wears head B.
+        HogMember{
+            .name = "B_AGENT3.SKL",
+            .payload = build_skl_manifest("HERO_0.SKEL",
+                {
+                    {"SA_TORSO1", "TEX3"}, {"SA_TORSO2", "TEX0"},
+                    {"SA_ALT", "TEX1"},    {"SA_SHR", "TEX1"},
                     {"SA_ARML", "TEX2"},   {"SA_ARMR", "TEX2"},
                     {"SA_LEGL", "TEX3"},   {"SA_LEGR", "TEX3"},
                     {"HEAD_B1", "TEX1"},   {"HEAD_B2", "TEX2"},
@@ -3882,8 +3931,8 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(py)) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(to_fp(pz)) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nz_fp) + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
-            push_u16(chunk, static_cast<std::uint16_t>(0 + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + ((i & 1U) != 0U ? 192 : 64)));
+            push_u16(chunk, static_cast<std::uint16_t>(32768 + ((i & 2U) != 0U ? 192 : 64)));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(nx_fp) + 32768));
             push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(ny_fp) + 32768));
         }
@@ -3954,18 +4003,18 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             "MINSK", {}, omega::content::PackAgentVariant(0U, 0U));
         const auto v_0_1 = svc->LoadSkinnedActorBundle(
             "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
-        const auto v_1_1 = svc->LoadSkinnedActorBundle(
-            "MINSK", {}, omega::content::PackAgentVariant(1U, 1U));
         const auto v_2_1 = svc->LoadSkinnedActorBundle(
             "MINSK", {}, omega::content::PackAgentVariant(2U, 1U));
-        const auto v_2_2 = svc->LoadSkinnedActorBundle(
-            "MINSK", {}, omega::content::PackAgentVariant(2U, 2U));
+        const auto v_3_1 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(3U, 1U));
+        const auto v_3_2 = svc->LoadSkinnedActorBundle(
+            "MINSK", {}, omega::content::PackAgentVariant(3U, 2U));
 
-        Check(v_0_0.has_value() && v_0_1.has_value() && v_1_1.has_value() &&
-                  v_2_1.has_value() && v_2_2.has_value(),
+        Check(v_0_0.has_value() && v_0_1.has_value() && v_2_1.has_value() &&
+                  v_3_1.has_value() && v_3_2.has_value(),
             "modular PackAgentVariant(body, head) bundles all decode cleanly");
 
-        if (v_0_0 && v_0_1 && v_1_1 && v_2_1 && v_2_2)
+        if (v_0_0 && v_0_1 && v_2_1 && v_3_1 && v_3_2)
         {
             auto max_z_of = [](const omega::content::LoadedSkinnedActorBundle& b) {
                 float mz = -100.0F;
@@ -3991,6 +4040,39 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       v_0_0->model.mesh.positions.size() == 36U &&
                       v_0_1->model.mesh.positions.size() == 40U,
                 "PackAgentVariant(0, 1) swaps 1-part HEAD_A for 2-part HEAD_B cluster on Suit A");
+            Check(v_0_1->part_uvs.size() == 40U &&
+                      v_0_1->part_uvs.front() == std::array<float, 2>{-0.5F, 0.0F} &&
+                      v_0_1->part_uvs[35U] == std::array<float, 2>{1.0F, 1.0F} &&
+                      v_0_1->part_uvs[36U] == std::array<float, 2>{-0.5F, 0.0F},
+                "body and swapped head parts preserve signed UVs across part boundaries");
+            const auto v_0_2 = svc->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(0U, 2U));
+            Check(v_0_2 && v_0_2->model.mesh.positions == v_0_0->model.mesh.positions &&
+                      !v_0_2->part_ranges.empty() && !v_0_0->part_ranges.empty() &&
+                      v_0_2->part_ranges.back().texture_index == 1U &&
+                      v_0_0->part_ranges.back().texture_index == 0U,
+                "a retained shoulder does not duplicate head B or hide the alternate material on A");
+            const auto v_0_3 = svc->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(0U, 3U));
+            Check(v_0_3 && v_0_3->model.mesh.positions == v_0_0->model.mesh.positions &&
+                      !v_0_3->part_ranges.empty() && v_0_3->part_ranges.back().texture_index == 2U,
+                "a second additional material follows the original choices");
+            const auto v_1_1 = svc->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(1U, 1U));
+            Check(v_1_1 && !v_1_1->part_ranges.empty() &&
+                      v_1_1->model.mesh.positions.size() == 36U &&
+                      v_1_1->part_ranges.back().texture_index < v_1_1->part_textures.size() &&
+                      !v_0_0->part_textures.empty() &&
+                      v_1_1->part_textures[v_1_1->part_ranges.back().texture_index] ==
+                          v_0_0->part_textures.front(),
+                "a body starting at the last legacy head still wraps to the first face");
+            const auto& influences = v_0_1->model.skin_influences;
+            Check(influences && influences->size() >= 12U &&
+                      (*influences)[8U].joint_indices[0] == 8U &&
+                      (*influences)[11U].joint_indices[0] == 14U &&
+                      (*influences)[11U].used_influences == 1U &&
+                      (*influences)[11U].weights[0] == 1.0F,
+                "a neck seam retains the shoulder in the body and preserves its head weight");
             Check(std::equal(v_0_0->model.mesh.positions.begin(),
                       v_0_0->model.mesh.positions.begin() + 32,
                       v_0_1->model.mesh.positions.begin()) &&
@@ -3998,25 +4080,26 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       max_z_of(*v_0_0) < 2.20F &&
                       max_z_of(*v_0_1) > 2.30F && max_z_of(*v_0_1) < 2.60F,
                 "head swap preserves Suit A body vertices, keeps joint 14, and excludes mismatched SKEL head");
-            Check(max_z_of(*v_1_1) > 2.80F && has_joint_14(*v_1_1),
+            Check(max_z_of(*v_2_1) > 2.80F && has_joint_14(*v_2_1),
                 "body on OTHER_1.SKEL matches only its own OTHER_1.SKEL head cluster");
-            Check(v_2_1->decoded_part_count == 10U && v_2_2->decoded_part_count == 11U &&
-                      v_2_1->model.mesh.positions.front().x >= 1.9F &&
-                      has_joint_14(*v_2_1) && has_joint_14(*v_2_2) &&
-                      v_2_1->model.mesh.positions != v_2_2->model.mesh.positions,
+            Check(v_3_1->decoded_part_count == 10U && v_3_2->decoded_part_count == 11U &&
+                      v_3_1->model.mesh.positions.front().x >= 1.9F &&
+                      has_joint_14(*v_3_1) && has_joint_14(*v_3_2) &&
+                      v_3_1->model.mesh.positions != v_3_2->model.mesh.positions,
                 "headless full-body base suit D_BASESUIT.SKL composes distinct HERO_0 head clusters cleanly");
 
             Check(v_0_0->part_normals.size() == v_0_0->model.mesh.positions.size() &&
                       v_0_1->part_normals.size() == v_0_1->model.mesh.positions.size() &&
-                      v_1_1->part_normals.size() == v_1_1->model.mesh.positions.size() &&
                       v_2_1->part_normals.size() == v_2_1->model.mesh.positions.size() &&
-                      v_2_2->part_normals.size() == v_2_2->model.mesh.positions.size(),
+                      v_3_1->part_normals.size() == v_3_1->model.mesh.positions.size() &&
+                      v_3_2->part_normals.size() == v_3_2->model.mesh.positions.size(),
                 "LoadSkinnedActorBundle populates part_normals index-parallel with positions across all modular variants");
-            Check(std::fabs(v_0_1->part_normals[0].y - 1.0F) < 1.0e-4F &&
+            Check(v_0_1->part_normals.size() >= 40U && v_2_1->part_normals.size() >= 33U &&
+                      std::fabs(v_0_1->part_normals[0].y - 1.0F) < 1.0e-4F &&
                       std::fabs(v_0_1->part_normals[31].y - 1.0F) < 1.0e-4F &&
                       std::fabs(v_0_1->part_normals[32].z - 1.0F) < 1.0e-4F &&
                       std::fabs(v_0_1->part_normals[39].z - 1.0F) < 1.0e-4F &&
-                      std::fabs(v_1_1->part_normals[32].x - 1.0F) < 1.0e-4F,
+                      std::fabs(v_2_1->part_normals[32].x - 1.0F) < 1.0e-4F,
                 "modular head swap preserves Suit A (+Y) body normals and merges swapped head (+Z/+X) normals");
         }
 
@@ -4282,6 +4365,12 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                                   omega::content::WeaponMeshArchetype::Carbine,
                         "LoadWeaponPreviewMeshes prioritizes Marksman/Carbine over SMG in Slot 0 and resolves .SKL-bound shared atlas .TDX");
 
+                    Check(skl_tx && skl_tx->size() == 3U && (*skl_tx)[1].texture &&
+                              (*skl_tx)[1].uvs.size() >= 32U &&
+                              (*skl_tx)[1].uvs[27U] == std::array<float, 2>{0.75F, 0.75F} &&
+                              (*skl_tx)[1].uvs[28U] == std::array<float, 2>{0.25F, 0.25F},
+                        "shared weapon atlas preserves fractional UVs across mesh parts");
+
                     const auto gun_over_prop = sort_svc->LoadWeaponPreviewMeshes("BELARUS2", 3U);
                     Check(gun_over_prop.has_value() && gun_over_prop->size() == 3U &&
                               (*gun_over_prop)[0].stem == "W_Z_CARBINE_01" &&
@@ -4319,6 +4408,66 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                             "LoadLevelWeaponCurves computes bounded deterministic reload_duration_seconds ordered SMG < Carbine < Marksman");
                     }
                 }
+            }
+            // A differently named wrapper can bind an otherwise untextured
+            // standalone item. Reopen on each change so no index is reused.
+            if (sort_wrote)
+            {
+                const auto read_items = [&]() {
+                    auto catalog = omega::content::GameDataService::Open({.root = sort_root});
+                    if (catalog)
+                    {
+                        if (auto items = catalog->LoadWeaponPreviewMeshes("BELARUS2", 3U))
+                            return std::move(*items);
+                    }
+                    return std::vector<omega::content::LoadedWeaponMesh>{};
+                };
+                const auto before = read_items();
+                Check(before.size() == 3U && before[0].texture && !before[1].texture,
+                    "unbound secondary and textured reference swatch are present");
+                const auto check_binding = [&](const std::vector<HogMember>& extra, bool bound) {
+                    if (before.size() != 3U || !before[0].texture ||
+                        !WriteBytes(sort_root / "GAMEDATA" / "BELARUS2" / "EXTRA.HOG",
+                            MakeHog(extra)))
+                        return false;
+                    const auto after = read_items();
+                    if (after.size() != before.size())
+                        return false;
+                    for (std::size_t i = 0U; i < before.size(); ++i)
+                    {
+                        if (before[i].stem != after[i].stem ||
+                            before[i].archetype != after[i].archetype ||
+                            before[i].model != after[i].model || before[i].uvs != after[i].uvs ||
+                            before[i].normals != after[i].normals ||
+                            (i != 1U && before[i].texture != after[i].texture))
+                            return false;
+                    }
+                    return bound ? after[1].texture == before[0].texture : !after[1].texture;
+                };
+                const HogMember wrapper{"ACCESSORY.SKL",
+                    build_skl_manifest("ITEM.SKEL",
+                        {{"side_handgun", "COATING"}, {"OTHER", "DUMMY"}, {"LAST", "DUMMY"}})};
+                const HogMember sheet{"COATING.TDX", MakeDirect24Tdx(0x66U)};
+                const HogMember decoy{"COATING_TEX.TDX", MakeDirect24Tdx(0x44U)};
+                Check(check_binding({wrapper, decoy, sheet}, true),
+                    "a differently named wrapper supplies the exact texture without changing slot order");
+                const HogMember multi{"DISPLAY.SKL", build_skl_manifest("ITEM.SKEL",
+                    {{"UNRELATED", "DUMMY"}, {"SIDE_HANDGUN", "coating"}, {"THIRD", "DUMMY"}})};
+                Check(check_binding({multi, sheet}, true) &&
+                          check_binding({multi, sheet, wrapper}, true),
+                    "multipart and repeated identical bindings resolve the standalone material");
+                const HogMember conflict{"DIFFERENT.SKL",
+                    build_skl_manifest("ITEM.SKEL",
+                        {{"SIDE_HANDGUN", "COATING_TEX"}, {"OTHER", "DUMMY"}, {"LAST", "DUMMY"}})};
+                Check(check_binding({conflict, sheet}, false) &&
+                          check_binding({conflict, {"COATING_TEX.TDX", MakeDirect24Tdx(0x66U)}}, true),
+                    "the alternate declaration resolves only its own texture in isolation");
+                Check(check_binding({wrapper, conflict, sheet, decoy}, false) &&
+                          check_binding({conflict, wrapper, sheet, decoy}, false),
+                    "conflicting wrapper materials stay unresolved in either order");
+                Check(check_binding({wrapper, decoy}, false) &&
+                          check_binding({wrapper, decoy, {"COATING.TDX", Bytes("bad")}}, false),
+                    "missing or malformed explicit textures never borrow a similar name");
             }
             std::filesystem::remove_all(sort_root, sort_err);
         }
@@ -4380,6 +4529,107 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             omega::content::GameDataErrorCode::InvalidLevelCode,
             "LoadLevelSoundBankCues rejects invalid level codes");
 
+        // 4. Nested OBJECTS.HOG loader slice
+        const auto obj_root =
+            std::filesystem::temp_directory_path() /
+            ("openomega-objects-bundle-test-" + std::to_string(nonce));
+        std::error_code obj_err;
+        std::filesystem::remove_all(obj_root, obj_err);
+        std::filesystem::create_directories(obj_root / "GAMEDATA" / "TORONTO1", obj_err);
+        std::filesystem::create_directories(obj_root / "GAMEDATA" / "EMPTY1", obj_err);
+        const auto valid_vum = MakeVumWithVisualGeometry("PROP.TDX", 2.0F, 6.0F, 3U);
+        const auto bad_vum = std::vector<std::byte>(16U, std::byte{0});
+        const auto prop_tdx = MakeDirect24Tdx(0x42U);
+        const auto nested_prop_hog = MakeHog({
+            {.name = "CAR_AMBULANCE.VUM", .payload = valid_vum},
+            {.name = "RETRY_PROP.VUM", .payload = bad_vum},
+            {.name = "RETRY_TEX.TDX", .payload = bad_vum},
+            {.name = "PROP.TDX", .payload = prop_tdx},
+        });
+        const auto nested_dup_hog = MakeHog({
+            {.name = "CAR_AMBULANCE.VUM", .payload = valid_vum},
+            {.name = "RETRY_PROP.VUM", .payload = valid_vum},
+            {.name = "RETRY_TEX.TDX", .payload = prop_tdx},
+            {.name = "PROP.TDX", .payload = prop_tdx},
+            {.name = "DOOR_GLASS.VUM", .payload = valid_vum},
+        });
+        const auto objects_hog = MakeHog({
+            {.name = "CAR_AMBULANCE.HOG", .payload = nested_prop_hog},
+            {.name = "DOOR_GLASS.HOG", .payload = nested_dup_hog},
+        });
+        const auto minimal_pop = MakePop();
+        const bool obj_wrote =
+            !obj_err &&
+            WriteText(obj_root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+            WriteText(obj_root / "SCUS_972.64", "placeholder") &&
+            WriteBytes(obj_root / "GAMEDATA" / "TORONTO1" / "DATA.POP", minimal_pop) &&
+            WriteBytes(obj_root / "GAMEDATA" / "TORONTO1" / "OBJECTS.HOG", objects_hog) &&
+            WriteBytes(obj_root / "GAMEDATA" / "EMPTY1" / "DATA.POP", minimal_pop);
+        Check(obj_wrote, "synthetic OBJECTS.HOG test fixture created");
+        if (obj_wrote)
+        {
+            omega::content::GameDataServiceConfig obj_cfg{};
+            obj_cfg.root = obj_root;
+            auto obj_svc = omega::content::GameDataService::Open(std::move(obj_cfg));
+            Check(obj_svc.has_value(), "OBJECTS.HOG test service opens");
+            if (obj_svc)
+            {
+                const auto bundle = obj_svc->LoadLevelObjectsBundle("TORONTO1");
+                Check(bundle.has_value(), "LoadLevelObjectsBundle decodes nested OBJECTS.HOG");
+                if (bundle)
+                {
+                    Check(bundle->nested_hog_count == 2U && bundle->meshes.size() == 3U &&
+                              bundle->textures.size() == 2U && bundle->skipped_vum_count == 1U &&
+                              bundle->skipped_tdx_count == 1U &&
+                              bundle->meshes[0].vum_name == "car_ambulance.vum" &&
+                              bundle->meshes[1].vum_name == "retry_prop.vum" &&
+                              bundle->meshes[2].vum_name == "door_glass.vum" &&
+                              bundle->textures[0].tdx_name == "prop.tdx" &&
+                              bundle->textures[1].tdx_name == "retry_tex.tdx",
+                        "LoadLevelObjectsBundle deduplicates nested .VUM/.TDX, retries malformed "
+                        "same-name entries across archives, and counts malformed skips");
+                }
+                const auto capped = obj_svc->LoadLevelObjectsBundle("TORONTO1", 0U);
+                Check(capped.has_value() && capped->meshes.empty() && capped->textures.empty() &&
+                          capped->nested_hog_count == 0U,
+                    "LoadLevelObjectsBundle respects zero max_nested_archives");
+                const auto empty_bundle = obj_svc->LoadLevelObjectsBundle("EMPTY1");
+                Check(empty_bundle.has_value() && empty_bundle->meshes.empty() &&
+                          empty_bundle->textures.empty(),
+                    "LoadLevelObjectsBundle returns empty bundle cleanly when OBJECTS.HOG is absent");
+                CheckError(obj_svc->LoadLevelObjectsBundle("../TORONTO1"),
+                    omega::content::GameDataErrorCode::InvalidLevelCode,
+                    "LoadLevelObjectsBundle rejects invalid level codes");
+            }
+
+            // Shared DecodeLimits enforcement: nesting depth < 2, tight string/input/output/item limits.
+            auto check_obj_limit = [&](auto mutate_limits, const std::string_view label) {
+                omega::content::GameDataServiceConfig cfg{};
+                cfg.root = obj_root;
+                mutate_limits(cfg.decode_limits);
+                auto svc_lim = omega::content::GameDataService::Open(std::move(cfg));
+                Check(svc_lim.has_value(), "OBJECTS.HOG tight-limit service opens");
+                if (svc_lim)
+                {
+                    CheckDecodeError(svc_lim->LoadLevelObjectsBundle("TORONTO1"),
+                        omega::asset::DecodeErrorCode::LimitExceeded, label);
+                }
+            };
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_nesting_depth = 1U; },
+                "LoadLevelObjectsBundle rejects maximum_nesting_depth < 2 fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_string_bytes = 4U; },
+                "LoadLevelObjectsBundle enforces maximum_string_bytes on member names");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_input_bytes = 8U; },
+                "LoadLevelObjectsBundle enforces shared maximum_input_bytes fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_output_bytes = 128U; },
+                "LoadLevelObjectsBundle enforces shared maximum_output_bytes fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_items = 2U; },
+                "LoadLevelObjectsBundle enforces shared maximum_items fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_scratch_bytes = 8U; },
+                "LoadLevelObjectsBundle enforces maximum_scratch_bytes fail-closed");
+        }
+        std::filesystem::remove_all(obj_root, obj_err);
+
         omega::content::GameDataService moved_svc = std::move(*svc);
         (void)moved_svc;
         CheckError(svc->LoadLevelWeaponCurves("MINSK"),
@@ -4388,6 +4638,291 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         CheckError(svc->LoadLevelSoundBankCues("MINSK"),
             omega::content::GameDataErrorCode::ForeignService,
             "moved-from service LoadLevelSoundBankCues fails with ForeignService");
+        CheckError(svc->LoadLevelObjectsBundle("TORONTO1"),
+            omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelObjectsBundle fails with ForeignService");
+    }
+
+    // Creation presets are loose manifests with archived rigs and parts.
+    // Reuse common names but change the vertices to detect scope mixing.
+    const auto frontend = root / "GAMEDATA" / "FRONTEND";
+    std::filesystem::create_directories(frontend, dir_error);
+    const auto preset = [&](const std::string_view rig, const std::string_view torso) {
+        return build_skl_manifest(rig, {
+            {torso, "TEX0"}, {"SA_TORSO2", "TEX0"}, {"SA_SHL", "TEX1"},
+            {"SA_SHR", "TEX1"}, {"SA_ARML", "TEX2"}, {"SA_ARMR", "TEX2"},
+            {"SA_LEGL", "TEX3"}, {"SA_LEGR", "TEX3"}, {"HEAD_A", "TEX0"},
+        });
+    };
+    std::vector<HogMember> creation_parts{
+        {.name = "FEMALE.SKEL", .payload = build_skel21(0.25F)},
+        {.name = "MALE.SKEL", .payload = build_skel21(0.0F)},
+        {.name = "SA_TORSO1.SKM", .payload = build_quad_skm(2U, 3.0F, 0.0F, 0.6F)},
+        {.name = "ALT_TORSO.SKM", .payload = build_quad_skm(2U, 4.0F, 0.0F, 0.6F)},
+    };
+    for (const auto& member : char_members)
+    {
+        if ((member.name.ends_with(".SKM") && member.name != "SA_TORSO1.SKM") ||
+            member.name.ends_with(".TDX"))
+            creation_parts.push_back(member);
+    }
+    // Four synthetic frames with 21 identity rotations each. Use different
+    // sampling intervals to distinguish same-named menu and gameplay clips.
+    const auto make_idle = [&](float dt) {
+        std::vector<std::byte> bytes(112U, std::byte{0});
+        WriteU32(bytes, 0U, 3U);
+        WriteU32(bytes, 4U, 4U);
+        WriteU32(bytes, 8U, 88U);
+        WriteU32(bytes, 12U, std::bit_cast<std::uint32_t>(dt));
+        WriteU32(bytes, 16U, 1U);
+        WriteU32(bytes, 32U, 0x1FFFFFU);
+        for (unsigned frame = 0; frame < 4U; ++frame)
+        {
+            for (unsigned word = 0; word < 88U; ++word)
+                push_f32(bytes, word >= 4U && word % 4U == 3U ? 1.0F : 0.0F);
+        }
+        return bytes;
+    };
+    const auto idle_path = frontend / "MENU_IDLE.SKA";
+    const bool creation_ready = !dir_error &&
+        WriteBytes(idle_path, make_idle(0.125F)) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "MENU_IDLE.SKA", make_idle(0.25F)) &&
+        WriteBytes(frontend / "FEMALE.SKL", preset("FEMALE.SKEL", "ALT_TORSO")) &&
+        WriteBytes(frontend / "MALE.SKL", preset("MALE.SKEL", "SA_TORSO1")) &&
+        WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
+    Check(creation_ready, "front-end preset fixture is available");
+    if (creation_ready)
+    {
+        auto catalog = omega::content::GameDataService::Open({.root = root});
+        Check(catalog.has_value(), "creation catalog mounts");
+        if (catalog)
+        {
+            const auto first = catalog->LoadSkinnedActorBundle("MINSK");
+            const auto second = catalog->LoadSkinnedActorBundle("MINSK", {}, 1U);
+            Check(first && second && first->model.mesh.positions.front().x == 3.0F &&
+                      second->model.mesh.positions.front().x == 4.0F &&
+                      first->model.skeleton && second->model.skeleton &&
+                      first->model.skeleton->joints[9].local_bind_transform.row_major[11] !=
+                          second->model.skeleton->joints[9].local_bind_transform.row_major[11],
+                "both starting selections use the matching archived front-end rig and parts");
+            for (const auto selection : {0U, 1U})
+            {
+                const auto& game = selection == 0U ? first : second;
+                const auto menu = catalog->LoadSkinnedActorBundle("MINSK", {}, selection,
+                    omega::content::ActorClipSource::CreationPreview);
+                Check(game && menu && game->model == menu->model &&
+                          game->part_textures == menu->part_textures &&
+                          game->clips.size() == 1U && menu->clips.size() == 1U &&
+                          game->clips.front().duration_seconds == 0.75F &&
+                          menu->clips.front().duration_seconds == 0.375F &&
+                          menu->clips.front().joint_count == 21U,
+                    "creation pose uses the menu idle and preserves the gameplay clip set");
+            }
+            const auto named = catalog->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
+            const auto modular = catalog->LoadSkinnedActorBundle(
+                "MINSK", {}, omega::content::PackAgentVariant(0U, 1U));
+            Check(named && modular && named->model.mesh.positions.front().x == 0.0F &&
+                      modular->model.mesh.positions.front().x == 0.0F &&
+                      !catalog->LoadSkinnedActorBundle("MINSK", "ALT_TORSO"),
+                "named actors and alternate heads stay in level and shared scopes");
+        }
+    }
+    {
+        const bool corrupted = WriteText(idle_path, "bad test clip");
+        auto fallback = omega::content::GameDataService::Open({.root = root});
+        Check(corrupted && fallback, "invalid menu clip fixture mounts");
+        if (fallback)
+        {
+            const auto menu = fallback->LoadSkinnedActorBundle("MINSK", {}, 0U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(menu && menu->clips.size() == 1U &&
+                      menu->clips[0].duration_seconds == 0.75F &&
+                      menu->model.mesh.positions.front().x == 3.0F,
+                "bad menu idle retains the preset and falls back to gameplay idle");
+        }
+    }
+    {
+        const bool duplicate = WriteBytes(idle_path, make_idle(0.125F)) &&
+            WriteBytes(frontend / "SECOND_IDLE.SKA", make_idle(0.0625F));
+        auto ambiguous = omega::content::GameDataService::Open({.root = root});
+        Check(duplicate && ambiguous, "ambiguous menu clips fixture mounts");
+        if (ambiguous)
+        {
+            const auto menu = ambiguous->LoadSkinnedActorBundle("MINSK", {}, 1U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(menu && menu->clips.size() == 1U &&
+                      menu->clips.front().duration_seconds == 0.75F,
+                "multiple menu idles fall back without choosing by directory order");
+        }
+    }
+    // A numbered front-end head binding uses alternatives from the same
+    // family. Reverse directory order and include misleading near matches.
+    creation_parts.push_back({"1HEAD_SYN.SKM", build_quad_skm(14U, 0.0F, 1.6F, 2.10F)});
+    creation_parts.push_back({"1HEAD_SK1AB050.TDX", Bytes("malformed")});
+    creation_parts.push_back({"1HEAD_SK1AB040.TDX", MakeDirect24Tdx(0x30U)});
+    creation_parts.push_back({"1HEAD_SK1AB031.TDX", MakeDirect24Tdx(0x80U)});
+    creation_parts.push_back({"1HEAD_SK2AB040.TDX", MakeDirect24Tdx(0x90U)});
+    creation_parts.push_back({"2HEAD_SK1AB040.TDX", MakeDirect24Tdx(0xA0U)});
+    creation_parts.push_back({"1HEAD_SK1AB030.TDX", MakeDirect24Tdx(0x10U)});
+    creation_parts.push_back({"1HEAD_SK1AB020.TDX", MakeDirect24Tdx(0x50U)});
+    const auto face_preset = build_skl_manifest("MALE.SKEL", {
+        {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"}, {"SA_SHL", "TEX1"},
+        {"SA_SHR", "TEX1"}, {"SA_ARML", "TEX2"}, {"SA_ARMR", "TEX2"},
+        {"SA_LEGL", "TEX3"}, {"SA_LEGR", "TEX3"}, {"1HEAD_SYN", "1HEAD_SK1AB030"},
+    });
+    const bool faces_ready = WriteBytes(frontend / "MALE.SKL", face_preset) &&
+        WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
+    {
+        auto faces = omega::content::GameDataService::Open({.root = root});
+        Check(faces_ready && faces, "numbered front-end face fixture mounts");
+        if (faces_ready && faces)
+        {
+            const auto base = faces->LoadSkinnedActorBundle("MINSK");
+            const auto check_face = [&](std::uint32_t head, std::size_t expected) {
+                const auto pick = faces->LoadSkinnedActorBundle(
+                    "MINSK", {}, omega::content::PackAgentVariant(0U, head));
+                if (!base || !pick || base->model != pick->model ||
+                    base->part_ranges != pick->part_ranges || base->part_uvs != pick->part_uvs ||
+                    base->part_normals != pick->part_normals || base->part_ranges.size() != 9U ||
+                    base->part_textures.size() != 5U || pick->part_textures.size() != 5U)
+                    return false;
+                // Known seed colors in TEX0, TEX1 and TEX2 are reference swatches.
+                return base->part_ranges.back().texture_index == 4U &&
+                    std::equal(base->part_textures.begin(), base->part_textures.begin() + 4,
+                        pick->part_textures.begin()) &&
+                    pick->part_textures[4] == base->part_textures[expected];
+            };
+            Check(check_face(1U, 1U), "head control changes only the matching face material");
+            Check(check_face(2U, 0U), "unreadable alternative keeps the complete creation preset");
+            Check(check_face(3U, 2U), "face ordering wraps before the original material");
+        }
+    }
+
+    // A matching, dedicated hair slot can be blended. A shared atlas or
+    // mismatched material must keep the default depth-writing policy.
+    creation_parts.push_back({"1HAIR_SYN.SKM", build_quad_skm(14U, 0.0F, 1.6F, 2.10F)});
+    creation_parts.push_back({"1HAIR_A.TDX", MakeDirect24Tdx(0x40U)});
+    creation_parts.push_back({"2HAIR_A.TDX", MakeDirect24Tdx(0x60U)});
+    const auto check_hair = [&](std::string_view hair, std::string_view sleeve, bool dedicated) {
+        const auto manifest = build_skl_manifest("MALE.SKEL", {
+            {"1HAIR_SYN", hair}, {"SA_TORSO1", "TEX0"}, {"SA_TORSO2", "TEX0"},
+            {"SA_SHL", sleeve}, {"SA_SHR", "TEX1"}, {"SA_ARML", "TEX2"},
+            {"SA_ARMR", "TEX2"}, {"SA_LEGL", "TEX3"}, {"SA_LEGR", "TEX3"},
+            {"1HEAD_SYN", "1HEAD_SK1AB030"},
+        });
+        if (!WriteBytes(frontend / "MALE.SKL", manifest) ||
+            !WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts)))
+            return false;
+        auto catalog = omega::content::GameDataService::Open({.root = root});
+        if (!catalog)
+            return false;
+        const auto actor = catalog->LoadSkinnedActorBundle("MINSK");
+        if (!actor || actor->part_ranges.size() != 10U || actor->part_textures.size() != 6U)
+            return false;
+        return dedicated ? actor->creation_hair_slot == actor->part_ranges.front().texture_index
+                         : !actor->creation_hair_slot;
+    };
+    Check(check_hair("1HAIR_A", "TEX1", true), "dedicated matching hair slot survives assembly");
+    Check(check_hair("1HAIR_A", "1HAIR_A", false), "hair and sleeve sharing a slot stay opaque");
+    Check(check_hair("2HAIR_A", "TEX1", false), "mismatched hair material stays opaque");
+    Check(WriteBytes(frontend / "MALE.SKL", face_preset), "restore complete face fixture");
+
+    // A crowded catalog must leave space for distinct player actions. The
+    // first standing-looking name is an interaction and the first aim is broken.
+    {
+        using Role = omega::content::PlayerClipRole;
+        std::vector<HogMember> actions{
+            {"KNIFE_STAND_GRAB.SKA", make_idle(0.1F)},
+            {"BACKWARDS_CROUCH_STRAFE.SKA", make_idle(0.1F)},
+            {"COMBAT_JOG_BACKWARDS.SKA", make_idle(0.1F)},
+            {"STAND_RIFLE_AIM.SKA", Bytes("bad clip")},
+        };
+        // HogMember borrows the name through serialization.
+        for (const auto* name : {"IDLE_0.SKA", "IDLE_1.SKA", "IDLE_2.SKA", "IDLE_3.SKA",
+                 "IDLE_4.SKA", "IDLE_5.SKA", "IDLE_6.SKA", "IDLE_7.SKA", "IDLE_8.SKA",
+                 "IDLE_9.SKA", "STAND_IDLE_FREE.SKA", "WALK_FORWARD.SKA", "CROUCH_IDLE.SKA",
+                 "RIFLE_AIM.SKA", "DEATH.SKA", "STAND_PISTOL_FIRING.SKA",
+                 "RELOAD_RIFLE_STAND.SKA", "CROUCH_RIFLE_AIM.SKA"})
+            actions.push_back({name, make_idle(0.1F)});
+        Check(WriteBytes(root / "GAMEDATA" / "COMMON" / "ACTIONS.HOG", MakeHog(actions)),
+            "player role archive writes");
+        auto catalog = omega::content::GameDataService::Open({.root = root});
+        Check(catalog.has_value(), "player role archive mounts");
+        if (catalog)
+        {
+            const auto player = catalog->LoadSkinnedActorBundle("MINSK");
+            const auto matches = [&](Role role, std::string_view name) {
+                if (!player)
+                    return false;
+                const auto index = player->player_clips.Find(role);
+                return index && *index < player->clips.size() &&
+                    player->clips[*index].clip_name == name;
+            };
+            Check(player && player->clips.size() == 8U && matches(Role::Idle, "STAND_IDLE_FREE") &&
+                      matches(Role::Move, "WALK_FORWARD") && matches(Role::Crouch, "CROUCH_IDLE") &&
+                      matches(Role::RifleAim, "RIFLE_AIM") && matches(Role::Downed, "DEATH") &&
+                      matches(Role::SidearmAim, "STAND_PISTOL_FIRING") &&
+                      matches(Role::Reload, "RELOAD_RIFLE_STAND") &&
+                      matches(Role::CrouchAim, "CROUCH_RIFLE_AIM"),
+                "eight validated roles survive duplicate idles and a malformed rifle action");
+            const auto named = catalog->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
+            const auto preview = catalog->LoadSkinnedActorBundle("MINSK", {}, 0U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(named && preview && !named->player_clips.Find(Role::Idle) &&
+                      !preview->player_clips.Find(Role::Idle),
+                "named actors and ambiguous preview fallback bypass player reservations");
+            const auto named_has = [&](std::string_view name) {
+                return named && std::any_of(named->clips.begin(), named->clips.end(),
+                    [name](const auto& clip) { return clip.clip_name == name; });
+            };
+            Check(named && named->clips.size() <= 8U &&
+                      named_has("RIFLE_AIM") && named_has("STAND_PISTOL_FIRING") &&
+                      named_has("STAND_IDLE_FREE") && named_has("CROUCH_IDLE") &&
+                      !named_has("KNIFE_STAND_GRAB") && !named_has("COMBAT_JOG_BACKWARDS") &&
+                      !named->player_clips.Find(Role::RifleAim),
+                "named gameplay actors keep valid aim and idle actions ahead of stunts and duplicate idles");
+        }
+        actions.push_back({"CROUCHING_WALK_A.SKA", Bytes("malformed")});
+        auto invalid_joint = make_idle(0.1F);
+        WriteU32(invalid_joint, 32U, 0x2FFFFFU);
+        actions.push_back({"CROUCHING_WALK_B.SKA", std::move(invalid_joint)});
+        actions.push_back({"CROUCH_WALK_FORWARD.SKA", make_idle(0.1F)});
+        for (const auto* name : {"WALK_COMBAT_BACKWARDS.SKA", "SLOW_STRAFE_LEFT.SKA",
+                 "FAST_STRAFE_RIGHT.SKA", "CROUCHING_WALK_BACKWARDS.SKA", "COMBAT_RUN.SKA",
+                 "BACKWARDS_CROUCH_STRAFE_LEFT.SKA", "CROUCHING_WALK_RIGHT_STRAFE.SKA"})
+            actions.push_back({name, make_idle(0.1F)});
+        Check(WriteBytes(root / "GAMEDATA" / "COMMON" / "ACTIONS.HOG", MakeHog(actions)),
+            "optional crouch locomotion archive writes");
+        auto extended = omega::content::GameDataService::Open({.root = root});
+        Check(extended.has_value(), "extended locomotion catalog mounts");
+        if (extended)
+        {
+            const auto player = extended->LoadSkinnedActorBundle("MINSK");
+            const auto named = extended->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
+            const auto preview = extended->LoadSkinnedActorBundle("MINSK", {}, 0U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(player && player->clips.size() == 16U &&
+                      player->player_clips.stride_begin == 9U &&
+                      player->player_clips.Find(Role::Reverse) == 9U &&
+                      player->player_clips.Find(Role::CrouchRight) == 15U &&
+                      player->player_clips.Find(Role::CrouchMove) == 8U &&
+                      player->clips[8].clip_name == "CROUCH_WALK_FORWARD" &&
+                      named && named->clips.size() <= 8U && preview && preview->clips.size() <= 8U,
+                "only the player gets a validated ninth crouch stride and seven extra directional clips");
+        }
+    }
+
+    // Omit a required part which is still available under the same shared name.
+    std::erase_if(creation_parts, [](const auto& part) { return part.name == "SA_SHR.SKM"; });
+    const bool incomplete = WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));
+    auto missing = omega::content::GameDataService::Open({.root = root});
+    Check(incomplete && missing, "incomplete front-end fixture mounts");
+    if (missing)
+    {
+        const auto fallback = missing->LoadSkinnedActorBundle("MINSK");
+        Check(fallback && fallback->model.mesh.positions.front().x == 0.0F &&
+                  fallback->decoded_part_count == 9U,
+            "missing front-end part retries a complete shared model without mixing outfits");
     }
 
     std::filesystem::remove_all(root, dir_error);

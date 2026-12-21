@@ -140,30 +140,36 @@ HitscanResult ResolveHitscan(const asset::Float3IR& origin,
         // shot kill an enemy standing at the shooter's back.
         if (!(along > 0.0F))
             continue;
-        const float perp2 = Dot(to_centre, to_centre) - along * along;
+        // Measure the small lateral offset directly. Subtracting squared
+        // ranges loses enough precision to flip grazing hits at long range.
+        const asset::Float3IR perpendicular{
+            to_centre.x - along * ray.x,
+            to_centre.y - along * ray.y,
+            to_centre.z - along * ray.z};
+        const float perp2 = Dot(perpendicular, perpendicular);
         if (!(perp2 <= radius2))
             continue; // the ray passes outside the sphere (or arithmetic overflowed to NaN)
         const float half_chord = std::sqrt(std::max(0.0F, radius2 - perp2));
 
-        // Nearest entry point strictly in front of the origin; if the origin is
-        // inside the sphere the entry is behind it, so take the exit instead.
+        // When the muzzle is inside the sphere, use closest approach.
+        // The far surface can be beyond a wall behind a visible target.
         float distance = along - half_chord;
         if (distance <= 0.0F)
-            distance = along + half_chord;
+            distance = along;
         if (!(distance > 0.0F) || !(distance <= max_range))
             continue;
         // Strictly nearer wins, so an exact tie keeps the lower index.
         if (result.hit && !(distance < best))
             continue;
 
-        // Occlusion is tested per candidate, against that candidate's own impact
-        // point: a target behind a wall is skipped, not turned into a global miss.
+        // A sphere can extend past a slanted wall hiding the target centre.
         const asset::Float3IR impact{.x = origin.x + ray.x * distance,
             .y = origin.y + ray.y * distance,
             .z = origin.z + ray.z * distance};
         const bool blocked =
             std::ranges::any_of(occluders, [&](const CollisionTriangle& t) {
-                return SegmentIntersectsTriangle(origin, impact, t);
+                return SegmentIntersectsTriangle(origin, impact, t) ||
+                    SegmentIntersectsTriangle(origin, centre, t);
             });
         if (blocked)
             continue;

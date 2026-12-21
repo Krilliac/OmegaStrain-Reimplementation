@@ -18,7 +18,8 @@ from tools.tests import test_gs_dump_inspect as gs_helpers
 
 
 def _write_synthetic_png(
-    path: Path, width: int, height: int, *, filter_type: int = 0, gradient: bool = True
+    path: Path, width: int, height: int, *, filter_type: int = 0, gradient: bool = True,
+    palette: tuple[int, int] | None = None,
 ) -> None:
     def _chunk(tag: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
@@ -33,6 +34,8 @@ def _write_synthetic_png(
             r = (x * 16 + y * 8) & 0xFF if gradient else 120
             g = (y * 16 + 40) & 0xFF if gradient else 100
             b = ((x + y) * 12 + 20) & 0xFF if gradient else 80
+            if palette is not None:
+                r = g = b = palette[(x + y) % 2]
             cur[x * 3 : x * 3 + 3] = bytes((r, g, b))
         encoded = bytearray()
         for i in range(width * 3):
@@ -253,6 +256,72 @@ class ComparePcsx2FrameParityTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             report = json.loads(out_buf.getvalue())
             self.assertFalse(report["all_checks_passed"])
+
+    def test_flat_reference_fails_non_blank_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / "synthetic.gs"
+            dump.write_bytes(_build_3d_gs_dump_bytes())
+            reference, capture = root / "reference.png", root / "capture.png"
+            for flat_reference in (False, True):
+                with self.subTest(flat_reference=flat_reference):
+                    _write_synthetic_png(reference, 16, 12, gradient=not flat_reference)
+                    _write_synthetic_png(capture, 16, 12, gradient=flat_reference)
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        rc = cpfp.main(["--gs-dump", str(dump),
+                            "--gs-png", str(reference), "--native-png", str(capture),
+                            "--fail-on-mismatch"])
+                    self.assertEqual(rc, 2)
+                    report = json.loads(out.getvalue())
+                    check = next(c for c in report["checks"] if c["name"] == "capture_non_blank_both")
+                    self.assertFalse(check["passed"])
+
+    def test_histogram_threshold_is_opt_in_and_controls_mismatch_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump = root / "synthetic.gs"
+            dump.write_bytes(_build_3d_gs_dump_bytes())
+            reference, capture = root / "reference.png", root / "capture.png"
+            _write_synthetic_png(reference, 16, 12, palette=(32, 64))
+            _write_synthetic_png(capture, 16, 12, palette=(192, 224))
+            args = ["--gs-dump", str(dump), "--gs-png", str(reference),
+                "--native-png", str(capture)]
+            for threshold, fail, expected_exit, expected_pass in (
+                    (None, True, 0, True), (0.0, True, 0, True),
+                    (0.5, False, 0, False), (0.5, True, 2, False)):
+                with self.subTest(threshold=threshold, fail=fail):
+                    out = io.StringIO()
+                    extra = [] if threshold is None else ["--min-histogram-similarity", str(threshold)]
+                    if fail:
+                        extra.append("--fail-on-mismatch")
+                    with redirect_stdout(out):
+                        rc = cpfp.main(args + extra)
+                    self.assertEqual(rc, expected_exit)
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["all_checks_passed"], expected_pass)
+                    self.assertEqual(report["schema_version"], 1)
+                    self.assertEqual(report["image_statistics_comparison"]
+                        ["luma_histogram_similarity"]["bhattacharyya"], 0.0)
+                    matches = [c for c in report["checks"]
+                        if c["name"] == "capture_histogram_similarity_bhattacharyya"]
+                    self.assertEqual(len(matches), int(threshold is not None))
+                    self.assertNotIn(str(root), out.getvalue())
+            _write_synthetic_png(capture, 16, 12, palette=(32, 64))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cpfp.main(args + ["--min-histogram-similarity", "1",
+                    "--fail-on-mismatch"]), 0)
+
+    def test_histogram_threshold_rejects_invalid_values_and_missing_images(self) -> None:
+        # Invalid configuration must fail before the nonexistent dump is opened.
+        for value in ("nan", "inf", "-inf", "-0.1", "1.1"):
+            with self.subTest(value=value), self.assertRaises(cpfp.ParityError):
+                cpfp.main(["--gs-dump", "unused.gs", "--min-histogram-similarity=" + value])
+        with self.assertRaises(cpfp.ParityError):
+            cpfp.main(["--gs-dump", "unused.gs", "--min-histogram-similarity", "0.5"])
+        for value in (float("nan"), float("inf"), -0.1, 1.1, 0.5):
+            with self.subTest(api_value=value), self.assertRaises(cpfp.ParityError):
+                cpfp.compare_frame_parity({}, min_histogram_similarity=value)
 
     def test_out_rejects_directory_and_reparse_target(self) -> None:
         import stat as _stat

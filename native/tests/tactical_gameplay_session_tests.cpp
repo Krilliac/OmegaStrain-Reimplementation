@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace
 {
@@ -87,6 +88,41 @@ struct TempDir
         std::filesystem::remove_all(path, ignored);
     }
 };
+
+void TestMountedRadarNearestSelection()
+{
+    TacticalMissionWorld world;
+    std::array<std::size_t, 16U> contacts{};
+    Check(world.SelectRadarNpcs({}, contacts) == 0U, "empty world has no radar contacts");
+    for (int i = 24; i > 0; --i)
+    {
+        const std::array<float, 3> point{static_cast<float>(i), 0, 0};
+        world.AddPatrolNpc(point, point);
+    }
+    const auto count = world.SelectRadarNpcs({}, contacts);
+    bool nearest = count == contacts.size();
+    for (std::size_t i = 0; i < contacts.size(); ++i)
+        nearest = nearest && contacts[i] == i + 8U;
+    Check(nearest && world.npcs().front().character.position.x == 24.0F,
+        "nearest 16 of 24 include late spawns and retain original draw order");
+    Check(world.SelectRadarNpcs({}, {}) == 0U, "fully reserved radar admits no NPCs");
+    Check(world.ApplyRemoteNpcDamage(23U, 100.0F, true) &&
+              world.SelectRadarNpcs({}, std::span{contacts}.first(13U)) == 13U &&
+              contacts[0] == 10U && contacts[12] == 22U && contacts[13] == 21U,
+        "a defeated guard drops out and reserved co-op slots stay untouched");
+
+    TacticalMissionWorld tied;
+    tied.AddPatrolNpc({10, 20, 130}, {});
+    tied.AddPatrolNpc({15, 20, 30}, {});
+    tied.AddPatrolNpc({13, 20, 34}, {});
+    const omega::asset::Float3IR player{10, 20, 30};
+    Check(tied.SelectRadarNpcs(player, std::span{contacts}.first(1U)) == 1U &&
+              contacts[0] == 1U,
+        "height counts toward distance and the first of two equidistant guards wins");
+    Check(tied.SelectRadarNpcs(player, contacts) == 3U && contacts[0] == 0U &&
+              contacts[1] == 1U && contacts[2] == 2U,
+        "without overflow the original order stays intact");
+}
 
 void TestInitializeAndInactiveGuard()
 {
@@ -367,6 +403,328 @@ void TestRecordMissionCompletionPersistence()
     }
 }
 
+void TestFlatSessionClearsRetainedVerticalSpeed()
+{
+    for (const float vz : {-3.0F, 0.0F, 2.0F})
+    {
+        TacticalGameplaySession session;
+        session.Initialize({0, 0, 12});
+        session.character.velocity.z = vz;
+        static_cast<void>(session.Step(TacticalStepInput{.step_ms = 16U}));
+        Check(session.character.grounded && session.character.position.z == 12.0F &&
+                  session.character.velocity.z == 0.0F,
+            "flat sessions discard retained vertical speed while idle");
+        session.character.velocity.z = vz;
+        static_cast<void>(session.Step(TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U}));
+        Check(session.character.grounded && session.character.position.z == 12.0F &&
+                  session.character.velocity.z == 0.0F && session.character.position.y > 0.0F,
+            "flat sessions still allow horizontal travel");
+    }
+}
+
+void TestUncoveredNpcSpacingSupportAndReplay()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    using omega::asset::SpatialMeshIR;
+    const auto deck = [](float z) {
+        SpatialMeshIR mesh{};
+        mesh.vertices = {{-64, -64, z}, {64, -64, z}, {64, 64, z}, {-64, 64, z}};
+        mesh.triangles.push_back({{0, 1, 2}});
+        mesh.triangles.push_back({{0, 2, 3}});
+        return mesh;
+    };
+    const auto horizontal = [](const MissionNpcEntry& a, const MissionNpcEntry& b) {
+        return std::hypot(a.character.position.x - b.character.position.x,
+            a.character.position.y - b.character.position.y);
+    };
+    for (const bool with_floor : {true, false})
+    {
+        TacticalMissionWorld world;
+        const std::array<SpatialMeshIR, 1> floor{deck(0)};
+        if (with_floor)
+            world.BuildCollisionFromSpatialMeshes(floor);
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        const auto checkpoint = world.CaptureCheckpoint(session);
+        const auto run = [&](std::array<TacticalWorldStepResult, 25>& results, bool& supported) {
+            supported = true;
+            for (std::size_t step = 0; step < results.size(); ++step)
+            {
+                results[step] = world.StepWorld(session,
+                    TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false);
+                for (const auto& npc : world.npcs())
+                {
+                    const auto p = npc.character.position;
+                    supported = supported && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+                    if (with_floor)
+                        supported = supported && npc.character.grounded &&
+                            std::fabs(p.z - kMissionPlayerColliderRadius) < 0.05F;
+                }
+            }
+            return world.CaptureCheckpoint(session);
+        };
+        std::array<TacticalWorldStepResult, 25> first_steps{};
+        bool first_supported = false;
+        const auto first = run(first_steps, first_supported);
+        Check(first_supported && world.npcs().size() == 2U &&
+                  horizontal(world.npcs()[0], world.npcs()[1]) >= 2.5F &&
+                  world.npcs()[0].is_alive() && world.npcs()[1].is_alive(),
+            with_floor
+                ? "overlapping living guards separate horizontally on a supported floor within twenty-five ticks"
+                : "overlapping living guards also separate in an empty diagnostic world");
+        if (with_floor)
+        {
+            const bool restored = world.RestoreCheckpoint(session, checkpoint);
+            Check(restored, "the overlapping-guard checkpoint restores before spacing replay");
+            if (restored)
+            {
+                std::array<TacticalWorldStepResult, 25> replay_steps{};
+                bool replay_supported = false;
+                const auto replay = run(replay_steps, replay_supported);
+                Check(replay_supported && first_steps == replay_steps && first == replay,
+                    "guard spacing replays identical supported positions and step results after checkpoint restore");
+            }
+        }
+    }
+    {
+        TacticalMissionWorld world;
+        const std::array<SpatialMeshIR, 1> floor{deck(0)};
+        world.BuildCollisionFromSpatialMeshes(floor);
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        auto state = world.CaptureCheckpoint(session);
+        state.npcs[1].health.hitpoints = 0;
+        state.npcs[1].health.alive = false;
+        state.npcs[1].defeated = true;
+        const bool restored = world.RestoreCheckpoint(session, state);
+        Check(restored, "a defeated overlapping guard is valid for the spacing control");
+        if (!restored)
+            return;
+        for (int step = 0; step < 25; ++step)
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+        Check(std::hypot(world.npcs()[0].character.position.x, world.npcs()[0].character.position.y) < 0.01F &&
+                  std::hypot(world.npcs()[1].character.position.x, world.npcs()[1].character.position.y) < 0.01F &&
+                  world.npcs()[0].character.grounded &&
+                  std::fabs(world.npcs()[0].character.position.z - kMissionPlayerColliderRadius) < 0.05F,
+            "a defeated body neither pushes a stationary living guard nor receives a spacing impulse");
+    }
+    {
+        TacticalMissionWorld world;
+        const std::array<SpatialMeshIR, 2> floors{deck(0), deck(12)};
+        world.BuildCollisionFromSpatialMeshes(floors);
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, 12 + kMissionPlayerColliderRadius}, {0, 0, 12 + kMissionPlayerColliderRadius});
+        bool supported = true;
+        for (int step = 0; step < 25; ++step)
+        {
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+            for (std::size_t i = 0; i < 2; ++i)
+                supported = supported && world.npcs()[i].character.grounded &&
+                    std::fabs(world.npcs()[i].character.position.z - (12.0F * static_cast<float>(i) + kMissionPlayerColliderRadius)) < 0.05F;
+        }
+        Check(supported && horizontal(world.npcs()[0], world.npcs()[1]) < 0.01F &&
+                  std::hypot(world.npcs()[0].character.position.x, world.npcs()[0].character.position.y) < 0.01F,
+            "guards on separate supported decks do not repel each other merely because their XY coordinates match");
+    }
+    constexpr float r = kMissionPlayerColliderRadius;
+    {
+        // A 250 ms step covers six units. Looking only at the final point
+        // could place the moving guard on the far side of the stationary one.
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, r});
+        world.AddPatrolNpc({-3.5F, 0, r}, {30, 0, r});
+        world.AddPatrolNpc({0, 0, r}, {0, 0, r});
+        static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 250U}, {-1, 0, 0}, false));
+        const auto first_x = world.npcs()[0].character.position.x;
+        Check(first_x > -3.5F && first_x <= -2.0F * r + 0.001F &&
+                  std::fabs(world.npcs()[1].character.position.x) < 0.001F,
+            "long steps stop at contact without crossing or displacing a stationary neighbour");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, r});
+        for (const float x : {-3.3F, 0.0F, 2.0F})
+            world.AddPatrolNpc({x, 0, r}, {x, 0, r});
+        bool left_clear = true;
+        for (int tick = 0; tick < 25; ++tick)
+        {
+            static_cast<void>(world.StepWorld(session,
+                TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+            left_clear &= horizontal(world.npcs()[0], world.npcs()[1]) >= 2.0F * r - 0.001F;
+        }
+        Check(left_clear && horizontal(world.npcs()[1], world.npcs()[2]) >= 2.0F * r - 0.001F,
+            "resolving one overlap never pushes a guard into a previously clear neighbour");
+    }
+    for (const bool wall : {false, true})
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const float x = wall ? -2.0F : -0.2F;
+        SpatialMeshIR floor = deck(0);
+        floor.vertices[0].x = floor.vertices[3].x = x;
+        if (wall)
+        {
+            floor.vertices.push_back({x, -64, 10});
+            floor.vertices.push_back({x, 64, 10});
+            floor.triangles.push_back({{0, 3, 5}});
+            floor.triangles.push_back({{0, 5, 4}});
+        }
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&floor, 1));
+        session.Initialize({1, -40, r});
+        world.AddPatrolNpc({0, 0, r}, {0, 0, r});
+        world.AddPatrolNpc({0, 0, r}, {0, 0, r});
+        bool safe = true;
+        for (int tick = 0; tick < 25; ++tick)
+        {
+            const auto a = world.npcs()[0].character.position;
+            const auto b = world.npcs()[1].character.position;
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                const auto& actor = world.npcs()[i].character;
+                const auto& prev = i ? b : a;
+                safe = safe && actor.grounded && actor.position.x >= x + (wall ? r : 0.0F) - 0.001F &&
+                    std::fabs(actor.position.z - r) < 0.05F &&
+                    std::hypot(actor.position.x - prev.x, actor.position.y - prev.y) <=
+                        kMissionNpcMoveSpeed * 0.016F + 0.001F;
+            }
+        }
+        Check(safe && horizontal(world.npcs()[0], world.npcs()[1]) >= 2.0F * r - 0.01F,
+            wall ? "guard separation cannot push through a wall" :
+                   "guard separation cannot push a stationary guard off a ledge");
+    }
+}
+
+void TestUncoveredChasingNpcClosesToEffectiveFireRange()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    const auto seed = [](TacticalMissionWorld& world, TacticalGameplaySession& session, Float3IR player) {
+        session.Initialize({player.x, player.y, player.z});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius},
+            {0, 0, kMissionPlayerColliderRadius});
+        auto state = world.CaptureCheckpoint(session);
+        auto& npc = state.npcs[0];
+        npc.ai.state = omega::gameplay::NpcState::Chasing;
+        npc.ai.last_seen_player_pos = player;
+        npc.ai.has_last_seen = true;
+        npc.ai.timer = 0;
+        npc.was_alerted = true;
+        npc.facing = {1, 0, 0};
+        return world.RestoreCheckpoint(session, state);
+    };
+    const auto distance = [](const TacticalGameplaySession& session, const MissionNpcEntry& npc) {
+        return std::hypot(session.character.position.x - npc.character.position.x,
+            session.character.position.y - npc.character.position.y,
+            session.character.position.z - npc.character.position.z);
+    };
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const bool seeded = seed(world, session, {60, 0, kMissionPlayerColliderRadius});
+        Check(seeded, "distant uncovered chase fixture restores a valid last-seen target");
+        if (!seeded)
+            return;
+        const auto first = world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false);
+        Check(world.npcs()[0].ai.has_last_seen &&
+                  world.npcs()[0].ai.state == omega::gameplay::NpcState::Chasing &&
+                  world.npcs()[0].character.position.x > 0.1F &&
+                  world.npcs()[0].horizontal_speed() > 0.25F && !first.npc_fired,
+            "a visible uncovered chasing guard advances instead of aiming from beyond weapon range");
+        bool reached = false, no_distant_fire = !first.npc_fired;
+        bool suppressed = false, advanced_during_cooldown = false;
+        bool aimed_while_advancing = true;
+        for (int step = 0; step < 80; ++step)
+        {
+            const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+            const auto& npc = world.npcs()[0];
+            const float range = distance(session, npc);
+            if (range > kMissionNpcWeaponRange)
+                no_distant_fire = no_distant_fire && !result.npc_fired;
+            if (range <= kMissionNpcWeaponRange && range > kMissionNpcDirectHitRange)
+            {
+                if (result.npc_fired && !result.player_hit)
+                    suppressed = true;
+                if (suppressed && npc.weapon.cooldown_seconds > 0.0F && npc.horizontal_speed() > 0.25F)
+                {
+                    advanced_during_cooldown = true;
+                    aimed_while_advancing &= npc.anim_pose() == MissionNpcAnimPose::PeekAimFire;
+                }
+            }
+            if (range <= kMissionNpcDirectHitRange)
+            {
+                reached = true;
+                break;
+            }
+        }
+        Check(no_distant_fire, "pursuit never fires while outside the twenty-eight-unit weapon gate");
+        Check(suppressed && advanced_during_cooldown && reached,
+            "the guard fires suppressively, advances during cooldown and reaches direct-hit distance");
+        Check(advanced_during_cooldown && aimed_while_advancing,
+            "a guard closing the gap with a live aim timer keeps the firing pose");
+        bool stopped = false, engaged = false;
+        if (reached)
+        {
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false));
+            const auto stop = world.npcs()[0].character.position;
+            stopped = world.npcs()[0].horizontal_speed() < 0.01F;
+            for (int step = 0; step < 25; ++step)
+            {
+                const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+                const auto& npc = world.npcs()[0];
+                stopped = stopped && std::hypot(npc.character.position.x - stop.x,
+                    npc.character.position.y - stop.y) < 0.01F;
+                engaged = engaged || (result.npc_fired && result.player_hit);
+                if (engaged)
+                    break;
+            }
+        }
+        Check(stopped && engaged,
+            "inside direct-hit distance the guard stops and completes a damaging return-fire cycle");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const bool seeded = seed(world, session, {20, 0, kMissionPlayerColliderRadius});
+        Check(seeded, "near uncovered chase fixture restores cleanly");
+        if (!seeded)
+            return;
+        bool stationary = true, engaged = false;
+        for (int step = 0; step < 25; ++step)
+        {
+            const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+            const auto& npc = world.npcs()[0];
+            stationary = stationary && std::hypot(npc.character.position.x, npc.character.position.y) < 0.01F;
+            engaged = engaged || (result.npc_fired && result.player_hit);
+            if (engaged)
+                break;
+        }
+        Check(stationary && engaged,
+            "a guard already twenty units away keeps aiming in place and firing rather than crowding the player");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const bool seeded = seed(world, session, {20, 0, kMissionPlayerColliderRadius + 24.0F});
+        Check(seeded, "off-height chase fixture restores cleanly");
+        if (!seeded)
+            return;
+        const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
+        Check(world.npcs()[0].ai.has_last_seen && world.npcs()[0].character.position.x > 0.1F &&
+                  distance(session, world.npcs()[0]) > kMissionNpcWeaponRange && !result.npc_fired,
+            "a visible guard separated vertically uses three-dimensional range and keeps pursuing without distant fire");
+    }
+}
+
 void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
 {
     TacticalMissionWorld world;
@@ -441,9 +799,13 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
         "using gadget medkit heals session back to full HP after NPC return fire");
 
     // Verify ground step flag triggers when moving on ground.
+    const auto previous_y = session.character.position.y;
     const TacticalWorldStepResult move_step = world.StepWorld(
         session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
         {-1.0F, 0.0F, 0.0F}, false);
+    Check(move_step.player_travel[1] > 0.1F &&
+              std::fabs(move_step.player_travel[1] - (session.character.position.y - previous_y)) < 1e-4F,
+        "mounted travel reports this step's actual accepted displacement");
     Check(move_step.player_stepped_on_ground,
         "moving on ground sets player_stepped_on_ground");
 
@@ -470,6 +832,317 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
     }
     Check(world.danger_level() == 0.0F,
         "danger_level decays cleanly to 0.0 after all hostiles are neutralized");
+}
+
+void TestMountedPlayerShotSegments()
+{
+    using namespace omega::app;
+    using omega::asset::SpatialMeshIR;
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 0.02F; };
+    const auto fire = [](TacticalMissionWorld& world, TacticalGameplaySession& session) {
+        return world.StepWorld(session,
+            TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, {1, 0, 0}, false);
+    };
+    const auto initialize = [](TacticalGameplaySession& session) {
+        session.Initialize({0, 0, kMissionPlayerColliderRadius});
+    };
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        initialize(session);
+        const auto idle = world.StepWorld(session, TacticalStepInput{.step_ms = 16U},
+            {1, 0, 0}, false);
+        Check(!idle.player_shot, "an unfired step has no player shot segment");
+        const auto shot = fire(world, session);
+        Check(shot.player_result.fired && shot.player_shot &&
+                  near(shot.player_shot->start.x, 1.4F) &&
+                  near(shot.player_shot->end.x, 25.4F) &&
+                  near(shot.player_shot->end.y, 0) &&
+                  near(shot.player_shot->start.z, shot.player_shot->end.z),
+            "an unobstructed shot uses the finite presentation range along its actual direction");
+        const auto quiet = world.StepWorld(session, TacticalStepInput{.step_ms = 16U},
+            {1, 0, 0}, false);
+        Check(!quiet.player_shot, "shot segments do not persist into subsequent unfired steps");
+        for (int i = 1; i < 30; ++i)
+            static_cast<void>(fire(world, session));
+        const auto dry = fire(world, session);
+        Check(dry.player_result.dry_fire && !dry.player_result.fired && !dry.player_shot,
+            "an empty magazine creates no player shot segment");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        initialize(session);
+        // Center the synthetic NPC's target sphere at the standing shot height.
+        constexpr float target_z = kMissionPlayerStandingMuzzleHeightAboveFeet -
+            kMissionActorTorsoTargetHeightAboveFeet + kMissionPlayerColliderRadius;
+        world.AddPatrolNpc({20, 0, target_z}, {20, 0, target_z});
+        const auto shot = fire(world, session);
+        Check(shot.player_hit_enemy && world.npcs()[0].health.hitpoints < 100 &&
+                  shot.player_shot && near(shot.player_shot->end.x, 20 - kMissionNpcHitRadius) &&
+                  near(shot.player_shot->start.x, 1.4F),
+            "a clear shot damages the NPC and stops the visible segment at its first sphere contact");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        initialize(session);
+        SpatialMeshIR mesh{};
+        // Two vertical walls cross the shot. The first wall is closer than
+        // the regular tracer start offset, so both visible endpoints must fit.
+        for (const float x : {0.8F, 8.0F})
+        {
+            const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+            mesh.vertices.insert(mesh.vertices.end(),
+                {{x, -20, -20}, {x, 20, -20}, {x, 20, 20}, {x, -20, 20}});
+            mesh.triangles.push_back({{first, first + 1U, first + 2U}});
+            mesh.triangles.push_back({{first, first + 2U, first + 3U}});
+        }
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1));
+        constexpr float target_z = kMissionPlayerStandingMuzzleHeightAboveFeet -
+            kMissionActorTorsoTargetHeightAboveFeet + kMissionPlayerColliderRadius;
+        world.AddPatrolNpc({20, 0, target_z}, {20, 0, target_z});
+        const auto shot = fire(world, session);
+        Check(shot.player_result.fired && !shot.player_hit_enemy &&
+                  near(world.npcs()[0].health.hitpoints, 100) && shot.player_shot &&
+                  near(shot.player_shot->end.x, 0.8F) &&
+                  shot.player_shot->start.x < shot.player_shot->end.x &&
+                  near(shot.player_shot->start.x,
+                      (session.character.position.x + shot.player_shot->end.x) * 0.5F),
+            "the first wall blocks NPC damage and keeps the entire visible shot before contact");
+    }
+}
+
+void TestMountedTargetLockSelection()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    using omega::asset::SpatialMeshIR;
+    constexpr float z = kMissionPlayerStandingMuzzleHeightAboveFeet -
+        kMissionActorTorsoTargetHeightAboveFeet + kMissionPlayerColliderRadius;
+    TacticalGameplaySession session;
+    session.Initialize({0, 0, kMissionPlayerColliderRadius});
+    {
+        TacticalMissionWorld world;
+        SpatialMeshIR wall{};
+        wall.vertices = {{6, 1, 0}, {6, 5, 0}, {6, 5, 8}, {6, 1, 8}};
+        wall.triangles.push_back({{0, 1, 2}});
+        wall.triangles.push_back({{0, 2, 3}});
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&wall, 1));
+        world.AddPatrolNpc({12, 4, z}, {12, 4, z});
+        world.AddPatrolNpc({24, 0, z}, {24, 0, z});
+        const auto selected = world.SelectTargetLock(session, {1, 0, 0});
+        Check(selected && *selected == 1U,
+            "a hidden broad candidate cannot mask a farther hittable guard");
+        Check(!world.SelectTargetLock(session, {1, 0, 0}, std::nullopt, Float3IR{0, 4, 4}) &&
+                  world.SelectTargetLock(session, {1, 0, 0}, std::nullopt, Float3IR{0, -4, 4}) == selected,
+            "the follow camera must also have a clear segment to the guard");
+        auto firing = session;
+        const auto shot = world.StepWorld(firing,
+            TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, {1, 0, 0}, false);
+        Check(selected && *selected == 1U && shot.player_result.fired && shot.hit_npc &&
+                  world.npcs()[0].health.hitpoints == 100.0F &&
+                  world.npcs()[1].health.hitpoints < 100.0F && shot.player_shot &&
+                  std::fabs(shot.player_shot->end.y) < 1e-4F,
+            "the target indicator agrees with the real shot without steering its direction");
+        Check(!world.SelectTargetLock(session, {-1, 0, 0}),
+            "turning away clears a live guard outside the shot direction");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, z}, {20, 0, z});
+        const auto initial = world.SelectTargetLock(session, {1, 0, 0});
+        Check(initial && *initial == 0U, "a nearby centered guard is acquired");
+        const auto before = world.CaptureCheckpoint(session);
+        const auto invalid = std::numeric_limits<float>::quiet_NaN();
+        Check(!world.SelectTargetLock(session, {}) &&
+                  !world.SelectTargetLock(session, {invalid, 0, 0}) &&
+                  !world.SelectTargetLock(session, {1, 0, 0}, std::nullopt, Float3IR{invalid, 0, 0}),
+            "invalid aim and camera positions do not produce target indicators");
+        auto short_range = session;
+        short_range.loadout.items[0].spec.effective_range = 10.0F;
+        Check(!world.SelectTargetLock(short_range, {1, 0, 0}),
+            "the weapon must reach the guard's hit region");
+        Check(!world.SelectTargetLock(session, {1, 0, 0}, Float3IR{20, 10, 4}) &&
+                  world.SelectTargetLock(session, {1, 0, 0}, Float3IR{-1, 10, 4}) == initial &&
+                  world.CaptureCheckpoint(session) == before,
+            "sight convergence matches shot direction and does not mutate the mission");
+        auto distant = session;
+        distant.character.position.x = -30.0F;
+        Check(!world.SelectTargetLock(distant, {1, 0, 0}),
+            "a live guard beyond forty-five units loses target lock");
+        Check(world.ApplyRemoteNpcDamage(0U, 100.0F, true) &&
+                  !world.SelectTargetLock(session, {1, 0, 0}),
+            "neutralized guards no longer receive target lock");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({30, 0, 41.6F}, {30, 0, 41.6F});
+        Check(!world.SelectTargetLock(session, {0.6F, 0, 0.8F}),
+            "target-lock range includes elevation rather than planar distance alone");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({12, 2, z}, {12, 2, z});
+        world.AddPatrolNpc({24, 0, z}, {24, 0, z});
+        const auto selected = world.SelectTargetLock(session, {1, 0, 0});
+        Check(selected && *selected == 0U,
+            "target lock reflects the first guard hittable by existing shot tolerance");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({12, 8, z}, {12, 8, z});
+        Check(!world.SelectTargetLock(session, {1, 0, 0}),
+            "an unobstructed side guard outside actual shot tolerance receives no lock");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({0, 20, z}, {0, 20, z});
+        Check(!world.SelectTargetLock(session, {1, 0, 0}),
+            "a guard ninety degrees beside the player is outside target lock");
+    }
+}
+
+void TestMountedSightConvergence()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    using omega::asset::SpatialMeshIR;
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 0.02F; };
+    const auto wall = [](TacticalMissionWorld& world, float x) {
+        SpatialMeshIR mesh{};
+        mesh.vertices = {{x, -20, -20}, {x, 20, -20}, {x, 20, 20}, {x, -20, 20}};
+        mesh.triangles.push_back({{0, 1, 2}});
+        mesh.triangles.push_back({{0, 2, 3}});
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1));
+    };
+    const auto fire = [](TacticalMissionWorld& world, Float3IR point, bool crouch = false,
+                          MissionSightMode mode = MissionSightMode::Manual) {
+        TacticalGameplaySession session;
+        session.Initialize({0, 0, kMissionPlayerColliderRadius});
+        TacticalStepInput input{.fire_pressed = true, .step_ms = 16U};
+        input.crouch_held = crouch;
+        return world.StepWorld(session, input, {1, 0, 0}, false, point, mode);
+    };
+    for (bool crouch : {false, true})
+    {
+        TacticalMissionWorld world;
+        wall(world, 4.0F);
+        const auto shot = fire(world, {4, -1.15F, 4.3F}, crouch);
+        Check(shot.player_shot && near(shot.player_shot->end.x, 4.0F) &&
+                  near(shot.player_shot->end.y, -1.15F) && near(shot.player_shot->end.z, 4.3F),
+            "standing and crouching aim converge on the same visible wall point");
+    }
+    {
+        TacticalMissionWorld world;
+        wall(world, 2.0F);
+        world.AddPatrolNpc({20, 4, 2}, {20, 4, 2});
+        const auto shot = fire(world, {20, 4, 4});
+        Check(shot.player_shot && near(shot.player_shot->end.x, 2.0F) &&
+                  near(shot.player_shot->end.y, 0.4F) && !shot.hit_npc &&
+                  near(world.npcs()[0].health.hitpoints, 100.0F),
+            "a point visible to the camera cannot bypass the player's nearer cover");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 8, 2}, {20, 8, 2});
+        const auto shot = fire(world, {20, 8, 4});
+        Check(shot.hit_npc && shot.player_shot && shot.player_shot->end.x < 20.0F &&
+                  world.npcs()[0].health.hitpoints < 100.0F,
+            "the converged player ray still resolves the first NPC in front of the sight point");
+    }
+    for (const auto mode : {MissionSightMode::Manual, MissionSightMode::TargetLock})
+    {
+        for (const float x : {3.0F, 9.0F, 11.0F})
+        {
+            TacticalMissionWorld world;
+            wall(world, 4.0F);
+            world.AddPatrolNpc({x, 0, 2.4F}, {x, 0, 2.4F});
+            const auto shot = fire(world, {x, 0, 4}, false, mode);
+            const bool visible = x < 4.0F;
+            const float contact = mode == MissionSightMode::Manual ?
+                x - kMissionPlayerColliderRadius : x;
+            Check(shot.hit_npc == visible && shot.player_shot &&
+                      near(shot.player_shot->end.x, visible ? contact : 4.0F) &&
+                      (world.npcs()[0].health.hitpoints < 100.0F) == visible,
+                "a wall protects a torso behind it even when the hit sphere crosses the wall");
+        }
+    }
+    for (const auto mode : {MissionSightMode::Manual, MissionSightMode::TargetLock})
+    {
+        TacticalMissionWorld world;
+        wall(world, 4.0F);
+        world.AddPatrolNpc({8, 0, 2.4F}, {8, 0, 2.4F});
+        world.AddPatrolNpc({3, 0, 2.4F}, {3, 0, 2.4F});
+        const auto shot = fire(world, {8, 0, 4}, false, mode);
+        Check(shot.hit_npc && near(world.npcs()[0].health.hitpoints, 100.0F) &&
+                  world.npcs()[1].health.hitpoints < 100.0F,
+            "a hidden sphere protruding toward the muzzle cannot mask a visible guard");
+    }
+    // These unlocked shots supply the camera sight point directly. No
+    // spread or lock-on can turn a lateral near miss into a centered hit.
+    for (const float side : {-4.0F, 4.0F})
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, side, 4});
+        Check(shot.player_result.fired && shot.player_shot && !shot.hit_npc &&
+                  !shot.player_hit_enemy && near(world.npcs()[0].health.hitpoints, 100.0F),
+            "unlocked aim four units beside a visible torso misses despite the old broad hit sphere");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, 1.5F, 4});
+        Check(shot.player_result.fired && shot.player_shot && shot.hit_npc &&
+                  shot.player_hit_enemy && world.npcs()[0].health.hitpoints < 100.0F,
+            "unlocked aim within the physical torso radius still damages a visible guard");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, 0, 10});
+        Check(shot.player_result.fired && shot.player_shot && !shot.hit_npc &&
+                  !shot.player_hit_enemy && near(world.npcs()[0].health.hitpoints, 100.0F),
+            "aiming well above a guard cannot hit the upper extent of an oversized sphere");
+    }
+    {
+        TacticalMissionWorld world;
+        // Slot zero is closer but four units to the side. Its old radius-six
+        // sphere was selected ahead of the guard actually under the sight.
+        world.AddPatrolNpc({12, 4, 2.4F}, {12, 4, 2.4F});
+        world.AddPatrolNpc({20, 0, 2.4F}, {20, 0, 2.4F});
+        const auto shot = fire(world, {20, 0, 4});
+        Check(shot.player_result.fired && shot.player_shot && shot.hit_npc &&
+                  shot.player_hit_enemy && near(world.npcs()[0].health.hitpoints, 100.0F) &&
+                  world.npcs()[1].health.hitpoints < 100.0F,
+            "a nearby side guard cannot absorb or hide a shot aimed at the visible centered guard");
+    }
+    // Steep vertical shots must reach the appropriate rounded end cap.
+    for (const float z : {-8.0F, 14.0F})
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({0, 0, z}, {0, 0, z});
+        TacticalGameplaySession vertical;
+        vertical.Initialize({0, 0, kMissionPlayerColliderRadius});
+        const float direction = z < 0 ? -1.0F : 1.0F;
+        const auto shot = world.StepWorld(vertical, {.fire_pressed = true, .step_ms = 16U},
+            {0, 0, direction}, false, Float3IR{0, 0, z});
+        const float feet = z - kMissionPlayerColliderRadius;
+        Check(shot.hit_npc && shot.player_shot &&
+                  near(shot.player_shot->end.z, z < 0 ? feet + kMissionActorHeight : feet),
+            "vertical aim reaches the first end cap without dividing by horizontal speed");
+    }
+    for (const auto point : {Float3IR{-1, 3, 4},
+             Float3IR{0, 0, 4}, Float3IR{2, std::numeric_limits<float>::quiet_NaN(), 0}})
+    {
+        TacticalMissionWorld world;
+        const auto shot = fire(world, point);
+        Check(shot.player_shot && near(shot.player_shot->end.x, 25.4F) &&
+                  near(shot.player_shot->end.y, 0) &&
+                  near(shot.player_shot->end.z, shot.player_shot->start.z),
+            "behind, coincident and invalid sight points preserve the input direction");
+    }
 }
 
 void TestConfigureWeaponSpecsAndCadenceCooldown()
@@ -590,6 +1263,351 @@ void TestConfigureWeaponSpecsAndCadenceCooldown()
         "reloading resets fire_cooldown_seconds to 0.0");
 }
 
+void TestPlayerLegLayer()
+{
+    using namespace omega::gameplay;
+    using Role = omega::content::PlayerClipRole;
+    using namespace omega::asset;
+    SkeletonIR rig{};
+    rig.joints.resize(21);
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        rig.joints[i + 1].parent_index = parents[i];
+
+    Check(HasPlayerHierarchy(rig), "mounted leg and rifle layers accept the player shoulder chains");
+    rig.joints[13].parent_index = 9U;
+    Check(!HasPlayerHierarchy(rig), "a shoulder attached to the neck cannot drive the rifle layer");
+    rig.joints[13].parent_index = 8U;
+    std::array<CookedAnimationClipIR, 5> clips{};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        auto& clip = clips[i];
+        clip.joint_count = 21;
+        clip.duration_seconds = i == 1 ? 0.5F : 2.0F;
+        for (std::uint32_t j = 0; j < 21; ++j)
+        {
+            if (i == 2 && std::find(kPlayerLegJoints.begin(), kPlayerLegJoints.end(), j) !=
+                              kPlayerLegJoints.end())
+                continue;
+            const float end = (i == 1 || i == 4) && j == 4 ? 2.0F : 0.0F;
+            clip.tracks.push_back(CookedAnimationTrackIR{
+                .joint_index = j,
+                .keyframes = {CookedAnimationKeyframeIR{},
+                    CookedAnimationKeyframeIR{.time_seconds = clip.duration_seconds,
+                        .translation = {end, 0, 0}}}});
+        }
+    }
+    omega::content::PlayerClipSlots slots{};
+    slots.indices[static_cast<std::size_t>(Role::Idle)] = 0U;
+    slots.indices[static_cast<std::size_t>(Role::Move)] = 1U;
+    slots.indices[static_cast<std::size_t>(Role::RifleAim)] = 2U;
+    slots.indices[static_cast<std::size_t>(Role::Crouch)] = 3U;
+    slots.indices[static_cast<std::size_t>(Role::CrouchMove)] = 4U;
+    const auto sample = [](float x, float y) {
+        return MeasurePlayerTravel(x, y, 0.1F, 0, 1, 40);
+    };
+    const auto direction = [&](float x, float y, bool crouch = false) {
+        return StrideRole(sample(x, y), crouch, slots, 0);
+    };
+    Check(direction(0, 0.5F) == Role::Move && direction(0, -0.5F) == Role::Reverse &&
+              direction(-0.5F, 0) == Role::Left && direction(0.5F, 0) == Role::Right &&
+              direction(0, 2) == Role::Run && direction(0, -1, true) == Role::CrouchReverse &&
+              direction(-1, 0, true) == Role::CrouchLeft && direction(1, 0, true) == Role::CrouchRight,
+        "signed displacement chooses the matching upright or crouched direction");
+    Check(sample(0, 0).speed == 0 && sample(0, 0.005F).speed == 0 &&
+              sample(50, 50).speed == 0 && sample(NAN, 0).speed == 0 &&
+              StrideRole(MeasurePlayerTravel(0, 1, 0.1F, 1, 0, 40), false, slots, 0) == Role::Left,
+        "blocked motion, jitter and teleports are rejected and direction uses player axes");
+    slots.indices[static_cast<std::size_t>(Role::Left)] = 4U;
+    Check(StrideRole(sample(-0.5F, 0.5F), false, slots, 4) == Role::Left &&
+              direction(-0.5F, 0.5F) == Role::Move,
+        "diagonal travel retains the prior axis within the hysteresis band");
+    {
+        ActorPoseBlendState action{}, lower{};
+        StepActorPoseBlend(action, 2U, 0.1F);
+        const auto walk = [&](float x, float y) {
+            const auto travel = sample(x, y);
+            return StepPlayerLegPose(lower, action, clips, slots,
+                travel.speed > 0.0F, false, 0.1F, travel);
+        };
+        Check(walk(0, 0.32F) && walk(0, 0.32F) && lower.active_clip_index == 1U,
+            "aim starts with a forward leg cycle");
+        const float phase = lower.active_time_seconds / clips[1].duration_seconds;
+        Check(walk(-0.32F, 0) && lower.active_clip_index == 4U &&
+                  std::fabs(lower.active_time_seconds / clips[4].duration_seconds -
+                            (phase + 0.1F)) < 0.001F,
+            "a lateral donor of a different length advances from the same normalized phase");
+        std::array<Matrix4x4IR, 21> lateral_pose{};
+        lateral_pose.fill(kIdentityMatrix4x4IR);
+        ApplyPlayerLegPose(rig, clips, lower, lateral_pose);
+        Check(lateral_pose[4].row_major[3] > 0 && lateral_pose[20] == kIdentityMatrix4x4IR &&
+                  action.active_clip_index == 2U && walk(0, 0) && lower.active_clip_index == 0U,
+            "lateral motion retains aimed wrists and blocked movement returns legs to idle");
+        Check(walk(0.32F, 0) && lower.active_clip_index == 1U,
+            "missing right stride falls back to the base walking cycle");
+    }
+    slots.indices[static_cast<std::size_t>(Role::Left)].reset();
+    const auto clock_at = [&](float speed) {
+        ActorPoseBlendState action{}, lower{};
+        StepActorPoseBlend(action, 2, 0.1F);
+        for (int n = 0; n < 2; ++n)
+            (void)StepPlayerLegPose(lower, action, clips, slots, true, false, 0.1F, {speed, 0, speed});
+        return lower.active_time_seconds;
+    };
+    Check(clock_at(1) < clock_at(4) && clock_at(15) == clock_at(40),
+        "stride playback tracks speed with a bounded maximum");
+    const ActorClipQuery low{.moving = true, .crouching = true};
+    Check(SelectPlayerClipIndex(clips, slots, low) == 4U &&
+              SelectPlayerClipIndex(clips, slots, {.crouching = true}) == 3U,
+        "moving crouch and stationary crouch have independent clips");
+    ActorPoseBlendState upper{}, legs{};
+    const auto step = [&](std::size_t index, bool move, bool crouch, float dt) {
+        StepActorPoseBlend(upper, index, dt);
+        return StepPlayerLegPose(legs, upper, clips, slots, move, crouch, dt);
+    };
+    Check(!step(1, true, false, 0.0F) && step(2, true, false, 0.25F) &&
+              legs.active_clip_index == 1 && legs.active_time_seconds == 0.25F,
+        "aim does not restart a walking phase");
+    std::array<Matrix4x4IR, 21> pose{};
+    pose.fill(kIdentityMatrix4x4IR);
+    pose[0].row_major[3] = 40.0F;
+    pose[20].row_major[11] = 3.0F;
+    const auto reference = pose;
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(std::fabs(pose[4].row_major[3] - 1.0F) < 0.001F &&
+              pose[0] == reference[0] && pose[20] == reference[20],
+        "stride samples the half-second clip without replacing the action root or wrist");
+    Check(step(2, true, true, 0.25F) && legs.active_clip_index == 4U,
+        "crouching while aimed changes the lower layer");
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(std::fabs(pose[4].row_major[3] - 0.25F) < 0.001F,
+        "crouch walk uses its own two-second period");
+    Check(step(4, true, true, 0.05F) && upper.active_time_seconds == legs.active_time_seconds,
+        "release reuses the ongoing crouch stride during the upper crossfade");
+    pose = reference;
+    rig.joints[7].parent_index = 0;
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(pose == reference, "an unrelated hierarchy bypasses leg composition");
+    rig.joints[7].parent_index = 4;
+    rig.joints[2].parent_index = 1;
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(pose == reference, "a spine inheriting from a hip bypasses the layer");
+    rig.joints[2].parent_index = 0;
+    slots.indices[static_cast<std::size_t>(Role::CrouchMove)].reset();
+    Check(step(2, false, true, 0.2F) && legs.active_clip_index == 3U &&
+              step(2, true, true, 0.2F) && legs.active_clip_index == 3U &&
+              !legs.has_previous, "partial aimed crouch retains its legs without a moving donor");
+    Check(SelectPlayerClipIndex(clips, slots, low) == 3U,
+        "missing crouch walk retains the original crouch");
+    clips[0].clip_name = "backward_jog";
+    clips[1].clip_name = "crouch_walk";
+    clips[2].clip_name = "walk_sparse";
+    Check(!SelectNpcAimStride(clips),
+        "a positional fallback, wrong stance or partial skeleton cannot drive moving aim");
+    clips[4].clip_name = "WALK_CASUAL";
+    Check(SelectNpcAimStride(clips) == 4U,
+        "a complete upright walk after a sparse clip drives the guard's legs");
+    clips[4].tracks.back().joint_index = 3;
+    Check(!SelectNpcAimStride(clips), "duplicate tracks cannot replace a missing joint");
+    clips[2].tracks.back().joint_index = 7;
+    Check(!HasPlayerTracks(clips[2], false),
+        "unrelated thirteen-track clips cannot override legs");
+}
+
+void TestMatchedPlayerStrafes()
+{
+    using namespace omega::gameplay;
+    using namespace omega::asset;
+    using Role = omega::content::PlayerClipRole;
+    SkeletonIR rig{};
+    rig.joints.resize(21);
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        rig.joints[i + 1].parent_index = parents[i];
+    std::array<CookedAnimationClipIR, 9> clips{};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        auto& clip = clips[i];
+        clip.joint_count = 21;
+        clip.duration_seconds = i == 6 ? 0.5F : 2.0F;
+        for (std::uint32_t j = 0; j < 21; ++j)
+        {
+            const bool leg = std::find(kPlayerLegJoints.begin(), kPlayerLegJoints.end(), j) !=
+                kPlayerLegJoints.end();
+            if (i == 2 && leg)
+                continue;
+            CookedAnimationKeyframeIR key{};
+            if (leg)
+                key.translation = {static_cast<float>(j), 0, -0.1F * static_cast<float>(j)};
+            if (j == 6)
+                key.rotation_xyzw = {0, 0, 0.6F, 0.8F};
+            clip.tracks.push_back({.joint_index = j, .keyframes = {key}});
+        }
+    }
+    omega::content::PlayerClipSlots slots{};
+    for (const auto& [role, index] : std::array<std::pair<Role, std::size_t>, 9>{{
+             {Role::Idle, 0}, {Role::Move, 1}, {Role::RifleAim, 2}, {Role::Crouch, 3},
+             {Role::CrouchMove, 4}, {Role::Left, 5}, {Role::Right, 6},
+             {Role::CrouchLeft, 7}, {Role::CrouchRight, 8}}})
+        slots.indices[static_cast<std::size_t>(role)] = index;
+    slots.stride_begin = 5;
+    ActorPoseBlendState upper{}, lower{};
+    StepActorPoseBlend(upper, 2, 0);
+    const auto step = [&](float right, bool crouch = false, float dt = 0.04F) {
+        return StepPlayerLegPose(lower, upper, clips, slots, right != 0, crouch, dt,
+            {0, right, std::fabs(right)});
+    };
+    Check(step(-6) && lower.active_clip_index == 5 && !lower.active_mirrored,
+        "walking left selects the walking donor without reflection");
+    static_cast<void>(step(-6));
+    const float old_phase = lower.active_time_seconds / clips[5].duration_seconds;
+    Check(step(6) && lower.active_clip_index == 5 && lower.active_mirrored &&
+              lower.has_previous && lower.previous_clip_index == 5 && !lower.previous_mirrored &&
+              std::fabs(lower.active_time_seconds / clips[5].duration_seconds -
+                  (old_phase + 0.04F * 6.0F / 3.2F)) < 0.001F,
+        "changing walking direction blends reflected endpoints of the same donor and preserves phase");
+    static_cast<void>(step(6));
+    Check(lower.active_mirrored && lower.has_previous && !lower.previous_mirrored,
+        "holding the direction advances the existing reflection blend");
+    static_cast<void>(step(6, false, 0.3F));
+    Check(!lower.has_previous && lower.active_mirrored,
+        "the reflection blend completes while the direction remains held");
+    Check(step(10) && lower.active_clip_index == 6 && !lower.active_mirrored &&
+              lower.previous_mirrored,
+        "running right changes to the original fast donor");
+    Check(step(8) && lower.active_clip_index == 6 && step(-8) &&
+              lower.active_clip_index == 6 && lower.active_mirrored && !lower.previous_mirrored,
+        "the running band retains its donor at eight and reflects it when direction changes");
+    Check(step(-7.9F) && lower.active_clip_index == 5 && !lower.active_mirrored,
+        "dropping below the running band restores the walking donor");
+    Check(step(6, true) && lower.active_clip_index == 8 && !lower.active_mirrored,
+        "crouched right motion retains its independent authored donor");
+    Check(step(0) && lower.active_clip_index == 0 && !lower.active_mirrored,
+        "stopping clears the active reflection and returns to idle");
+
+    const auto isolated = [&](float right) {
+        ActorPoseBlendState action{}, legs{};
+        StepActorPoseBlend(action, 2, 0);
+        static_cast<void>(StepPlayerLegPose(legs, action, clips, slots, true, false, 0,
+            {0, right, std::fabs(right)}));
+        return legs;
+    };
+    slots.indices[static_cast<std::size_t>(Role::Left)].reset();
+    auto fallback = isolated(6);
+    Check(fallback.active_clip_index == 6 && !fallback.active_mirrored,
+        "missing walking counterpart retains the available right donor");
+    slots.indices[static_cast<std::size_t>(Role::Left)] = 5;
+    slots.indices[static_cast<std::size_t>(Role::Right)].reset();
+    fallback = isolated(-15);
+    Check(fallback.active_clip_index == 5 && !fallback.active_mirrored,
+        "missing running counterpart retains the available left donor");
+    slots.indices[static_cast<std::size_t>(Role::Right)] = 6;
+    const auto track = clips[5].tracks.back();
+    clips[5].tracks.pop_back();
+    fallback = isolated(6);
+    Check(fallback.active_clip_index == 6 && !fallback.active_mirrored,
+        "malformed walking counterpart cannot replace a valid right donor");
+    clips[5].tracks.push_back(track);
+
+    // The two legs have deliberately distinct local X translations. The
+    // mirrored left knee must sample the original right knee and reflect X.
+    ActorPoseBlendState sampled{};
+    StepActorPoseBlend(sampled, 5, 0);
+    sampled.active_mirrored = true;
+    std::array<Matrix4x4IR, 21> pose{};
+    pose.fill(kIdentityMatrix4x4IR);
+    pose[20].row_major[3] = 70;
+    const auto base = pose;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(std::fabs(pose[4].row_major[3] + 6) < 0.001F &&
+              std::fabs(pose[6].row_major[3] + 4) < 0.001F &&
+              std::fabs(pose[4].row_major[1] - 0.96F) < 0.001F &&
+              std::fabs(pose[4].row_major[4] + 0.96F) < 0.001F,
+        "reflection swaps knee tracks and reflects translations and quaternion rotations");
+    for (const auto j : {0U, 2U, 5U, 8U, 9U, 10U, 13U, 14U, 15U, 17U, 18U, 19U, 20U})
+        Check(pose[j] == base[j], "a reflected leg pose preserves every upper transform");
+    // A missing translation belongs to the source limb, whose bind
+    // offset can differ from the destination on an asymmetric skeleton.
+    rig.joints[4].local_bind_transform.row_major[3] = -1.5F;
+    rig.joints[6].local_bind_transform.row_major[3] = 2.5F;
+    auto& knee = clips[5].tracks[6].keyframes.front().translation;
+    const auto authored = knee;
+    knee = {};
+    pose = base;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(std::fabs(pose[4].row_major[3] + 2.5F) < 0.001F,
+        "a reflected missing key translation uses the opposite knee bind offset");
+    knee = authored;
+    sampled.previous_clip_index = 5;
+    sampled.previous_mirrored = false;
+    sampled.has_previous = true;
+    sampled.blend_duration_seconds = 0.2F;
+    sampled.blend_elapsed_seconds = 0.1F;
+    pose = base;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(std::fabs(pose[4].row_major[3] + 1) < 0.001F &&
+              std::fabs(pose[6].row_major[3] - 1) < 0.001F && pose[20] == base[20],
+        "the same clip blends each reflected endpoint before leg composition");
+    rig.joints[13].parent_index = 9;
+    pose = base;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(pose == base, "reflection rejects a different skeleton hierarchy");
+}
+
+void TestMountedPlayerClips()
+{
+    using omega::content::PlayerClipRole;
+    using omega::gameplay::ActorClipQuery;
+    using omega::gameplay::ActorWeaponStance;
+    std::array<omega::asset::CookedAnimationClipIR, 8> clips{};
+    clips[0].clip_name = "stand_rifle_combat";
+    clips[1].clip_name = "idle";
+    clips[7].clip_name = "rifle_reload";
+    omega::content::PlayerClipSlots slots{};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+        slots.indices[i] = (i + 1U) % clips.size();
+    const auto selects = [&](ActorClipQuery query, PlayerClipRole expected) {
+        return omega::gameplay::SelectPlayerClipIndex(clips, slots, query) == slots.Find(expected);
+    };
+    Check(selects({.weapon_stance = ActorWeaponStance::Rifle}, PlayerClipRole::Idle) &&
+              selects({.moving = true}, PlayerClipRole::Move) &&
+              selects({.crouching = true}, PlayerClipRole::Crouch) &&
+              selects({.aiming_or_firing = true, .weapon_stance = ActorWeaponStance::Rifle},
+                  PlayerClipRole::RifleAim) &&
+              selects({.aiming_or_firing = true, .weapon_stance = ActorWeaponStance::Sidearm},
+                  PlayerClipRole::SidearmAim) &&
+              selects({.crouching = true, .aiming_or_firing = true}, PlayerClipRole::CrouchAim) &&
+              selects({.aiming_or_firing = true, .reloading = true}, PlayerClipRole::Reload) &&
+              selects({.reloading = true, .downed = true}, PlayerClipRole::Downed),
+        "mounted actions use validated indices and return to idle when aim releases");
+    clips[2].clip_name = "walk_aim_rifle";
+    clips[3].clip_name = "crouch_aim_pistol";
+    clips[4].clip_name = "stand_pistol_reload";
+    clips[5].clip_name = "crouch_reload_rifle";
+    clips[6].clip_name = "crouch_rifle_held_at_shoulder";
+    slots.indices[static_cast<std::size_t>(PlayerClipRole::CrouchAim)] = 6U;
+    const auto choose = [&](ActorClipQuery query) {
+        return omega::gameplay::SelectPlayerClipIndex(clips, slots, query);
+    };
+    Check(choose({.moving = true, .aiming_or_firing = true,
+                     .weapon_stance = ActorWeaponStance::Rifle}) == 2U &&
+              choose({.crouching = true, .aiming_or_firing = true,
+                         .weapon_stance = ActorWeaponStance::Sidearm}) == 3U &&
+              choose({.crouching = true, .aiming_or_firing = true,
+                         .weapon_stance = ActorWeaponStance::Rifle}) == 6U &&
+              choose({.reloading = true, .weapon_stance = ActorWeaponStance::Sidearm}) == 4U &&
+              choose({.crouching = true, .reloading = true,
+                         .weapon_stance = ActorWeaponStance::Rifle}) == 5U,
+        "combined movement, weapon and crouch matches override reserved standing actions");
+    slots.indices[0] = clips.size();
+    Check(omega::gameplay::SelectPlayerClipIndex(clips, slots, {}) ==
+              omega::gameplay::SelectActorClipIndex(clips, {}) &&
+              omega::gameplay::SelectPlayerClipIndex({}, slots, {}) == 0U,
+        "missing or invalid player roles retain the generic selector fallback");
+}
+
 void TestActorPoseClipSelectionAndCrossfadeBlend()
 {
     using omega::asset::CookedAnimationClipIR;
@@ -665,6 +1683,17 @@ void TestActorPoseClipSelectionAndCrossfadeBlend()
               SelectActorClipIndex(clips, ActorClipQuery{.reloading = true, .weapon_stance = ActorWeaponStance::Sidearm}) == 5U &&
               SelectActorClipIndex(clips, ActorClipQuery{.aiming_or_firing = true, .downed = true}) == 6U,
         "SelectActorClipIndex picks stance-matched idle/move/crouch/aim/reload/downed clips");
+
+    const std::array<CookedAnimationClipIR, 3U> standing{{
+        make_clip("stand_idle", 0.0F, 0.0F),
+        make_clip("rifle_held_at_shoulder_combat", 0.0F, 0.1F),
+        make_clip("stand_pistol_firing", 0.0F, 0.2F),
+    }};
+    Check(SelectActorClipIndex(standing, {.aiming_or_firing = true,
+              .weapon_stance = ActorWeaponStance::Sidearm}) == 2U &&
+              SelectActorClipIndex(standing, {.aiming_or_firing = true,
+                  .weapon_stance = ActorWeaponStance::Rifle}) == 1U,
+        "a firing label identifies a sidearm action even beside a rifle combat clip");
 
     // Shortest-path slerp across antipodal quaternions stays unit-length without flipping.
     const std::array<float, 4U> q_pos{0.0F, 0.0F, 0.0F, 1.0F};
@@ -1730,13 +2759,23 @@ void TestWave64JumpLandCuesAndLandingGain()
 
 int main()
 {
+    TestMountedRadarNearestSelection();
     TestInitializeAndInactiveGuard();
     TestWeaponSwitchingFireDryFireAndReload();
     TestGadgetConsumptionHealingAndDeathGuard();
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
+    TestFlatSessionClearsRetainedVerticalSpeed();
+    TestUncoveredNpcSpacingSupportAndReplay();
+    TestUncoveredChasingNpcClosesToEffectiveFireRange();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
+    TestMountedPlayerShotSegments();
+    TestMountedTargetLockSelection();
+    TestMountedSightConvergence();
     TestConfigureWeaponSpecsAndCadenceCooldown();
+    TestPlayerLegLayer();
+    TestMatchedPlayerStrafes();
+    TestMountedPlayerClips();
     TestActorPoseClipSelectionAndCrossfadeBlend();
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
     TestSpatialAudioMixAndEmitterSelection();
