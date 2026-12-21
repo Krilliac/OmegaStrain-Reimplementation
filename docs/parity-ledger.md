@@ -512,6 +512,38 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Spacing between guards in the lower yard
+
+Two pursuing guards converged against a barrier. Their centers started
+13.86 world units apart. In the earlier Training run the distance fell
+below 0.05. The guard controller collided with the environment but
+ignored the other guard.
+
+Uncovered grounded guards now check their proposed horizontal movement
+against living grounded neighbours in roster order. Their required
+spacing is twice the 1.6-unit movement radius. Existing overlaps can
+clear over multiple steps at walking speed. A guard assigned to cover
+keeps its existing cover movement. The correction runs through the same
+terrain controller and requires nearby floor support, headroom and a
+clear path. A second check rejects a wall slide or neighbour correction
+that would create or deepen another overlap. The calculation stores
+nothing new in a checkpoint. A confined group can still stop if no
+safe step is available.
+
+In 51 paired samples from the approach and turn, minimum spacing rose
+from 0.045 to 3.200 units. A separate seven-sample replay of the
+previously overlapping save also maintained at least 3.200 units. The
+nearest guard in that replay changed, as did target selection. Across
+all 58 pairs the player inputs, position, ammo, armor, health and the
+other seven guard traces matched. One pre-contact airborne sample was
+identical on both builds. From the side, the two guards could be
+targeted and defeated separately with five hits each.
+
+The revised build passed 18 selected Release tests, six isolated
+installation checks including GPU smoke and checkpoint replay on all
+18 mounted levels. These are native movement checks only. Console
+crowd handling and full mission completion remain unverified.
+
 ### Incoming rifle fire
 
 The mission step identifies the first firing guard alongside the existing
@@ -1177,6 +1209,8 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Yard overlap | Stationary overlap failed on a floor and in the empty diagnostic scene. The first correction moved a middle guard into a previously clear neighbour. | Resolved. A final swept contact check fixed the three-guard regression. Wall, ledge, long-step, separate-deck, defeated-guard and checkpoint tests also passed. |
+| 2026-12-21 | Shoulder occlusion | The player can obscure the projected guard in the narrow yard. Lock brackets appear over the player’s shoulder. | Open. Compare the guard projection with the visible local player mesh while preserving the aiming direction. |
 | 2026-12-21 | Shared guard model | The idle two-guard probe did not trigger moving aim. The second guard remained about 80 units away. | Resolved with one alerting shot. Two same-model guards used distinct walking and stationary aim slots on consecutive frames. |
 | 2026-12-21 | Incoming fire checks | The first comparison sampled a moving rifle 32 ms after the beam appeared. MSVC also rejected the scout fixture point type. | Captured every frame at emission, then verified the frozen world origin. Passed an explicit coordinate array to the patrol setup. |
 | 2026-12-21 | Guard shot origin | The guard holds the rifle up but the incoming tracer can still start below the barrel. | Resolved. The rendered regression failed before the fix. The first visible flash and beam now match the posed muzzle within 0.001 pixel in the hallway. |

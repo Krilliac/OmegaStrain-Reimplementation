@@ -4516,6 +4516,96 @@ private:
         danger_level_ = std::isfinite(next) ? std::clamp(next, 0.0F, 1.0F) : 0.0F;
     }
 
+    // NPCs use the same horizontal footprint as the terrain controller.
+    // Resolve in roster order, so each guard sees the positions already
+    // accepted this step. No extra separation state is needed in a save.
+    [[nodiscard]] gameplay::CharacterState SpaceNpcStep(
+        std::size_t index, const gameplay::CharacterState& proposed,
+        gameplay::CharacterControllerParams params, float dt) const noexcept
+    {
+        const auto& npc = npcs_[index];
+        const auto& before = npc.character;
+        if (!(dt > 0.0F) || !before.grounded || npc.cover_box_index >= 0 ||
+            (!bvh_.empty() && !proposed.grounded))
+            return proposed;
+
+        constexpr float diameter = 2.0F * kMissionPlayerColliderRadius;
+        const float travel = params.move_speed * dt;
+        const auto& p = before.position;
+        float dx = proposed.position.x - p.x;
+        float dy = proposed.position.y - p.y;
+        // Compare the entire horizontal segment with each footprint so
+        // even the longest simulation tick cannot skip over a neighbour.
+        const auto intersects = [&](std::size_t j, float mx, float my, bool final_check) {
+            const auto& other = npcs_[j];
+            if (index == j || !other.is_alive() || !other.character.grounded)
+                return false;
+            const auto& q = other.character.position;
+            const float x = p.x - q.x, y = p.y - q.y;
+            if (std::fabs(x) > diameter + std::fabs(mx) ||
+                std::fabs(y) > diameter + std::fabs(my) || std::fabs(p.z - q.z) >= diameter)
+                return false;
+            const float length_sq = mx * mx + my * my;
+            const float t = length_sq > 0.0F
+                ? std::clamp(-(x * mx + y * my) / length_sq, 0.0F, 1.0F) : 0.0F;
+            const float sx = x + t * mx, sy = y + t * my;
+            // An existing overlap may take several ticks to clear. Never
+            // deepen it or introduce a new one while resolving another pair.
+            const float limit_sq = final_check
+                ? std::min(diameter * diameter, x * x + y * y) - 0.001F
+                : diameter * diameter;
+            return sx * sx + sy * sy < limit_sq && !IsSegmentOccludedByBvh(p, q);
+        };
+        bool adjusted = false;
+        for (std::size_t j = 0; j < npcs_.size(); ++j)
+        {
+            if (!intersects(j, dx, dy, false))
+                continue;
+            const auto& q = npcs_[j].character.position;
+            const float x = p.x - q.x, y = p.y - q.y;
+
+            // Keep tangential motion. A pair already inside the footprint
+            // separates at no more than walking speed, even at a shared spawn.
+            const float gap = std::hypot(x, y);
+            const float nx = gap > 0.0001F ? x / gap : (index < j ? -1.0F : 1.0F);
+            const float ny = gap > 0.0001F ? y / gap : 0.0F;
+            const float correction = diameter - gap - (nx * dx + ny * dy);
+            if (correction <= 0.0001F)
+                continue;
+            dx += nx * correction;
+            dy += ny * correction;
+            const float length = std::hypot(dx, dy);
+            if (length > travel)
+            {
+                dx *= travel / length;
+                dy *= travel / length;
+            }
+            adjusted = true;
+        }
+        if (!adjusted)
+            return proposed;
+
+        // Re-run the controller from the original pose, never push through
+        // a wall by editing a position after collision resolution.
+        params.move_speed = std::min(params.move_speed, std::hypot(dx, dy) / dt);
+        const auto candidate = StepCharacterSubstepped(before,
+            gameplay::CharacterInput{.move = {dx, dy, 0.0F}}, params, nearby_triangles_, dt);
+        const auto& to = candidate.position;
+        auto stopped = before;
+        stopped.velocity = {};
+        if (!bvh_.empty() &&
+            (!candidate.grounded || std::fabs(to.z - p.z) > kMissionSpawnSameLevelMaxStepZ ||
+                !RaycastWalkableZFloorDown(to, params.radius + kMissionSpawnSameLevelMaxStepZ) ||
+                !HasClearFloorHeadroom(to.x, to.y, to.z - params.radius) ||
+                IsSegmentOccludedByBvh(p, to)))
+            return stopped;
+        // A later neighbour or a wall slide may have redirected the move.
+        for (std::size_t j = 0; j < npcs_.size(); ++j)
+            if (intersects(j, to.x - p.x, to.y - p.y, true))
+                return stopped;
+        return candidate;
+    }
+
     void StepNpcs(
         TacticalGameplaySession& session,
         const float dt,
@@ -4838,8 +4928,9 @@ private:
                 .move = desired_move,
                 .jump_requested = false,
             };
-            npc.character = StepCharacterSubstepped(
+            const auto proposed = StepCharacterSubstepped(
                 npc.character, npc_input, npc_params, nearby_triangles_, dt);
+            npc.character = SpaceNpcStep(npc_idx, proposed, npc_params, dt);
             if (nearby_triangles_.empty())
                 npc.character.grounded = bvh_.empty() && npc.character.velocity.z == 0.0F;
             RecoverFallenPatrol(npc_idx, npc);

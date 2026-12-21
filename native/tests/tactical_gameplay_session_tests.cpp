@@ -403,6 +403,188 @@ void TestRecordMissionCompletionPersistence()
     }
 }
 
+void TestUncoveredNpcSpacingSupportAndReplay()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    using omega::asset::SpatialMeshIR;
+    const auto deck = [](float z) {
+        SpatialMeshIR mesh{};
+        mesh.vertices = {{-64, -64, z}, {64, -64, z}, {64, 64, z}, {-64, 64, z}};
+        mesh.triangles.push_back({{0, 1, 2}});
+        mesh.triangles.push_back({{0, 2, 3}});
+        return mesh;
+    };
+    const auto horizontal = [](const MissionNpcEntry& a, const MissionNpcEntry& b) {
+        return std::hypot(a.character.position.x - b.character.position.x,
+            a.character.position.y - b.character.position.y);
+    };
+    for (const bool with_floor : {true, false})
+    {
+        TacticalMissionWorld world;
+        const std::array<SpatialMeshIR, 1> floor{deck(0)};
+        if (with_floor)
+            world.BuildCollisionFromSpatialMeshes(floor);
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        const auto checkpoint = world.CaptureCheckpoint(session);
+        const auto run = [&](std::array<TacticalWorldStepResult, 25>& results, bool& supported) {
+            supported = true;
+            for (std::size_t step = 0; step < results.size(); ++step)
+            {
+                results[step] = world.StepWorld(session,
+                    TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false);
+                for (const auto& npc : world.npcs())
+                {
+                    const auto p = npc.character.position;
+                    supported = supported && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+                    if (with_floor)
+                        supported = supported && npc.character.grounded &&
+                            std::fabs(p.z - kMissionPlayerColliderRadius) < 0.05F;
+                }
+            }
+            return world.CaptureCheckpoint(session);
+        };
+        std::array<TacticalWorldStepResult, 25> first_steps{};
+        bool first_supported = false;
+        const auto first = run(first_steps, first_supported);
+        Check(first_supported && world.npcs().size() == 2U &&
+                  horizontal(world.npcs()[0], world.npcs()[1]) >= 2.5F &&
+                  world.npcs()[0].is_alive() && world.npcs()[1].is_alive(),
+            with_floor
+                ? "overlapping living guards separate horizontally on a supported floor within twenty-five ticks"
+                : "overlapping living guards also separate in an empty diagnostic world");
+        if (with_floor)
+        {
+            const bool restored = world.RestoreCheckpoint(session, checkpoint);
+            Check(restored, "the overlapping-guard checkpoint restores before spacing replay");
+            if (restored)
+            {
+                std::array<TacticalWorldStepResult, 25> replay_steps{};
+                bool replay_supported = false;
+                const auto replay = run(replay_steps, replay_supported);
+                Check(replay_supported && first_steps == replay_steps && first == replay,
+                    "guard spacing replays identical supported positions and step results after checkpoint restore");
+            }
+        }
+    }
+    {
+        TacticalMissionWorld world;
+        const std::array<SpatialMeshIR, 1> floor{deck(0)};
+        world.BuildCollisionFromSpatialMeshes(floor);
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        auto state = world.CaptureCheckpoint(session);
+        state.npcs[1].health.hitpoints = 0;
+        state.npcs[1].health.alive = false;
+        state.npcs[1].defeated = true;
+        const bool restored = world.RestoreCheckpoint(session, state);
+        Check(restored, "a defeated overlapping guard is valid for the spacing control");
+        if (!restored)
+            return;
+        for (int step = 0; step < 25; ++step)
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+        Check(std::hypot(world.npcs()[0].character.position.x, world.npcs()[0].character.position.y) < 0.01F &&
+                  std::hypot(world.npcs()[1].character.position.x, world.npcs()[1].character.position.y) < 0.01F &&
+                  world.npcs()[0].character.grounded &&
+                  std::fabs(world.npcs()[0].character.position.z - kMissionPlayerColliderRadius) < 0.05F,
+            "a defeated body neither pushes a stationary living guard nor receives a spacing impulse");
+    }
+    {
+        TacticalMissionWorld world;
+        const std::array<SpatialMeshIR, 2> floors{deck(0), deck(12)};
+        world.BuildCollisionFromSpatialMeshes(floors);
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, kMissionPlayerColliderRadius}, {0, 0, kMissionPlayerColliderRadius});
+        world.AddPatrolNpc({0, 0, 12 + kMissionPlayerColliderRadius}, {0, 0, 12 + kMissionPlayerColliderRadius});
+        bool supported = true;
+        for (int step = 0; step < 25; ++step)
+        {
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+            for (std::size_t i = 0; i < 2; ++i)
+                supported = supported && world.npcs()[i].character.grounded &&
+                    std::fabs(world.npcs()[i].character.position.z - (12.0F * static_cast<float>(i) + kMissionPlayerColliderRadius)) < 0.05F;
+        }
+        Check(supported && horizontal(world.npcs()[0], world.npcs()[1]) < 0.01F &&
+                  std::hypot(world.npcs()[0].character.position.x, world.npcs()[0].character.position.y) < 0.01F,
+            "guards on separate supported decks do not repel each other merely because their XY coordinates match");
+    }
+    constexpr float r = kMissionPlayerColliderRadius;
+    {
+        // A 250 ms step covers six units. Looking only at the final point
+        // could place the moving guard on the far side of the stationary one.
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, r});
+        world.AddPatrolNpc({-3.5F, 0, r}, {30, 0, r});
+        world.AddPatrolNpc({0, 0, r}, {0, 0, r});
+        static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 250U}, {-1, 0, 0}, false));
+        const auto first_x = world.npcs()[0].character.position.x;
+        Check(first_x > -3.5F && first_x <= -2.0F * r + 0.001F &&
+                  std::fabs(world.npcs()[1].character.position.x) < 0.001F,
+            "long steps stop at contact without crossing or displacing a stationary neighbour");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        session.Initialize({-50, 0, r});
+        for (const float x : {-3.3F, 0.0F, 2.0F})
+            world.AddPatrolNpc({x, 0, r}, {x, 0, r});
+        bool left_clear = true;
+        for (int tick = 0; tick < 25; ++tick)
+        {
+            static_cast<void>(world.StepWorld(session,
+                TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+            left_clear &= horizontal(world.npcs()[0], world.npcs()[1]) >= 2.0F * r - 0.001F;
+        }
+        Check(left_clear && horizontal(world.npcs()[1], world.npcs()[2]) >= 2.0F * r - 0.001F,
+            "resolving one overlap never pushes a guard into a previously clear neighbour");
+    }
+    for (const bool wall : {false, true})
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        const float x = wall ? -2.0F : -0.2F;
+        SpatialMeshIR floor = deck(0);
+        floor.vertices[0].x = floor.vertices[3].x = x;
+        if (wall)
+        {
+            floor.vertices.push_back({x, -64, 10});
+            floor.vertices.push_back({x, 64, 10});
+            floor.triangles.push_back({{0, 3, 5}});
+            floor.triangles.push_back({{0, 5, 4}});
+        }
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&floor, 1));
+        session.Initialize({1, -40, r});
+        world.AddPatrolNpc({0, 0, r}, {0, 0, r});
+        world.AddPatrolNpc({0, 0, r}, {0, 0, r});
+        bool safe = true;
+        for (int tick = 0; tick < 25; ++tick)
+        {
+            const auto a = world.npcs()[0].character.position;
+            const auto b = world.npcs()[1].character.position;
+            static_cast<void>(world.StepWorld(session, TacticalStepInput{.step_ms = 16U}, {-1, 0, 0}, false));
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                const auto& actor = world.npcs()[i].character;
+                const auto& prev = i ? b : a;
+                safe = safe && actor.grounded && actor.position.x >= x + (wall ? r : 0.0F) - 0.001F &&
+                    std::fabs(actor.position.z - r) < 0.05F &&
+                    std::hypot(actor.position.x - prev.x, actor.position.y - prev.y) <=
+                        kMissionNpcMoveSpeed * 0.016F + 0.001F;
+            }
+        }
+        Check(safe && horizontal(world.npcs()[0], world.npcs()[1]) >= 2.0F * r - 0.01F,
+            wall ? "guard separation cannot push through a wall" :
+                   "guard separation cannot push a stationary guard off a ledge");
+    }
+}
+
 void TestUncoveredChasingNpcClosesToEffectiveFireRange()
 {
     using namespace omega::app;
@@ -2564,6 +2746,7 @@ int main()
     TestGadgetConsumptionHealingAndDeathGuard();
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
+    TestUncoveredNpcSpacingSupportAndReplay();
     TestUncoveredChasingNpcClosesToEffectiveFireRange();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestMountedPlayerShotSegments();
