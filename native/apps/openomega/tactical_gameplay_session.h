@@ -284,6 +284,9 @@ public:
         params.move_speed = kTacticalBaseMoveSpeed * stance_scale * magnitude;
         if (triangles.empty())
         {
+            // The standalone flat session has no vertical motion. A restored
+            // velocity would otherwise carry the grounded player through the plane.
+            character.velocity.z = 0.0F;
             params.gravity = 0.0F;
             params.jump_speed = 0.0F;
         }

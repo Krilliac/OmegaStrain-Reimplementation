@@ -403,6 +403,25 @@ void TestRecordMissionCompletionPersistence()
     }
 }
 
+void TestFlatSessionClearsRetainedVerticalSpeed()
+{
+    for (const float vz : {-3.0F, 0.0F, 2.0F})
+    {
+        TacticalGameplaySession session;
+        session.Initialize({0, 0, 12});
+        session.character.velocity.z = vz;
+        static_cast<void>(session.Step(TacticalStepInput{.step_ms = 16U}));
+        Check(session.character.grounded && session.character.position.z == 12.0F &&
+                  session.character.velocity.z == 0.0F,
+            "flat sessions discard retained vertical speed while idle");
+        session.character.velocity.z = vz;
+        static_cast<void>(session.Step(TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U}));
+        Check(session.character.grounded && session.character.position.z == 12.0F &&
+                  session.character.velocity.z == 0.0F && session.character.position.y > 0.0F,
+            "flat sessions still allow horizontal travel");
+    }
+}
+
 void TestUncoveredNpcSpacingSupportAndReplay()
 {
     using namespace omega::app;
@@ -2746,6 +2765,7 @@ int main()
     TestGadgetConsumptionHealingAndDeathGuard();
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
+    TestFlatSessionClearsRetainedVerticalSpeed();
     TestUncoveredNpcSpacingSupportAndReplay();
     TestUncoveredChasingNpcClosesToEffectiveFireRange();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();

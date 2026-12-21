@@ -4117,6 +4117,92 @@ void TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak()
         "Wave 64 re-detection after Patrol cooldown sets npc_re_alerted without re-firing npc_alerted");
 }
 
+void TestPlayerFallAcrossSparseCollision()
+{
+    SpatialMeshIR mesh{};
+    AppendQuadToSpatialMesh(mesh, {-40, -40, 0}, {40, -40, 0}, {40, 40, 0}, {-40, 40, 0});
+    const std::array<SpatialMeshIR, 1> decks{mesh};
+    TacticalMissionWorld world;
+    TacticalGameplaySession session;
+    world.InitializeFromPop(omega::retail::PopGameObjectsIR{}, decks, {0, 0, 0}, session);
+    const Float3IR spawn{8, 0, kMissionPlayerColliderRadius};
+    world.ConfirmPlayerSpawnFloor(spawn);
+    world.ConfirmPlayerSpawnFloor({80, 0, 35});
+    const auto step = [&](std::uint32_t ms) {
+        return world.StepWorld(session, TacticalStepInput{.step_ms = ms}, {0, 1, 0}, false);
+    };
+
+    // A local query can be empty between a cliff edge and the lower storey.
+    session.character.position = {5, 0, 36};
+    session.character.velocity.z = -2.0F;
+    session.character.grounded = false;
+    const auto falling = step(16U);
+    Check(!falling.player_landed && !session.character.grounded &&
+              session.character.velocity.z < -2.0F && session.character.position.z < 36.0F,
+        "an empty query above a lower deck keeps gravity and airborne state");
+    for (int i = 0; i < 120; ++i)
+        static_cast<void>(step(16U));
+    Check(session.character.grounded && session.character.position.x == 5.0F &&
+              std::fabs(session.character.position.z - kMissionPlayerColliderRadius) < 0.001F,
+        "a long fall lands on the lower deck without returning to spawn");
+
+    session.character.position = {5, 0, 30};
+    session.character.velocity.z = -125.0F;
+    session.character.grounded = false;
+    const auto landing = step(250U);
+    Check(landing.player_landed && session.character.grounded &&
+              std::fabs(session.character.position.z - kMissionPlayerColliderRadius) < 0.001F,
+        "the player query includes the vertical path of a fast fall");
+
+    // A distant floor inside the sweep is not contact at the start of the tick.
+    for (const float vz : {-125.0F, -1000.0F})
+    {
+        session.character.position = {5, 0, 30};
+        session.character.velocity.z = vz;
+        session.character.grounded = true;
+        const auto restored = world.CaptureCheckpoint(session);
+        Check(world.RestoreCheckpoint(session, restored), "restore unsupported jump case");
+        const auto drop = world.StepWorld(session,
+            TacticalStepInput{.jump_pressed = true, .step_ms = 250U}, {0, 1, 0}, false);
+        Check(!drop.player_jumped && drop.player_landed && session.character.grounded &&
+                  session.character.position.x == 5.0F &&
+                  std::fabs(session.character.position.z - kMissionPlayerColliderRadius) < 0.001F,
+            "a restored fast drop cannot jump in air or tunnel through the lower floor");
+    }
+
+    // A legacy slot can claim the player is grounded in open air.
+    session.character.position = {80, 0, 35};
+    session.character.velocity.z = -1.36F;
+    session.character.grounded = true;
+    const auto slot = world.CaptureCheckpoint(session);
+    const auto recover = [&] {
+        const auto first = world.StepWorld(session,
+            TacticalStepInput{.jump_pressed = true, .step_ms = 16U}, {0, 1, 0}, false);
+        Check(!session.character.grounded && !first.player_jumped &&
+                  session.character.velocity.z < -1.36F,
+            "unsupported saved ground contact cannot launch a jump");
+        for (int i = 0; i < 130; ++i)
+        {
+            const auto result = step(16U);
+            if (session.character.grounded)
+            {
+                Check(result.player_recovered && !result.player_landed &&
+                          result.player_travel == std::array<float, 2>{},
+                    "void recovery does not emit landing or walking motion");
+                break;
+            }
+        }
+        Check(session.character.grounded && session.character.position == spawn &&
+                  session.character.velocity == Float3IR{} && session.loadout == slot.loadout &&
+                  session.mission_elapsed_ms > slot.mission_elapsed_ms,
+            "a fall past the level returns the player to the supported spawn without reset");
+        return world.CaptureCheckpoint(session);
+    };
+    const auto recovered = recover();
+    Check(world.RestoreCheckpoint(session, slot) && recover() == recovered,
+        "void recovery replays from the saved state");
+}
+
 void TestWave65StairRampGroundingAndAiSuppressionCoverTransitions()
 {
     // 1. ~29 deg downhill stair-ramp (slope = 0.55, normal.z ~ 0.876 >= 0.85) retains ground
@@ -4310,6 +4396,7 @@ int main()
     TestBuriedNpcSpawnUsesSupportedPatrolFloor();
     TestWave63EnclosedClutterAndCoverBoxSpawnAvoidance();
     TestWave64JumpLandNpcFloorOverhangThrowableBounceAndCoverBreak();
+    TestPlayerFallAcrossSparseCollision();
     TestWave65StairRampGroundingAndAiSuppressionCoverTransitions();
 
     if (g_failures != 0)

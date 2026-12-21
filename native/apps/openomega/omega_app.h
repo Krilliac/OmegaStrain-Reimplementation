@@ -1899,6 +1899,7 @@ private:
             runtime::RenderTextureHandle details_texture{};
             runtime::RenderDrawList details_draw_list{};
             std::array<float, 3> aim_forward{0.0F, 1.0F, 0.0F};
+            std::array<float, 3> spawn_aim_forward{0.0F, 1.0F, 0.0F};
             bool mouse_look_captured = false;
             float pending_mouse_dx = 0.0F;
             float pending_mouse_dy = 0.0F;

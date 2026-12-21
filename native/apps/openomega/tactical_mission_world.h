@@ -369,6 +369,7 @@ struct TacticalWorldStepResult final
     std::optional<PlayerShotSegment> player_shot{};
     bool player_jumped = false;
     bool player_landed = false;
+    bool player_recovered = false;
     float player_landing_speed = 0.0F;
     bool npc_alerted = false;
     bool npc_re_alerted = false;
@@ -448,6 +449,7 @@ public:
     void BuildCollisionFromSpatialMeshes(const std::span<const asset::SpatialMeshIR> meshes)
     {
         bvh_ = {};
+        supported_player_spawn_.reset();
         repaired_starts_ = {};
         cover_segments_.clear();
         in_cover_ = false;
@@ -881,6 +883,8 @@ public:
         }
 
         session.Initialize({spawn.x, spawn.y, spawn.z});
+        if (spawn_has_z_up_floor)
+            supported_player_spawn_ = spawn;
         last_player_position_ = session.character.position;
 
         // 2. WPN: bounded deterministic reserve-ammo scaling when loadouts exist.
@@ -1120,6 +1124,16 @@ public:
         }
     }
 
+    // The presentation can refine a POP start for camera clearance. Call
+    // once after that pass, before loading any saved player position.
+    void ConfirmPlayerSpawnFloor(const asset::Float3IR& position) noexcept
+    {
+        const auto floor = RaycastWalkableZFloorDown(position, kMissionPlayerColliderRadius + 0.25F);
+        if (floor && std::fabs(floor->distance - kMissionPlayerColliderRadius) <= 0.25F &&
+            HasClearFloorHeadroom(position.x, position.y, position.z - floor->distance))
+            supported_player_spawn_ = position;
+    }
+
     [[nodiscard]] TacticalWorldStepResult StepWorld(
         TacticalGameplaySession& session,
         const TacticalStepInput& input,
@@ -1149,11 +1163,26 @@ public:
         const float player_query_pad =
             kMissionPlayerColliderRadius +
             (kTacticalBaseMoveSpeed * kTacticalSprintSpeedScale * dt) + 8.0F;
-        const gameplay::CharacterState pre_step_character = session.character;
-        QueryNearbyTriangles(pre_step_character.position, player_query_pad);
+        constexpr float player_gravity = 30.0F;
+        gameplay::CharacterState pre_step_character = session.character;
+        // Bound even an extreme restored fall. At the maximum 250 ms tick
+        // the 32 substeps each travel less than the 1.6-unit collider radius,
+        // including gravity. Ordinary jumps and falls stay below this speed.
+        constexpr float max_fall_speed = 150.0F;
+        if (pre_step_character.velocity.z < -max_fall_speed)
+            pre_step_character.velocity.z = -max_fall_speed;
+        // All substeps share one candidate list. A fast fall can cross a floor
+        // beyond the horizontal query radius during a single long tick.
+        const float fall = std::max(0.0F, player_gravity * dt - pre_step_character.velocity.z) * dt;
+        QueryNearbyTriangles(pre_step_character.position, player_query_pad,
+            std::max(0.0F, fall + kMissionPlayerColliderRadius - player_query_pad));
         result.player_result = session.Step(input);
-        if (!nearby_triangles_.empty())
+        if (!bvh_.empty())
         {
+            // A gap in a mounted level is still subject to gravity. Older saves
+            // can report a ground contact even when no surface is in reach.
+            if (nearby_triangles_.empty())
+                pre_step_character.grounded = false;
             const float fwd = std::isfinite(input.move_forward)
                                   ? std::clamp(input.move_forward, -1.0F, 1.0F)
                                   : 0.0F;
@@ -1166,8 +1195,17 @@ public:
                                   : (session.sprinting ? kTacticalSprintSpeedScale : 1.0F);
             gameplay::CharacterControllerParams player_params{};
             player_params.radius = kMissionPlayerColliderRadius;
+            if (input.jump_pressed && pre_step_character.grounded && !session.crouching)
+            {
+                // A broadphase candidate can be a wall or a floor well below
+                // the feet. Confirm contact before trusting a saved jump flag.
+                auto probe = pre_step_character;
+                probe.position.z -= 0.01F;
+                pre_step_character.grounded = gameplay::StepCharacter(
+                    probe, {}, player_params, nearby_triangles_, 0.0F).grounded;
+            }
             player_params.move_speed = kTacticalBaseMoveSpeed * stance_scale * magnitude;
-            player_params.gravity = 30.0F;
+            player_params.gravity = player_gravity;
             player_params.jump_speed = 14.0F;
             const gameplay::CharacterInput char_input{
                 .move = {.x = right, .y = fwd, .z = 0.0F},
@@ -1175,14 +1213,32 @@ public:
             };
             session.character = StepCharacterSubstepped(
                 pre_step_character, char_input, player_params, nearby_triangles_, dt, &bvh_);
+
+            // Leave lower storeys and normal drops alone. Only recover after
+            // the entire collider has passed below all mounted geometry.
+            if (const auto bounds = bvh_.bounds(); supported_player_spawn_ && bounds &&
+                session.character.velocity.z < 0.0F &&
+                session.character.position.z + kMissionPlayerColliderRadius < bounds->minimum.z)
+            {
+                session.character.position = *supported_player_spawn_;
+                session.character.velocity = {};
+                session.character.grounded = true;
+                in_cover_ = false;
+                active_cover_segment_index_.reset();
+                active_pop_cover_box_index_.reset();
+                result.player_recovered = true;
+            }
         }
         last_player_position_ = session.character.position;
 
-        result.player_travel = {
-            session.character.position.x - pre_step_character.position.x,
-            session.character.position.y - pre_step_character.position.y};
-        // 2. Tactical cover snap / release.
-        UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+        // 2. Tactical cover snap / release. Recovery is not walking or landing.
+        if (!result.player_recovered)
+        {
+            result.player_travel = {
+                session.character.position.x - pre_step_character.position.x,
+                session.character.position.y - pre_step_character.position.y};
+            UpdatePlayerCover(session, input, toggle_cover_pressed, result);
+        }
         last_player_position_ = session.character.position;
 
         const float player_horiz_speed =
@@ -1194,7 +1250,7 @@ public:
             pre_step_character.grounded && !session.character.grounded &&
             input.jump_pressed && !session.crouching;
         result.player_landed =
-            !pre_step_character.grounded && session.character.grounded;
+            !result.player_recovered && !pre_step_character.grounded && session.character.grounded;
         if (result.player_landed && std::isfinite(pre_step_character.velocity.z) &&
             pre_step_character.velocity.z < 0.0F)
         {
@@ -3801,7 +3857,8 @@ private:
         return false;
     }
 
-    void QueryNearbyTriangles(const asset::Float3IR& center, const float pad)
+    void QueryNearbyTriangles(const asset::Float3IR& center, const float pad,
+        const float extra_below = 0.0F)
     {
         nearby_triangles_.clear();
         if (bvh_.empty() || !IsFiniteFloat3(center) || !std::isfinite(pad) || !(pad > 0.0F))
@@ -3810,7 +3867,7 @@ private:
         const asset::Float3IR minimum{
             .x = center.x - pad,
             .y = center.y - pad,
-            .z = center.z - pad,
+            .z = center.z - pad - extra_below,
         };
         const asset::Float3IR maximum{
             .x = center.x + pad,
@@ -5241,6 +5298,8 @@ private:
     bool in_cover_ = false;
     std::optional<std::uint32_t> active_cover_segment_index_{};
     std::optional<std::uint32_t> active_pop_cover_box_index_{};
+    // Level-owned, so loading an airborne checkpoint cannot replace the recovery point.
+    std::optional<asset::Float3IR> supported_player_spawn_;
     asset::Float3IR last_player_position_{};
     std::uint32_t player_armor_ = kMaxMissionPlayerArmor;
     float danger_level_ = 0.0F;

@@ -16720,7 +16720,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 rt.aim_forward, toggle_cover_pressed, sight_point,
                                 debug_target_held_ ? MissionSightMode::TargetLock :
                                                      MissionSightMode::Manual);
-                        if (debug_target_held_)
+                        if (world_result.player_recovered)
+                        {
+                            rt.aim_forward = rt.spawn_aim_forward;
+                            rt.locked_npc_index.reset();
+                        }
+                        else if (debug_target_held_)
                             rt.locked_npc_index = rt.mission_world->SelectTargetLock(
                                 rt.session, rt.aim_forward, sight_point, camera_eye);
                         fired_this_step = world_result.player_result.fired;
@@ -23251,6 +23256,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 spawn_position,
                 {spawn_position[0], spawn_position[1] + 10.0F, spawn_position[2]});
         }
+        world->ConfirmPlayerSpawnFloor(runtime_state->session.character.position);
+        runtime_state->spawn_aim_forward = runtime_state->aim_forward;
         if (game_data != nullptr && !active_level_code.empty())
         {
             if (auto curves = game_data->LoadLevelWeaponCurves(active_level_code);
