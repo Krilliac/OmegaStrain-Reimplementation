@@ -942,6 +942,9 @@ public:
         runtime::RenderMeshHandle mesh{};
         std::size_t texture_index = static_cast<std::size_t>(-1);
         runtime::RenderMeshBlendMode blend_mode = runtime::RenderMeshBlendMode::OpaqueCutout;
+        std::uint32_t position_count = 0U;
+        std::uint32_t index_count = 0U;
+        TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
     };
 
     struct ActorUpperBounds final
@@ -1647,8 +1650,10 @@ private:
         float audio_caption_seconds = 0.0F;
         runtime::RenderMeshHandle player_mesh_handle{};
         std::size_t player_mesh_slot_index = 0U;
+        std::uint32_t player_mesh_palette_band = 0U;
         runtime::RenderMeshHandle npc_mesh_handle{};
         std::size_t npc_mesh_slot_index = 0U;
+        std::uint32_t npc_mesh_palette_band = 1U;
         // Distinct combat-ready alert/chasing NPC mesh posed with raised weapon
         // (aim_blend = 1.0F) in Band 2 (crimson), lazily allocated while any
         // living NPC is Alerted or Chasing and re-posed at a capped ~15 Hz rate
@@ -1666,6 +1671,7 @@ private:
             bool valid = false;
             float anim_phase = 0.0F;
             std::uint8_t flags = 0U;
+            std::uint32_t palette_band = 4U;
         };
         std::array<runtime::RenderMeshHandle, kMaximumSandboxRemotePeers>
             mp_remote_peer_mesh_handles{};
@@ -1750,6 +1756,7 @@ private:
         std::uint32_t fallback_visual_mesh_count = 0U;
         bool uses_loaded_level_audio = false;
         std::uint32_t loaded_level_audio_clip_count = 0U;
+        std::string combat_primary_fire_cue_name{};
         std::uint32_t mounted_audio_examined = 0U;
         std::uint32_t mounted_audio_decoded = 0U;
         std::uint32_t mounted_audio_eligible = 0U;
@@ -1882,12 +1889,19 @@ private:
             std::optional<TacticalWorldSnapshot> session_checkpoint;
             std::unique_ptr<runtime::AudioMixStream> audio_stream;
             runtime::AudioClipHandle fire_clip{};
+            runtime::AudioClipHandle sidearm_fire_clip{};
             runtime::AudioClipHandle dry_fire_clip{};
             runtime::AudioClipHandle reload_clip{};
             runtime::AudioClipHandle hit_clip{};
             runtime::AudioClipHandle alert_clip{};
             runtime::AudioClipHandle footstep_clip{};
             runtime::AudioClipHandle ui_switch_clip{};
+            runtime::AudioClipHandle objective_clip{};
+            runtime::AudioClipHandle explosion_clip{};
+            runtime::AudioClipHandle npc_death_clip{};
+            runtime::AudioClipHandle npc_hit_clip{};
+            std::string primary_fire_cue_name{};
+            std::string sidearm_fire_cue_name{};
             float footstep_cooldown_seconds = 0.0F;
             bool footstep_left_next = false;
             std::uint32_t footsteps_played = 0U;
@@ -2370,6 +2384,8 @@ private:
             std::uint32_t mp_lobby_backdrop_w = 0U;
             std::uint32_t mp_lobby_backdrop_h = 0U;
             bool disk_load_attempted = false;
+            bool arcade_hud_load_attempted = false;
+            bool in_game_pause_load_attempted = false;
             bool options_load_attempted = false;
             bool options_advanced_load_attempted = false;
             bool agent_load_attempted = false;

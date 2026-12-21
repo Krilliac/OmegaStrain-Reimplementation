@@ -835,86 +835,38 @@ public:
             }
         }
 
-        // 1. PLR: player spawn + floor-validated snap + initial yaw from basis_3x3.
+        // 1. Player spawn resolution:
+        //    Priority 1: Authoritative player-start NPC: record (handle id 0x0801U).
+        //    Priority 2: Non-particle-emitter PLR: record (skipping `.par` particle emitters).
+        //    Priority 3: Walkable NOD:/INV: anchor floor fallback or fallback_spawn.
         asset::Float3IR spawn =
             IsFiniteFloat3(fallback_spawn) ? fallback_spawn : asset::Float3IR{};
         bool spawn_has_z_up_floor = false;
-        std::optional<std::size_t> first_finite_plr_idx;
-        for (std::size_t i = 0U; i < pop.player_spawns.size(); ++i)
-        {
-            if (IsFiniteFloat3(pop.player_spawns[i].position))
-            {
-                first_finite_plr_idx = i;
-                break;
-            }
-        }
 
-        if (first_finite_plr_idx.has_value())
+        if (const auto* player_npc = FindPrimaryPlayerStartNpcRecord(pop);
+            player_npc != nullptr)
         {
             used_pop_player_spawn_ = true;
-            const auto& first_plr = pop.player_spawns[*first_finite_plr_idx];
-            spawn = first_plr.position;
-            resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(first_plr.basis_3x3);
+            spawn = player_npc->position;
+            if constexpr (requires {
+                              player_npc->has_basis_3x3;
+                              player_npc->basis_3x3;
+                          })
+            {
+                if (player_npc->has_basis_3x3)
+                {
+                    resolved_initial_yaw_radians_ =
+                        ExtractSpawnYawFromBasis3x3(player_npc->basis_3x3);
+                }
+            }
 
             if (!bvh_.empty())
             {
-                std::optional<std::size_t> best_plr_idx;
-                SpawnFloorEvaluation best_plr_ev{};
-                for (std::size_t i = *first_finite_plr_idx; i < pop.player_spawns.size(); ++i)
+                // Preserve the authored player-start (x, y) and orientation even in enclosed
+                // alleys/corridors; only snap Z locally to the walkable floor beneath (x, y).
+                if (const auto floor_z = FindLocalWalkableFloorZ(spawn); floor_z.has_value())
                 {
-                    const auto& plr = pop.player_spawns[i];
-                    if (!IsFiniteFloat3(plr.position))
-                        continue;
-
-                    const SpawnFloorEvaluation ev = EvaluateSpawnFloorCandidate(plr.position);
-                    if (!ev.hit_walkable_z_floor)
-                        continue;
-
-                    if (ev.quality_tier == 0U && !ev.is_enclosed_clutter)
-                    {
-                        best_plr_idx = i;
-                        best_plr_ev = ev;
-                        break;
-                    }
-                    if (!best_plr_idx.has_value() ||
-                        IsBetterSpawnFloorEvaluation(ev, best_plr_ev))
-                    {
-                        best_plr_idx = i;
-                        best_plr_ev = ev;
-                    }
-                }
-
-                if (best_plr_idx.has_value())
-                {
-                    if (best_plr_ev.is_enclosed_clutter)
-                    {
-                        if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop);
-                            anchor_ev.has_value() && anchor_ev->quality_tier <= 1U &&
-                            !anchor_ev->is_enclosed_clutter)
-                        {
-                            spawn = anchor_ev->resolved_spawn;
-                            spawn_has_z_up_floor = true;
-                        }
-                        else
-                        {
-                            spawn = best_plr_ev.resolved_spawn;
-                            spawn_has_z_up_floor = true;
-                            resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(
-                                pop.player_spawns[*best_plr_idx].basis_3x3);
-                        }
-                    }
-                    else
-                    {
-                        spawn = best_plr_ev.resolved_spawn;
-                        spawn_has_z_up_floor = true;
-                        resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(
-                            pop.player_spawns[*best_plr_idx].basis_3x3);
-                    }
-                }
-                else if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop);
-                         anchor_ev.has_value())
-                {
-                    spawn = anchor_ev->resolved_spawn;
+                    spawn.z = *floor_z + kMissionPlayerColliderRadius;
                     spawn_has_z_up_floor = true;
                 }
                 else
@@ -932,20 +884,118 @@ public:
                 }
             }
         }
-        else if (!bvh_.empty())
+        else
         {
-            // Levels authored with PLR: count == 0: select the first Tier-0/1 (or best Tier-2)
-            // walkable .COL floor across NOD: nav_nodes, then INV: pickups, then fallback_spawn.
-            if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop); anchor_ev.has_value())
+            std::optional<std::size_t> first_finite_plr_idx;
+            for (std::size_t i = 0U; i < pop.player_spawns.size(); ++i)
             {
-                spawn = anchor_ev->resolved_spawn;
-                spawn_has_z_up_floor = true;
+                if (IsFiniteFloat3(pop.player_spawns[i].position) &&
+                    !IsParticleEmitterPlayerSpawn(pop.player_spawns[i]))
+                {
+                    first_finite_plr_idx = i;
+                    break;
+                }
             }
-            else if (const SpawnFloorEvaluation fb_ev = EvaluateSpawnFloorCandidate(spawn);
-                     fb_ev.hit_walkable_z_floor)
+
+            if (first_finite_plr_idx.has_value())
             {
-                spawn = fb_ev.resolved_spawn;
-                spawn_has_z_up_floor = true;
+                used_pop_player_spawn_ = true;
+                const auto& first_plr = pop.player_spawns[*first_finite_plr_idx];
+                spawn = first_plr.position;
+                resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(first_plr.basis_3x3);
+
+                if (!bvh_.empty())
+                {
+                    std::optional<std::size_t> best_plr_idx;
+                    SpawnFloorEvaluation best_plr_ev{};
+                    for (std::size_t i = *first_finite_plr_idx; i < pop.player_spawns.size(); ++i)
+                    {
+                        const auto& plr = pop.player_spawns[i];
+                        if (!IsFiniteFloat3(plr.position) || IsParticleEmitterPlayerSpawn(plr))
+                            continue;
+
+                        const SpawnFloorEvaluation ev = EvaluateSpawnFloorCandidate(plr.position);
+                        if (!ev.hit_walkable_z_floor)
+                            continue;
+
+                        if (ev.quality_tier == 0U && !ev.is_enclosed_clutter)
+                        {
+                            best_plr_idx = i;
+                            best_plr_ev = ev;
+                            break;
+                        }
+                        if (!best_plr_idx.has_value() ||
+                            IsBetterSpawnFloorEvaluation(ev, best_plr_ev))
+                        {
+                            best_plr_idx = i;
+                            best_plr_ev = ev;
+                        }
+                    }
+
+                    if (best_plr_idx.has_value())
+                    {
+                        if (best_plr_ev.is_enclosed_clutter)
+                        {
+                            if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop);
+                                anchor_ev.has_value() && anchor_ev->quality_tier <= 1U &&
+                                !anchor_ev->is_enclosed_clutter)
+                            {
+                                spawn = anchor_ev->resolved_spawn;
+                                spawn_has_z_up_floor = true;
+                            }
+                            else
+                            {
+                                spawn = best_plr_ev.resolved_spawn;
+                                spawn_has_z_up_floor = true;
+                                resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(
+                                    pop.player_spawns[*best_plr_idx].basis_3x3);
+                            }
+                        }
+                        else
+                        {
+                            spawn = best_plr_ev.resolved_spawn;
+                            spawn_has_z_up_floor = true;
+                            resolved_initial_yaw_radians_ = ExtractSpawnYawFromBasis3x3(
+                                pop.player_spawns[*best_plr_idx].basis_3x3);
+                        }
+                    }
+                    else if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop);
+                             anchor_ev.has_value())
+                    {
+                        spawn = anchor_ev->resolved_spawn;
+                        spawn_has_z_up_floor = true;
+                    }
+                    else
+                    {
+                        const asset::Float3IR y_origin{
+                            .x = spawn.x, .y = spawn.y + 2.0F, .z = spawn.z};
+                        if (const auto y_hit = bvh_.Raycast(
+                                y_origin, {.x = 0.0F, .y = -1.0F, .z = 0.0F}, 8.0F);
+                            y_hit.has_value() && std::fabs(y_hit->normal.y) > 0.5F)
+                        {
+                            const float floor_y = y_origin.y - y_hit->distance;
+                            if (std::isfinite(floor_y))
+                                spawn.y = floor_y;
+                        }
+                    }
+                }
+            }
+            else if (!bvh_.empty())
+            {
+                // Levels authored without a usable player-start NPC or non-emitter PLR: select
+                // the first Tier-0/1 (or best Tier-2) walkable .COL floor across NOD: nav_nodes,
+                // then INV: pickups, then fallback_spawn.
+                if (const auto anchor_ev = FindBestAnchorFloorSpawn(pop); anchor_ev.has_value())
+                {
+                    spawn = anchor_ev->resolved_spawn;
+                    spawn_has_z_up_floor = true;
+                }
+                else if (const SpawnFloorEvaluation fb_ev = EvaluateSpawnFloorCandidate(spawn);
+                         fb_ev.hit_walkable_z_floor)
+                {
+                    spawn = fb_ev.resolved_spawn;
+                    spawn_has_z_up_floor = true;
+                }
             }
         }
 
@@ -984,11 +1034,13 @@ public:
                 AddReserveAmmoBounded(session.loadout, reserve_bonus);
         }
 
-        // 3. NPC: spawns with NOD:-linked neighbor patrol waypoints.
+        // 3. NPC: spawns with NOD:-linked neighbor patrol waypoints (excluding player-start NPCs).
         for (const auto& npc_spawn : pop.npc_spawns)
         {
             if (npcs_.size() >= kMaxMissionNpcs)
                 break;
+            if (IsPlayerStartNpcRecord(npc_spawn))
+                continue;
             if (!IsFiniteFloat3(npc_spawn.position))
                 continue;
 
@@ -2867,12 +2919,66 @@ private:
         return false;
     }
 
-    [[nodiscard]] SpawnFloorEvaluation EvaluateSpawnFloorCandidate(
+    static constexpr std::uint32_t kPopPlayerStartNpcId = 0x0801U;
+
+    [[nodiscard]] static constexpr bool IsParticleEmitterName(const std::string_view name) noexcept
+    {
+        if (name.size() < 4U)
+            return false;
+        const auto ascii_lower = [](const char ch) constexpr noexcept -> char {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+        };
+        const std::size_t n = name.size();
+        return name[n - 4U] == '.' && ascii_lower(name[n - 3U]) == 'p' &&
+               ascii_lower(name[n - 2U]) == 'a' && ascii_lower(name[n - 1U]) == 'r';
+    }
+
+    template <typename PlayerSpawnT>
+    [[nodiscard]] static bool IsParticleEmitterPlayerSpawn(const PlayerSpawnT& plr) noexcept
+    {
+        if constexpr (requires { std::string_view(plr.name); })
+        {
+            return IsParticleEmitterName(std::string_view(plr.name));
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    template <typename NpcSpawnT>
+    [[nodiscard]] static bool IsPlayerStartNpcRecord(const NpcSpawnT& npc) noexcept
+    {
+        if constexpr (requires { npc.is_player_start; })
+        {
+            if (npc.is_player_start)
+                return true;
+        }
+        if constexpr (requires { npc.id; })
+        {
+            if (npc.id == kPopPlayerStartNpcId)
+                return true;
+        }
+        return false;
+    }
+
+    template <typename PopObjectsT>
+    [[nodiscard]] static auto FindPrimaryPlayerStartNpcRecord(const PopObjectsT& pop) noexcept
+        -> decltype(pop.npc_spawns.data())
+    {
+        for (const auto& npc : pop.npc_spawns)
+        {
+            if (IsPlayerStartNpcRecord(npc) && IsFiniteFloat3(npc.position))
+                return &npc;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] std::optional<float> FindLocalWalkableFloorZ(
         const asset::Float3IR& raw_pos) const noexcept
     {
-        SpawnFloorEvaluation out{};
         if (!IsFiniteFloat3(raw_pos) || bvh_.empty())
-            return out;
+            return std::nullopt;
 
         float probe_z = raw_pos.z + kMissionSpawnFloorProbeUp;
         if (const auto up_hit = bvh_.Raycast(
@@ -2890,7 +2996,7 @@ private:
                 {
                     const float under_floor_z = below_ceiling_z - under_hit->distance;
                     // Only clamp below an overhead slab when a genuine interior floor exists at
-                    // or right below PLR: feet (prevents snapping under a floor slab when PLR: Z
+                    // or right below authored feet (prevents snapping under a floor slab when Z
                     // is authored slightly beneath the room floor with an outer shell far below).
                     if (std::isfinite(under_floor_z) &&
                         under_floor_z >= raw_pos.z - 2.5F &&
@@ -2918,7 +3024,7 @@ private:
         }
 
         // If [probe_z .. probe_z - 24m] missed, hit a zero-headroom sub-slab, or dropped > 5m
-        // onto a distant sub-floor/outer hull (e.g. PLR: Z authored below the walkable room floor),
+        // onto a distant sub-floor/outer hull (e.g. Z authored below the walkable room floor),
         // retry downward from raw_pos.z + 18m across 42m, peeling slabs to pick the clear-headroom
         // walkable floor closest to raw_pos.z.
         const bool primary_has_headroom =
@@ -2961,6 +3067,16 @@ private:
         }
 
         if (!resolved_floor_z.has_value() || !std::isfinite(*resolved_floor_z))
+            return std::nullopt;
+        return *resolved_floor_z;
+    }
+
+    [[nodiscard]] SpawnFloorEvaluation EvaluateSpawnFloorCandidate(
+        const asset::Float3IR& raw_pos) const noexcept
+    {
+        SpawnFloorEvaluation out{};
+        const auto resolved_floor_z = FindLocalWalkableFloorZ(raw_pos);
+        if (!resolved_floor_z.has_value())
             return out;
 
         const float floor_z = *resolved_floor_z;
@@ -3732,7 +3848,11 @@ private:
             try_push_anchor(node.position, false);
 
         for (const auto& npc_spawn : pop.npc_spawns)
+        {
+            if (IsPlayerStartNpcRecord(npc_spawn))
+                continue;
             try_push_anchor(npc_spawn.position, false);
+        }
 
         const std::array<float, 3> spawn_arr{spawn.x, spawn.y, spawn.z};
         std::optional<std::size_t> stage1_idx;

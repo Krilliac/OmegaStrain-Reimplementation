@@ -39,6 +39,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -577,6 +578,43 @@ struct ResolvedMeshDraw
     TexturedMeshLighting lighting = TexturedMeshLighting::Directional;
 };
 
+struct ResolvedVertexUpdate
+{
+    SDL_GPUBuffer* positions_buffer = nullptr;
+    SDL_GPUBuffer* uvs_buffer = nullptr;
+    SDL_GPUBuffer* normals_buffer = nullptr;
+    SDL_GPUBuffer* vertex_colors_buffer = nullptr;
+    std::uint32_t positions_offset = 0U;
+    std::uint32_t uvs_offset = 0U;
+    std::uint32_t normals_offset = 0U;
+    std::uint32_t vertex_colors_offset = 0U;
+    std::uint32_t stream_bytes = 0U;
+    std::uint32_t uv_stream_bytes = 0U;
+    bool has_uvs = false;
+    bool has_normals = false;
+    bool has_vertex_colors = false;
+};
+
+[[nodiscard]] bool AllFloat3Finite(const std::span<const asset::Float3IR> values) noexcept
+{
+    for (const asset::Float3IR& value : values)
+    {
+        if (!std::isfinite(value.x) || !std::isfinite(value.y) || !std::isfinite(value.z))
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool AllUvFinite(const std::span<const std::array<float, 2U>> values) noexcept
+{
+    for (const auto& uv : values)
+    {
+        if (!std::isfinite(uv[0U]) || !std::isfinite(uv[1U]))
+            return false;
+    }
+    return true;
+}
+
 static_assert(sizeof(asset::Float3IR) == sizeof(float) * 3U);
 static_assert(sizeof(MeshColorRgbF) == sizeof(float) * 3U);
 static_assert(sizeof(MeshUvF) == sizeof(float) * 2U);
@@ -981,6 +1019,16 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         std::array<float, 4U> camera_world_pos_and_rim;
     };
     static_assert(sizeof(FragUniforms) == 208U);
+    static_assert(sizeof(FragUniforms) ==
+                  sizeof(FragUniforms::fog_color_and_cutout) +
+                      sizeof(FragUniforms::fog_range_and_strength) +
+                      sizeof(FragUniforms::key_light_and_flags) +
+                      sizeof(FragUniforms::point_light_meta) +
+                      sizeof(FragUniforms::point_light_pos_inner) +
+                      sizeof(FragUniforms::point_light_color_outer) +
+                      sizeof(FragUniforms::camera_world_pos_and_rim));
+    static_assert(std::is_trivially_copyable_v<FragUniforms>);
+    static_assert(std::is_standard_layout_v<FragUniforms>);
     const float enhanced_strength = sanitize_unit(atmosphere.enhanced_lighting_strength, 0.0F);
     const float filmic_strength = sanitize_unit(atmosphere.filmic_tonemap_strength, 0.0F);
     const float cam_x =
@@ -1017,6 +1065,22 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
         point_light_color_outer[valid_point_lights] = {cr, cg, cb, outer};
         ++valid_point_lights;
     }
+
+    FragUniforms frag_uniforms{
+        .fog_color_and_cutout = {fog_r, fog_g, fog_b, cutout_threshold},
+        .fog_range_and_strength = {fog_near, fog_far, fog_strength, 1.0F},
+        .key_light_and_flags = {light_x, light_y, light_z, 0.0F},
+        .point_light_meta = {static_cast<float>(valid_point_lights), enhanced_strength,
+            filmic_strength, 1.0F},
+        .point_light_pos_inner = point_light_pos_inner,
+        .point_light_color_outer = point_light_color_outer,
+        .camera_world_pos_and_rim = {cam_x, cam_y, cam_z, 0.0F},
+    };
+    SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
+    bool has_pushed_frag_uniforms = false;
+    FragUniforms last_frag_uniforms{};
+    SDL_GPUTexture* bound_texture = nullptr;
+    SDL_GPUSampler* bound_sampler = nullptr;
 
     for (std::size_t index = 0U; index < draw_commands.size(); ++index)
     {
@@ -1070,7 +1134,14 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                          : (draw.raster_mode == runtime::RenderMeshRasterMode::Fill
                                    ? fill_pipeline
                                    : wireframe_pipeline);
-        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        if (pipeline != bound_pipeline)
+        {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            bound_pipeline = pipeline;
+            has_pushed_frag_uniforms = false;
+            bound_texture = nullptr;
+            bound_sampler = nullptr;
+        }
         if (use_textured)
         {
             float blend_mode_flag = 0.0F;
@@ -1089,20 +1160,20 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
             {
                 blend_mode_flag = 1.0F;
             }
-            const FragUniforms frag_uniforms{
-                .fog_color_and_cutout = {
-                    fog_r, fog_g, fog_b, draw.disable_alpha_cutout ? 0.0F : cutout_threshold},
-                .fog_range_and_strength =
-                    {fog_near, fog_far, fog_strength, draw.fog_enabled ? 1.0F : 0.0F},
-                .key_light_and_flags = {light_x, light_y, light_z, blend_mode_flag},
-                .point_light_meta = {static_cast<float>(valid_point_lights), enhanced_strength,
-                    filmic_strength, RenderColorChannelToFloat(draw.color.alpha)},
-                .point_light_pos_inner = point_light_pos_inner,
-                .point_light_color_outer = point_light_color_outer,
-                .camera_world_pos_and_rim = {cam_x, cam_y, cam_z, draw.unlit_sky ? 1.0F : 0.0F},
-            };
-            SDL_PushGPUFragmentUniformData(commands, 0U, &frag_uniforms,
-                static_cast<std::uint32_t>(sizeof(frag_uniforms)));
+            frag_uniforms.fog_color_and_cutout[3U] =
+                draw.disable_alpha_cutout ? 0.0F : cutout_threshold;
+            frag_uniforms.fog_range_and_strength[3U] = draw.fog_enabled ? 1.0F : 0.0F;
+            frag_uniforms.key_light_and_flags[3U] = blend_mode_flag;
+            frag_uniforms.point_light_meta[3U] = RenderColorChannelToFloat(draw.color.alpha);
+            frag_uniforms.camera_world_pos_and_rim[3U] = draw.unlit_sky ? 1.0F : 0.0F;
+            if (!has_pushed_frag_uniforms ||
+                std::memcmp(&frag_uniforms, &last_frag_uniforms, sizeof(FragUniforms)) != 0)
+            {
+                SDL_PushGPUFragmentUniformData(commands, 0U, &frag_uniforms,
+                    static_cast<std::uint32_t>(sizeof(frag_uniforms)));
+                last_frag_uniforms = frag_uniforms;
+                has_pushed_frag_uniforms = true;
+            }
 
             SDL_GPUSampler* active_sampler = nullptr;
             if (draw.address_mode == runtime::RenderMeshAddressMode::Clamp)
@@ -1125,11 +1196,16 @@ static_assert(ToShaderMatrix(kShaderMatrixConversionInput) ==
                 else
                     active_sampler = sampler;
             }
-            const SDL_GPUTextureSamplerBinding texture_binding{
-                .texture = resolved.albedo.texture,
-                .sampler = active_sampler,
-            };
-            SDL_BindGPUFragmentSamplers(pass, 0U, &texture_binding, 1U);
+            if (resolved.albedo.texture != bound_texture || active_sampler != bound_sampler)
+            {
+                const SDL_GPUTextureSamplerBinding texture_binding{
+                    .texture = resolved.albedo.texture,
+                    .sampler = active_sampler,
+                };
+                SDL_BindGPUFragmentSamplers(pass, 0U, &texture_binding, 1U);
+                bound_texture = resolved.albedo.texture;
+                bound_sampler = active_sampler;
+            }
         }
         const std::array vertex_bindings{
             SDL_GPUBufferBinding{
@@ -1467,6 +1543,12 @@ struct SdlGpuHost::Impl
                 SDL_ReleaseGPUTransferBuffer(device, mesh_color_transfer);
                 mesh_color_transfer = nullptr;
             }
+            if (dynamic_upload_transfer != nullptr)
+            {
+                SDL_ReleaseGPUTransferBuffer(device, dynamic_upload_transfer);
+                dynamic_upload_transfer = nullptr;
+                dynamic_upload_transfer_capacity = 0U;
+            }
             if (mesh_fill_pipeline != nullptr)
             {
                 SDL_ReleaseGPUGraphicsPipeline(device, mesh_fill_pipeline);
@@ -1645,6 +1727,8 @@ struct SdlGpuHost::Impl
     }
     SDL_GPUBuffer* mesh_color_buffer = nullptr;
     SDL_GPUTransferBuffer* mesh_color_transfer = nullptr;
+    SDL_GPUTransferBuffer* dynamic_upload_transfer = nullptr;
+    std::uint32_t dynamic_upload_transfer_capacity = 0U;
     SDL_GPUGraphicsPipeline* mesh_fill_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* mesh_wireframe_pipeline = nullptr;
     // Textured fill pipelines and samplers (null fail-soft on backends without DXIL).
@@ -1708,6 +1792,7 @@ struct SdlGpuHost::Impl
     // ReadbackFrameRgba8 avoid both large stack frames and per-frame allocations).
     std::vector<ResolvedMeshDraw> mesh_draw_scratch;
     std::vector<MeshColorRgbF> mesh_color_scratch;
+    std::vector<ResolvedVertexUpdate> mesh_vertex_update_scratch;
 
     // Resolves an optional mesh-draw albedo texture handle to its backend
     // texture. An invalid/stale handle returns an empty result so the draw
@@ -1735,6 +1820,9 @@ struct SdlGpuHost::Impl
 
     [[nodiscard]] bool EnsureInternalMeshColorTexture(SDL_GPUTextureFormat format,
         std::uint32_t width, std::uint32_t height, SDL_GPUTexture*& color_texture) noexcept;
+
+    [[nodiscard]] SDL_GPUTransferBuffer* EnsureDynamicUploadTransferBuffer(
+        std::uint32_t required_bytes) noexcept;
 
     [[nodiscard]] bool PrepareOverlayAlpha(SDL_GPUTextureFormat target_format,
         std::span<const runtime::RenderTextureBlitCommand> texture_draws,
@@ -2107,6 +2195,54 @@ bool SdlGpuHost::Impl::EnsureMeshDepthTexture(const std::uint32_t width,
     mesh_depth_height = height;
     depth_texture = created;
     return true;
+}
+
+SDL_GPUTransferBuffer* SdlGpuHost::Impl::EnsureDynamicUploadTransferBuffer(
+    const std::uint32_t required_bytes) noexcept
+{
+    if (device == nullptr || required_bytes == 0U)
+        return nullptr;
+    if (dynamic_upload_transfer != nullptr &&
+        dynamic_upload_transfer_capacity >= required_bytes)
+    {
+        return dynamic_upload_transfer;
+    }
+
+    constexpr std::uint64_t kMaxCapacity =
+        std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t target_capacity = static_cast<std::uint64_t>(required_bytes);
+    if (dynamic_upload_transfer_capacity > 0U)
+    {
+        const std::uint64_t doubled =
+            static_cast<std::uint64_t>(dynamic_upload_transfer_capacity) * 2ULL;
+        target_capacity = std::max(target_capacity, doubled);
+    }
+    std::uint32_t created_capacity = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(target_capacity, kMaxCapacity));
+
+    SDL_GPUTransferBufferCreateInfo transfer_info{
+        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        .size = created_capacity,
+        .props = 0,
+    };
+    SDL_GPUTransferBuffer* created =
+        SDL_CreateGPUTransferBuffer(device, &transfer_info);
+    if (created == nullptr && created_capacity > required_bytes)
+    {
+        created_capacity = required_bytes;
+        transfer_info.size = created_capacity;
+        created = SDL_CreateGPUTransferBuffer(device, &transfer_info);
+    }
+    if (created == nullptr)
+        return nullptr;
+
+    // Create the replacement before releasing the old buffer so a failed growth leaves the
+    // previous buffer intact. SDL3 GPU defers reclamation until submitted copies finish.
+    if (dynamic_upload_transfer != nullptr)
+        SDL_ReleaseGPUTransferBuffer(device, dynamic_upload_transfer);
+    dynamic_upload_transfer = created;
+    dynamic_upload_transfer_capacity = created_capacity;
+    return dynamic_upload_transfer;
 }
 
 std::expected<void, std::string> SdlGpuHost::Impl::EnsureMeshPipelines(
@@ -2662,21 +2798,15 @@ std::expected<void, std::string> SdlGpuHost::UpdateRgba8Texture(
                 "render texture update exceeds the SDL transfer-buffer size limit");
         }
 
-        const SDL_GPUTransferBufferCreateInfo transfer_info{
-            .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-            .size = static_cast<std::uint32_t>(upload.pixels.size()),
-            .props = 0,
-        };
-        SDL_GPUTransferBuffer* transfer =
-            SDL_CreateGPUTransferBuffer(impl_->device, &transfer_info);
+        SDL_GPUTransferBuffer* transfer = impl_->EnsureDynamicUploadTransferBuffer(
+            static_cast<std::uint32_t>(upload.pixels.size()));
         if (transfer == nullptr)
         {
             return std::unexpected(
                 SdlError("render texture update transfer-buffer create"));
         }
-        TransferBufferGuard transfer_guard(impl_->device, transfer);
 
-        void* mapped = SDL_MapGPUTransferBuffer(impl_->device, transfer, false);
+        void* mapped = SDL_MapGPUTransferBuffer(impl_->device, transfer, true);
         if (mapped == nullptr)
             return std::unexpected(SdlError("render texture update transfer-buffer map"));
         std::memcpy(mapped, upload.pixels.data(), upload.pixels.size());
@@ -3047,6 +3177,305 @@ std::expected<runtime::RenderMeshHandle, std::string> SdlGpuHost::UploadRenderMe
         .positions = mesh.positions,
         .triangle_indices = mesh.triangle_indices,
     });
+}
+
+std::expected<void, std::string> SdlGpuHost::UpdateRenderMeshVertices(
+    const RenderMeshVertexUpdate& update)
+{
+    return UpdateRenderMeshVerticesBatch(
+        std::span<const RenderMeshVertexUpdate>{&update, 1U});
+}
+
+std::expected<void, std::string> SdlGpuHost::UpdateRenderMeshVerticesBatch(
+    const std::span<const RenderMeshVertexUpdate> updates)
+{
+    try
+    {
+        if (!impl_ || impl_->device == nullptr)
+            return std::unexpected("render mesh vertex update GPU host is not initialized");
+        if (updates.empty())
+            return {};
+
+        auto& resolved = impl_->mesh_vertex_update_scratch;
+        resolved.clear();
+        resolved.reserve(updates.size());
+
+        constexpr std::uint64_t kMaxTransferBytes =
+            std::numeric_limits<std::uint32_t>::max();
+        std::uint64_t total_bytes = 0U;
+
+        // Transactionally validate every entry before touching GPU buffers or submitting commands.
+        for (const RenderMeshVertexUpdate& update : updates)
+        {
+            auto metadata = impl_->mesh_pool.Get(update.handle);
+            if (!metadata)
+            {
+                if (!IsDefaultHandle(update.handle))
+                    SaturatingIncrement(impl_->rejected_nondefault_mesh_handles);
+                return std::unexpected(
+                    PoolError("render mesh resolve for vertex update", metadata.error()));
+            }
+
+            const std::uint32_t slot_index = metadata->handle.slot_index;
+            if (slot_index >= impl_->mesh_slots.size())
+            {
+                SaturatingIncrement(impl_->rejected_nondefault_mesh_handles);
+                return std::unexpected(
+                    "render mesh backend slot invariant failed during vertex update");
+            }
+            const MeshBackendSlot& mesh = impl_->mesh_slots[slot_index];
+            if (mesh.positions == nullptr || mesh.triangle_indices == nullptr ||
+                mesh.uvs == nullptr || mesh.vertex_colors == nullptr ||
+                mesh.normals == nullptr || mesh.position_count == 0U ||
+                mesh.position_count != metadata->position_count ||
+                mesh.triangle_index_count != metadata->triangle_index_count ||
+                mesh.uv_count != metadata->uv_count)
+            {
+                SaturatingIncrement(impl_->rejected_nondefault_mesh_handles);
+                return std::unexpected(
+                    "render mesh backend slot invariant failed during vertex update");
+            }
+
+            for (const ResolvedVertexUpdate& prior : resolved)
+            {
+                if (prior.positions_buffer == mesh.positions)
+                {
+                    return std::unexpected(
+                        "render mesh vertex update batch contains duplicate mesh handle");
+                }
+            }
+
+            const std::size_t expected_count = static_cast<std::size_t>(mesh.position_count);
+            if (update.positions.size() != expected_count)
+            {
+                return std::unexpected(
+                    "render mesh vertex update position count does not match resident mesh");
+            }
+            if (!update.uvs.empty() && update.uvs.size() != expected_count)
+            {
+                return std::unexpected(
+                    "render mesh vertex update uv count does not match resident mesh");
+            }
+            if (!update.normals.empty() && update.normals.size() != expected_count)
+            {
+                return std::unexpected(
+                    "render mesh vertex update normal count does not match resident mesh");
+            }
+            if (!update.vertex_colors.empty() && update.vertex_colors.size() != expected_count)
+            {
+                return std::unexpected(
+                    "render mesh vertex update vertex-color count does not match resident mesh");
+            }
+            if (!AllFloat3Finite(update.positions))
+            {
+                return std::unexpected(
+                    "render mesh vertex update contains non-finite position");
+            }
+            if (!AllUvFinite(update.uvs))
+            {
+                return std::unexpected(
+                    "render mesh vertex update contains non-finite uv");
+            }
+            if (!AllFloat3Finite(update.normals))
+            {
+                return std::unexpected(
+                    "render mesh vertex update contains non-finite normal");
+            }
+            if (!AllFloat3Finite(update.vertex_colors))
+            {
+                return std::unexpected(
+                    "render mesh vertex update contains non-finite vertex color");
+            }
+
+            const std::uint64_t stream_bytes_u64 =
+                static_cast<std::uint64_t>(mesh.position_count) * sizeof(asset::Float3IR);
+            const std::uint64_t uv_bytes_u64 = update.uvs.empty()
+                ? 0ULL
+                : (static_cast<std::uint64_t>(mesh.position_count) * sizeof(MeshUvF));
+            if (stream_bytes_u64 == 0U || stream_bytes_u64 > kMaxTransferBytes ||
+                uv_bytes_u64 > kMaxTransferBytes)
+            {
+                return std::unexpected(
+                    "render mesh vertex update exceeds the SDL transfer-buffer size limit");
+            }
+            const std::uint64_t float3_stream_count =
+                1ULL + (update.normals.empty() ? 0ULL : 1ULL) +
+                (update.vertex_colors.empty() ? 0ULL : 1ULL);
+            const std::uint64_t float3_bytes = stream_bytes_u64 * float3_stream_count;
+            if (float3_bytes > kMaxTransferBytes ||
+                uv_bytes_u64 > kMaxTransferBytes - float3_bytes)
+            {
+                return std::unexpected(
+                    "render mesh vertex update batch exceeds the SDL transfer-buffer size limit");
+            }
+            const std::uint64_t entry_bytes = float3_bytes + uv_bytes_u64;
+            if (entry_bytes > kMaxTransferBytes ||
+                entry_bytes > kMaxTransferBytes - total_bytes)
+            {
+                return std::unexpected(
+                    "render mesh vertex update batch exceeds the SDL transfer-buffer size limit");
+            }
+
+            ResolvedVertexUpdate entry{};
+            entry.positions_buffer = mesh.positions;
+            entry.uvs_buffer = mesh.uvs;
+            entry.normals_buffer = mesh.normals;
+            entry.vertex_colors_buffer = mesh.vertex_colors;
+            entry.stream_bytes = static_cast<std::uint32_t>(stream_bytes_u64);
+            entry.uv_stream_bytes = static_cast<std::uint32_t>(uv_bytes_u64);
+            entry.positions_offset = static_cast<std::uint32_t>(total_bytes);
+            total_bytes += stream_bytes_u64;
+            if (!update.uvs.empty())
+            {
+                entry.has_uvs = true;
+                entry.uvs_offset = static_cast<std::uint32_t>(total_bytes);
+                total_bytes += uv_bytes_u64;
+            }
+            if (!update.normals.empty())
+            {
+                entry.has_normals = true;
+                entry.normals_offset = static_cast<std::uint32_t>(total_bytes);
+                total_bytes += stream_bytes_u64;
+            }
+            if (!update.vertex_colors.empty())
+            {
+                entry.has_vertex_colors = true;
+                entry.vertex_colors_offset = static_cast<std::uint32_t>(total_bytes);
+                total_bytes += stream_bytes_u64;
+            }
+            resolved.push_back(entry);
+        }
+
+        SDL_GPUTransferBuffer* transfer =
+            impl_->EnsureDynamicUploadTransferBuffer(static_cast<std::uint32_t>(total_bytes));
+        if (transfer == nullptr)
+        {
+            return std::unexpected(
+                SdlError("render mesh vertex update transfer-buffer create"));
+        }
+
+        void* mapped = SDL_MapGPUTransferBuffer(impl_->device, transfer, true);
+        if (mapped == nullptr)
+        {
+            return std::unexpected(
+                SdlError("render mesh vertex update transfer-buffer map"));
+        }
+        auto* const staging = static_cast<std::byte*>(mapped);
+        for (std::size_t index = 0U; index < updates.size(); ++index)
+        {
+            const RenderMeshVertexUpdate& update = updates[index];
+            const ResolvedVertexUpdate& entry = resolved[index];
+            const std::size_t stream_bytes = static_cast<std::size_t>(entry.stream_bytes);
+            std::memcpy(staging + static_cast<std::size_t>(entry.positions_offset),
+                update.positions.data(), stream_bytes);
+            if (entry.has_uvs)
+            {
+                std::memcpy(staging + static_cast<std::size_t>(entry.uvs_offset),
+                    update.uvs.data(), static_cast<std::size_t>(entry.uv_stream_bytes));
+            }
+            if (entry.has_normals)
+            {
+                std::memcpy(staging + static_cast<std::size_t>(entry.normals_offset),
+                    update.normals.data(), stream_bytes);
+            }
+            if (entry.has_vertex_colors)
+            {
+                std::memcpy(staging + static_cast<std::size_t>(entry.vertex_colors_offset),
+                    update.vertex_colors.data(), stream_bytes);
+            }
+        }
+        SDL_UnmapGPUTransferBuffer(impl_->device, transfer);
+
+        SDL_GPUCommandBuffer* commands = SDL_AcquireGPUCommandBuffer(impl_->device);
+        if (commands == nullptr)
+        {
+            return std::unexpected(
+                SdlError("render mesh vertex update command-buffer acquire"));
+        }
+        CommandBufferGuard command_guard(commands);
+
+        SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+        if (copy == nullptr)
+        {
+            std::string error = SdlError("render mesh vertex update copy-pass begin");
+            if (!command_guard.Cancel())
+                error += "; " + SdlError("render mesh vertex update command-buffer cancel");
+            return std::unexpected(std::move(error));
+        }
+
+        for (const ResolvedVertexUpdate& entry : resolved)
+        {
+            const SDL_GPUTransferBufferLocation pos_src{
+                .transfer_buffer = transfer,
+                .offset = entry.positions_offset,
+            };
+            const SDL_GPUBufferRegion pos_dst{
+                .buffer = entry.positions_buffer,
+                .offset = 0U,
+                .size = entry.stream_bytes,
+            };
+            SDL_UploadToGPUBuffer(copy, &pos_src, &pos_dst, true);
+
+            if (entry.has_uvs)
+            {
+                const SDL_GPUTransferBufferLocation uv_src{
+                    .transfer_buffer = transfer,
+                    .offset = entry.uvs_offset,
+                };
+                const SDL_GPUBufferRegion uv_dst{
+                    .buffer = entry.uvs_buffer,
+                    .offset = 0U,
+                    .size = entry.uv_stream_bytes,
+                };
+                SDL_UploadToGPUBuffer(copy, &uv_src, &uv_dst, true);
+            }
+
+            if (entry.has_normals)
+            {
+                const SDL_GPUTransferBufferLocation norm_src{
+                    .transfer_buffer = transfer,
+                    .offset = entry.normals_offset,
+                };
+                const SDL_GPUBufferRegion norm_dst{
+                    .buffer = entry.normals_buffer,
+                    .offset = 0U,
+                    .size = entry.stream_bytes,
+                };
+                SDL_UploadToGPUBuffer(copy, &norm_src, &norm_dst, true);
+            }
+
+            if (entry.has_vertex_colors)
+            {
+                const SDL_GPUTransferBufferLocation vc_src{
+                    .transfer_buffer = transfer,
+                    .offset = entry.vertex_colors_offset,
+                };
+                const SDL_GPUBufferRegion vc_dst{
+                    .buffer = entry.vertex_colors_buffer,
+                    .offset = 0U,
+                    .size = entry.stream_bytes,
+                };
+                SDL_UploadToGPUBuffer(copy, &vc_src, &vc_dst, true);
+            }
+        }
+
+        SDL_EndGPUCopyPass(copy);
+        if (!command_guard.Submit())
+        {
+            return std::unexpected(
+                SdlError("render mesh vertex update command-buffer submit"));
+        }
+
+        return {};
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected("render mesh vertex update error allocation failed");
+    }
+    catch (...)
+    {
+        return std::unexpected("render mesh vertex update failed unexpectedly");
+    }
 }
 
 std::expected<void, std::string> SdlGpuHost::ReleaseRenderMesh(

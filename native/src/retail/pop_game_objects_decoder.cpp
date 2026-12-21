@@ -33,8 +33,13 @@ constexpr float kMaximumColorChannel = 4.0F;
 // Intensity scalar ceiling for DIR: light records.
 constexpr float kMaximumLightIntensity = 16.0F;
 // The three parameter words (flags + two params) between the 4-aligned name end
-// and the position triple in the candidate NPC layout.
+// and the position triple in the candidate NPC layout, followed optionally by a
+// 9-float (36-byte) orthogonal orientation basis matrix before the next record.
 constexpr std::size_t kParamsBytesBeforePosition = 12U;
+constexpr std::size_t kNpcBasis3x3Bytes = 36U;
+constexpr float kNpcBasisMinAxisNorm = 0.5F;
+constexpr float kNpcBasisMaxAxisNorm = 32.0F;
+constexpr float kNpcBasisMaxAbsDot = 0.1F;
 
 // A NOD record's fixed pre-link candidate layout: class + id +
 // field_a + field_b (4 words), then position (3 f32) at +16, then a 6-word
@@ -108,7 +113,9 @@ struct NpcLayout
     std::uint32_t id = 0U;
     std::size_t model_offset = 0U;
     std::size_t model_length = 0U;
-    asset::Float3IR position;
+    asset::Float3IR position{};
+    std::array<float, 9U> basis_3x3{};
+    bool has_basis_3x3 = false;
 };
 
 struct NavNodeLayout
@@ -597,6 +604,61 @@ struct ParsedNavRecord
     return kDefaultRecordTag;
 }
 
+[[nodiscard]] std::optional<std::array<float, 9U>> TryReadNpcBasis3x3(
+    const std::span<const std::byte> body, const std::size_t basis_offset,
+    const std::size_t record_end) noexcept
+{
+    if (record_end > body.size() || basis_offset > record_end ||
+        record_end - basis_offset < kNpcBasis3x3Bytes)
+    {
+        return std::nullopt;
+    }
+
+    std::array<float, 9U> basis{};
+    for (std::size_t idx = 0U; idx < basis.size(); ++idx)
+    {
+        const auto value = ReadF32(body, basis_offset + idx * 4U);
+        if (!value || !std::isfinite(*value) || std::fabs(*value) > kNpcBasisMaxAxisNorm)
+            return std::nullopt;
+        basis[idx] = *value;
+    }
+
+    std::array<std::array<float, 3U>, 3U> unit_rows{};
+    for (std::size_t row = 0U; row < 3U; ++row)
+    {
+        const float rx = basis[row * 3U];
+        const float ry = basis[row * 3U + 1U];
+        const float rz = basis[row * 3U + 2U];
+        const float norm = std::sqrt(rx * rx + ry * ry + rz * rz);
+        if (!std::isfinite(norm) || norm < kNpcBasisMinAxisNorm || norm > kNpcBasisMaxAxisNorm)
+            return std::nullopt;
+        unit_rows[row] = {rx / norm, ry / norm, rz / norm};
+    }
+
+    for (std::size_t col = 0U; col < 3U; ++col)
+    {
+        const float cx = basis[col];
+        const float cy = basis[3U + col];
+        const float cz = basis[6U + col];
+        const float norm = std::sqrt(cx * cx + cy * cy + cz * cz);
+        if (!std::isfinite(norm) || norm < kNpcBasisMinAxisNorm || norm > kNpcBasisMaxAxisNorm)
+            return std::nullopt;
+    }
+
+    const auto abs_dot = [](const std::array<float, 3U>& a,
+                            const std::array<float, 3U>& b) noexcept -> float {
+        return std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
+    };
+    if (abs_dot(unit_rows[0], unit_rows[1]) > kNpcBasisMaxAbsDot ||
+        abs_dot(unit_rows[0], unit_rows[2]) > kNpcBasisMaxAbsDot ||
+        abs_dot(unit_rows[1], unit_rows[2]) > kNpcBasisMaxAbsDot)
+    {
+        return std::nullopt;
+    }
+
+    return basis;
+}
+
 [[nodiscard]] asset::DecodeResult<void> PreflightNpcSection(
     const std::span<const std::byte> pop_bytes, PopLayout& layout,
     const asset::DecodeLimits& limits)
@@ -634,19 +696,25 @@ struct ParsedNavRecord
         auto charged = ChargeNpc(layout, parsed->model_length, limits, body_begin + i);
         if (!charged)
             return std::unexpected(charged.error());
-        layout.npc_spawns.push_back(NpcLayout{
-            .id = parsed->id,
-            .model_offset = body_begin + i + 8U,
-            .model_length = parsed->model_length,
-            .position = parsed->position,
-        });
 
-        std::size_t next = parsed->position_offset + 12U;
+        const std::size_t basis_offset = parsed->position_offset + 12U;
+        std::size_t next = basis_offset;
         while (next <= body.size() && body.size() - next >= 4U &&
                ReadU32(body, next).value_or(0U) != section_record_tag)
         {
             next += 4U;
         }
+        const auto basis = TryReadNpcBasis3x3(body, basis_offset, next);
+
+        layout.npc_spawns.push_back(NpcLayout{
+            .id = parsed->id,
+            .model_offset = body_begin + i + 8U,
+            .model_length = parsed->model_length,
+            .position = parsed->position,
+            .basis_3x3 = basis.value_or(std::array<float, 9U>{}),
+            .has_basis_3x3 = basis.has_value(),
+        });
+
         i = next;
     }
     return {};
@@ -1845,6 +1913,9 @@ asset::DecodeResult<PopGameObjectsIR> DecodePopGameObjects(
                     std::string(reinterpret_cast<const char*>(pop_bytes.data() + npc.model_offset),
                                 npc.model_length),
                 .position = npc.position,
+                .basis_3x3 = npc.basis_3x3,
+                .has_basis_3x3 = npc.has_basis_3x3,
+                .is_player_start = (npc.id == kPopPlayerStartNpcId),
             });
         }
 

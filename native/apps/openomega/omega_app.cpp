@@ -4224,6 +4224,9 @@ struct EvaluatedIsoActorBundleMesh
     const std::span<const asset::Float3IR> positions,
     const std::span<const std::uint32_t> indices)
 {
+    if (positions.empty())
+        return {};
+
     struct QuantizedPosKey final
     {
         std::int64_t qx = 0;
@@ -4231,19 +4234,21 @@ struct EvaluatedIsoActorBundleMesh
         std::int64_t qz = 0;
         [[nodiscard]] bool operator==(const QuantizedPosKey&) const noexcept = default;
     };
-    struct QuantizedPosHash final
+    struct WeldedSlot final
     {
-        [[nodiscard]] std::size_t operator()(const QuantizedPosKey& k) const noexcept
-        {
-            std::uint64_t h = 14695981039346656037ULL;
-            h ^= static_cast<std::uint64_t>(k.qx);
-            h *= 1099511628211ULL;
-            h ^= static_cast<std::uint64_t>(k.qy);
-            h *= 1099511628211ULL;
-            h ^= static_cast<std::uint64_t>(k.qz);
-            h *= 1099511628211ULL;
-            return static_cast<std::size_t>(h);
-        }
+        QuantizedPosKey key{};
+        asset::Float3IR normal{};
+        bool occupied = false;
+    };
+    const auto hash_key = [](const QuantizedPosKey& k) noexcept -> std::size_t {
+        std::uint64_t h = 14695981039346656037ULL;
+        h ^= static_cast<std::uint64_t>(k.qx);
+        h *= 1099511628211ULL;
+        h ^= static_cast<std::uint64_t>(k.qy);
+        h *= 1099511628211ULL;
+        h ^= static_cast<std::uint64_t>(k.qz);
+        h *= 1099511628211ULL;
+        return static_cast<std::size_t>(h);
     };
     const auto make_key = [](const asset::Float3IR& p) noexcept -> QuantizedPosKey {
         const auto quant = [](const float c) noexcept -> std::int64_t {
@@ -4256,12 +4261,43 @@ struct EvaluatedIsoActorBundleMesh
         return QuantizedPosKey{.qx = quant(p.x), .qy = quant(p.y), .qz = quant(p.z)};
     };
 
-    std::vector<QuantizedPosKey> keys(positions.size());
-    for (std::size_t i = 0U; i < positions.size(); ++i)
-        keys[i] = make_key(positions[i]);
+    // Flat open-addressed table (~<= 0.5 load factor): one contiguous allocation,
+    // zero per-node mallocs, and O(1) indexed access in the triangle and output passes.
+    std::size_t table_size = 16U;
+    const std::size_t min_table =
+        (positions.size() <= (std::size_t{1U} << 27U))
+            ? (positions.size() * 2U)
+            : (std::size_t{1U} << 28U);
+    while (table_size < min_table && table_size < (std::size_t{1U} << 28U))
+        table_size <<= 1U;
+    const std::size_t table_mask = table_size - 1U;
 
-    std::unordered_map<QuantizedPosKey, asset::Float3IR, QuantizedPosHash> welded;
-    welded.reserve(positions.size());
+    constexpr std::uint32_t kInvalidSlot = std::numeric_limits<std::uint32_t>::max();
+    std::vector<WeldedSlot> table(table_size);
+    std::vector<std::uint32_t> vert_slot(positions.size(), kInvalidSlot);
+    for (std::size_t i = 0U; i < positions.size(); ++i)
+    {
+        const QuantizedPosKey key = make_key(positions[i]);
+        std::size_t slot = hash_key(key) & table_mask;
+        for (std::size_t probe = 0U; probe < table_size; ++probe)
+        {
+            WeldedSlot& entry = table[slot];
+            if (!entry.occupied)
+            {
+                entry.key = key;
+                entry.occupied = true;
+                vert_slot[i] = static_cast<std::uint32_t>(slot);
+                break;
+            }
+            if (entry.key == key)
+            {
+                vert_slot[i] = static_cast<std::uint32_t>(slot);
+                break;
+            }
+            slot = (slot + 1U) & table_mask;
+        }
+    }
+
     for (std::size_t t = 0U; t + 2U < indices.size(); t += 3U)
     {
         const std::uint32_t i0 = indices[t];
@@ -4285,7 +4321,10 @@ struct EvaluatedIsoActorBundleMesh
         {
             for (const std::uint32_t vi : {i0, i1, i2})
             {
-                asset::Float3IR& acc = welded[keys[vi]];
+                const std::uint32_t s = vert_slot[vi];
+                if (s == kInvalidSlot)
+                    continue;
+                asset::Float3IR& acc = table[s].normal;
                 acc.x += nx;
                 acc.y += ny;
                 acc.z += nz;
@@ -4297,10 +4336,10 @@ struct EvaluatedIsoActorBundleMesh
         asset::Float3IR{.x = 0.0F, .y = -1.0F, .z = 0.0F});
     for (std::size_t i = 0U; i < positions.size(); ++i)
     {
-        const auto it = welded.find(keys[i]);
-        if (it == welded.end())
+        const std::uint32_t s = vert_slot[i];
+        if (s == kInvalidSlot)
             continue;
-        const asset::Float3IR& n = it->second;
+        const asset::Float3IR& n = table[s].normal;
         const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
         if (std::isfinite(len) && len > 1.0e-5F)
             out[i] = asset::Float3IR{.x = n.x / len, .y = n.y / len, .z = n.z / len};
@@ -4472,6 +4511,7 @@ struct EvaluatedIsoActorBundleMesh
         std::vector<asset::Float3IR> skinned_positions = model.mesh.positions;
         std::vector<asset::Float3IR> skinned_normals(vert_count, asset::Float3IR{});
         std::vector<std::uint8_t> has_authored_normal(vert_count, std::uint8_t{0U});
+        std::size_t authored_normal_count = 0U;
         if (bundle.part_normals.size() == vert_count)
         {
             for (std::size_t v = 0U; v < vert_count; ++v)
@@ -4484,6 +4524,7 @@ struct EvaluatedIsoActorBundleMesh
                     {
                         skinned_normals[v] = {rn.x / len, rn.y / len, rn.z / len};
                         has_authored_normal[v] = 1U;
+                        ++authored_normal_count;
                     }
                 }
             }
@@ -4499,12 +4540,18 @@ struct EvaluatedIsoActorBundleMesh
         {
             const std::size_t joint_count = std::min<std::size_t>(
                 model.skeleton->joints.size(), asset::kMaximumSkeletonJoints);
-            std::vector<asset::Matrix4x4IR> bind_global(joint_count, asset::kIdentityMatrix4x4IR);
-            std::vector<asset::Matrix4x4IR> inv_bind_global(
-                joint_count, asset::kIdentityMatrix4x4IR);
-            std::vector<asset::Matrix4x4IR> anim_local(joint_count, asset::kIdentityMatrix4x4IR);
-            std::vector<asset::Matrix4x4IR> anim_global(joint_count, asset::kIdentityMatrix4x4IR);
-            std::vector<asset::Matrix4x4IR> skin_palette(joint_count, asset::kIdentityMatrix4x4IR);
+            std::vector<asset::Matrix4x4IR> joint_matrix_pool(
+                joint_count * 5U, asset::kIdentityMatrix4x4IR);
+            const std::span<asset::Matrix4x4IR> bind_global{
+                joint_matrix_pool.data(), joint_count};
+            const std::span<asset::Matrix4x4IR> inv_bind_global{
+                joint_matrix_pool.data() + joint_count, joint_count};
+            const std::span<asset::Matrix4x4IR> anim_local{
+                joint_matrix_pool.data() + joint_count * 2U, joint_count};
+            const std::span<asset::Matrix4x4IR> anim_global{
+                joint_matrix_pool.data() + joint_count * 3U, joint_count};
+            const std::span<asset::Matrix4x4IR> skin_palette{
+                joint_matrix_pool.data() + joint_count * 4U, joint_count};
 
             for (std::size_t j = 0U; j < joint_count; ++j)
             {
@@ -5036,9 +5083,7 @@ struct EvaluatedIsoActorBundleMesh
         // across VU1 sub-chunk & UV seams, and emit neutral {1, 1, 1} vertex colors so
         // per-pixel Directional/Enhanced PC shader lighting never double-shades actors.
         const auto& all_indices = model.mesh.triangle_indices;
-        const bool any_missing_normal = std::any_of(
-            has_authored_normal.begin(), has_authored_normal.end(),
-            [](const std::uint8_t flag) noexcept { return flag == 0U; });
+        const bool any_missing_normal = (authored_normal_count < vert_count);
         if (any_missing_normal)
         {
             const std::vector<asset::Float3IR> welded_fallback =
@@ -5049,14 +5094,17 @@ struct EvaluatedIsoActorBundleMesh
                     skinned_normals[v] = welded_fallback[v];
             }
         }
-        const std::vector<asset::Float3IR> all_colors(
-            vert_count, asset::Float3IR{.x = 1.0F, .y = 1.0F, .z = 1.0F});
 
         // Group part index ranges by texture_index so multi-part SKL characters bind
         // each distinct .TDX texture while staying compact in mesh/draw-list slots.
         constexpr std::size_t kUntexturedSlot = static_cast<std::size_t>(-1);
         std::vector<std::size_t> group_tex_order;
         std::vector<std::vector<std::uint32_t>> group_raw_indices;
+        if (!bundle.part_ranges.empty())
+        {
+            group_tex_order.reserve(bundle.part_ranges.size());
+            group_raw_indices.reserve(bundle.part_ranges.size());
+        }
         const auto append_range_to_group = [&](const std::size_t tex_idx,
                                                const std::size_t first,
                                                const std::size_t count) {
@@ -5118,6 +5166,9 @@ struct EvaluatedIsoActorBundleMesh
         }
         std::vector<std::uint32_t> remap(vert_count, std::numeric_limits<std::uint32_t>::max());
         std::vector<std::uint32_t> touched;
+        touched.reserve(vert_count);
+        result.parts.reserve(group_tex_order.size());
+        constexpr asset::Float3IR kNeutralVertexColor{.x = 1.0F, .y = 1.0F, .z = 1.0F};
         for (std::size_t g = 0U; g < group_tex_order.size(); ++g)
         {
             const auto& raw = group_raw_indices[g];
@@ -5125,6 +5176,11 @@ struct EvaluatedIsoActorBundleMesh
                 continue;
             EvaluatedIsoActorPartMesh part{};
             part.texture_index = group_tex_order[g];
+            const std::size_t vert_reserve = std::min(vert_count, raw.size());
+            part.positions.reserve(vert_reserve);
+            part.uvs.reserve(vert_reserve);
+            part.vertex_colors.reserve(vert_reserve);
+            part.normals.reserve(vert_reserve);
             part.indices.reserve(raw.size());
             touched.clear();
             for (const std::uint32_t src_v : raw)
@@ -5137,7 +5193,7 @@ struct EvaluatedIsoActorBundleMesh
                     touched.push_back(src_v);
                     part.positions.push_back(skinned_positions[src_v]);
                     part.uvs.push_back(all_uvs[src_v]);
-                    part.vertex_colors.push_back(all_colors[src_v]);
+                    part.vertex_colors.push_back(kNeutralVertexColor);
                     part.normals.push_back(skinned_normals[src_v]);
                 }
                 part.indices.push_back(mapped);
@@ -5305,6 +5361,9 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
                 .blend_mode = has_tex && bundle.creation_hair_slot == part.texture_index
                     ? runtime::RenderMeshBlendMode::AlphaBlend
                     : runtime::RenderMeshBlendMode::OpaqueCutout,
+                .position_count = static_cast<std::uint32_t>(part.positions.size()),
+                .index_count = static_cast<std::uint32_t>(part.indices.size()),
+                .lighting = lighting,
             });
         }
         gpu.total_triangles = evaluated->total_triangles;
@@ -5547,6 +5606,97 @@ struct HeldWeaponDrawBinding final
     if (!evaluated || evaluated->parts.empty())
         return false;
 
+    const std::span<const runtime::RenderTextureHandle> tex_span =
+        shared_textures.empty()
+            ? std::span<const runtime::RenderTextureHandle>{gpu.textures}
+            : shared_textures;
+
+    // Fast path: when resident actor parts match evaluated topology 1:1, update all
+    // part vertex/normal streams in place in a single GPU copy pass (zero WaitForGPUIdle,
+    // zero GPU buffer create/release churn).
+    try
+    {
+        bool topology_matches = (gpu.parts.size() == evaluated->parts.size());
+        if (topology_matches)
+        {
+            for (std::size_t i = 0U; i < evaluated->parts.size(); ++i)
+            {
+                const EvaluatedIsoActorPartMesh& part = evaluated->parts[i];
+                const OmegaApp::UploadedIsoActorPart& existing = gpu.parts[i];
+                const bool has_tex =
+                    part.texture_index < tex_span.size() &&
+                    tex_span[part.texture_index].valid();
+                const std::size_t expected_tex_index =
+                    has_tex ? part.texture_index : static_cast<std::size_t>(-1);
+                const runtime::RenderMeshBlendMode expected_blend_mode =
+                    (has_tex && bundle.creation_hair_slot == part.texture_index)
+                        ? runtime::RenderMeshBlendMode::AlphaBlend
+                        : runtime::RenderMeshBlendMode::OpaqueCutout;
+                const bool has_smooth_normals =
+                    part.normals.size() == part.positions.size() && !part.normals.empty();
+                const TexturedMeshLighting expected_lighting =
+                    (has_tex && !has_smooth_normals)
+                        ? TexturedMeshLighting::VertexOnly
+                        : TexturedMeshLighting::Directional;
+                if (!existing.mesh.valid() ||
+                    existing.position_count != part.positions.size() ||
+                    existing.index_count != part.indices.size() ||
+                    existing.texture_index != expected_tex_index ||
+                    existing.blend_mode != expected_blend_mode ||
+                    existing.lighting != expected_lighting)
+                {
+                    topology_matches = false;
+                    break;
+                }
+            }
+        }
+        if (topology_matches)
+        {
+            constexpr std::size_t kStackUpdateBatchCap = 32U;
+            std::array<RenderMeshVertexUpdate, kStackUpdateBatchCap> stack_updates{};
+            std::vector<RenderMeshVertexUpdate> heap_updates;
+            const std::size_t part_count = evaluated->parts.size();
+            RenderMeshVertexUpdate* update_dst = stack_updates.data();
+            if (part_count > kStackUpdateBatchCap)
+            {
+                heap_updates.resize(part_count);
+                update_dst = heap_updates.data();
+            }
+            for (std::size_t i = 0U; i < part_count; ++i)
+            {
+                const EvaluatedIsoActorPartMesh& part = evaluated->parts[i];
+                const bool has_smooth_normals =
+                    part.normals.size() == part.positions.size() && !part.normals.empty();
+                update_dst[i] = RenderMeshVertexUpdate{
+                    .handle = gpu.parts[i].mesh,
+                    .positions = part.positions,
+                    .normals = has_smooth_normals
+                        ? std::span<const asset::Float3IR>{part.normals}
+                        : std::span<const asset::Float3IR>{},
+                };
+            }
+            if (host.UpdateRenderMeshVerticesBatch(
+                    std::span<const RenderMeshVertexUpdate>{update_dst, part_count}))
+            {
+                gpu.total_triangles = evaluated->total_triangles;
+                gpu.hand_grip_transform = evaluated->hand_grip_transform;
+                gpu.hand_unit_scale = evaluated->hand_unit_scale;
+                gpu.rifle_turn = evaluated->rifle_turn;
+                gpu.upper_body_bounds = evaluated->upper_body_bounds;
+                gpu.pose_bounds = evaluated->pose_bounds;
+                gpu.active_clip_is_crouch =
+                    clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
+                if (out_sample != nullptr)
+                    *out_sample = evaluated->sample_vertex;
+                return true;
+            }
+        }
+    }
+    catch (...)
+    {
+        // Fall through cleanly to transactional UploadRenderMesh fallback.
+    }
+
     std::vector<OmegaApp::UploadedIsoActorPart> next_parts;
     bool committed = false;
     struct Rollback final
@@ -5576,10 +5726,6 @@ struct HeldWeaponDrawBinding final
 
     try
     {
-        const std::span<const runtime::RenderTextureHandle> tex_span =
-            shared_textures.empty()
-                ? std::span<const runtime::RenderTextureHandle>{gpu.textures}
-                : shared_textures;
         next_parts.reserve(evaluated->parts.size());
         for (const EvaluatedIsoActorPartMesh& part : evaluated->parts)
         {
@@ -5608,6 +5754,9 @@ struct HeldWeaponDrawBinding final
                 .blend_mode = has_tex && bundle.creation_hair_slot == part.texture_index
                     ? runtime::RenderMeshBlendMode::AlphaBlend
                     : runtime::RenderMeshBlendMode::OpaqueCutout,
+                .position_count = static_cast<std::uint32_t>(part.positions.size()),
+                .index_count = static_cast<std::uint32_t>(part.indices.size()),
+                .lighting = lighting,
             });
         }
         std::vector<OmegaApp::UploadedIsoActorPart> old_parts = std::move(gpu.parts);
@@ -6943,6 +7092,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
 
     std::vector<SandboxSurface> environment_textures;
     std::vector<asset::MonoPcm16IR> audio_clips;
+    std::optional<content::LevelCombatAudioBankCues> combat_audio_cues;
     // Offline inspector only: directory-only references to every clip of the mounted level.
     // Independent of the eager gameplay search above. Never decoded here.
     std::optional<content::LevelAudioIndex> audio_index;
@@ -7009,23 +7159,44 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                 {
                     // The textured level scene needs neither audio cues nor spawns.
                 }
-                else if (auto audio = game_data->LoadLevelAudioCues(level_code))
-                {
-                    result->mounted_audio_examined = audio->examined;
-                    result->mounted_audio_decoded = audio->decoded;
-                    result->mounted_audio_eligible = audio->eligible;
-                    result->mounted_audio_truncated = audio->truncated;
-                    result->mounted_audio_read_failed = audio->read_failed;
-                    result->audio_clips.reserve(audio->clips.size());
-                    for (asset::MonoPcm16IR& clip : audio->clips)
-                    {
-                        if (!clip.samples.empty())
-                            result->audio_clips.push_back(std::move(clip));
-                    }
-                }
                 else
                 {
-                    result->mounted_audio_read_failed = true;
+                    if (auto combat_cues = game_data->LoadLevelCombatSoundBankCues(level_code))
+                    {
+                        const bool any_combat_cue =
+                            combat_cues->primary_fire_clip.has_value() ||
+                            combat_cues->sidearm_fire_clip.has_value() ||
+                            combat_cues->reload_clip.has_value() ||
+                            combat_cues->dry_fire_clip.has_value() ||
+                            combat_cues->hit_clip.has_value() ||
+                            combat_cues->footstep_clip.has_value() ||
+                            combat_cues->ui_select_clip.has_value() ||
+                            combat_cues->objective_clip.has_value() ||
+                            combat_cues->alert_clip.has_value() ||
+                            combat_cues->explosion_clip.has_value() ||
+                            combat_cues->npc_death_clip.has_value() ||
+                            combat_cues->npc_hit_clip.has_value();
+                        if (any_combat_cue)
+                            result->combat_audio_cues.emplace(std::move(*combat_cues));
+                    }
+                    if (auto audio = game_data->LoadLevelAudioCues(level_code))
+                    {
+                        result->mounted_audio_examined = audio->examined;
+                        result->mounted_audio_decoded = audio->decoded;
+                        result->mounted_audio_eligible = audio->eligible;
+                        result->mounted_audio_truncated = audio->truncated;
+                        result->mounted_audio_read_failed = audio->read_failed;
+                        result->audio_clips.reserve(audio->clips.size());
+                        for (asset::MonoPcm16IR& clip : audio->clips)
+                        {
+                            if (!clip.samples.empty())
+                                result->audio_clips.push_back(std::move(clip));
+                        }
+                    }
+                    else
+                    {
+                        result->mounted_audio_read_failed = true;
+                    }
                 }
                 if (preview_audio)
                 {
@@ -9109,26 +9280,87 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         sandbox.realtime_audio_stream = std::move(*created_stream);
 
-        // Load fixed real-time procedural cues upfront so their sample cost is
-        // already reflected in the shared remaining sample budget.
-        auto rt_reload = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxProceduralAudioClip(48000U, kProceduralReloadSamples, 520.0F, 10000.0F));
+        const content::LevelCombatAudioBankCues* const bnk_cues =
+            (cooked_scene == nullptr && loaded_assets != nullptr &&
+             loaded_assets->combat_audio_cues.has_value())
+                ? &*loaded_assets->combat_audio_cues
+                : nullptr;
+        constexpr std::uint64_t kMandatorySandboxAudioReserve = 65536ULL;
+        auto try_load_rt_bnk_cue =
+            [&](const std::optional<asset::MonoPcm16IR>& src)
+                -> std::optional<runtime::AudioClipHandle> {
+            if (!src || src->samples.empty() || src->sample_rate_hz == 0U)
+                return std::nullopt;
+            const std::uint64_t used = sandbox.realtime_audio_stream->TotalLoadedSamples();
+            const std::uint64_t max_s =
+                sandbox.realtime_audio_stream->config().max_total_samples;
+            const std::uint64_t rem = used <= max_s ? (max_s - used) : 0ULL;
+            const auto clip_s = static_cast<std::uint64_t>(src->samples.size());
+            if (kMandatorySandboxAudioReserve > rem ||
+                clip_s > rem - kMandatorySandboxAudioReserve)
+            {
+                return std::nullopt;
+            }
+            if (auto loaded = sandbox.realtime_audio_stream->LoadClip(*src))
+                return *loaded;
+            return std::nullopt;
+        };
+
+        // Load fixed real-time cues upfront (preferring SBlk v3 .BNK reload/explosion cues
+        // when present while preserving the exact 6/9 clip slot budget).
+        std::optional<runtime::AudioClipHandle> rt_reload_bnk;
+        if (bnk_cues != nullptr)
+            rt_reload_bnk = try_load_rt_bnk_cue(bnk_cues->reload_clip);
+        if (rt_reload_bnk)
+        {
+            sandbox.rt_reload_cue_clip = *rt_reload_bnk;
+            sandbox.uses_loaded_level_audio = true;
+            ++sandbox.loaded_level_audio_clip_count;
+        }
+        else
+        {
+            auto rt_reload = sandbox.realtime_audio_stream->LoadClip(
+                BuildSandboxProceduralAudioClip(48000U, kProceduralReloadSamples, 520.0F, 10000.0F));
+            if (!rt_reload)
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox real-time procedural audio cue load failed"});
+            }
+            sandbox.rt_reload_cue_clip = *rt_reload;
+        }
         auto rt_throw = sandbox.realtime_audio_stream->LoadClip(
             BuildSandboxProceduralAudioClip(48000U, kProceduralThrowSamples, 320.0F, 10000.0F));
-        auto rt_detonate = sandbox.realtime_audio_stream->LoadClip(
-            BuildSandboxDetonationAudioClip(48000U));
-        if (!rt_reload || !rt_throw || !rt_detonate)
+        if (!rt_throw)
         {
             return std::unexpected(
                 std::string{"3D sandbox real-time procedural audio cue load failed"});
         }
-        sandbox.rt_reload_cue_clip = *rt_reload;
         sandbox.rt_throw_cue_clip = *rt_throw;
-        sandbox.rt_detonate_cue_clip = *rt_detonate;
 
-        // Load fixed procedural locomotion cues (jump, land, footstep, hit) into BOTH
+        std::optional<runtime::AudioClipHandle> rt_detonate_bnk;
+        if (bnk_cues != nullptr)
+            rt_detonate_bnk = try_load_rt_bnk_cue(bnk_cues->explosion_clip);
+        if (rt_detonate_bnk)
+        {
+            sandbox.rt_detonate_cue_clip = *rt_detonate_bnk;
+            sandbox.uses_loaded_level_audio = true;
+            ++sandbox.loaded_level_audio_clip_count;
+        }
+        else
+        {
+            auto rt_detonate = sandbox.realtime_audio_stream->LoadClip(
+                BuildSandboxDetonationAudioClip(48000U));
+            if (!rt_detonate)
+            {
+                return std::unexpected(
+                    std::string{"3D sandbox real-time procedural audio cue load failed"});
+            }
+            sandbox.rt_detonate_cue_clip = *rt_detonate;
+        }
+
+        // Load locomotion & hit cues (jump, land, footstep, hit) into BOTH
         // the diagnostic AudioMixer and live AudioMixStream upfront (keeping exact 6/9
-        // baseline clip budget).
+        // baseline clip budget, preferring SBlk v3 .BNK footstep/hit cues when present).
         auto load_mandatory_dual_cue =
             [&](const asset::MonoPcm16IR& clip,
                 runtime::AudioClipHandle& out_mixer,
@@ -9146,19 +9378,6 @@ OmegaApp::BuildSandbox3DScenePresentation(
             out_rt = *loaded_rt;
             return true;
         };
-        if (!load_mandatory_dual_cue(BuildSandboxJumpAudioClip(48000U),
-                sandbox.jump_cue_clip, sandbox.rt_jump_cue_clip) ||
-            !load_mandatory_dual_cue(BuildSandboxLandAudioClip(48000U),
-                sandbox.land_cue_clip, sandbox.rt_land_cue_clip) ||
-            !load_mandatory_dual_cue(BuildSandboxFootstepAudioClip(48000U),
-                sandbox.footstep_cue_clip, sandbox.rt_footstep_cue_clip) ||
-            !load_mandatory_dual_cue(BuildSandboxHitConfirmAudioClip(48000U),
-                sandbox.hit_cue_clip, sandbox.rt_hit_cue_clip))
-        {
-            return std::unexpected(
-                std::string{"3D sandbox procedural audio cue load failed"});
-        }
-
         auto try_load_into_both =
             [&](const asset::MonoPcm16IR& clip,
                 const std::uint64_t fallback_reserve)
@@ -9196,6 +9415,59 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 *loaded_mixer, *loaded_rt};
         };
 
+        if (!load_mandatory_dual_cue(BuildSandboxJumpAudioClip(48000U),
+                sandbox.jump_cue_clip, sandbox.rt_jump_cue_clip) ||
+            !load_mandatory_dual_cue(BuildSandboxLandAudioClip(48000U),
+                sandbox.land_cue_clip, sandbox.rt_land_cue_clip))
+        {
+            return std::unexpected(
+                std::string{"3D sandbox procedural audio cue load failed"});
+        }
+        bool loaded_bnk_footstep = false;
+        if (bnk_cues != nullptr && bnk_cues->footstep_clip &&
+            !bnk_cues->footstep_clip->samples.empty() &&
+            bnk_cues->footstep_clip->sample_rate_hz > 0U)
+        {
+            if (auto loaded = try_load_into_both(
+                    *bnk_cues->footstep_clip, kMandatorySandboxAudioReserve))
+            {
+                sandbox.footstep_cue_clip = loaded->first;
+                sandbox.rt_footstep_cue_clip = loaded->second;
+                sandbox.uses_loaded_level_audio = true;
+                ++sandbox.loaded_level_audio_clip_count;
+                loaded_bnk_footstep = true;
+            }
+        }
+        if (!loaded_bnk_footstep &&
+            !load_mandatory_dual_cue(BuildSandboxFootstepAudioClip(48000U),
+                sandbox.footstep_cue_clip, sandbox.rt_footstep_cue_clip))
+        {
+            return std::unexpected(
+                std::string{"3D sandbox procedural audio cue load failed"});
+        }
+        bool loaded_bnk_hit = false;
+        if (bnk_cues != nullptr && bnk_cues->hit_clip &&
+            !bnk_cues->hit_clip->samples.empty() &&
+            bnk_cues->hit_clip->sample_rate_hz > 0U)
+        {
+            if (auto loaded = try_load_into_both(
+                    *bnk_cues->hit_clip, kMandatorySandboxAudioReserve))
+            {
+                sandbox.hit_cue_clip = loaded->first;
+                sandbox.rt_hit_cue_clip = loaded->second;
+                sandbox.uses_loaded_level_audio = true;
+                ++sandbox.loaded_level_audio_clip_count;
+                loaded_bnk_hit = true;
+            }
+        }
+        if (!loaded_bnk_hit &&
+            !load_mandatory_dual_cue(BuildSandboxHitConfirmAudioClip(48000U),
+                sandbox.hit_cue_clip, sandbox.rt_hit_cue_clip))
+        {
+            return std::unexpected(
+                std::string{"3D sandbox procedural audio cue load failed"});
+        }
+
         // Offline inspector list: references only, no PCM.
         if (offline && cooked_scene == nullptr && loaded_assets != nullptr &&
             loaded_assets->audio_index.has_value())
@@ -9225,84 +9497,155 @@ OmegaApp::BuildSandbox3DScenePresentation(
                     "cooked audio clip exceeded mixer budget; using procedural fire cue");
             }
         }
-        else if (cooked_scene == nullptr && loaded_assets != nullptr &&
-                 !loaded_assets->audio_clips.empty())
+        else if (cooked_scene == nullptr && loaded_assets != nullptr)
         {
-            std::size_t skipped_long_clips = 0U;
-            std::size_t skipped_budget_clips = 0U;
-            for (const asset::MonoPcm16IR& clip : loaded_assets->audio_clips)
+            const bool bnk_any_cue = bnk_cues != nullptr &&
+                (bnk_cues->primary_fire_clip.has_value() ||
+                 bnk_cues->sidearm_fire_clip.has_value() ||
+                 bnk_cues->reload_clip.has_value() ||
+                 bnk_cues->dry_fire_clip.has_value() ||
+                 bnk_cues->hit_clip.has_value() ||
+                 bnk_cues->footstep_clip.has_value() ||
+                 bnk_cues->ui_select_clip.has_value() ||
+                 bnk_cues->objective_clip.has_value() ||
+                 bnk_cues->alert_clip.has_value() ||
+                 bnk_cues->explosion_clip.has_value() ||
+                 bnk_cues->npc_death_clip.has_value() ||
+                 bnk_cues->npc_hit_clip.has_value());
+            const bool bnk_has_primary_fire =
+                bnk_cues != nullptr && bnk_cues->primary_fire_clip.has_value() &&
+                !bnk_cues->primary_fire_clip->samples.empty() &&
+                bnk_cues->primary_fire_clip->sample_rate_hz > 0U;
+            if (bnk_cues != nullptr)
             {
-                if (!content::IsShortLevelAudioCue(clip))
+                if (bnk_has_primary_fire)
                 {
-                    ++skipped_long_clips;
-                    continue;
-                }
-                if (sandbox.fire_cue_clip.IsNull())
-                {
-                    if (auto loaded = try_load_into_both(
-                            clip, static_cast<std::uint64_t>(kProceduralObjectiveSamples)))
+                    if (auto loaded = try_load_into_both(*bnk_cues->primary_fire_clip,
+                            static_cast<std::uint64_t>(kProceduralObjectiveSamples)))
                     {
                         sandbox.fire_cue_clip = loaded->first;
                         sandbox.rt_fire_cue_clip = loaded->second;
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
-                        if (want_sandbox_ambient &&
-                            ambient_clip_pool.size() < kMaxSandboxAmbientClips)
-                        {
-                            ambient_clip_pool.push_back(*loaded);
-                        }
-                    }
-                    else
-                    {
-                        ++skipped_budget_clips;
+                        sandbox.combat_primary_fire_cue_name =
+                            bnk_cues->primary_fire_cue_name;
                     }
                 }
-                else if (sandbox.objective_cue_clip.IsNull())
+                const asset::MonoPcm16IR* const bnk_objective =
+                    (bnk_cues->objective_clip && !bnk_cues->objective_clip->samples.empty() &&
+                     bnk_cues->objective_clip->sample_rate_hz > 0U)
+                        ? &*bnk_cues->objective_clip
+                        : ((bnk_cues->ui_select_clip &&
+                            !bnk_cues->ui_select_clip->samples.empty() &&
+                            bnk_cues->ui_select_clip->sample_rate_hz > 0U)
+                               ? &*bnk_cues->ui_select_clip
+                               : nullptr);
+                if (bnk_objective != nullptr)
                 {
-                    if (auto loaded = try_load_into_both(clip, 0ULL))
+                    if (auto loaded = try_load_into_both(*bnk_objective, 0ULL))
                     {
                         sandbox.objective_cue_clip = loaded->first;
                         sandbox.rt_objective_cue_clip = loaded->second;
                         sandbox.uses_loaded_level_audio = true;
                         ++sandbox.loaded_level_audio_clip_count;
-                        if (want_sandbox_ambient &&
-                            ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                    }
+                }
+                if (log != nullptr && sandbox.uses_loaded_level_audio)
+                {
+                    log->Info("sandbox_3d",
+                        "bound " + std::to_string(sandbox.loaded_level_audio_clip_count) +
+                            " .BNK combat/UI cue(s)" +
+                            (!sandbox.combat_primary_fire_cue_name.empty()
+                                ? (" primary=" + sandbox.combat_primary_fire_cue_name)
+                                : std::string{}));
+                }
+            }
+
+            // Fall back to short level .VAG clips for fire/objective cues ONLY when
+            // no mounted .BNK combat/UI/vocal cues existed (e.g. synthetic .VAG-only
+            // test fixtures). When any .BNK bank is present, .VAG clips may only fill
+            // ambient sound emitters and can never hijack gunfire.
+            const bool allow_vag_combat_fallback =
+                !bnk_any_cue && sandbox.fire_cue_clip.IsNull();
+            if (!loaded_assets->audio_clips.empty() &&
+                (allow_vag_combat_fallback || want_sandbox_ambient))
+            {
+                std::size_t skipped_long_clips = 0U;
+                std::size_t skipped_budget_clips = 0U;
+                for (const asset::MonoPcm16IR& clip : loaded_assets->audio_clips)
+                {
+                    if (!content::IsShortLevelAudioCue(clip))
+                    {
+                        ++skipped_long_clips;
+                        continue;
+                    }
+                    if (allow_vag_combat_fallback && sandbox.fire_cue_clip.IsNull())
+                    {
+                        if (auto loaded = try_load_into_both(
+                                clip, static_cast<std::uint64_t>(kProceduralObjectiveSamples)))
                         {
-                            ambient_clip_pool.push_back(*loaded);
+                            sandbox.fire_cue_clip = loaded->first;
+                            sandbox.rt_fire_cue_clip = loaded->second;
+                            sandbox.uses_loaded_level_audio = true;
+                            ++sandbox.loaded_level_audio_clip_count;
+                            if (want_sandbox_ambient &&
+                                ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                            {
+                                ambient_clip_pool.push_back(*loaded);
+                            }
                         }
+                        else
+                        {
+                            ++skipped_budget_clips;
+                        }
+                    }
+                    else if (allow_vag_combat_fallback && sandbox.objective_cue_clip.IsNull())
+                    {
+                        if (auto loaded = try_load_into_both(clip, 0ULL))
+                        {
+                            sandbox.objective_cue_clip = loaded->first;
+                            sandbox.rt_objective_cue_clip = loaded->second;
+                            sandbox.uses_loaded_level_audio = true;
+                            ++sandbox.loaded_level_audio_clip_count;
+                            if (want_sandbox_ambient &&
+                                ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                            {
+                                ambient_clip_pool.push_back(*loaded);
+                            }
+                        }
+                        else
+                        {
+                            ++skipped_budget_clips;
+                        }
+                    }
+                    else if (want_sandbox_ambient &&
+                             ambient_clip_pool.size() < kMaxSandboxAmbientClips)
+                    {
+                        if (auto loaded = try_load_into_both(clip, 0ULL))
+                            ambient_clip_pool.push_back(*loaded);
+                    }
+                }
+                if (!sandbox.uses_loaded_level_audio && log != nullptr)
+                {
+                    if (skipped_long_clips > 0U && skipped_budget_clips == 0U)
+                    {
+                        log->Info("sandbox_3d",
+                            "skipped " + std::to_string(skipped_long_clips) +
+                                " raw-ISO audio clip(s) exceeding 0.45s short-cue limit; using procedural SFX cues");
+                    }
+                    else if (skipped_long_clips > 0U && skipped_budget_clips > 0U)
+                    {
+                        log->Info("sandbox_3d",
+                            "skipped " + std::to_string(skipped_long_clips) +
+                                " raw-ISO audio clip(s) exceeding 0.45s short-cue limit and " +
+                                std::to_string(skipped_budget_clips) +
+                                " clip(s) exceeding mixer budget; using procedural SFX cues");
                     }
                     else
                     {
-                        ++skipped_budget_clips;
+                        log->Info("sandbox_3d",
+                            "loaded level audio clip exceeded mixer budget; using procedural cues");
                     }
-                }
-                else if (want_sandbox_ambient &&
-                         ambient_clip_pool.size() < kMaxSandboxAmbientClips)
-                {
-                    if (auto loaded = try_load_into_both(clip, 0ULL))
-                        ambient_clip_pool.push_back(*loaded);
-                }
-            }
-            if (!sandbox.uses_loaded_level_audio && log != nullptr)
-            {
-                if (skipped_long_clips > 0U && skipped_budget_clips == 0U)
-                {
-                    log->Info("sandbox_3d",
-                        "skipped " + std::to_string(skipped_long_clips) +
-                            " raw-ISO audio clip(s) exceeding 0.45s short-cue limit; using procedural SFX cues");
-                }
-                else if (skipped_long_clips > 0U && skipped_budget_clips > 0U)
-                {
-                    log->Info("sandbox_3d",
-                        "skipped " + std::to_string(skipped_long_clips) +
-                            " raw-ISO audio clip(s) exceeding 0.45s short-cue limit and " +
-                            std::to_string(skipped_budget_clips) +
-                            " clip(s) exceeding mixer budget; using procedural SFX cues");
-                }
-                else
-                {
-                    log->Info("sandbox_3d",
-                        "loaded level audio clip exceeded mixer budget; using procedural cues");
                 }
             }
         }
@@ -10535,6 +10878,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
                 for (const retail::PopNpcSpawn& sp :
                      loaded_assets->provisional_pop_npc_spawns)
                 {
+                    if (retail::IsPopPlayerStartNpc(sp))
+                        continue;
                     const asset::Float3IR& p = sp.position;
                     if (!IsFinitePoint(p))
                         continue;
@@ -16831,38 +17176,44 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     auto enqueue_ns_cue_kind = [&](const gameplay::CombatAudioCueKind kind,
                                                    const float gain_override = -1.0F,
                                                    const float pan = 0.0F,
-                                                   const float cooldown_override = -1.0F) noexcept {
+                                                   const float cooldown_override = -1.0F,
+                                                   const runtime::AudioClipHandle clip_override = {}) noexcept {
                         if (!rt.audio_attached || !rt.audio_stream)
                             return;
-                        const std::array<runtime::AudioClipHandle,
-                            gameplay::kCombatAudioClipSlotCount> slots{{
-                            rt.fire_clip,
-                            rt.hit_clip,
-                            rt.reload_clip,
-                            rt.dry_fire_clip,
-                            rt.alert_clip,
-                            rt.footstep_clip,
-                            rt.ui_switch_clip,
-                        }};
-                        const std::array<bool, gameplay::kCombatAudioClipSlotCount> avail{{
-                            !slots[0U].IsNull(),
-                            !slots[1U].IsNull(),
-                            !slots[2U].IsNull(),
-                            !slots[3U].IsNull(),
-                            !slots[4U].IsNull(),
-                            !slots[5U].IsNull(),
-                            !slots[6U].IsNull(),
-                        }};
-                        const std::optional<std::size_t> slot_idx =
-                            gameplay::SelectCombatAudioSlot(kind, avail);
-                        if (!slot_idx.has_value())
-                            return;
+                        runtime::AudioClipHandle chosen_clip = clip_override;
+                        if (chosen_clip.IsNull())
+                        {
+                            const std::array<runtime::AudioClipHandle,
+                                gameplay::kCombatAudioClipSlotCount> slots{{
+                                rt.fire_clip,
+                                rt.hit_clip,
+                                rt.reload_clip,
+                                rt.dry_fire_clip,
+                                rt.alert_clip,
+                                rt.footstep_clip,
+                                rt.ui_switch_clip,
+                            }};
+                            const std::array<bool, gameplay::kCombatAudioClipSlotCount> avail{{
+                                !slots[0U].IsNull(),
+                                !slots[1U].IsNull(),
+                                !slots[2U].IsNull(),
+                                !slots[3U].IsNull(),
+                                !slots[4U].IsNull(),
+                                !slots[5U].IsNull(),
+                                !slots[6U].IsNull(),
+                            }};
+                            const std::optional<std::size_t> slot_idx =
+                                gameplay::SelectCombatAudioSlot(kind, avail);
+                            if (!slot_idx.has_value())
+                                return;
+                            chosen_clip = slots[*slot_idx];
+                        }
                         if (!rt.combat_audio_gate.TryTrigger(kind, cooldown_override))
                             return;
                         const float gain = (gain_override >= 0.0F)
                             ? gain_override
                             : gameplay::GetCombatAudioSlotSpec(kind).default_gain;
-                        if (rt.audio_stream->TryEnqueuePlay(slots[*slot_idx],
+                        if (rt.audio_stream->TryEnqueuePlay(chosen_clip,
                                 runtime::AudioPlayParams{.gain = gain, .pan = pan}))
                         {
                             ++rt.audio_enqueued;
@@ -16965,7 +17316,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         if (world_result.player_result.fired)
                         {
                             apply_transient_player_recoil();
-                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.8F);
+                            const runtime::AudioClipHandle fire_override =
+                                (rt.session.loadout.active_slot == gameplay::LoadoutSlot::Sidearm &&
+                                 !rt.sidearm_fire_clip.IsNull())
+                                    ? rt.sidearm_fire_clip
+                                    : runtime::AudioClipHandle{};
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.8F, 0.0F,
+                                -1.0F, fire_override);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON FIRE");
                             if (world_result.player_shot)
@@ -16994,6 +17351,33 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Hit, 0.75F);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "TARGET HIT");
+                            if (defeated_npc_this_step && !rt.npc_death_clip.IsNull() &&
+                                rt.audio_attached && rt.audio_stream)
+                            {
+                                if (rt.audio_stream->TryEnqueuePlay(rt.npc_death_clip,
+                                        runtime::AudioPlayParams{.gain = 0.78F, .pan = 0.0F}))
+                                {
+                                    ++rt.audio_enqueued;
+                                }
+                            }
+                            else if (!defeated_npc_this_step && !rt.npc_hit_clip.IsNull() &&
+                                     rt.audio_attached && rt.audio_stream)
+                            {
+                                if (rt.audio_stream->TryEnqueuePlay(rt.npc_hit_clip,
+                                        runtime::AudioPlayParams{.gain = 0.55F, .pan = 0.0F}))
+                                {
+                                    ++rt.audio_enqueued;
+                                }
+                            }
+                        }
+                        else if (defeated_npc_this_step && !rt.npc_death_clip.IsNull() &&
+                                 rt.audio_attached && rt.audio_stream)
+                        {
+                            if (rt.audio_stream->TryEnqueuePlay(rt.npc_death_clip,
+                                    runtime::AudioPlayParams{.gain = 0.78F, .pan = 0.0F}))
+                            {
+                                ++rt.audio_enqueued;
+                            }
                         }
                         if (world_result.npc_fired)
                         {
@@ -17073,6 +17457,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         if (world_result.objective_advanced)
                         {
                             objective_banner_remaining_seconds_ = 3.5F;
+                            if (!rt.objective_clip.IsNull() && rt.audio_attached &&
+                                rt.audio_stream)
+                            {
+                                if (rt.audio_stream->TryEnqueuePlay(rt.objective_clip,
+                                        runtime::AudioPlayParams{.gain = 0.75F, .pan = 0.0F}))
+                                {
+                                    ++rt.audio_enqueued;
+                                }
+                            }
                             if (rt.mission_world->completed_objective_count() >
                                 prev_required_objectives)
                             {
@@ -17243,7 +17636,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                         if (throw_res.detonation_count > 0U)
                         {
-                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Detonate, 0.90F);
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Detonate, 0.90F,
+                                0.0F, -1.0F, rt.explosion_clip);
                             for (std::size_t h = 0U;
                                  h < throw_res.hit_npc_count && h < throw_res.hit_npcs.size(); ++h)
                             {
@@ -17265,6 +17659,15 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 hit_marker_remaining_seconds_ = 0.18F;
                             if (throw_res.splash_npc_neutralized > 0U)
                             {
+                                if (!rt.npc_death_clip.IsNull() && rt.audio_attached &&
+                                    rt.audio_stream)
+                                {
+                                    if (rt.audio_stream->TryEnqueuePlay(rt.npc_death_clip,
+                                            runtime::AudioPlayParams{.gain = 0.78F, .pan = 0.0F}))
+                                    {
+                                        ++rt.audio_enqueued;
+                                    }
+                                }
                                 PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
                                     "SQUAD", "HOSTILE DOWN");
                                 PushAccessibilityCaption(runtime::SubtitlePriority::Alert,
@@ -17296,7 +17699,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         if (step_result.fired)
                         {
                             apply_transient_player_recoil();
-                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.8F);
+                            const runtime::AudioClipHandle fire_override =
+                                (rt.session.loadout.active_slot == gameplay::LoadoutSlot::Sidearm &&
+                                 !rt.sidearm_fire_clip.IsNull())
+                                    ? rt.sidearm_fire_clip
+                                    : runtime::AudioClipHandle{};
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.8F, 0.0F,
+                                -1.0F, fire_override);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON FIRE");
                             const asset::Float3IR tracer_start{
@@ -23097,12 +23506,22 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             }
 
                             asset::Float3IR priority_origin = fallback_spawn;
-                            for (const retail::PopPlayerSpawn& plr : pop->player_spawns)
+                            if (const retail::PopNpcSpawn* const player_start_npc =
+                                    retail::FindPrimaryPlayerStartNpc(*pop);
+                                player_start_npc != nullptr)
                             {
-                                if (pop_objects::IsFinite3(plr.position))
+                                priority_origin = player_start_npc->position;
+                            }
+                            else
+                            {
+                                for (const retail::PopPlayerSpawn& plr : pop->player_spawns)
                                 {
-                                    priority_origin = plr.position;
-                                    break;
+                                    if (pop_objects::IsFinite3(plr.position) &&
+                                        !retail::IsPopParticleEmitterName(plr.name))
+                                    {
+                                        priority_origin = plr.position;
+                                        break;
+                                    }
                                 }
                             }
                             plan = pop_objects::SelectPlacedLevelObjects(
@@ -23405,6 +23824,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 {
                     if (pop_npc_model_stems.size() >= kMaxMissionNpcs)
                         break;
+                    if (retail::IsPopPlayerStartNpc(npc_spawn))
+                        continue;
                     if (!std::isfinite(npc_spawn.position.x) ||
                         !std::isfinite(npc_spawn.position.y) ||
                         !std::isfinite(npc_spawn.position.z))
@@ -23708,6 +24129,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             }
                         }
 
+                        const bool has_explicit_player_start_npc =
+                            (retail::FindPrimaryPlayerStartNpc(*pop) != nullptr);
                         bool relocated_to_nod = false;
                         if (init_open < 6U ||
                             ((!init_view.lens_open || init_view.arm <= 1.0e-3F) &&
@@ -23746,7 +24169,11 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                     resolved_visual_spawn = true;
                                 }
                             }
-                            if (!resolved_visual_spawn && !pop->nav_nodes.empty())
+                            // Preserve explicit NPC[0] (0x0801U) mission-start alley coordinates:
+                            // never teleport away to a distant NOD: node, while still allowing
+                            // yaw refinement and <= 1.35m straddled visual-prop nudge below.
+                            if (!has_explicit_player_start_npc &&
+                                !resolved_visual_spawn && !pop->nav_nodes.empty())
                             {
                                 std::vector<std::pair<float, std::size_t>> nearby_nodes;
                                 nearby_nodes.reserve(pop->nav_nodes.size());
@@ -24234,62 +24661,156 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         auto created_stream = runtime::AudioMixStream::Create(runtime::AudioMixerConfig{
             .output_sample_rate_hz = kStreamRate,
             .max_clips = 32U,
-            .max_voices = 8U,
-            .max_total_samples = 1'048'576ULL,
+            .max_voices = 12U,
+            .max_total_samples = 2'097'152ULL,
         });
         if (created_stream)
         {
             std::vector<runtime::AudioClipHandle> ambient_clip_pool;
-            // 1. Prioritize short combat/UI PCM16 cues decoded from mounted .BNK sound banks
-            //    BEFORE AttachRealtimeMixStream.
+            bool bnk_bank_present = false;
+            // 1. Prioritize semantic SBlk v3 combat/UI/vocal PCM16 cues decoded from mounted .BNK
+            //    sound banks BEFORE AttachRealtimeMixStream, falling back to raw non-SBlk .BNK
+            //    extraction only for synthetic fixtures carrying no SBlk v3 name tables.
             if (game_data != nullptr && !active_level_code.empty())
             {
-                if (auto bnk_cues = game_data->LoadLevelSoundBankCues(active_level_code, 8U);
-                    bnk_cues && !bnk_cues->empty())
-                {
-                    const std::array<runtime::AudioClipHandle*, 7U> combat_ui_slots{{
-                        &runtime_state->fire_clip,
-                        &runtime_state->hit_clip,
-                        &runtime_state->reload_clip,
-                        &runtime_state->dry_fire_clip,
-                        &runtime_state->alert_clip,
-                        &runtime_state->footstep_clip,
-                        &runtime_state->ui_switch_clip,
-                    }};
-                    std::size_t slot_cursor = 0U;
-                    for (const asset::MonoPcm16IR& cue : *bnk_cues)
+                auto try_load_bnk_cue = [&](const std::optional<asset::MonoPcm16IR>& src,
+                                            runtime::AudioClipHandle& dst) {
+                    if (!src || src->samples.empty() || src->sample_rate_hz == 0U ||
+                        !dst.IsNull())
                     {
-                        if (cue.samples.empty() || cue.sample_rate_hz == 0U)
-                            continue;
-                        while (slot_cursor < combat_ui_slots.size() &&
-                               !combat_ui_slots[slot_cursor]->IsNull())
+                        return;
+                    }
+                    if (auto loaded = (*created_stream)->LoadClip(*src))
+                    {
+                        dst = *loaded;
+                        ++runtime_state->bnk_audio_cues_loaded;
+                        ++runtime_state->mounted_audio_clips_loaded;
+                    }
+                };
+                if (auto combat_cues = game_data->LoadLevelCombatSoundBankCues(active_level_code))
+                {
+                    const bool any_combat_cue =
+                        combat_cues->primary_fire_clip.has_value() ||
+                        combat_cues->sidearm_fire_clip.has_value() ||
+                        combat_cues->reload_clip.has_value() ||
+                        combat_cues->dry_fire_clip.has_value() ||
+                        combat_cues->hit_clip.has_value() ||
+                        combat_cues->footstep_clip.has_value() ||
+                        combat_cues->ui_select_clip.has_value() ||
+                        combat_cues->objective_clip.has_value() ||
+                        combat_cues->alert_clip.has_value() ||
+                        combat_cues->explosion_clip.has_value() ||
+                        combat_cues->npc_death_clip.has_value() ||
+                        combat_cues->npc_hit_clip.has_value();
+                    if (any_combat_cue)
+                        bnk_bank_present = true;
+                    if (any_combat_cue && combat_cues->matched_named_cue)
+                    {
+                        try_load_bnk_cue(combat_cues->primary_fire_clip,
+                            runtime_state->fire_clip);
+                        try_load_bnk_cue(combat_cues->sidearm_fire_clip,
+                            runtime_state->sidearm_fire_clip);
+                        try_load_bnk_cue(combat_cues->hit_clip, runtime_state->hit_clip);
+                        try_load_bnk_cue(combat_cues->reload_clip, runtime_state->reload_clip);
+                        try_load_bnk_cue(combat_cues->dry_fire_clip,
+                            runtime_state->dry_fire_clip);
+                        try_load_bnk_cue(combat_cues->alert_clip, runtime_state->alert_clip);
+                        try_load_bnk_cue(combat_cues->footstep_clip,
+                            runtime_state->footstep_clip);
+                        try_load_bnk_cue(combat_cues->ui_select_clip,
+                            runtime_state->ui_switch_clip);
+                        try_load_bnk_cue(combat_cues->objective_clip,
+                            runtime_state->objective_clip);
+                        try_load_bnk_cue(combat_cues->explosion_clip,
+                            runtime_state->explosion_clip);
+                        try_load_bnk_cue(combat_cues->npc_death_clip,
+                            runtime_state->npc_death_clip);
+                        try_load_bnk_cue(combat_cues->npc_hit_clip,
+                            runtime_state->npc_hit_clip);
+                        runtime_state->primary_fire_cue_name =
+                            combat_cues->primary_fire_cue_name;
+                        runtime_state->sidearm_fire_cue_name =
+                            combat_cues->sidearm_fire_cue_name;
+                        if (log_ != nullptr && runtime_state->bnk_audio_cues_loaded > 0U)
                         {
-                            ++slot_cursor;
+                            log_->Info("audio",
+                                "loaded " +
+                                    std::to_string(runtime_state->bnk_audio_cues_loaded) +
+                                    " SBlk combat/UI .BNK cue(s)" +
+                                    (!runtime_state->primary_fire_cue_name.empty()
+                                        ? (" primary=" + runtime_state->primary_fire_cue_name)
+                                        : std::string{}) +
+                                    (!runtime_state->sidearm_fire_cue_name.empty()
+                                        ? (" sidearm=" + runtime_state->sidearm_fire_cue_name)
+                                        : std::string{}));
                         }
-                        if (slot_cursor >= combat_ui_slots.size())
-                            break;
-                        if (auto loaded = (*created_stream)->LoadClip(cue))
+                    }
+                    else
+                    {
+                        if (auto bnk_cues = game_data->LoadLevelSoundBankCues(
+                                active_level_code, 8U);
+                            bnk_cues && !bnk_cues->empty())
                         {
-                            *combat_ui_slots[slot_cursor++] = *loaded;
-                            ++runtime_state->bnk_audio_cues_loaded;
-                            ++runtime_state->mounted_audio_clips_loaded;
+                            bnk_bank_present = true;
+                            const std::array<runtime::AudioClipHandle*, 7U> combat_ui_slots{{
+                                &runtime_state->fire_clip,
+                                &runtime_state->hit_clip,
+                                &runtime_state->reload_clip,
+                                &runtime_state->dry_fire_clip,
+                                &runtime_state->alert_clip,
+                                &runtime_state->footstep_clip,
+                                &runtime_state->ui_switch_clip,
+                            }};
+                            std::size_t slot_cursor = 0U;
+                            for (const asset::MonoPcm16IR& cue : *bnk_cues)
+                            {
+                                if (cue.samples.empty() || cue.sample_rate_hz == 0U)
+                                    continue;
+                                while (slot_cursor < combat_ui_slots.size() &&
+                                       !combat_ui_slots[slot_cursor]->IsNull())
+                                {
+                                    ++slot_cursor;
+                                }
+                                if (slot_cursor >= combat_ui_slots.size())
+                                    break;
+                                if (auto loaded = (*created_stream)->LoadClip(cue))
+                                {
+                                    *combat_ui_slots[slot_cursor++] = *loaded;
+                                    ++runtime_state->bnk_audio_cues_loaded;
+                                    ++runtime_state->mounted_audio_clips_loaded;
+                                }
+                            }
+                        }
+                        if (runtime_state->bnk_audio_cues_loaded == 0U && any_combat_cue)
+                        {
+                            try_load_bnk_cue(combat_cues->primary_fire_clip,
+                                runtime_state->fire_clip);
+                            try_load_bnk_cue(combat_cues->sidearm_fire_clip,
+                                runtime_state->sidearm_fire_clip);
+                            try_load_bnk_cue(combat_cues->hit_clip, runtime_state->hit_clip);
+                            try_load_bnk_cue(combat_cues->reload_clip,
+                                runtime_state->reload_clip);
                         }
                     }
                 }
             }
-            // 2. Scan up to 32 mounted audio entries via IndexLevelAudio and decode
-            //    short (<= 0.45 s) level .VAG clips for any remaining combat/ambient slots.
+            // 2. Scan up to 32 mounted audio entries via IndexLevelAudio for ambient emitters
+            //    (and ONLY allow short .VAG combat fallback when no .BNK bank existed at all,
+            //    so retail dialogue .VAGs can never hijack gunfire or hit effects).
             if (game_data != nullptr && !active_level_code.empty())
             {
                 constexpr std::size_t kMaxIndexScan = 32U;
                 constexpr std::size_t kMaxAmbientVagClips = 8U;
+                const bool allow_vag_combat_fallback =
+                    (runtime_state->bnk_audio_cues_loaded == 0U && !bnk_bank_present);
                 if (auto index = game_data->IndexLevelAudio(active_level_code, kMaxIndexScan))
                 {
                     const std::size_t scan_limit = std::min(index->size(), kMaxIndexScan);
                     for (std::size_t i = 0U; i < scan_limit; ++i)
                     {
-                        const bool need_combat =
-                            runtime_state->fire_clip.IsNull() || runtime_state->hit_clip.IsNull();
+                        const bool need_combat = allow_vag_combat_fallback &&
+                            (runtime_state->fire_clip.IsNull() ||
+                                runtime_state->hit_clip.IsNull());
                         const bool need_ambient =
                             !raw_sound_emitters.empty() &&
                             ambient_clip_pool.size() < kMaxAmbientVagClips;
@@ -24300,12 +24821,13 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             continue;
                         if (auto loaded = (*created_stream)->LoadClip(*decoded))
                         {
-                            if (runtime_state->fire_clip.IsNull())
+                            if (allow_vag_combat_fallback && runtime_state->fire_clip.IsNull())
                             {
                                 runtime_state->fire_clip = *loaded;
                                 ++runtime_state->mounted_audio_clips_loaded;
                             }
-                            else if (runtime_state->hit_clip.IsNull())
+                            else if (allow_vag_combat_fallback &&
+                                     runtime_state->hit_clip.IsNull())
                             {
                                 runtime_state->hit_clip = *loaded;
                                 ++runtime_state->mounted_audio_clips_loaded;
@@ -27181,10 +27703,68 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
         }
     }
 
-    // Step sandbox NPCs (vision/LOS -> awareness -> patrol/pursuit/aim -> weapon)
-    // using the retained broadphase scratch buffer and Debug log preflight.
+    // Step sandbox NPCs (BVH-accelerated vision/LOS -> awareness -> patrol/pursuit/aim ->
+    // tight movement-radius broadphase -> weapon) using retained scratch buffers.
     const bool log_npc_steps =
         log_ != nullptr && log_->WouldWrite(runtime::LogSeverity::Debug);
+    const auto npc_sees_player_bvh =
+        [&](const asset::Float3IR& npc_pos, const asset::Float3IR& npc_facing,
+            const asset::Float3IR& player_pos,
+            const gameplay::NpcVisionParams& vision) noexcept -> bool {
+        // Exact O(1) finite, range, eye, and vision-cone gates via NpcSeesPlayer with
+        // empty triangle span, followed by a single SpatialBvh::Raycast for occlusion.
+        if (!gameplay::NpcSeesPlayer(npc_pos, npc_facing, player_pos, vision, {}))
+            return false;
+        if (sandbox.collision_bvh.empty())
+            return true;
+        const float dx_c = player_pos.x - npc_pos.x;
+        const float dy_c = player_pos.y - npc_pos.y;
+        const float dz_c = player_pos.z - npc_pos.z;
+        if (!(dx_c * dx_c + dy_c * dy_c + dz_c * dz_c > 0.0F))
+            return true;
+        const float up_max = std::max(
+            {std::abs(vision.up.x), std::abs(vision.up.y), std::abs(vision.up.z)});
+        asset::Float3IR unit_up{.x = 0.0F, .y = 0.0F, .z = 1.0F};
+        if (up_max > 0.0F)
+        {
+            const asset::Float3IR scaled{
+                .x = vision.up.x / up_max,
+                .y = vision.up.y / up_max,
+                .z = vision.up.z / up_max,
+            };
+            const float scaled_len = std::sqrt(
+                scaled.x * scaled.x + scaled.y * scaled.y + scaled.z * scaled.z);
+            if (scaled_len > 0.0F && std::isfinite(scaled_len))
+            {
+                unit_up = {
+                    .x = scaled.x / scaled_len,
+                    .y = scaled.y / scaled_len,
+                    .z = scaled.z / scaled_len,
+                };
+            }
+        }
+        const asset::Float3IR eye{
+            .x = npc_pos.x + unit_up.x * vision.eye_height,
+            .y = npc_pos.y + unit_up.y * vision.eye_height,
+            .z = npc_pos.z + unit_up.z * vision.eye_height,
+        };
+        if (!IsFinitePoint(eye))
+            return false;
+        const float rx = player_pos.x - eye.x;
+        const float ry = player_pos.y - eye.y;
+        const float rz = player_pos.z - eye.z;
+        const float dist = std::sqrt(rx * rx + ry * ry + rz * rz);
+        if (!std::isfinite(dist))
+            return false;
+        if (!(dist > 1.0e-4F))
+            return true;
+        const asset::Float3IR dir{.x = rx / dist, .y = ry / dist, .z = rz / dist};
+        if (!IsFinitePoint(dir))
+            return false;
+        const auto hit = sandbox.collision_bvh.Raycast(eye, dir, dist);
+        return !(hit.has_value() && hit->distance < dist - 1.0e-4F);
+    };
+    const float safe_npc_step_dt = (std::isfinite(dt) && dt > 0.0F) ? dt : 0.0F;
     gameplay::CharacterControllerParams npc_move_params = sandbox.player_params;
     npc_move_params.move_speed = 10.0F;
     for (std::uint32_t i = 0U; i < sandbox.npc_count; ++i)
@@ -27196,16 +27776,10 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             sandbox.npc_visual_reload_states[i].Reset();
             continue;
         }
-        const float npc_cull_radius = std::max(
-            npc.vision.range, sandbox.player_params.radius + 8.0F);
-        QuerySandboxNearbyTriangles(sandbox.collision_bvh,
-            npc.character.position, npc_cull_radius,
-            sandbox.bvh_query_scratch, sandbox.npc_nearby_scratch);
 
         const bool raw_sees_player = sandbox.player_health.alive &&
-            gameplay::NpcSeesPlayer(npc.character.position, npc.facing,
-                sandbox.player_state.position, npc.vision,
-                sandbox.npc_nearby_scratch);
+            npc_sees_player_bvh(npc.character.position, npc.facing,
+                sandbox.player_state.position, npc.vision);
         bool blocked_by_player_cover = false;
         if (raw_sees_player && sandbox.player_in_cover &&
             sandbox.active_cover_segment_index.has_value() &&
@@ -27299,6 +27873,20 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
             (std::isfinite(npc.move_speed) && npc.move_speed > 0.0F)
                 ? npc.move_speed
                 : 10.0F;
+        const double raw_npc_move_cull =
+            static_cast<double>(sandbox.player_params.radius) +
+            static_cast<double>(npc_move_params.move_speed) *
+                static_cast<double>(safe_npc_step_dt) +
+            2.5;
+        const double min_npc_move_cull =
+            static_cast<double>(sandbox.player_params.radius) + 4.0;
+        const float npc_move_cull_radius = std::isfinite(raw_npc_move_cull)
+            ? static_cast<float>(
+                  std::clamp(std::max(raw_npc_move_cull, min_npc_move_cull), 1.0, 256.0))
+            : 256.0F;
+        QuerySandboxNearbyTriangles(sandbox.collision_bvh,
+            npc.character.position, npc_move_cull_radius,
+            sandbox.bvh_query_scratch, sandbox.npc_nearby_scratch);
         npc.character = gameplay::StepCharacter(npc.character,
             gameplay::CharacterInput{.move = plan.move}, npc_move_params,
             sandbox.npc_nearby_scratch, dt);
@@ -28174,6 +28762,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
     {
         auto replace_skinned_mesh = [&](const std::size_t slot_index,
                                         runtime::RenderMeshHandle& handle_ref,
+                                        std::uint32_t& last_palette_band_ref,
                                         UploadedIsoActorGpu* const iso_gpu_ptr,
                                         const content::LoadedSkinnedActorBundle* const iso_bundle_ptr,
                                         const float anim_time,
@@ -28211,6 +28800,21 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             auto shaded = BuildShadedHumanoidGeometry(*frame, palette_band, sandbox.humanoid_actor);
             if (!shaded)
                 return;
+            if (handle_ref.valid() && last_palette_band_ref == palette_band &&
+                host_->UpdateRenderMeshVertices(RenderMeshVertexUpdate{
+                    .handle = handle_ref,
+                    .positions = shaded->positions,
+                    .uvs = shaded->uvs,
+                }))
+            {
+                if (out_sample != nullptr)
+                {
+                    *out_sample = frame->positions[std::min(
+                        kSandboxSkinnedSampleVertexIndex, frame->positions.size() - 1U)];
+                }
+                ++sandbox.actor_skin_uploads;
+                return;
+            }
             auto uploaded = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
                 .positions = shaded->positions,
                 .triangle_indices = shaded->indices,
@@ -28220,6 +28824,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 return;
             const runtime::RenderMeshHandle old_handle = handle_ref;
             handle_ref = *uploaded;
+            last_palette_band_ref = palette_band;
             if (slot_index < diagnostic_scene_presentation_->mesh_count)
                 diagnostic_scene_presentation_->mesh_handles[slot_index] = *uploaded;
             if (update_actor_handle)
@@ -28314,7 +28919,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 const content::LoadedSkinnedActorBundle* const player_bundle =
                     sandbox.iso_actor_bundle ? &*sandbox.iso_actor_bundle : nullptr;
                 replace_skinned_mesh(sandbox.player_mesh_slot_index,
-                    sandbox.player_mesh_handle, &sandbox.iso_player_gpu, player_bundle,
+                    sandbox.player_mesh_handle, sandbox.player_mesh_palette_band,
+                    &sandbox.iso_player_gpu, player_bundle,
                     sandbox.player_anim_time, sandbox.player_walk_blend,
                     sandbox.player_crouch_blend, sandbox.player_aim_blend, 0U, true,
                     &sandbox.player_skinned_sample_vertex);
@@ -28388,7 +28994,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                     ? &*sandbox.iso_npc_bundle
                     : (sandbox.iso_actor_bundle ? &*sandbox.iso_actor_bundle : nullptr);
             replace_skinned_mesh(sandbox.npc_mesh_slot_index,
-                sandbox.npc_mesh_handle, &sandbox.iso_npc_gpu, npc_bundle, anim_npc.anim_time,
+                sandbox.npc_mesh_handle, sandbox.npc_mesh_palette_band,
+                &sandbox.iso_npc_gpu, npc_bundle, anim_npc.anim_time,
                 anim_npc.walk_blend, 0.0F, 0.0F, npc_band, false, nullptr);
 
             // Re-skin up to 4 per-PopNpcSpawn::model ISO actor variants in --3d-sandbox
@@ -28655,12 +29262,25 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         if (auto alert_shaded =
                                 BuildShadedHumanoidGeometry(*alert_frame, 2U, sandbox.humanoid_actor))
                         {
-                            if (auto uploaded_alert = host_->UploadRenderMesh(
-                                    runtime::RenderMeshUploadView{
-                                        .positions = alert_shaded->positions,
-                                        .triangle_indices = alert_shaded->indices,
-                                        .uvs = alert_shaded->uvs,
-                                    }))
+                            if (sandbox.npc_alert_mesh_handle.valid() &&
+                                host_->UpdateRenderMeshVertices(RenderMeshVertexUpdate{
+                                    .handle = sandbox.npc_alert_mesh_handle,
+                                    .positions = alert_shaded->positions,
+                                    .uvs = alert_shaded->uvs,
+                                }))
+                            {
+                                sandbox.npc_alert_mesh_last_anim_time =
+                                    alert_npc.anim_time;
+                                sandbox.npc_alert_mesh_last_walk_blend =
+                                    alert_npc.walk_blend;
+                                ++sandbox.actor_skin_uploads;
+                            }
+                            else if (auto uploaded_alert = host_->UploadRenderMesh(
+                                         runtime::RenderMeshUploadView{
+                                             .positions = alert_shaded->positions,
+                                             .triangle_indices = alert_shaded->indices,
+                                             .uvs = alert_shaded->uvs,
+                                         }))
                             {
                                 const runtime::RenderMeshHandle prior =
                                     sandbox.npc_alert_mesh_handle;
@@ -28788,6 +29408,24 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             const std::vector<asset::Float3IR> peer_smooth_normals =
                 ComputePositionWeldedSmoothNormals(
                     peer_shaded->positions, peer_shaded->indices);
+            if (sandbox.mp_remote_peer_mesh_handles[p].valid() &&
+                cached_skin.valid && cached_skin.palette_band == peer_band &&
+                host_->UpdateRenderMeshVertices(RenderMeshVertexUpdate{
+                    .handle = sandbox.mp_remote_peer_mesh_handles[p],
+                    .positions = peer_shaded->positions,
+                    .uvs = peer_shaded->uvs,
+                    .normals = std::span<const asset::Float3IR>{peer_smooth_normals},
+                }))
+            {
+                sandbox.mp_remote_peer_skin_cache[p] = Sandbox3DState::RemotePeerSkinCache{
+                    .valid = true,
+                    .anim_phase = peer_anim_phase,
+                    .flags = peer_pose.flags,
+                    .palette_band = peer_band,
+                };
+                ++sandbox.actor_skin_uploads;
+                continue;
+            }
             auto uploaded_peer = host_->UploadRenderMesh(runtime::RenderMeshUploadView{
                 .positions = peer_shaded->positions,
                 .triangle_indices = peer_shaded->indices,
@@ -28802,6 +29440,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 .valid = true,
                 .anim_phase = peer_anim_phase,
                 .flags = peer_pose.flags,
+                .palette_band = peer_band,
             };
             if (prior.valid())
                 static_cast<void>(host_->ReleaseRenderMesh(prior));
@@ -39968,8 +40607,9 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                 }
                 else
                 {
-                if (!ui_cache.in_game_pause)
+                if (!ui_cache.in_game_pause && !ui_cache.in_game_pause_load_attempted)
                 {
+                    ui_cache.in_game_pause_load_attempted = true;
                     if (auto p = content_->game_data->LoadRetailUiScreen(
                             content::RetailUiScreenKey::InGamePauseMenu))
                         ui_cache.in_game_pause.emplace(std::move(*p));
@@ -41175,13 +41815,15 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     std::make_unique<AppTelemetryAndPanelState::CachedVanillaDiscUiBundles>();
             }
             auto& ui_cache = *telemetry_and_panel_state_->vanilla_disc_ui;
-            if (!ui_cache.arcade_hud)
+            if (!ui_cache.arcade_hud && !ui_cache.arcade_hud_load_attempted)
             {
+                ui_cache.arcade_hud_load_attempted = true;
                 if (auto loaded_hud = content_->game_data->LoadRetailArcadeHudBundle())
                     ui_cache.arcade_hud.emplace(std::move(*loaded_hud));
             }
-            if (!ui_cache.in_game_pause)
+            if (!ui_cache.in_game_pause && !ui_cache.in_game_pause_load_attempted)
             {
+                ui_cache.in_game_pause_load_attempted = true;
                 if (auto p = content_->game_data->LoadRetailUiScreen(
                         content::RetailUiScreenKey::InGamePauseMenu))
                     ui_cache.in_game_pause.emplace(std::move(*p));

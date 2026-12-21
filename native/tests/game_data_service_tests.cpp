@@ -5874,6 +5874,357 @@ void RunWave54ExtendedGuiFactoriesTests(const std::uint64_t nonce)
     std::filesystem::remove_all(root, dir_error);
     Check(!dir_error, "Wave 54 extended GUI factory synthetic test tree is removed");
 }
+
+void RunCombatSoundBankCuesTests(const std::uint64_t nonce)
+{
+    auto make_adpcm_blocks = [](const std::size_t count, const std::uint8_t predictor,
+                                const std::uint8_t shift, const std::uint8_t nibble_pair) {
+        std::vector<std::byte> out;
+        out.reserve(count * 16U);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            out.push_back(static_cast<std::byte>(((predictor & 0x0FU) << 4U) | (shift & 0x0FU)));
+            out.push_back(static_cast<std::byte>(i + 1U == count ? 0x01U : 0x00U));
+            for (std::size_t k = 2U; k < 16U; ++k)
+                out.push_back(static_cast<std::byte>(nibble_pair));
+        }
+        return out;
+    };
+
+    struct SyntheticCue
+    {
+        std::string_view name;
+        std::vector<std::byte> adpcm;
+    };
+
+    auto make_sblk_bnk = [](const std::vector<SyntheticCue>& cues,
+                            const bool include_name_table = true) {
+        std::vector<std::byte> payload;
+        std::vector<std::uint32_t> adpcm_offs;
+        adpcm_offs.reserve(cues.size());
+        for (const auto& cue : cues)
+        {
+            adpcm_offs.push_back(static_cast<std::uint32_t>(payload.size()));
+            payload.insert(payload.end(), cue.adpcm.begin(), cue.adpcm.end());
+        }
+
+        std::vector<std::byte> sblk(0x40U, std::byte{0});
+        sblk[0] = std::byte{'S'};
+        sblk[1] = std::byte{'B'};
+        sblk[2] = std::byte{'l'};
+        sblk[3] = std::byte{'k'};
+        WriteU32(sblk, 4U, 3U);
+        WriteU32(sblk, 8U, 0x40U);
+        WriteU16(sblk, 0x16U, static_cast<std::uint16_t>(cues.size()));
+
+        const auto sound_table_off = static_cast<std::uint32_t>(sblk.size());
+        sblk.resize(sblk.size() + cues.size() * 12U, std::byte{0});
+
+        const auto grain_table_off = static_cast<std::uint32_t>(sblk.size());
+        std::vector<std::byte> grain_bytes;
+        std::vector<std::byte> tone_bytes;
+        for (std::size_t i = 0U; i < cues.size(); ++i)
+        {
+            const std::size_t snd_pos = sound_table_off + i * 12U;
+            const auto g_off = static_cast<std::uint32_t>(grain_bytes.size());
+            const auto t_rel = static_cast<std::uint32_t>(tone_bytes.size());
+            const std::size_t tbase = tone_bytes.size();
+            tone_bytes.resize(tbase + 24U, std::byte{0});
+            WriteU32(tone_bytes, tbase + 16U, adpcm_offs[i]);
+            // Prelude non-tone grain (op=27) followed by tone grain (op=1).
+            AppendU32(grain_bytes, (27U << 24U) | 25U);
+            AppendU32(grain_bytes, 0U);
+            AppendU32(grain_bytes, (1U << 24U) | (t_rel & 0x00FFFFFFU));
+            AppendU32(grain_bytes, 0U);
+            WriteU32(sblk, snd_pos + 4U, 2U);
+            WriteU32(sblk, snd_pos + 8U, g_off);
+        }
+
+        sblk.insert(sblk.end(), grain_bytes.begin(), grain_bytes.end());
+        const auto samp_table_off = static_cast<std::uint32_t>(sblk.size());
+        sblk.insert(sblk.end(), tone_bytes.begin(), tone_bytes.end());
+
+        std::uint32_t name_tbl_off = 0U;
+        std::uint32_t name_tbl_end = 0U;
+        if (include_name_table)
+        {
+            name_tbl_off = static_cast<std::uint32_t>(sblk.size());
+            AppendU32(sblk, 0U);
+            AppendU32(sblk, 0U);
+            AppendU32(sblk, 16U);
+            AppendU32(sblk, 0U);
+            sblk.resize(sblk.size() + 20U, std::byte{0}); // empty slot
+            for (std::size_t i = 0U; i < cues.size(); ++i)
+            {
+                const std::size_t rec = sblk.size();
+                sblk.resize(rec + 20U, std::byte{0});
+                const std::size_t nlen = std::min<std::size_t>(cues[i].name.size(), 16U);
+                for (std::size_t k = 0U; k < nlen; ++k)
+                    sblk[rec + k] = static_cast<std::byte>(cues[i].name[k]);
+                WriteU32(sblk, rec + 16U, static_cast<std::uint32_t>(i));
+            }
+            name_tbl_end = static_cast<std::uint32_t>(sblk.size());
+        }
+
+        WriteU32(sblk, 0x1CU, sound_table_off);
+        WriteU32(sblk, 0x20U, grain_table_off);
+        WriteU32(sblk, 0x34U, samp_table_off);
+        WriteU32(sblk, 0x38U, name_tbl_off);
+        WriteU32(sblk, 0x3CU, name_tbl_end);
+
+        std::vector<std::byte> out;
+        const auto table_bytes = static_cast<std::uint32_t>(sblk.size());
+        const auto payload_bytes = static_cast<std::uint32_t>(payload.size());
+        out.reserve(24U + table_bytes + payload_bytes);
+        AppendU32(out, 3U);
+        AppendU32(out, 2U);
+        AppendU32(out, 24U);
+        AppendU32(out, table_bytes);
+        AppendU32(out, 24U + table_bytes);
+        AppendU32(out, payload_bytes);
+        out.insert(out.end(), sblk.begin(), sblk.end());
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+
+    auto make_raw_bnk = [](const std::vector<std::byte>& payload) {
+        std::vector<std::byte> out;
+        constexpr std::uint32_t kTableBytes = 16U;
+        out.reserve(24U + kTableBytes + payload.size());
+        AppendU32(out, 3U);
+        AppendU32(out, 2U);
+        AppendU32(out, 24U);
+        AppendU32(out, kTableBytes);
+        AppendU32(out, 24U + kTableBytes);
+        AppendU32(out, static_cast<std::uint32_t>(payload.size()));
+        AppendText(out, "SBNK");
+        AppendU32(out, 3U);
+        AppendU32(out, 12U);
+        AppendU32(out, 0U);
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+
+    // 1. Named SBlk v3 banks across LEVEL, FRONTEND, and ZMEDIA with strict VOX isolation.
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-combat-bnk-cues-test-" + std::to_string(nonce));
+    std::error_code fs_err;
+    std::filesystem::remove_all(root, fs_err);
+    const bool tree_ok = MakeValidTree(root);
+    std::filesystem::create_directories(root / "GAMEDATA" / "TORONTO1", fs_err);
+    std::filesystem::create_directories(root / "GAMEDATA" / "VOXONLY", fs_err);
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", fs_err);
+
+    const auto environ_bnk = make_sblk_bnk({
+        {.name = "F_CONCRETE", .adpcm = make_adpcm_blocks(11U, 1U, 3U, 0x4DU)},
+        {.name = "O_BANK_ALARM", .adpcm = make_adpcm_blocks(12U, 2U, 3U, 0x6EU)},
+    });
+    const auto vox_bnk = make_sblk_bnk({
+        {.name = "V_NPC_DETH", .adpcm = make_adpcm_blocks(14U, 1U, 3U, 0x71U)},
+        {.name = "V_NPC_HIT", .adpcm = make_adpcm_blocks(13U, 2U, 4U, 0x39U)},
+        {.name = "G_FAKE_IN_VOX", .adpcm = make_adpcm_blocks(15U, 1U, 3U, 0x55U)},
+    });
+    const auto weps_bnk = make_sblk_bnk({
+        {.name = "V_STRAY_VOICE", .adpcm = make_adpcm_blocks(16U, 1U, 3U, 0x7EU)},
+        {.name = "E_BACKPACK", .adpcm = make_adpcm_blocks(17U, 1U, 3U, 0x22U)},
+        {.name = "F_SNEAK", .adpcm = make_adpcm_blocks(18U, 1U, 3U, 0x33U)},
+        {.name = "G_RIFLE_TEST", .adpcm = make_adpcm_blocks(5U, 1U, 3U, 0x5AU)},
+        {.name = "G_PISTOL_TEST", .adpcm = make_adpcm_blocks(6U, 2U, 3U, 0x3CU)},
+        {.name = "G_RIFLE_RELOAD", .adpcm = make_adpcm_blocks(7U, 1U, 4U, 0x69U)},
+        {.name = "G_RIFLE_DRYFIRE", .adpcm = make_adpcm_blocks(4U, 2U, 4U, 0x2DU)},
+        {.name = "T_FLESH_HIT", .adpcm = make_adpcm_blocks(8U, 3U, 3U, 0x73U)},
+        {.name = "G_GREN_EXP", .adpcm = make_adpcm_blocks(10U, 2U, 3U, 0x48U)},
+    });
+    const auto frontend_shell_bnk = make_sblk_bnk({
+        {.name = "GS_SELECT", .adpcm = make_adpcm_blocks(9U, 1U, 3U, 0x51U)},
+    });
+    const auto frontend_unnamed_bnk = make_sblk_bnk(
+        {{.name = "UNUSED", .adpcm = make_adpcm_blocks(19U, 1U, 3U, 0x5FU)}}, false);
+    const auto zmedia_shell_bnk = make_sblk_bnk({
+        {.name = "GS_SELECT", .adpcm = make_adpcm_blocks(21U, 2U, 3U, 0x41U)},
+        {.name = "GS_OBJTIV_DONE", .adpcm = make_adpcm_blocks(20U, 1U, 4U, 0x64U)},
+    });
+
+    // Deliberately order ENVIRON.BNK and VOX.BNK before WEPS.BNK inside SND.HOG.
+    const auto toronto_snd_hog = MakeHog({
+        HogMember{.name = "ENVIRON.BNK", .payload = environ_bnk},
+        HogMember{.name = "VOX.BNK", .payload = vox_bnk},
+        HogMember{.name = "WEPS.BNK", .payload = weps_bnk},
+    });
+    const auto frontend_snd_hog = MakeHog({
+        HogMember{.name = "FRONTEND.BNK", .payload = frontend_unnamed_bnk},
+        HogMember{.name = "SHELL.BNK", .payload = frontend_shell_bnk},
+    });
+    const auto zmedia_snd_hog = MakeHog({
+        HogMember{.name = "SHELL.BNK", .payload = zmedia_shell_bnk},
+    });
+    const auto vox_only_snd_hog = MakeHog({
+        HogMember{.name = "VOX.BNK", .payload = vox_bnk},
+        HogMember{.name = "VOX_RAW.BNK",
+            .payload = make_raw_bnk(make_adpcm_blocks(22U, 1U, 3U, 0x5AU))},
+    });
+
+    const bool wrote =
+        tree_ok && !fs_err &&
+        WriteBytes(root / "GAMEDATA" / "TORONTO1" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "TORONTO1" / "SND.HOG", toronto_snd_hog) &&
+        WriteBytes(root / "GAMEDATA" / "VOXONLY" / "DATA.POP", MakePop()) &&
+        WriteBytes(root / "GAMEDATA" / "VOXONLY" / "SND.HOG", vox_only_snd_hog) &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "SND.HOG", frontend_snd_hog) &&
+        WriteBytes(root / "ZMEDIA" / "SND.HOG", zmedia_snd_hog);
+    Check(wrote, "combat SBlk v3 sound bank test fixture written");
+    if (wrote)
+    {
+        auto svc = omega::content::GameDataService::Open({.root = root});
+        Check(svc.has_value(), "combat SBlk v3 sound bank service opens");
+        if (svc)
+        {
+            const auto cues = svc->LoadLevelCombatSoundBankCues("TORONTO1");
+            Check(cues.has_value(), "LoadLevelCombatSoundBankCues succeeds for TORONTO1");
+            if (cues)
+            {
+                Check(cues->primary_fire_clip.has_value() &&
+                          cues->primary_fire_clip->samples.size() == 5U * 28U &&
+                          cues->primary_fire_cue_name == "G_RIFLE_TEST",
+                    "LoadLevelCombatSoundBankCues binds WEPS.BNK G_RIFLE_TEST ahead of ENVIRON/VOX");
+                Check(cues->sidearm_fire_clip.has_value() &&
+                          cues->sidearm_fire_clip->samples.size() == 6U * 28U &&
+                          cues->sidearm_fire_cue_name == "G_PISTOL_TEST" &&
+                          *cues->sidearm_fire_clip != *cues->primary_fire_clip,
+                    "LoadLevelCombatSoundBankCues binds distinct WEPS.BNK G_PISTOL_TEST sidearm cue");
+                Check(cues->reload_clip.has_value() &&
+                          cues->reload_clip->samples.size() == 7U * 28U &&
+                          cues->dry_fire_clip.has_value() &&
+                          cues->dry_fire_clip->samples.size() == 4U * 28U &&
+                          cues->hit_clip.has_value() &&
+                          cues->hit_clip->samples.size() == 8U * 28U &&
+                          cues->explosion_clip.has_value() &&
+                          cues->explosion_clip->samples.size() == 10U * 28U,
+                    "LoadLevelCombatSoundBankCues binds reload, dryfire, flesh hit, and grenade explosion without E_BACKPACK hijacking");
+                Check(cues->footstep_clip.has_value() &&
+                          cues->footstep_clip->samples.size() == 11U * 28U &&
+                          cues->alert_clip.has_value() &&
+                          cues->alert_clip->samples.size() == 12U * 28U,
+                    "LoadLevelCombatSoundBankCues binds ENVIRON.BNK F_CONCRETE and O_BANK_ALARM without F_SNEAK hijacking");
+                Check(cues->ui_select_clip.has_value() &&
+                          cues->ui_select_clip->samples.size() == 9U * 28U &&
+                          cues->objective_clip.has_value() &&
+                          cues->objective_clip->samples.size() == 20U * 28U,
+                    "LoadLevelCombatSoundBankCues fills SHELL.BNK ui_select from FRONTEND and objective from ZMEDIA");
+                Check(cues->npc_death_clip.has_value() &&
+                          cues->npc_death_clip->samples.size() == 14U * 28U &&
+                          cues->npc_hit_clip.has_value() &&
+                          cues->npc_hit_clip->samples.size() == 13U * 28U,
+                    "LoadLevelCombatSoundBankCues binds VOX.BNK V_NPC_DETH and V_NPC_HIT into NPC vocal slots");
+            }
+
+            // Strict VOX isolation: VOXONLY has only VOX.BNK + VOX_RAW.BNK at level scope.
+            const auto vox_only = svc->LoadLevelCombatSoundBankCues("VOXONLY");
+            Check(vox_only.has_value(), "LoadLevelCombatSoundBankCues succeeds for VOXONLY");
+            if (vox_only)
+            {
+                Check(!vox_only->primary_fire_clip.has_value() &&
+                          !vox_only->sidearm_fire_clip.has_value() &&
+                          !vox_only->reload_clip.has_value() &&
+                          !vox_only->dry_fire_clip.has_value() &&
+                          !vox_only->hit_clip.has_value() &&
+                          !vox_only->footstep_clip.has_value() &&
+                          !vox_only->alert_clip.has_value() &&
+                          !vox_only->explosion_clip.has_value() &&
+                          vox_only->primary_fire_cue_name.empty() &&
+                          vox_only->sidearm_fire_cue_name.empty(),
+                    "VOX.BNK and V_* cues never leak into weapon, impact, footstep, alert, or explosion slots");
+                Check(vox_only->npc_death_clip.has_value() &&
+                          vox_only->npc_death_clip->samples.size() == 14U * 28U &&
+                          vox_only->npc_hit_clip.has_value() &&
+                          vox_only->npc_hit_clip->samples.size() == 13U * 28U &&
+                          vox_only->ui_select_clip.has_value() &&
+                          vox_only->objective_clip.has_value(),
+                    "VOXONLY still populates NPC vocal slots and FRONTEND/ZMEDIA SHELL cues");
+            }
+
+            CheckError(svc->LoadLevelCombatSoundBankCues("../TORONTO1"),
+                omega::content::GameDataErrorCode::InvalidLevelCode,
+                "LoadLevelCombatSoundBankCues rejects invalid level codes");
+
+            omega::content::GameDataService moved_svc = std::move(*svc);
+            (void)moved_svc;
+            CheckError(svc->LoadLevelCombatSoundBankCues("TORONTO1"),
+                omega::content::GameDataErrorCode::ForeignService,
+                "moved-from service LoadLevelCombatSoundBankCues fails with ForeignService");
+        }
+    }
+    std::filesystem::remove_all(root, fs_err);
+
+    // 2. Raw non-SBlk fallback and WEPS-before-VOX ordering in LoadLevelSoundBankCues.
+    const auto raw_root = std::filesystem::temp_directory_path() /
+        ("openomega-raw-bnk-fallback-test-" + std::to_string(nonce));
+    std::filesystem::remove_all(raw_root, fs_err);
+    const bool raw_tree_ok = MakeValidTree(raw_root);
+    std::filesystem::create_directories(raw_root / "GAMEDATA" / "RAWLVL", fs_err);
+    std::filesystem::create_directories(raw_root / "GAMEDATA" / "RAWVOX", fs_err);
+    std::filesystem::create_directories(raw_root / "GAMEDATA" / "NOBNK", fs_err);
+
+    std::vector<std::byte> raw_weps_payload = make_adpcm_blocks(5U, 1U, 3U, 0x5AU);
+    const auto raw_weps_second = make_adpcm_blocks(14U, 2U, 3U, 0x3CU);
+    raw_weps_payload.insert(
+        raw_weps_payload.end(), raw_weps_second.begin(), raw_weps_second.end());
+    const auto raw_weps_bnk = make_raw_bnk(raw_weps_payload);
+    const auto raw_vox_bnk = make_raw_bnk(make_adpcm_blocks(28U, 1U, 4U, 0x71U));
+
+    const bool raw_wrote =
+        raw_tree_ok && !fs_err &&
+        WriteBytes(raw_root / "GAMEDATA" / "RAWLVL" / "DATA.POP", MakePop()) &&
+        WriteBytes(raw_root / "GAMEDATA" / "RAWLVL" / "SND.HOG",
+            MakeHog({
+                HogMember{.name = "ENVIRON.BNK",
+                    .payload = make_raw_bnk(make_adpcm_blocks(20U, 2U, 4U, 0x44U))},
+                HogMember{.name = "VOX.BNK", .payload = raw_vox_bnk},
+                HogMember{.name = "WEPS.BNK", .payload = raw_weps_bnk},
+            })) &&
+        WriteBytes(raw_root / "GAMEDATA" / "RAWVOX" / "DATA.POP", MakePop()) &&
+        WriteBytes(raw_root / "GAMEDATA" / "RAWVOX" / "SND.HOG",
+            MakeHog({HogMember{.name = "VOX.BNK", .payload = raw_vox_bnk}})) &&
+        WriteBytes(raw_root / "GAMEDATA" / "NOBNK" / "DATA.POP", MakePop());
+    Check(raw_wrote, "raw non-SBlk fallback sound bank fixture written");
+    if (raw_wrote)
+    {
+        auto raw_svc = omega::content::GameDataService::Open({.root = raw_root});
+        Check(raw_svc.has_value(), "raw non-SBlk fallback service opens");
+        if (raw_svc)
+        {
+            const auto raw_cues = raw_svc->LoadLevelCombatSoundBankCues("RAWLVL");
+            Check(raw_cues.has_value() && raw_cues->primary_fire_clip.has_value() &&
+                      raw_cues->primary_fire_clip->samples.size() == 5U * 28U &&
+                      raw_cues->sidearm_fire_clip.has_value() &&
+                      raw_cues->sidearm_fire_clip->samples.size() == 14U * 28U &&
+                      raw_cues->footstep_clip.has_value() &&
+                      raw_cues->footstep_clip->samples.size() == 20U * 28U &&
+                      raw_cues->primary_fire_cue_name.empty() &&
+                      raw_cues->sidearm_fire_cue_name.empty() &&
+                      !raw_cues->npc_death_clip.has_value() &&
+                      !raw_cues->npc_hit_clip.has_value(),
+                "LoadLevelCombatSoundBankCues falls back cleanly to non-VOX raw ADPCM banks when no SBlk name table exists");
+
+            const auto raw_vox_only = raw_svc->LoadLevelCombatSoundBankCues("RAWVOX");
+            Check(raw_vox_only.has_value() &&
+                      *raw_vox_only == omega::content::LevelCombatAudioBankCues{},
+                "raw non-SBlk VOX.BNK never leaks into combat sound bank fallback");
+
+            const auto empty_cues = raw_svc->LoadLevelCombatSoundBankCues("NOBNK");
+            Check(empty_cues.has_value() &&
+                      *empty_cues == omega::content::LevelCombatAudioBankCues{},
+                "LoadLevelCombatSoundBankCues returns empty struct cleanly when no .BNK exists");
+
+            const auto ordered_cues = raw_svc->LoadLevelSoundBankCues("RAWLVL", 4U);
+            Check(ordered_cues.has_value() && ordered_cues->size() >= 2U &&
+                      (*ordered_cues)[0].samples.size() == 5U * 28U &&
+                      (*ordered_cues)[1].samples.size() == 14U * 28U,
+                "LoadLevelSoundBankCues ranks WEPS.BNK ahead of ENVIRON.BNK and VOX.BNK");
+        }
+    }
+    std::filesystem::remove_all(raw_root, fs_err);
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -7104,6 +7455,7 @@ int GameDataServiceFailureCount()
     RunWave52MovieSubtitleTests(nonce);
     RunWave53ExtendedRetailUiScreenTests(nonce);
     RunWave54ExtendedGuiFactoriesTests(nonce);
+    RunCombatSoundBankCuesTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

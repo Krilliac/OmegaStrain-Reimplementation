@@ -333,6 +333,16 @@ struct OmegaAppTestAccess final
             : 0U;
     }
 
+    [[nodiscard]] static std::string SandboxCombatPrimaryFireCueName(const OmegaApp& app)
+    {
+        if (!app.diagnostic_scene_presentation_ ||
+            !app.diagnostic_scene_presentation_->sandbox)
+        {
+            return {};
+        }
+        return app.diagnostic_scene_presentation_->sandbox->combat_primary_fire_cue_name;
+    }
+
     static void LoadSandboxMovieSubtitlesForStem(
         OmegaApp& app, const std::string_view stem) noexcept
     {
@@ -3802,12 +3812,13 @@ void TestStealthAuditoryAlertAndThrowableBallistics(
         Check(after_npc1_step &&
                   after_npc1_step->npc_count == 2U &&
                   after_npc1_step->alive_npc_count == 1U &&
-                  live_handle != npc_handle_before &&
+                  npc_handle_before.valid() &&
+                  live_handle.valid() &&
                   neut_handle.valid() &&
                   saw_distinct_npc_meshes &&
                   after_npc1_step->actor_skin_uploads >= uploads_before + 2U &&
                   Access::HostMeshSnapshot(app).resident_slots == expected_slots,
-            "neutralizing NPC 0 gives it a distinct Band-3 slate mesh while living NPC 1 keeps animating Band-1/2 mesh with 0 leaks");
+            "neutralizing NPC 0 gives it a distinct Band-3 slate mesh while living NPC 1 keeps animating Band-1/2 mesh in-place with 0 leaks");
     }
 
     Access::ReleaseDiagnosticScene(app);
@@ -15326,6 +15337,314 @@ void TestWave64SandboxCrouchCueAndExactClipBudget(
                   gpu_initial.textures.resident_slots,
         "Wave 64 --3d-sandbox tears down with 0 GPU mesh/texture/caption leaks");
 }
+
+struct SyntheticSandboxSblkCueDef final
+{
+    std::string_view name;
+    std::size_t block_count = 5U;
+    std::uint8_t predictor = 1U;
+    std::uint8_t shift = 3U;
+    std::uint8_t nibble_pair = 0x5AU;
+};
+
+[[nodiscard]] std::vector<std::byte> MakeSyntheticSandboxSblkV3Bnk(
+    const std::span<const SyntheticSandboxSblkCueDef> cues)
+{
+    std::vector<std::byte> payload;
+    std::vector<std::uint32_t> adpcm_offsets(cues.size(), 0U);
+    for (std::size_t i = 0U; i < cues.size(); ++i)
+    {
+        adpcm_offsets[i] = static_cast<std::uint32_t>(payload.size());
+        const auto& c = cues[i];
+        const auto header_byte =
+            static_cast<std::byte>(((c.predictor & 0x0FU) << 4U) | (c.shift & 0x0FU));
+        for (std::size_t b = 0U; b < c.block_count; ++b)
+        {
+            payload.push_back(header_byte);
+            payload.push_back(static_cast<std::byte>((b + 1U == c.block_count) ? 0x01U : 0x00U));
+            for (std::size_t k = 0U; k < 14U; ++k)
+                payload.push_back(static_cast<std::byte>(c.nibble_pair));
+        }
+    }
+
+    std::vector<std::byte> sblk(0x40U, std::byte{0U});
+    sblk[0U] = std::byte{'S'};
+    sblk[1U] = std::byte{'B'};
+    sblk[2U] = std::byte{'l'};
+    sblk[3U] = std::byte{'k'};
+    WriteFixtureU32(sblk, 4U, 3U);
+    WriteFixtureU32(sblk, 8U, 0x40U);
+    WriteFixtureU16(sblk, 0x16U, static_cast<std::uint16_t>(cues.size()));
+
+    const auto sound_table_off = static_cast<std::uint32_t>(sblk.size());
+    sblk.resize(sblk.size() + cues.size() * 12U, std::byte{0U});
+
+    const auto grain_table_off = static_cast<std::uint32_t>(sblk.size());
+    std::vector<std::byte> grain_bytes;
+    std::vector<std::byte> tone_bytes;
+    for (std::size_t i = 0U; i < cues.size(); ++i)
+    {
+        const auto g_off = static_cast<std::uint32_t>(grain_bytes.size());
+        const auto tone_rel = static_cast<std::uint32_t>(tone_bytes.size());
+        const std::size_t tbase = tone_bytes.size();
+        tone_bytes.resize(tbase + 24U, std::byte{0U});
+        WriteFixtureU32(tone_bytes, tbase + 16U, adpcm_offsets[i]);
+        AppendIsoU32(grain_bytes, (1U << 24U) | (tone_rel & 0x00FFFFFFU));
+        AppendIsoU32(grain_bytes, 0U);
+        const std::size_t snd_pos = sound_table_off + i * 12U;
+        WriteFixtureU32(sblk, snd_pos + 4U, 1U);
+        WriteFixtureU32(sblk, snd_pos + 8U, g_off);
+    }
+
+    sblk.insert(sblk.end(), grain_bytes.begin(), grain_bytes.end());
+    const auto samp_table_off = static_cast<std::uint32_t>(sblk.size());
+    sblk.insert(sblk.end(), tone_bytes.begin(), tone_bytes.end());
+
+    const auto name_tbl_off = static_cast<std::uint32_t>(sblk.size());
+    AppendIsoU32(sblk, 0U);
+    AppendIsoU32(sblk, 0U);
+    AppendIsoU32(sblk, 16U);
+    AppendIsoU32(sblk, 0U);
+    for (std::size_t i = 0U; i < cues.size(); ++i)
+    {
+        const std::size_t rec_pos = sblk.size();
+        sblk.resize(rec_pos + 20U, std::byte{0U});
+        const std::size_t copy_len = std::min<std::size_t>(cues[i].name.size(), 16U);
+        for (std::size_t k = 0U; k < copy_len; ++k)
+            sblk[rec_pos + k] = static_cast<std::byte>(cues[i].name[k]);
+        WriteFixtureU32(sblk, rec_pos + 16U, static_cast<std::uint32_t>(i));
+    }
+    const auto name_tbl_end = static_cast<std::uint32_t>(sblk.size());
+
+    WriteFixtureU32(sblk, 0x1CU, sound_table_off);
+    WriteFixtureU32(sblk, 0x20U, grain_table_off);
+    WriteFixtureU32(sblk, 0x34U, samp_table_off);
+    WriteFixtureU32(sblk, 0x38U, name_tbl_off);
+    WriteFixtureU32(sblk, 0x3CU, name_tbl_end);
+
+    const auto table_bytes = static_cast<std::uint32_t>(sblk.size());
+    const auto payload_bytes = static_cast<std::uint32_t>(payload.size());
+    std::vector<std::byte> bnk;
+    bnk.reserve(24U + table_bytes + payload_bytes + 32U);
+    AppendIsoU32(bnk, 3U);
+    AppendIsoU32(bnk, 2U);
+    AppendIsoU32(bnk, 24U);
+    AppendIsoU32(bnk, table_bytes);
+    AppendIsoU32(bnk, 24U + table_bytes);
+    AppendIsoU32(bnk, payload_bytes);
+    bnk.insert(bnk.end(), sblk.begin(), sblk.end());
+    bnk.insert(bnk.end(), payload.begin(), payload.end());
+    bnk.resize(bnk.size() + 32U, std::byte{0U});
+    return bnk;
+}
+
+void TestWave66SandboxSblkCombatBnkAudioAndBvhNpcLos(
+    const omega::runtime::RuntimeSettings& settings)
+{
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path work_dir =
+        std::filesystem::temp_directory_path() /
+        ("omega-w66-sandbox-bnk-" + std::to_string(stamp));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(work_dir, dir_ec);
+    Check(!dir_ec, "Wave 66 sandbox SBlk .BNK temp directory creates cleanly");
+    if (dir_ec)
+        return;
+
+    const std::vector<std::byte> col_floor = MakeIsoWalkableFloorCol(40.0F, 0.0F);
+    const std::vector<std::byte> vum_visual = MakeIsoVumWithVisualGeometry("WALL.TDX");
+    const std::array<IsoHogMember, 2U> cell_members{
+        IsoHogMember{.name = "CELLA.VUM", .payload = vum_visual},
+        IsoHogMember{.name = "FLOOR.COL", .payload = col_floor},
+    };
+    const std::vector<std::byte> cell_hog = MakeIsoMultiMemberHog(cell_members, 11U);
+    const std::array<IsoHogMember, 1U> data_members{
+        IsoHogMember{.name = "CELLA.HOG", .payload = cell_hog},
+    };
+    const std::vector<std::byte> data_hog = MakeIsoMultiMemberHog(data_members);
+
+    // POP with 2 NPC records: 0x0801 player start (must be skipped from hostile NPCs) + 1 hostile guard.
+    std::vector<std::byte> pop_bytes;
+    AppendIsoU32(pop_bytes, 70U);
+    AppendIsoText(pop_bytes, "TER:");
+    AppendIsoU32(pop_bytes, 1U);
+    AppendIsoU32(pop_bytes, 4U);
+    AppendIsoU32(pop_bytes, 10U);
+    AppendIsoText(pop_bytes, "CELLA.VUM");
+    pop_bytes.push_back(std::byte{0U});
+    while ((pop_bytes.size() % 4U) != 0U)
+        pop_bytes.push_back(std::byte{0U});
+    AppendIsoText(pop_bytes, "GOB:");
+    AppendIsoText(pop_bytes, "NPC:");
+    AppendIsoU32(pop_bytes, 2U);
+    auto append_pop_npc = [&](const std::uint32_t id, const std::string_view model,
+                              const float x, const float y) {
+        const std::size_t rec_start = pop_bytes.size();
+        AppendIsoU32(pop_bytes, 12U);
+        AppendIsoU32(pop_bytes, id);
+        AppendIsoText(pop_bytes, model);
+        pop_bytes.push_back(std::byte{0U});
+        while (((pop_bytes.size() - rec_start) % 4U) != 0U)
+            pop_bytes.push_back(std::byte{0U});
+        AppendIsoU32(pop_bytes, 0xFFFFFF00U);
+        AppendIsoU32(pop_bytes, 200U);
+        AppendIsoU32(pop_bytes, 100U);
+        AppendIsoF32(pop_bytes, x);
+        AppendIsoF32(pop_bytes, y);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoF32(pop_bytes, 1.0F);
+    };
+    append_pop_npc(0x0801U, "pc_start.mdl", 10.0F, 10.0F);
+    append_pop_npc(0x1001U, "guard_a.mdl", 12.0F, 24.0F);
+    AppendIsoText(pop_bytes, "WPN:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "NOD:");
+    AppendIsoU32(pop_bytes, 2U);
+    auto append_nod = [&](const std::uint32_t id, const float x, const float y,
+                          const std::uint32_t neighbor, const std::uint32_t weight) {
+        AppendIsoU32(pop_bytes, 12U);
+        AppendIsoU32(pop_bytes, id);
+        AppendIsoU32(pop_bytes, 0U);
+        AppendIsoU32(pop_bytes, 0U);
+        AppendIsoF32(pop_bytes, x);
+        AppendIsoF32(pop_bytes, y);
+        AppendIsoF32(pop_bytes, 0.0F);
+        for (int i = 0; i < 6; ++i)
+            AppendIsoF32(pop_bytes, 0.0F);
+        AppendIsoU32(pop_bytes, 1U);
+        AppendIsoU32(pop_bytes, neighbor);
+        AppendIsoU32(pop_bytes, weight);
+    };
+    append_nod(100U, 1.0F, 2.0F, 1U, 50U);
+    append_nod(101U, 10.0F, 20.0F, 0U, 75U);
+    AppendIsoText(pop_bytes, "GEN:");
+    AppendIsoU32(pop_bytes, 0U);
+    AppendIsoText(pop_bytes, "BOX:");
+    AppendIsoU32(pop_bytes, 1U);
+
+    const std::vector<std::byte> tdx_8x8 = MakeIsoDirect24Tdx8x8();
+    const std::array<IsoHogMember, 1U> tex_members{
+        IsoHogMember{.name = "WALL.TDX", .payload = tdx_8x8},
+    };
+    const std::vector<std::byte> tex_hog = MakeIsoMultiMemberHog(tex_members);
+    const std::vector<std::byte> maptex_hog = MakeIsoMultiMemberHog({});
+
+    const std::array<SyntheticSandboxSblkCueDef, 4U> sblk_cues{{
+        {.name = "G_RIFLE_TEST", .block_count = 5U, .predictor = 1U, .shift = 3U, .nibble_pair = 0x5AU},
+        {.name = "G_PISTOL_TEST", .block_count = 6U, .predictor = 2U, .shift = 3U, .nibble_pair = 0x3CU},
+        {.name = "G_RIFLE_RELOAD", .block_count = 7U, .predictor = 1U, .shift = 4U, .nibble_pair = 0x69U},
+        {.name = "T_FLESH_HIT", .block_count = 5U, .predictor = 3U, .shift = 3U, .nibble_pair = 0x73U},
+    }};
+    const std::vector<std::byte> weps_bnk = MakeSyntheticSandboxSblkV3Bnk(sblk_cues);
+
+    const std::array<IsoHogMember, 2U> sfx_members{
+        IsoHogMember{.name = "VOICE01.VAG", .payload = MakeIsoSyntheticVag(0x00U, 0x31U)},
+        IsoHogMember{.name = "VOICE02.VAG", .payload = MakeIsoSyntheticVag(0x02U, 0x52U)},
+    };
+    const std::vector<std::byte> sfx_hog = MakeIsoMultiMemberHog(sfx_members);
+
+    SyntheticIsoDir iso_root{
+        .name = "",
+        .files = {
+            SyntheticIsoFile{
+                .name = "SYSTEM.CNF",
+                .payload = IsoBytes(
+                    "BOOT2 = cdrom0:\\SCUS_972.64;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n"),
+            },
+            SyntheticIsoFile{
+                .name = "SCUS_972.64",
+                .payload = IsoBytes("synthetic boot placeholder"),
+            },
+        },
+        .subdirs = {
+            SyntheticIsoDir{
+                .name = "GAMEDATA",
+                .files = {},
+                .subdirs = {
+                    SyntheticIsoDir{
+                        .name = "SYNSBX01",
+                        .files = {
+                            SyntheticIsoFile{.name = "DATA.POP", .payload = pop_bytes},
+                            SyntheticIsoFile{.name = "DATA.HOG", .payload = data_hog},
+                            SyntheticIsoFile{.name = "TEX.HOG", .payload = tex_hog},
+                            SyntheticIsoFile{.name = "MAPTEX.HOG", .payload = maptex_hog},
+                            SyntheticIsoFile{.name = "SFX.HOG", .payload = sfx_hog},
+                            SyntheticIsoFile{.name = "WEPS.BNK", .payload = weps_bnk},
+                        },
+                        .subdirs = {},
+                    },
+                },
+            },
+        },
+    };
+
+    const std::filesystem::path iso_path = work_dir / "synthetic_synsbx01.iso";
+    const std::vector<std::byte> iso_bytes = BuildSyntheticIso9660Image(iso_root);
+    Check(WriteFixtureBytes(iso_path, iso_bytes),
+        "Wave 66 synthetic ISO9660 with WEPS.BNK + SFX.HOG writes cleanly");
+
+    omega::runtime::LaunchOptions start_opts{};
+    start_opts.data_root = iso_path;
+    start_opts.level_code = "SYNSBX01";
+    auto started = omega::runtime::StartContent(start_opts);
+    auto cfg = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && cfg.has_value(),
+        "Wave 66 synthetic ISO mounts SYNSBX01 and config parses cleanly");
+    if (started && cfg)
+    {
+        auto created = Access::CreateSandbox(std::move(*cfg), settings,
+            std::move(*started), false,
+            omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics);
+        Check(created.has_value(),
+            "Wave 66 --3d-sandbox boots live from synthetic ISO with SBlk v3 WEPS.BNK");
+        if (created)
+        {
+            auto app = std::move(*created);
+            const auto gpu_before = Access::HostGpuSnapshot(app);
+            const auto snap = app.sandbox_3d_snapshot();
+            const auto clip_counts = Access::SandboxAudioClipCounts(app);
+            Check(snap.has_value() &&
+                      snap->uses_loaded_level_geometry &&
+                      snap->uses_loaded_level_audio &&
+                      snap->loaded_level_audio_clip_count == 3U &&
+                      Access::SandboxCombatPrimaryFireCueName(app) == "G_RIFLE_TEST" &&
+                      clip_counts.first == 6U &&
+                      clip_counts.second == 9U,
+                "Wave 66 --3d-sandbox prefers SBlk v3 WEPS.BNK gunfire/reload/hit over .VAG while preserving exact 6/9 clip budget");
+            Check(snap.has_value() &&
+                      snap->provisional_pop_npc_spawn_count == 2U &&
+                      snap->active_pop_npc_count == 1U,
+                "Wave 66 --3d-sandbox excludes 0x0801 player-start NPC from hostile POP NPC spawning");
+
+            constexpr float kDt = 1.0F / 60.0F;
+            Check(app.StepSandbox3D({.fire_held = true}, kDt).has_value() &&
+                      app.StepSandbox3D({}, kDt).has_value() &&
+                      app.StepSandbox3D({}, kDt).has_value(),
+                "Wave 66 --3d-sandbox fires WEPS.BNK cue and steps BVH NPC LOS cleanly");
+            const auto after_fire = app.sandbox_3d_snapshot();
+            Check(after_fire.has_value() && snap.has_value() &&
+                      after_fire->player_shots_fired >= 1U &&
+                      after_fire->audio_voices_triggered > snap->audio_voices_triggered &&
+                      after_fire->audio_nonzero_samples > 0U,
+                "Wave 66 --3d-sandbox mixes nonzero audio from SBlk v3 primary fire cue");
+
+            Access::ReleaseDiagnosticScene(app);
+            const auto gpu_after = Access::HostGpuSnapshot(app);
+            Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                      Access::HostMeshSnapshot(app).reserved_slots == 0U &&
+                      gpu_after.textures.resident_slots + 2U ==
+                          gpu_before.textures.resident_slots,
+                "Wave 66 --3d-sandbox tears down with 0 GPU mesh or texture leaks");
+        }
+    }
+
+    std::filesystem::remove_all(work_dir, dir_ec);
+    Check(!dir_ec, "Wave 66 sandbox SBlk .BNK temp directory cleans up");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -15404,6 +15723,7 @@ int main(int argc, char** argv)
     TestWave62SandboxBindPoseCrouchGuardAndHudParity(settings);
     TestWave63SandboxWeaponAudioDryFireAndCoopPoseParity(settings);
     TestWave64SandboxCrouchCueAndExactClipBudget(settings);
+    TestWave66SandboxSblkCombatBnkAudioAndBvhNpcLos(settings);
 
     if (failures != 0)
     {

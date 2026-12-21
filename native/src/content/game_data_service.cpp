@@ -9199,38 +9199,112 @@ GameDataService::LoadLevelWeaponCurves(
     }
 }
 
-std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
-GameDataService::LoadLevelSoundBankCues(
-    const std::string_view level_code, const std::size_t max_cues) const
+namespace
 {
-    if (!impl_)
-    {
-        return std::unexpected(
-            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
-    }
-    const auto normalized_level = NormalizeLevelCode(level_code);
-    if (!normalized_level)
-        return std::unexpected(normalized_level.error());
-    if (max_cues == 0U)
-        return std::vector<asset::MonoPcm16IR>{};
+enum class BnkBankRole : std::uint8_t
+{
+    Weapons = 0U,
+    Shell = 1U,
+    Other = 2U,
+    Environ = 3U,
+    Vox = 4U,
+};
 
+struct ScopedBnkRef
+{
+    std::string vfs_path;
+    std::uint64_t offset = 0U;
+    std::uint64_t size = 0U;
+    std::string stem;
+    std::uint8_t scope_rank = 0U;
+    BnkBankRole role = BnkBankRole::Other;
+};
+
+[[nodiscard]] std::string BnkToUpperAscii(const std::string_view sv)
+{
+    std::string out;
+    out.reserve(sv.size());
+    for (const char ch : sv)
+    {
+        if (ch >= 'a' && ch <= 'z')
+            out.push_back(static_cast<char>(ch - 'a' + 'A'));
+        else
+            out.push_back(ch);
+    }
+    return out;
+}
+
+void BnkExtractStemAndExt(
+    const std::string_view raw_name, std::string& out_stem, std::string& out_ext)
+{
+    std::string_view base = raw_name;
+    const std::size_t slash = base.find_last_of("/\\");
+    if (slash != std::string_view::npos)
+        base.remove_prefix(slash + 1U);
+    const std::size_t dot = base.find_last_of('.');
+    if (dot == std::string_view::npos)
+    {
+        out_stem = BnkToUpperAscii(base);
+        out_ext.clear();
+    }
+    else
+    {
+        out_stem = BnkToUpperAscii(base.substr(0U, dot));
+        out_ext = BnkToUpperAscii(base.substr(dot));
+    }
+}
+
+[[nodiscard]] BnkBankRole ClassifyBnkBankRole(const std::string_view upper_stem) noexcept
+{
+    if (upper_stem == "VOX" || upper_stem.contains("VOX") ||
+        upper_stem.contains("VOICE") || upper_stem.contains("SPEECH") ||
+        upper_stem.contains("DIALOG"))
+    {
+        return BnkBankRole::Vox;
+    }
+    if (upper_stem == "WEPS" || upper_stem.contains("WEP") || upper_stem.contains("GUN") ||
+        upper_stem.contains("COMBAT") || upper_stem.contains("SFX"))
+    {
+        return BnkBankRole::Weapons;
+    }
+    if (upper_stem == "SHELL" || upper_stem.contains("SHELL") || upper_stem == "UI" ||
+        upper_stem.starts_with("UI_") || upper_stem.ends_with("_UI") ||
+        upper_stem.contains("_UI_") || upper_stem.contains("MENU"))
+    {
+        return BnkBankRole::Shell;
+    }
+    if (upper_stem == "ENVIRON" || upper_stem.contains("ENV") || upper_stem.contains("AMB"))
+        return BnkBankRole::Environ;
+    return BnkBankRole::Other;
+}
+
+[[nodiscard]] bool ShouldSkipNonBnkHogStem(const std::string_view upper_stem) noexcept
+{
+    return upper_stem == "ZMOVIES" || upper_stem == "MUSIC" || upper_stem == "OBJECTS" ||
+           upper_stem == "TEX" || upper_stem == "MAPTEX" ||
+           upper_stem == "MANTEX" || upper_stem == "NPCTEX" || upper_stem == "MORPHTEX" ||
+           upper_stem.starts_with("SNDVAG");
+}
+
+[[nodiscard]] std::int32_t PeakAbsPcm16(const asset::MonoPcm16IR& clip) noexcept
+{
+    std::int32_t peak_abs = 0;
+    for (const std::int16_t s : clip.samples)
+    {
+        const std::int32_t v = static_cast<std::int32_t>(s);
+        const std::int32_t abs_v = v < 0 ? -v : v;
+        if (abs_v > peak_abs)
+            peak_abs = abs_v;
+    }
+    return peak_abs;
+}
+
+[[nodiscard]] std::vector<ScopedBnkRef> DiscoverScopedSoundBanks(
+    const vfs::VirtualFileSystem& files, const std::string_view normalized_level)
+{
     constexpr std::uint32_t kMaxHogDepth = 3U;
     constexpr std::size_t kMaxScopeFiles = 1024U;
     constexpr std::size_t kMaxIndexedMembers = 16'384U;
-    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
-    constexpr std::size_t kHardMaxCues = 64U;
-    constexpr std::size_t kMaxScannedBanks = 24U;
-    constexpr std::size_t kMaxClipsPerBank = 48U;
-    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
-
-    struct BnkRef
-    {
-        std::string vfs_path;
-        std::uint64_t offset = 0U;
-        std::uint64_t size = 0U;
-        std::string stem;
-        std::uint8_t scope_rank = 0U;
-    };
 
     struct VfsReadContext
     {
@@ -9244,39 +9318,7 @@ GameDataService::LoadLevelSoundBankCues(
         return ctx.files->ReadRange(ctx.path, off, out);
     };
 
-    auto to_upper_ascii = [](const std::string_view sv) {
-        std::string out;
-        out.reserve(sv.size());
-        for (const char ch : sv)
-        {
-            if (ch >= 'a' && ch <= 'z')
-                out.push_back(static_cast<char>(ch - 'a' + 'A'));
-            else
-                out.push_back(ch);
-        }
-        return out;
-    };
-
-    auto extract_stem_and_ext = [&](const std::string_view raw_name, std::string& out_stem,
-                                    std::string& out_ext) {
-        std::string_view base = raw_name;
-        const std::size_t slash = base.find_last_of("/\\");
-        if (slash != std::string_view::npos)
-            base.remove_prefix(slash + 1U);
-        const std::size_t dot = base.find_last_of('.');
-        if (dot == std::string_view::npos)
-        {
-            out_stem = to_upper_ascii(base);
-            out_ext.clear();
-        }
-        else
-        {
-            out_stem = to_upper_ascii(base.substr(0U, dot));
-            out_ext = to_upper_ascii(base.substr(dot));
-        }
-    };
-
-    std::vector<BnkRef> bnk_refs;
+    std::vector<ScopedBnkRef> bnk_refs;
     std::size_t total_indexed = 0U;
 
     auto record_member = [&](const std::string& vfs_path, const std::uint64_t off,
@@ -9286,10 +9328,11 @@ GameDataService::LoadLevelSoundBankCues(
             return;
         std::string stem;
         std::string ext;
-        extract_stem_and_ext(name, stem, ext);
+        BnkExtractStemAndExt(name, stem, ext);
         if (ext == ".BNK")
         {
-            bnk_refs.push_back(BnkRef{vfs_path, off, sz, std::move(stem), scope_rank});
+            const BnkBankRole role = ClassifyBnkBankRole(stem);
+            bnk_refs.push_back(ScopedBnkRef{vfs_path, off, sz, std::move(stem), scope_rank, role});
             ++total_indexed;
         }
     };
@@ -9297,7 +9340,8 @@ GameDataService::LoadLevelSoundBankCues(
     auto scan_hog_recursive = [&](auto&& self, VfsReadContext& ctx, const std::uint64_t root_size,
                                   const std::uint64_t base_off, const std::uint64_t span_size,
                                   const std::uint32_t depth,
-                                  const std::uint8_t scope_rank) -> void {
+                                  const std::uint8_t scope_rank,
+                                  const bool top_level_only) -> void {
         if (depth >= kMaxHogDepth || total_indexed >= kMaxIndexedMembers)
             return;
         const archive::HogReadSource read_src{
@@ -9320,16 +9364,24 @@ GameDataService::LoadLevelSoundBankCues(
             const std::uint64_t child_off = base_off + entry.offset;
             std::string estem;
             std::string eext;
-            extract_stem_and_ext(entry.name, estem, eext);
+            BnkExtractStemAndExt(entry.name, estem, eext);
             if (eext == ".HOG")
-                self(self, ctx, root_size, child_off, entry.size, depth + 1U, scope_rank);
+            {
+                if (!top_level_only && !ShouldSkipNonBnkHogStem(estem))
+                {
+                    self(self, ctx, root_size, child_off, entry.size, depth + 1U, scope_rank,
+                         false);
+                }
+            }
             else
+            {
                 record_member(ctx.path, child_off, entry.size, entry.name, scope_rank);
+            }
         }
     };
 
     auto scan_scope = [&](const std::string& scope_prefix, const std::uint8_t scope_rank) {
-        const auto listed = impl_->files.ListFileEntries(scope_prefix, kMaxScopeFiles);
+        const auto listed = files.ListFileEntries(scope_prefix, kMaxScopeFiles);
         if (!listed)
             return;
         for (const vfs::VfsFileEntry& entry : *listed)
@@ -9343,12 +9395,17 @@ GameDataService::LoadLevelSoundBankCues(
             }
             std::string estem;
             std::string eext;
-            extract_stem_and_ext(entry.game_path, estem, eext);
+            BnkExtractStemAndExt(entry.game_path, estem, eext);
             if (eext == ".HOG")
             {
-                VfsReadContext ctx{.files = &impl_->files, .path = entry.game_path};
-                scan_hog_recursive(
-                    scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size, 0U, scope_rank);
+                if (ShouldSkipNonBnkHogStem(estem))
+                    continue;
+                VfsReadContext ctx{.files = &files, .path = entry.game_path};
+                // Inspect DATA.HOG top-level entries for synthetic .BNK fixtures without
+                // recursing into dozens of terrain cell .HOG archives on retail discs.
+                const bool top_level_only = (estem == "DATA");
+                scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
+                    0U, scope_rank, top_level_only);
             }
             else
             {
@@ -9357,42 +9414,431 @@ GameDataService::LoadLevelSoundBankCues(
         }
     };
 
+    scan_scope("GAMEDATA/" + std::string(normalized_level), 0U);
+    scan_scope("GAMEDATA/COMMON", 1U);
+    scan_scope("GAMEDATA/SHARED", 1U);
+    scan_scope("GAMEDATA/FRONTEND", 2U);
+    scan_scope("ZMEDIA", 3U);
+
+    std::sort(bnk_refs.begin(), bnk_refs.end(), [&](const ScopedBnkRef& a, const ScopedBnkRef& b) {
+        if (a.scope_rank != b.scope_rank)
+            return a.scope_rank < b.scope_rank;
+        if (a.role != b.role)
+            return static_cast<std::uint8_t>(a.role) < static_cast<std::uint8_t>(b.role);
+        const bool a_lvl =
+            a.stem == normalized_level || a.stem.find(normalized_level) != std::string::npos;
+        const bool b_lvl =
+            b.stem == normalized_level || b.stem.find(normalized_level) != std::string::npos;
+        if (a_lvl != b_lvl)
+            return a_lvl;
+        if (a.stem != b.stem)
+            return a.stem < b.stem;
+        if (a.vfs_path != b.vfs_path)
+            return a.vfs_path < b.vfs_path;
+        return a.offset < b.offset;
+    });
+
+    return bnk_refs;
+}
+
+enum class CombatCueSlot : std::size_t
+{
+    PrimaryFire = 0U,
+    SidearmFire = 1U,
+    Reload = 2U,
+    DryFire = 3U,
+    Hit = 4U,
+    Footstep = 5U,
+    UiSelect = 6U,
+    Objective = 7U,
+    Alert = 8U,
+    Explosion = 9U,
+    NpcDeath = 10U,
+    NpcHit = 11U,
+    Count = 12U,
+};
+
+[[nodiscard]] bool IsVocalCueName(const std::string_view upper_name) noexcept
+{
+    return upper_name.starts_with("V_") || upper_name.starts_with("VOX_") ||
+           upper_name.contains("VOICE") || upper_name.contains("SCREAM") ||
+           upper_name.contains("SPEECH");
+}
+
+[[nodiscard]] bool IsNonFirearmWeaponCue(const std::string_view n) noexcept
+{
+    return n.contains("RELOAD") || n.contains("DRY") || n.contains("EMPTY") ||
+           n.contains("CLICK") || n.contains("GREN") || n.contains("EXP") ||
+           n.contains("BLAST") || n.contains("KNIFE") || n.contains("TASER") ||
+           n.contains("STAR") || n.contains("STUN") || n.contains("NECK") ||
+           n.contains("TRAP") || n.contains("TOSS") || n.contains("PLACE") ||
+           n.contains("BOUN") || n.contains("DET") || n.contains("BULLETBY") ||
+           n.contains("SHELL") || n.contains("RICCO") || n.contains("RICHO") ||
+           n.contains("FLAME") || n.contains("CROSSBOW") || n.contains("CLIP");
+}
+
+[[nodiscard]] bool IsSidearmCueName(const std::string_view n) noexcept
+{
+    if (n.contains("SHOT"))
+        return false;
+    return n.contains("PISTOL") || n.contains("HANDGUN") || n.contains("HGUN") ||
+           n.contains("SIDEARM") || n.contains("BARETTA") || n.contains("BERETTA") ||
+           n.contains("92F") || n.contains("93R") || n.contains("1934") ||
+           n.contains("SIGSAUER") || n.contains("P229") || n.contains("COLT45") ||
+           n.contains("GLOCK") || n.contains("DESERT") || n.contains("DEAGLE") ||
+           n.contains("EAGLE") || n.contains("WALTHER") || n.contains("PPK") ||
+           n.contains("MAKAROV") || n.contains("CZ_75") || n.contains("FIVE_SEVEN") ||
+           n.contains("TANFOGLIO") || n.contains("YARYGIN") || n.contains("MAB_PA") ||
+           n.contains("SOCOM") || n.contains("VEKTOR") || n.contains("PSM");
+}
+
+[[nodiscard]] bool IsShotgunCueName(const std::string_view n) noexcept
+{
+    return n.contains("SGUN") || n.contains("SHGUN") || n.contains("SHOTG") ||
+           n.contains("SHOT") || n.contains("SPAS") || n.contains("BENELLI") ||
+           n.contains("WINCHESTER") || n.contains("USAS") || n.contains("CAWS") ||
+           n.contains("PANCOR") || n.contains("SUPER90") || n.contains("STYRKER") ||
+           n.contains("BEANBAG");
+}
+
+[[nodiscard]] bool IsNonExplosionEquipmentCue(const std::string_view n) noexcept
+{
+    return n == "E_BACKPACK" || n == "E_FLASHLIGHT" || n == "E_SCOPE" || n == "E_ZOOM" ||
+           n == "E_TIMER" || n == "E_ACTION" || n == "E_SHUTDOWN" ||
+           n == "E_PLANT_BOMB" || n == "E_DISARM_BOMB" || n == "E_TRIGGER_BOMB" ||
+           n.starts_with("E_WEP_") || n.starts_with("E_TAKE_") || n.starts_with("E_IR_") ||
+           n.starts_with("E_RECEIVE_") || n.starts_with("E_THERMAL_");
+}
+
+[[nodiscard]] int ScoreCombatCueSlot(const CombatCueSlot slot, const std::string_view upper_name,
+    const BnkBankRole bank_role) noexcept
+{
+    const bool vocal_name = IsVocalCueName(upper_name);
+    const bool vocal_source = (bank_role == BnkBankRole::Vox) || vocal_name;
+
+    if (slot == CombatCueSlot::NpcDeath)
+    {
+        if (!vocal_source)
+            return 0;
+        if (!vocal_name && (upper_name.starts_with("G_") || upper_name.starts_with("T_") ||
+                               upper_name.starts_with("F_") || upper_name.starts_with("GS_")))
+        {
+            return 0;
+        }
+        const int bonus = (bank_role == BnkBankRole::Vox) ? 25 : 0;
+        if ((upper_name.contains("DETH") || upper_name.contains("DEATH")) &&
+            upper_name.contains("NPC"))
+        {
+            return 95 + bonus;
+        }
+        if (upper_name.contains("DETH") || upper_name.contains("DEATH"))
+            return 80 + bonus;
+        return 0;
+    }
+    if (slot == CombatCueSlot::NpcHit)
+    {
+        if (!vocal_source)
+            return 0;
+        if (!vocal_name && (upper_name.starts_with("G_") || upper_name.starts_with("T_") ||
+                               upper_name.starts_with("F_") || upper_name.starts_with("GS_")))
+        {
+            return 0;
+        }
+        const int bonus = (bank_role == BnkBankRole::Vox) ? 25 : 0;
+        const bool is_hit = upper_name.contains("HIT") || upper_name.contains("HURT") ||
+                            upper_name.contains("PAIN");
+        if (is_hit && upper_name.contains("NPC"))
+            return 95 + bonus;
+        if (is_hit)
+            return 80 + bonus;
+        return 0;
+    }
+
+    // Strict isolation: V_* cues and VOX.BNK entries never bind into non-vocal SFX/UI slots.
+    if (vocal_source)
+        return 0;
+
+    const int wep_bonus = (bank_role == BnkBankRole::Weapons) ? 20 : 0;
+    const int shell_bonus = (bank_role == BnkBankRole::Shell) ? 25 : 0;
+    const int env_bonus = (bank_role == BnkBankRole::Environ) ? 25 : 0;
+
+    switch (slot)
+    {
+    case CombatCueSlot::PrimaryFire:
+    {
+        if (!upper_name.starts_with("G_") || IsNonFirearmWeaponCue(upper_name) ||
+            IsSidearmCueName(upper_name))
+        {
+            return 0;
+        }
+        if (upper_name == "G_AK_47")
+            return 95 + wep_bonus;
+        if (upper_name == "G_M16A2" || upper_name == "G_M16A1")
+            return 92 + wep_bonus;
+        if (upper_name == "G_M_4" || upper_name == "G_M4")
+            return 90 + wep_bonus;
+        if (upper_name.contains("RIFLE") || upper_name.contains("CARBINE") ||
+            upper_name.contains("AK_") || upper_name.contains("AK47") ||
+            upper_name.contains("M16") || upper_name.contains("M4_") ||
+            upper_name.contains("M_4") || upper_name.contains("AR15") ||
+            upper_name.contains("FAMAS") || upper_name.contains("GALIL") ||
+            upper_name.contains("STEYR") || upper_name.contains("HK_33") ||
+            upper_name.contains("HK53") || upper_name.contains("M14") ||
+            upper_name.contains("SKS"))
+        {
+            return 85 + wep_bonus;
+        }
+        if (upper_name.contains("MP5") || upper_name.contains("SMG") ||
+            upper_name.contains("UMP") || upper_name.contains("P90") ||
+            upper_name.contains("BIZON") || upper_name.contains("UZI") ||
+            upper_name.contains("MAC_10") || upper_name.contains("M249") ||
+            upper_name.contains("RPK"))
+        {
+            return 75 + wep_bonus;
+        }
+        if (IsShotgunCueName(upper_name))
+            return 60 + wep_bonus;
+        return 65 + wep_bonus;
+    }
+    case CombatCueSlot::SidearmFire:
+    {
+        if (!upper_name.starts_with("G_") || IsNonFirearmWeaponCue(upper_name) ||
+            !IsSidearmCueName(upper_name))
+        {
+            return 0;
+        }
+        if (upper_name.contains("PISTOL") || upper_name.contains("HANDGUN") ||
+            upper_name.contains("HGUN") || upper_name.contains("SIDEARM"))
+        {
+            return 92 + wep_bonus;
+        }
+        if (upper_name == "G_BARETTA_92F" || upper_name == "G_BERETTA_92F" ||
+            upper_name.contains("92F"))
+        {
+            return 90 + wep_bonus;
+        }
+        if (upper_name == "G_SIGSAUER_P229" || upper_name.contains("P229") ||
+            upper_name.contains("COLT45") || upper_name.contains("GLOCK") ||
+            upper_name.contains("DESERT") || upper_name.contains("WALTHER"))
+        {
+            return 85 + wep_bonus;
+        }
+        return 75 + wep_bonus;
+    }
+    case CombatCueSlot::Reload:
+    {
+        if (upper_name.starts_with("G_") && upper_name.contains("RELOAD") &&
+            !upper_name.contains("NPC"))
+        {
+            if (upper_name.contains("RIFLE"))
+                return 95 + wep_bonus;
+            if (upper_name.contains("HGUN") || upper_name.contains("PISTOL"))
+                return 90 + wep_bonus;
+            return 85 + wep_bonus;
+        }
+        if (upper_name.contains("RELOAD"))
+            return 70 + wep_bonus;
+        if (upper_name.contains("CLIP"))
+            return 60 + wep_bonus;
+        return 0;
+    }
+    case CombatCueSlot::DryFire:
+    {
+        if (upper_name.starts_with("G_") && upper_name.contains("DRY"))
+        {
+            if (upper_name.contains("RIFLE"))
+                return 95 + wep_bonus;
+            return 90 + wep_bonus;
+        }
+        if (upper_name.contains("DRY"))
+            return 80 + wep_bonus;
+        if (upper_name.contains("EMPTY"))
+            return 70 + wep_bonus;
+        if (upper_name.contains("CLICK") && !upper_name.starts_with("GS_"))
+            return 60 + wep_bonus;
+        return 0;
+    }
+    case CombatCueSlot::Hit:
+    {
+        if (upper_name.starts_with("T_") &&
+            (upper_name.contains("FLESH") || upper_name.contains("BODY")))
+        {
+            return 95 + wep_bonus;
+        }
+        if (upper_name.starts_with("B_HIT_NPC") || upper_name.starts_with("B_HIT_PC"))
+            return 90 + wep_bonus;
+        if (upper_name.starts_with("T_"))
+            return 80 + wep_bonus;
+        if (upper_name.starts_with("B_HIT_"))
+            return 70 + wep_bonus;
+        return 0;
+    }
+    case CombatCueSlot::Footstep:
+    {
+        if (!upper_name.starts_with("F_") || upper_name == "F_SNEAK" ||
+            upper_name == "F_FIRESOLDIER")
+        {
+            return 0;
+        }
+        if (upper_name.contains("CONCRETE") || upper_name.contains("CONCRET"))
+            return 95 + env_bonus;
+        if (upper_name.contains("STONE") || upper_name.contains("TILE") ||
+            upper_name.contains("PAVEMENT") || upper_name.contains("CEMENT"))
+        {
+            return 88 + env_bonus;
+        }
+        if (upper_name.contains("DIRT") || upper_name.contains("WOOD") ||
+            upper_name.contains("METAL") || upper_name.contains("GRAVEL") ||
+            upper_name.contains("CARPET") || upper_name.contains("GRASS") ||
+            upper_name.contains("SAND"))
+        {
+            return 80 + env_bonus;
+        }
+        return 65 + env_bonus;
+    }
+    case CombatCueSlot::UiSelect:
+    {
+        if (!upper_name.starts_with("GS_"))
+            return 0;
+        if (upper_name.starts_with("GS_OBJ") || upper_name.starts_with("GS_ALERT") ||
+            upper_name.starts_with("GS_WARN") || upper_name.starts_with("GS_ALARM") ||
+            upper_name.contains("BACKGROUND"))
+        {
+            return 0;
+        }
+        if (upper_name.starts_with("GS_SELECT"))
+            return 95 + shell_bonus;
+        if (upper_name.starts_with("GS_CLICK"))
+            return 92 + shell_bonus;
+        if (upper_name.starts_with("GS_CONFIRM"))
+            return 85 + shell_bonus;
+        return 65 + shell_bonus;
+    }
+    case CombatCueSlot::Objective:
+    {
+        if (!upper_name.starts_with("GS_OBJ"))
+            return 0;
+        if (upper_name.contains("DONE"))
+            return 95 + shell_bonus;
+        return 90 + shell_bonus;
+    }
+    case CombatCueSlot::Alert:
+    {
+        if (upper_name.starts_with("GS_ALERT") || upper_name.starts_with("GS_ALARM") ||
+            upper_name.starts_with("GS_WARN"))
+        {
+            return 95 + shell_bonus;
+        }
+        const int alert_bank_bonus =
+            (bank_role == BnkBankRole::Environ || bank_role == BnkBankRole::Shell) ? 15 : 0;
+        if (upper_name.contains("ALARM") && !upper_name.contains("SWITCH"))
+            return 85 + alert_bank_bonus;
+        if (upper_name.contains("ALERT"))
+            return 82 + alert_bank_bonus;
+        if (upper_name.contains("SIREN"))
+            return 78 + alert_bank_bonus;
+        if (upper_name.contains("WARN"))
+            return 72 + alert_bank_bonus;
+        if (upper_name.contains("ALARM"))
+            return 65 + alert_bank_bonus;
+        return 0;
+    }
+    case CombatCueSlot::Explosion:
+    {
+        if (upper_name.contains("BOUN") || upper_name.contains("PLACE") ||
+            upper_name.contains("TOSS") || upper_name.contains("KNOCK") ||
+            upper_name.contains("SMOKE") || upper_name.contains("TEAR") ||
+            upper_name.contains("NERVE"))
+        {
+            return 0;
+        }
+        if (upper_name == "G_GREN_EXP" || upper_name == "G_GRENEXP_FRAG")
+            return 96 + wep_bonus;
+        if (upper_name.starts_with("G_GREN") &&
+            (upper_name.contains("EXP") || upper_name.contains("BLAST")))
+        {
+            return 92 + wep_bonus;
+        }
+        if (upper_name.starts_with("EX_") || upper_name.contains("EXPLO"))
+            return 90 + wep_bonus;
+        if (upper_name.contains("_EXP") || upper_name.contains("BLAST"))
+            return 82 + wep_bonus;
+        if (upper_name.starts_with("G_GREN"))
+            return 75 + wep_bonus;
+        if (upper_name.starts_with("E_") && !IsNonExplosionEquipmentCue(upper_name))
+            return 60 + wep_bonus;
+        return 0;
+    }
+    case CombatCueSlot::NpcDeath:
+    case CombatCueSlot::NpcHit:
+    case CombatCueSlot::Count:
+        return 0;
+    }
+    return 0;
+}
+
+[[nodiscard]] std::optional<asset::MonoPcm16IR>& SlotClipRef(
+    LevelCombatAudioBankCues& cues, const CombatCueSlot slot) noexcept
+{
+    switch (slot)
+    {
+    case CombatCueSlot::PrimaryFire:
+        return cues.primary_fire_clip;
+    case CombatCueSlot::SidearmFire:
+        return cues.sidearm_fire_clip;
+    case CombatCueSlot::Reload:
+        return cues.reload_clip;
+    case CombatCueSlot::DryFire:
+        return cues.dry_fire_clip;
+    case CombatCueSlot::Hit:
+        return cues.hit_clip;
+    case CombatCueSlot::Footstep:
+        return cues.footstep_clip;
+    case CombatCueSlot::UiSelect:
+        return cues.ui_select_clip;
+    case CombatCueSlot::Objective:
+        return cues.objective_clip;
+    case CombatCueSlot::Alert:
+        return cues.alert_clip;
+    case CombatCueSlot::Explosion:
+        return cues.explosion_clip;
+    case CombatCueSlot::NpcDeath:
+        return cues.npc_death_clip;
+    case CombatCueSlot::NpcHit:
+    case CombatCueSlot::Count:
+        return cues.npc_hit_clip;
+    }
+    return cues.npc_hit_clip;
+}
+} // namespace
+
+std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
+GameDataService::LoadLevelSoundBankCues(
+    const std::string_view level_code, const std::size_t max_cues) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_cues == 0U)
+        return std::vector<asset::MonoPcm16IR>{};
+
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kHardMaxCues = 64U;
+    constexpr std::size_t kMaxScannedBanks = 24U;
+    constexpr std::size_t kMaxClipsPerBank = 48U;
+    const std::size_t target_max = std::min<std::size_t>(max_cues, kHardMaxCues);
+
     try
     {
-        scan_scope("GAMEDATA/" + *normalized_level, 0U);
-        scan_scope("GAMEDATA/COMMON", 1U);
-        scan_scope("GAMEDATA/SHARED", 1U);
-        scan_scope("GAMEDATA/FRONTEND", 2U);
-
+        const std::vector<ScopedBnkRef> bnk_refs =
+            DiscoverScopedSoundBanks(impl_->files, *normalized_level);
         if (bnk_refs.empty())
             return std::vector<asset::MonoPcm16IR>{};
-
-        auto bnk_tier = [&](const BnkRef& ref) -> int {
-            const bool matches_level =
-                ref.stem == *normalized_level ||
-                ref.stem.find(*normalized_level) != std::string::npos;
-            if (ref.scope_rank == 0U && matches_level)
-                return 0;
-            if (ref.scope_rank == 0U)
-                return 1;
-            if (ref.scope_rank == 1U && matches_level)
-                return 2;
-            if (ref.scope_rank == 1U)
-                return 3;
-            return 4;
-        };
-
-        std::sort(bnk_refs.begin(), bnk_refs.end(), [&](const BnkRef& a, const BnkRef& b) {
-            const int ta = bnk_tier(a);
-            const int tb = bnk_tier(b);
-            if (ta != tb)
-                return ta < tb;
-            if (a.stem != b.stem)
-                return a.stem < b.stem;
-            if (a.vfs_path != b.vfs_path)
-                return a.vfs_path < b.vfs_path;
-            return a.offset < b.offset;
-        });
 
         const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
         std::vector<asset::MonoPcm16IR> varied_cues;
@@ -9402,10 +9848,12 @@ GameDataService::LoadLevelSoundBankCues(
         std::set<std::uint64_t> seen_variety_buckets;
 
         std::size_t scanned_banks = 0U;
-        for (const BnkRef& ref : bnk_refs)
+        for (const ScopedBnkRef& ref : bnk_refs)
         {
             if (varied_cues.size() >= target_max || scanned_banks >= kMaxScannedBanks)
                 break;
+            if (ref.role == BnkBankRole::Vox)
+                continue;
             if (ref.size < retail::kBnkMinimumBytes || ref.size > kMaxMemberReadBytes)
                 continue;
 
@@ -9497,6 +9945,245 @@ GameDataService::LoadLevelSoundBankCues(
     {
         return std::unexpected(Error(
             GameDataErrorCode::ReadFailed, "allocation failed while loading sound bank cues"));
+    }
+}
+
+std::expected<LevelCombatAudioBankCues, GameDataError>
+GameDataService::LoadLevelCombatSoundBankCues(const std::string_view level_code) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMaxScannedBanks = 24U;
+    constexpr std::size_t kSlotCount = static_cast<std::size_t>(CombatCueSlot::Count);
+
+    struct SlotState
+    {
+        int score = 0;
+        std::uint8_t scope_rank = 255U;
+        bool populated = false;
+        std::size_t bank_index = static_cast<std::size_t>(-1);
+        std::uint32_t adpcm_offset = 0U;
+        std::uint32_t adpcm_length = 0U;
+    };
+
+    auto is_better = [](const int new_score, const std::uint8_t new_scope,
+                        const SlotState& cur) noexcept -> bool {
+        if (new_score <= 0)
+            return false;
+        if (!cur.populated)
+            return true;
+        if (new_scope > cur.scope_rank)
+            return cur.score < 80 && new_score >= 90;
+        if (new_scope < cur.scope_rank)
+            return true;
+        return new_score > cur.score;
+    };
+
+    try
+    {
+        const std::vector<ScopedBnkRef> bnk_refs =
+            DiscoverScopedSoundBanks(impl_->files, *normalized_level);
+        if (bnk_refs.empty())
+            return LevelCombatAudioBankCues{};
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        LevelCombatAudioBankCues result{};
+        std::array<SlotState, kSlotCount> slot_states{};
+        std::vector<std::size_t> unnamed_non_vox_banks;
+        bool any_named_non_vocal_match = false;
+
+        auto all_slots_strong_level = [&]() noexcept -> bool {
+            for (const SlotState& st : slot_states)
+            {
+                if (!st.populated || st.scope_rank != 0U || st.score < 90)
+                    return false;
+            }
+            return true;
+        };
+
+        std::size_t scanned_banks = 0U;
+        for (std::size_t bank_idx = 0U; bank_idx < bnk_refs.size(); ++bank_idx)
+        {
+            if (scanned_banks >= kMaxScannedBanks || all_slots_strong_level())
+                break;
+
+            const ScopedBnkRef& ref = bnk_refs[bank_idx];
+            if (ref.size < retail::kBnkMinimumBytes || ref.size > kMaxMemberReadBytes)
+                continue;
+
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            ++scanned_banks;
+
+            const auto named_cues = retail::InspectBnkNamedCues(buf, decode_limits);
+            if (!named_cues)
+                continue;
+            if (named_cues->empty())
+            {
+                if (ref.role != BnkBankRole::Vox)
+                    unnamed_non_vox_banks.push_back(bank_idx);
+                continue;
+            }
+
+            std::vector<std::string> upper_names;
+            upper_names.reserve(named_cues->size());
+            for (const retail::BnkNamedCueEntry& entry : *named_cues)
+                upper_names.push_back(BnkToUpperAscii(entry.name));
+
+            struct RankedCandidate
+            {
+                std::size_t cue_index = 0U;
+                int score = 0;
+            };
+
+            // Process PrimaryFire before SidearmFire and UiSelect before Objective so the second
+            // slot in each pair can prefer a distinct ADPCM waveform when multiple matches exist.
+            for (std::size_t si = 0U; si < kSlotCount; ++si)
+            {
+                const auto slot = static_cast<CombatCueSlot>(si);
+                std::vector<RankedCandidate> candidates;
+                for (std::size_t ci = 0U; ci < named_cues->size(); ++ci)
+                {
+                    int score = ScoreCombatCueSlot(slot, upper_names[ci], ref.role);
+                    if (score <= 0)
+                        continue;
+
+                    if (slot == CombatCueSlot::SidearmFire)
+                    {
+                        const SlotState& primary_st =
+                            slot_states[static_cast<std::size_t>(CombatCueSlot::PrimaryFire)];
+                        if (primary_st.populated && primary_st.bank_index == bank_idx &&
+                            ((*named_cues)[ci].adpcm_byte_offset != primary_st.adpcm_offset ||
+                                (*named_cues)[ci].adpcm_byte_length != primary_st.adpcm_length))
+                        {
+                            score += 8;
+                        }
+                    }
+                    else if (slot == CombatCueSlot::Objective)
+                    {
+                        const SlotState& ui_st =
+                            slot_states[static_cast<std::size_t>(CombatCueSlot::UiSelect)];
+                        if (ui_st.populated && ui_st.bank_index == bank_idx &&
+                            ((*named_cues)[ci].adpcm_byte_offset != ui_st.adpcm_offset ||
+                                (*named_cues)[ci].adpcm_byte_length != ui_st.adpcm_length))
+                        {
+                            score += 6;
+                        }
+                    }
+
+                    if (is_better(score, ref.scope_rank, slot_states[si]))
+                        candidates.push_back(RankedCandidate{.cue_index = ci, .score = score});
+                }
+
+                if (candidates.empty())
+                    continue;
+
+                std::stable_sort(candidates.begin(), candidates.end(),
+                    [](const RankedCandidate& a, const RankedCandidate& b) {
+                        return a.score > b.score;
+                    });
+
+                for (const RankedCandidate& cand : candidates)
+                {
+                    const retail::BnkNamedCueEntry& entry = (*named_cues)[cand.cue_index];
+                    auto decoded = retail::DecodeBnkNamedCue(buf, entry, 22050U, decode_limits);
+                    if (!decoded || decoded->sample_rate_hz == 0U || decoded->samples.empty())
+                        continue;
+                    if (PeakAbsPcm16(*decoded) < retail::kBnkMinimumClipPeakSample)
+                        continue;
+
+                    SlotClipRef(result, slot) = std::move(*decoded);
+                    if (slot == CombatCueSlot::PrimaryFire)
+                        result.primary_fire_cue_name = entry.name;
+                    else if (slot == CombatCueSlot::SidearmFire)
+                        result.sidearm_fire_cue_name = entry.name;
+
+                    slot_states[si] = SlotState{
+                        .score = cand.score,
+                        .scope_rank = ref.scope_rank,
+                        .populated = true,
+                        .bank_index = bank_idx,
+                        .adpcm_offset = entry.adpcm_byte_offset,
+                        .adpcm_length = entry.adpcm_byte_length,
+                    };
+                    result.matched_named_cue = true;
+                    if (slot != CombatCueSlot::NpcDeath && slot != CombatCueSlot::NpcHit)
+                        any_named_non_vocal_match = true;
+                    break;
+                }
+            }
+        }
+
+        // Clean fallback for synthetic/minimal non-VOX banks carrying no SBlk v3 name table.
+        if (!any_named_non_vocal_match && !unnamed_non_vox_banks.empty())
+        {
+            for (const std::size_t bank_idx : unnamed_non_vox_banks)
+            {
+                const ScopedBnkRef& ref = bnk_refs[bank_idx];
+                if (ref.role == BnkBankRole::Vox || ref.size < retail::kBnkMinimumBytes ||
+                    ref.size > kMaxMemberReadBytes)
+                {
+                    continue;
+                }
+
+                std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+                if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                    continue;
+
+                auto extracted =
+                    retail::ExtractBnkSoundBankClips(buf, 8U, 22050U, decode_limits);
+                if (!extracted || extracted->empty())
+                    continue;
+
+                for (asset::MonoPcm16IR& clip : *extracted)
+                {
+                    if (clip.sample_rate_hz == 0U || clip.samples.empty() ||
+                        PeakAbsPcm16(clip) < retail::kBnkMinimumClipPeakSample)
+                    {
+                        continue;
+                    }
+                    if (ref.role == BnkBankRole::Shell)
+                    {
+                        if (!result.ui_select_clip)
+                            result.ui_select_clip = std::move(clip);
+                        else if (!result.objective_clip)
+                            result.objective_clip = std::move(clip);
+                    }
+                    else if (ref.role == BnkBankRole::Environ)
+                    {
+                        if (!result.footstep_clip)
+                            result.footstep_clip = std::move(clip);
+                    }
+                    else
+                    {
+                        if (!result.primary_fire_clip)
+                            result.primary_fire_clip = std::move(clip);
+                        else if (!result.sidearm_fire_clip)
+                            result.sidearm_fire_clip = std::move(clip);
+                        else if (!result.reload_clip)
+                            result.reload_clip = std::move(clip);
+                        else if (!result.hit_clip)
+                            result.hit_clip = std::move(clip);
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "allocation failed while loading combat sound bank cues"));
     }
 }
 

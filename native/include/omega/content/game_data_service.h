@@ -188,6 +188,31 @@ struct LevelAudioCues
     bool read_failed = false;
 };
 
+// Owned combat, UI, environment, and NPC vocal cues resolved by SBlk v3 cue name from mounted
+// .BNK sound banks (with raw non-VOX fallback when banks carry no SBlk v3 name table).
+// Vocal cues (V_* / VOX.BNK) are strictly isolated to npc_death_clip and npc_hit_clip.
+struct LevelCombatAudioBankCues
+{
+    std::optional<asset::MonoPcm16IR> primary_fire_clip;
+    std::optional<asset::MonoPcm16IR> sidearm_fire_clip;
+    std::optional<asset::MonoPcm16IR> reload_clip;
+    std::optional<asset::MonoPcm16IR> dry_fire_clip;
+    std::optional<asset::MonoPcm16IR> hit_clip;
+    std::optional<asset::MonoPcm16IR> footstep_clip;
+    std::optional<asset::MonoPcm16IR> ui_select_clip;
+    std::optional<asset::MonoPcm16IR> objective_clip;
+    std::optional<asset::MonoPcm16IR> alert_clip;
+    std::optional<asset::MonoPcm16IR> explosion_clip;
+    std::optional<asset::MonoPcm16IR> npc_death_clip;
+    std::optional<asset::MonoPcm16IR> npc_hit_clip;
+
+    std::string primary_fire_cue_name;
+    std::string sidearm_fire_cue_name;
+    bool matched_named_cue = false;
+
+    [[nodiscard]] bool operator==(const LevelCombatAudioBankCues&) const = default;
+};
+
 struct LoadedActorPartRange
 {
     std::size_t first_index = 0U;
@@ -615,6 +640,15 @@ public:
     // signature). Returns an empty vector cleanly when no .BNK entries are present.
     [[nodiscard]] std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
     LoadLevelSoundBankCues(std::string_view level_code, std::size_t max_cues = 8U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // Bounded on-demand scan of level, COMMON, FRONTEND, and ZMEDIA .BNK sound banks using SBlk v3
+    // cue-name tables to resolve distinct non-silent combat, weapon, UI, environment, and NPC vocal
+    // PCM16 cues. Decodes only matched cues via DecodeBnkNamedCue; strictly isolates V_* / VOX.BNK
+    // vocal cues to npc_death_clip and npc_hit_clip. Falls back to raw non-VOX .BNK extraction
+    // only when no named SBlk cue matched across scanned banks.
+    [[nodiscard]] std::expected<LevelCombatAudioBankCues, GameDataError>
+    LoadLevelCombatSoundBankCues(std::string_view level_code) const;
 
     // [any worker thread after Open(); thread-safe]
     // PROVISIONAL / EXPERIMENTAL: Bounded loader for GAMEDATA/<CODE>/OBJECTS.HOG -> nested .HOG

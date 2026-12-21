@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -27,6 +28,20 @@ enum class TexturedMeshLighting : std::uint8_t
 {
     Directional,
     VertexOnly,
+};
+
+// Borrowed in-place vertex update for one resident mesh generation. All spans remain
+// caller-owned and are consumed synchronously during submission; no span is retained.
+// positions must match the resident mesh position count; uvs, normals, and vertex_colors are
+// optional (empty preserves the existing GPU buffer contents; non-empty must match the
+// resident position count). All components must be finite.
+struct RenderMeshVertexUpdate
+{
+    runtime::RenderMeshHandle handle{};
+    std::span<const asset::Float3IR> positions{};
+    std::span<const std::array<float, 2U>> uvs{};
+    std::span<const asset::Float3IR> normals{};
+    std::span<const asset::Float3IR> vertex_colors{};
 };
 
 // Aggregate-only main/render-thread diagnostics. Counters saturate instead of wrapping and expose
@@ -127,6 +142,20 @@ public:
     // backend boundary; the RenderMeshIR storage is borrowed only by the synchronous upload above.
     [[nodiscard]] std::expected<runtime::RenderMeshHandle, std::string> UploadRenderMesh(
         const asset::RenderMeshIR& mesh);
+
+    // [main/render thread] Synchronously updates vertex streams (positions, plus optional normals
+    // and vertex colors) of one resident mesh in place without waiting for GPU idle or recreating
+    // GPU buffers. Handle generation, pool counts, and lighting mode remain unchanged; borrowed
+    // spans are not retained after submission.
+    [[nodiscard]] std::expected<void, std::string> UpdateRenderMeshVertices(
+        const RenderMeshVertexUpdate& update);
+
+    // [main/render thread] Transactionally validates all entries and updates their resident vertex
+    // streams in place in a single copy pass without waiting for GPU idle or recreating GPU
+    // buffers. An empty span succeeds as a no-op; any validation failure leaves all meshes
+    // untouched. Borrowed spans are not retained after submission.
+    [[nodiscard]] std::expected<void, std::string> UpdateRenderMeshVerticesBatch(
+        std::span<const RenderMeshVertexUpdate> updates);
 
     // [main/render thread] Waits for GPU idle before releasing one exact resident mesh generation.
     [[nodiscard]] std::expected<void, std::string> ReleaseRenderMesh(
