@@ -834,6 +834,39 @@ and `GLASS_PathMallFrontA/B/C/E`) are not yet decoded or rendered and
 per-zone `p2` visibility culling is not yet implemented. No geometry was
 invented.
 
+Pass 2 (2026-12-21, read-only ISO audit across all 18 retail levels, zero
+embedded assets) fully specified all three binary grammars with zero remaining
+bytes:
+- `OBJECTS.HOG`: `551/551` nested `.hog` archives across 18 levels (`1,592`
+  `.vum`, `1,592` `.col`, `2,466` `.tdx`; `TORONTO1` = `60` nested `.hog` ->
+  `165` `.vum`, `392` `.tdx`).
+- `DATA.POP` `GOB:`: `18/18` levels, `3,631/3,631` records, `0` bytes
+  remaining using a strict zero-scan parser (`u32 kind` in `1..6`, `u32 lid`,
+  `u32 oid`, null-term ASCII `name1` 4-byte aligned, optional `name2` on
+  scripted elevators, `0xFFFFFF00` separator with optional 4-byte zero pad,
+  `float[12]` transform, `u32 link_count` + `(lid, ref)` pairs, `u32 extra_count`
+  + `(lid, oid)` pairs, `kind in {2,3}` `u32 anim_flags` in `0..3` with
+  2-float speed pair + `u32 kf_count` + `kf_count * 28` bytes (`pos[3]` +
+  `quat[4]`), and `kind==3` `u32 attached_count` + `(lid, oid)` pairs).
+- `DATA.POP` `ACL:`: `18/18` levels, `3,514` entries, `0` bytes remaining
+  (`u32 word_count` = `2 * pair_count`, followed by `word_count` `u32` words
+  encoding `(lid, visible_p2)` PVS pairs keyed 1:1 to `INL: p2` zone IDs,
+  supplying the underground-vs-street culling table for `TORONTO1` `A69`).
+
+Pass 2 also relinked scratch probes against `dfbc2b1`, climbed Carthage
+(`TORONTO1`) from `mall-fire-six-b-20261221-040352` (`z = -48.58`) up both
+mall escalator flights to the street-level glass doors
+(`esc-up-two-20261221-0431`, `(-531.09, -202.56, -1.00)`, `floor 1`, clear
+`block = -1` sightline to surface Guard `#20` as it crossed the doorway,
+40/40 hits, 8 defeated, 16 living, 100 HP, 44 armor, 20/90 ammo), cold-load
+verified `esc-up-two-20261221-0431` in `esc-street-verified-20261221-0433`
+(`elapsed 69840 ms`, `floor 1`, `savedmask 1`, `block = 46.29` as `#20`
+patrolled past the doorframe), and verified `dfbc2b1` Release
+(`openomega.exe` `7,504,384` B, `#203 openomega_windows_portable_package_contract`
+`5.89 s`, `verify_clean_machine_release.py --install-tree ... --with-gpu-smoke`
+`6/6`, `entries_verified=10`, `gpu_smoke_ok=true`, plus 19 additional Release
+unit/GPU tests passing `8/8` in `6.06 s` and `11/11` + `2` skipped in `4.49 s`).
+
 ### Short patrols and lower floors
 
 In Carthage, five guards on eight-unit routes each reversed direction
@@ -1408,7 +1441,7 @@ runs on every available level.
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
 | 2026-12-21 | Stairway view | The player vanished against a diagonal side wall. Free RAM below 2 GB stopped the first final build attempt. Follow-up smoothing review flagged two blocking items (zero-step render evaluation advancing blend non-monotonically; omitted `[base_eye, blended]` segment check on return ramp) and one sloping test-pillar triangle in `mounted_camera_tests.cpp`. | Verified a clear opposite shoulder and retained suppression at the blocked angle, then added clearance-revalidated hysteresis and per-tick smoothing. Resolved all review findings with dedicated regression tests; independent read-only review returned PASS, Release `omega_mounted_camera_tests`, `omega_textured_level_scene_tests`, 7 core/GPU suites, and `mission_checkpoint_disc_tests` (18/18 replays, 17/17 disc UI) passed. |
-| 2026-12-21 | Storefront | A dark gap persisted in the lower mall. Initial sample rays used the wrong horizontal orientation. | Diagnosed (open for `GOB:`/`OBJECTS.HOG` & zone PVS work). Verified all 374/374 `TORONTO1` `TER:` VIF walks complete cleanly, sentinel batches in cells 68/101/212/232 are degenerate 3-vertex dummies, `INL:` is 1:1 with `TER:` (`p1=ordinal, p2=zone`), cells end at `y=-131.02` with no south `TER:` neighbor, and `GOB:` (364 records) + `OBJECTS.HOG` (60 archives, e.g. `GLASS_PathMall.vum`) are not yet decoded/rendered. |
+| 2026-12-21 | Storefront | A dark gap persisted in the lower mall. Initial sample rays used the wrong horizontal orientation. | Diagnosed (ready for Pass 3 clean-room decoder/renderer implementation). Pass 1 verified 374/374 `TER:` VIF walks complete cleanly, cells 68/101/212/232 end at `y=-131.02` with no south `TER:` neighbor. Pass 2 fully specified all three binary grammars across all 18/18 retail levels with 0 bytes remaining: `OBJECTS.HOG` (`551/551` nested `.hog`, `1,592` `.vum`, `1,592` `.col`, `2,466` `.tdx`), `GOB:` (`3,631/3,631` records zero-scan), and `ACL:` (`3,514` PVS entries = `u32 word_count` + `(lid, visible_p2)` pairs keyed to `INL: p2`). |
 | 2026-12-21 | Patrol turns | Guards reversed on every step. A diagnostic reused a local variable name and the first test observer was in sight range. | Renamed the local and moved the observer out of range. Ten failing assertions passed after the movement correction. Confirmed the result in the mounted mall. |
 | 2026-12-21 | Patrol verification | The lower route search used a height limit that excluded the mall. The first install folder already existed. | Expanded the diagnostic range, replayed both flights on foot and ran the six installation checks in a fresh folder. |
 | 2026-12-21 | Guard range | A guard upstairs appeared only 6 m away. The first build treated the numeric roster ID as optional. | Corrected the ID check. Rebuilt the app and verified projected range, high contrast and unchanged controls. |
