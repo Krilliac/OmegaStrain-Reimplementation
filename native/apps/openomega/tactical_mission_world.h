@@ -4067,6 +4067,9 @@ private:
             double sum_y = 0.0;
             float cx = 0.0F;
             float cy = 0.0F;
+            std::int32_t gx = 0;
+            std::int32_t gy = 0;
+            std::size_t next_in_bucket = 0U;
             std::vector<RungCandidate> items;
         };
 
@@ -4126,35 +4129,67 @@ private:
             });
         }
 
+        static constexpr std::size_t kMaxRungClusters = 4096U;
+        static constexpr std::size_t kGridBucketCount = 8192U;
+        static constexpr std::size_t kNoCluster = std::numeric_limits<std::size_t>::max();
+        auto bucket_index = [](const std::int32_t gx, const std::int32_t gy) noexcept -> std::size_t {
+            const std::uint32_t ux = static_cast<std::uint32_t>(gx) * 0x9E3779B1U;
+            const std::uint32_t uy = static_cast<std::uint32_t>(gy) * 0x85EBCA77U;
+            return static_cast<std::size_t>((ux ^ uy) & (kGridBucketCount - 1U));
+        };
         std::vector<RungCluster> clusters;
+        std::vector<std::size_t> bucket_head(kGridBucketCount, kNoCluster);
         for (const RungCandidate& c : candidates)
         {
+            if (std::fabs(c.cx) > 1.0e6F || std::fabs(c.cy) > 1.0e6F)
+                continue;
+            const auto cgx = static_cast<std::int32_t>(std::floor(c.cx));
+            const auto cgy = static_cast<std::int32_t>(std::floor(c.cy));
             std::size_t best_idx = clusters.size();
             float best_dist_sq = 1.0F;
-            for (std::size_t i = 0U; i < clusters.size(); ++i)
+            for (std::int32_t oy = -1; oy <= 1; ++oy)
             {
-                const float adx = c.cx - clusters[i].cx;
-                if (std::fabs(adx) > 1.0F)
-                    continue;
-                const float ady = c.cy - clusters[i].cy;
-                if (std::fabs(ady) > 1.0F)
-                    continue;
-                const float d_sq = adx * adx + ady * ady;
-                if (d_sq <= best_dist_sq)
+                for (std::int32_t ox = -1; ox <= 1; ++ox)
                 {
-                    best_dist_sq = d_sq;
-                    best_idx = i;
+                    const std::int32_t qx = cgx + ox;
+                    const std::int32_t qy = cgy + oy;
+                    for (std::size_t i = bucket_head[bucket_index(qx, qy)];
+                         i != kNoCluster; i = clusters[i].next_in_bucket)
+                    {
+                        if (clusters[i].gx != qx || clusters[i].gy != qy)
+                            continue;
+                        const float adx = c.cx - clusters[i].cx;
+                        if (std::fabs(adx) > 1.0F)
+                            continue;
+                        const float ady = c.cy - clusters[i].cy;
+                        if (std::fabs(ady) > 1.0F)
+                            continue;
+                        const float d_sq = adx * adx + ady * ady;
+                        if (d_sq < best_dist_sq || (d_sq == best_dist_sq && i < best_idx))
+                        {
+                            best_dist_sq = d_sq;
+                            best_idx = i;
+                        }
+                    }
                 }
             }
             if (best_idx == clusters.size())
             {
+                if (clusters.size() >= kMaxRungClusters)
+                    continue;
+                const std::size_t new_idx = clusters.size();
+                const std::size_t b = bucket_index(cgx, cgy);
                 clusters.push_back(RungCluster{
                     .sum_x = static_cast<double>(c.cx),
                     .sum_y = static_cast<double>(c.cy),
                     .cx = c.cx,
                     .cy = c.cy,
+                    .gx = cgx,
+                    .gy = cgy,
+                    .next_in_bucket = bucket_head[b],
                     .items = {c},
                 });
+                bucket_head[b] = new_idx;
             }
             else
             {
@@ -4165,6 +4200,25 @@ private:
                 const double inv_n = 1.0 / static_cast<double>(cl.items.size());
                 cl.cx = static_cast<float>(cl.sum_x * inv_n);
                 cl.cy = static_cast<float>(cl.sum_y * inv_n);
+                if (std::fabs(cl.cx) <= 1.0e6F && std::fabs(cl.cy) <= 1.0e6F)
+                {
+                    const auto new_gx = static_cast<std::int32_t>(std::floor(cl.cx));
+                    const auto new_gy = static_cast<std::int32_t>(std::floor(cl.cy));
+                    if (new_gx != cl.gx || new_gy != cl.gy)
+                    {
+                        const std::size_t old_b = bucket_index(cl.gx, cl.gy);
+                        std::size_t* link = &bucket_head[old_b];
+                        while (*link != kNoCluster && *link != best_idx)
+                            link = &clusters[*link].next_in_bucket;
+                        if (*link == best_idx)
+                            *link = cl.next_in_bucket;
+                        cl.gx = new_gx;
+                        cl.gy = new_gy;
+                        const std::size_t new_b = bucket_index(new_gx, new_gy);
+                        cl.next_in_bucket = bucket_head[new_b];
+                        bucket_head[new_b] = best_idx;
+                    }
+                }
             }
         }
 
@@ -4395,25 +4449,42 @@ private:
             const float drop_dist = pre_step.position.z - next_z;
             if (drop_dist > 0.0F)
             {
-                const asset::Float3IR down_origin{
+                asset::Float3IR down_origin{
                     .x = pre_step.position.x,
                     .y = pre_step.position.y,
                     .z = pre_step.position.z - 0.05F,
                 };
-                if (const auto hit = RaycastActiveBvh(
+                float remaining = drop_dist + kMissionPlayerColliderRadius;
+                constexpr float kRungFootprintPad = 0.10F;
+                const bool inside_ladder_xy =
+                    pre_step.position.x >= best->min_x - kRungFootprintPad &&
+                    pre_step.position.x <= best->max_x + kRungFootprintPad &&
+                    pre_step.position.y >= best->min_y - kRungFootprintPad &&
+                    pre_step.position.y <= best->max_y + kRungFootprintPad;
+                for (int probe_iter = 0; probe_iter < 8 && remaining > 0.0F; ++probe_iter)
+                {
+                    const auto hit = RaycastActiveBvh(
                         down_origin,
                         {.x = 0.0F, .y = 0.0F, .z = -1.0F},
-                        drop_dist + kMissionPlayerColliderRadius))
-                {
+                        remaining);
+                    if (!hit.has_value())
+                        break;
                     const float surf_z = down_origin.z - hit->distance;
-                    if (std::isfinite(surf_z))
+                    if (!std::isfinite(surf_z))
+                        break;
+                    if (inside_ladder_xy && surf_z > best->base_z + 0.35F &&
+                        surf_z < best->top_z - 0.25F)
                     {
-                        out_character = pre_step;
-                        out_character.position.z = surf_z + kMissionPlayerColliderRadius;
-                        out_character.velocity = {};
-                        out_character.grounded = hit->normal.z > kMissionSpawnWalkableNormalZ;
-                        return true;
+                        const float advance = hit->distance + 0.05F;
+                        down_origin.z -= advance;
+                        remaining -= advance;
+                        continue;
                     }
+                    out_character = pre_step;
+                    out_character.position.z = surf_z + kMissionPlayerColliderRadius;
+                    out_character.velocity = {};
+                    out_character.grounded = hit->normal.z > kMissionSpawnWalkableNormalZ;
+                    return true;
                 }
             }
             const float next_feet = next_z - kMissionPlayerColliderRadius;
@@ -4509,6 +4580,28 @@ private:
                         continue;
                     }
                     if (!HasClearFloorHeadroom(tx, ty, floor_z))
+                        continue;
+                    bool radial_clear = true;
+                    static constexpr std::array<std::pair<float, float>, 8U> kHeadroomRing{{
+                        {1.0F, 0.0F},
+                        {0.70710678F, 0.70710678F},
+                        {0.0F, 1.0F},
+                        {-0.70710678F, 0.70710678F},
+                        {-1.0F, 0.0F},
+                        {-0.70710678F, -0.70710678F},
+                        {0.0F, -1.0F},
+                        {0.70710678F, -0.70710678F},
+                    }};
+                    const float ring_r = 0.75F * kMissionPlayerColliderRadius;
+                    for (const auto& [rx, ry] : kHeadroomRing)
+                    {
+                        if (!HasClearFloorHeadroom(tx + rx * ring_r, ty + ry * ring_r, floor_z))
+                        {
+                            radial_clear = false;
+                            break;
+                        }
+                    }
+                    if (!radial_clear)
                         continue;
                     out_character = pre_step;
                     out_character.position = {

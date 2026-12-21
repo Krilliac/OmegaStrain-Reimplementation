@@ -7594,6 +7594,62 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             published_source_cells[collected_source_cells[mesh_index]] = 1U;
                         }
 
+                        auto count_non_empty = [](const auto& vec) noexcept -> std::size_t {
+                            std::size_t n = 0U;
+                            for (const auto& b : vec)
+                                if (!b.empty())
+                                    ++n;
+                            return n;
+                        };
+
+                        const bool split_framed_portals = !framed_portal_entries.empty() &&
+                            count_non_empty(full_buckets) + fixed_alpha_buckets.size() +
+                                    framed_portal_entries.size() <=
+                                Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
+                        if (!split_framed_portals && !framed_portal_entries.empty())
+                        {
+                            // Mesh budget saturated: fold portal leaves back into static buckets
+                            // before fixed-alpha / BlendOnly / SlotOnly reduction so
+                            // non_empty_buckets never overflows kMaximumSandboxEnvironmentMeshes
+                            // and opacity_alpha is preserved when bucket budget allows.
+                            detected_portals.clear();
+                            for (const FramedPortalMeshEntry& pentry : framed_portal_entries)
+                            {
+                                if (pentry.opacity_alpha < 255U)
+                                {
+                                    auto it_fa = std::find_if(fixed_alpha_buckets.begin(),
+                                        fixed_alpha_buckets.end(),
+                                        [&](const FixedAlphaBucket& b) noexcept {
+                                            return b.slot == pentry.slot &&
+                                                b.fog_enabled == pentry.fog_enabled &&
+                                                b.opacity_alpha == pentry.opacity_alpha;
+                                        });
+                                    if (it_fa == fixed_alpha_buckets.end())
+                                    {
+                                        fixed_alpha_buckets.push_back(FixedAlphaBucket{
+                                            .slot = pentry.slot,
+                                            .fog_enabled = pentry.fog_enabled,
+                                            .opacity_alpha = pentry.opacity_alpha,
+                                            .meshes = {pentry.mesh},
+                                        });
+                                    }
+                                    else
+                                    {
+                                        it_fa->meshes.push_back(pentry.mesh);
+                                    }
+                                }
+                                else
+                                {
+                                    const std::size_t p_idx = BlendModePassOrder(pentry.blend_mode);
+                                    const std::size_t f_idx = pentry.fog_enabled ? 1U : 0U;
+                                    full_buckets[(p_idx * kFogFlagCount + f_idx) * stride +
+                                                 pentry.slot]
+                                        .push_back(pentry.mesh);
+                                }
+                            }
+                            framed_portal_entries.clear();
+                        }
+
                         std::sort(fixed_alpha_buckets.begin(), fixed_alpha_buckets.end(),
                             [](const FixedAlphaBucket& a, const FixedAlphaBucket& b) noexcept {
                                 if (a.fog_enabled != b.fog_enabled)
@@ -7621,14 +7677,6 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             };
                         sort_micro_buckets(micro_detail_add_buckets);
                         sort_micro_buckets(micro_detail_sub_buckets);
-
-                        auto count_non_empty = [](const auto& vec) noexcept -> std::size_t {
-                            std::size_t n = 0U;
-                            for (const auto& b : vec)
-                                if (!b.empty())
-                                    ++n;
-                            return n;
-                        };
 
                         enum class BucketScheme : std::uint8_t
                         {
@@ -7693,35 +7741,6 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         }
                         const auto& buckets =
                             (scheme == BucketScheme::BlendAndFog) ? full_buckets : reduced_buckets;
-                        const bool split_framed_portals = !framed_portal_entries.empty() &&
-                            non_empty_buckets + framed_portal_entries.size() <=
-                                Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
-                        if (!split_framed_portals && !framed_portal_entries.empty())
-                        {
-                            // Mesh budget saturated: fold portal leaves back into static buckets
-                            // so nothing disappears visually when over the split cap.
-                            detected_portals.clear();
-                            for (const FramedPortalMeshEntry& pentry : framed_portal_entries)
-                            {
-                                const std::size_t p_idx = BlendModePassOrder(pentry.blend_mode);
-                                const std::size_t f_idx = pentry.fog_enabled ? 1U : 0U;
-                                std::size_t bucket_idx = 0U;
-                                if (scheme == BucketScheme::BlendAndFog)
-                                    bucket_idx = (p_idx * kFogFlagCount + f_idx) * stride + pentry.slot;
-                                else if (scheme == BucketScheme::BlendOnly)
-                                    bucket_idx = p_idx * stride + pentry.slot;
-                                else
-                                    bucket_idx = pentry.slot;
-                                auto& target_vec = (scheme == BucketScheme::BlendAndFog)
-                                    ? full_buckets[bucket_idx]
-                                    : reduced_buckets[bucket_idx];
-                                const bool was_empty = target_vec.empty();
-                                target_vec.push_back(pentry.mesh);
-                                if (was_empty)
-                                    ++non_empty_buckets;
-                            }
-                            framed_portal_entries.clear();
-                        }
 
                         constexpr std::size_t kMaxIndicesPerBatch = 250'000U;
                         constexpr runtime::RenderMeshPoolConfig kDefaultMeshPool{};

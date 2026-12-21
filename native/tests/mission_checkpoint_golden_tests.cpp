@@ -4780,6 +4780,82 @@ void TestLadderRungStackLedgeMantleAndShortPortalInteract()
         false);
     Check(door_res.door_opened && door_res.opened_door_id == 0x80000001U,
         "short framed portal opens safely via overflow-safe midpoint probe without clamp assert");
+
+    // Inner-rung descent: airborne player inside ladder XY footprint (offset slightly from center
+    // so pulling away has dot_toward=-1.0F) must not snag on an inner rung at z=6.0F.
+    session.character.position = {.x = 10.10F, .y = 0.0F, .z = 6.0F + kMissionPlayerColliderRadius};
+    session.character.grounded = false;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(std::fabs(session.character.velocity.z + omega::app::kMissionLadderClimbSpeed) < 1.0e-3F &&
+              std::fabs(session.character.position.z -
+                        (6.0F + kMissionPlayerColliderRadius - 0.9F)) < 0.05F &&
+              !session.character.grounded,
+        "inner-rung descent skips intermediate rungs inside ladder XY footprint");
+
+    // Radial top-dismount headroom: off-center low overhang at x=[12.8, 13.6], z=8.0 leaves
+    // tx=12.25 directly clear overhead while clipping tx+1.2=13.45 (and blocks offsets 3/4 too).
+    SpatialMeshIR overhang_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(overhang_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(overhang_mesh, 10.5F, 18.0F, -3.0F, 3.0F, 6.0F);
+    AppendBoxTop(overhang_mesh, 12.8F, 13.6F, -1.5F, 1.5F, 8.0F);
+    TacticalMissionWorld overhang_world;
+    overhang_world.BuildCollisionFromSpatialMeshes(
+        std::span<const SpatialMeshIR>(&overhang_mesh, 1U));
+    TacticalGameplaySession overhang_session;
+    overhang_session.Initialize({8.3F, 0.0F, 5.6F + kMissionPlayerColliderRadius});
+    overhang_session.character.grounded = false;
+    static_cast<void>(overhang_world.StepWorld(
+        overhang_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(overhang_session.character.position.x < 10.5F && !overhang_session.character.grounded,
+        "off-center low overhang rejects top dismount via radial headroom check");
+
+    // Positive control: overhang far past dismount spot allows clean top dismount.
+    SpatialMeshIR clear_oh_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(clear_oh_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(clear_oh_mesh, 10.5F, 18.0F, -3.0F, 3.0F, 6.0F);
+    AppendBoxTop(clear_oh_mesh, 16.0F, 17.0F, -1.5F, 1.5F, 8.0F);
+    TacticalMissionWorld clear_oh_world;
+    clear_oh_world.BuildCollisionFromSpatialMeshes(
+        std::span<const SpatialMeshIR>(&clear_oh_mesh, 1U));
+    TacticalGameplaySession clear_oh_session;
+    clear_oh_session.Initialize({8.3F, 0.0F, 5.6F + kMissionPlayerColliderRadius});
+    clear_oh_session.character.grounded = false;
+    static_cast<void>(clear_oh_world.StepWorld(
+        clear_oh_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(clear_oh_session.character.position.x > 10.5F && clear_oh_session.character.grounded,
+        "distant overhang clear of radial dismount ring allows top dismount");
+
+    // Spatial-hash rung clustering: centroid drifting across integer cell x=10.0 + >4096 disjoint
+    // single rungs stay bounded and preserve the real multi-rung ladder.
+    SpatialMeshIR hash_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+    {
+        const float cx = (i < 2) ? 9.75F : 10.25F;
+        AppendBoxTop(hash_mesh, cx - 0.25F, cx + 0.25F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    }
+    for (int i = 0; i < 4200; ++i)
+    {
+        const float bx = 100.0F + static_cast<float>(i % 200) * 3.0F;
+        const float by = 100.0F + static_cast<float>(i / 200) * 3.0F;
+        AppendBoxTop(hash_mesh, bx, bx + 0.5F, by, by + 2.0F, 2.0F);
+    }
+    TacticalMissionWorld hash_world;
+    hash_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&hash_mesh, 1U));
+    Check(hash_world.ladders().size() == 1U && hash_world.ladders()[0U].rung_count == 6U,
+        "spatial-hash clustering tracks cell boundary drift and caps disjoint clusters cleanly");
 }
 } // namespace
 

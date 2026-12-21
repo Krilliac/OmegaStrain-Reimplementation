@@ -732,6 +732,7 @@ if(OMEGA_BUILD_RUNTIME)
         target_compile_options(omega_app_host PRIVATE
             /W4
             /WX
+            /bigobj
             /permissive-
             /Zc:__cplusplus
             /Zc:preprocessor
