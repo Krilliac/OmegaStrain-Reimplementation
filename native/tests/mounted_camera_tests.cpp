@@ -470,6 +470,32 @@ void VisualRange()
         "extreme finite distances are bounded and invalid projection inputs remain invalid");
 }
 
+void PortalBatchesExcluded()
+{
+    struct PortalBatch
+    {
+        std::vector<Float3IR> positions;
+        std::vector<std::array<float, 2>> uvs;
+        std::vector<std::uint32_t> indices;
+        std::size_t texture_slot{};
+        std::uint32_t portal_id{};
+    };
+    const std::array<std::uint8_t, 4> solid{0U, 0U, 0U, 255U};
+    const std::array<Surface, 1> surfaces{{{{1U, 1U, solid}}}};
+    const std::vector<PortalBatch> batches{
+        {Face(3.0F).positions, Face(3.0F).uvs, Face(3.0F).indices, 0U, 0x80000001U},
+        {Face(7.0F).positions, Face(7.0F).uvs, Face(7.0F).indices, 0U, 0U},
+    };
+    const auto geometry = MountedCameraGeometry::Build(batches, surfaces, 1U);
+    Check(!geometry.empty(), "static batch builds when portal batch is skipped");
+    CheckDistance(geometry, 7.0F, "non-zero portal_id batch is excluded from camera geometry");
+    const std::vector<PortalBatch> portal_only{
+        {Face(3.0F).positions, Face(3.0F).uvs, Face(3.0F).indices, 0U, 42U},
+    };
+    Check(MountedCameraGeometry::Build(portal_only, surfaces, 1U).empty(),
+        "portal-only batch set yields empty camera geometry");
+}
+
 } // namespace
 
 int main()
@@ -483,6 +509,7 @@ int main()
     OppositeShoulderClearance();
     GeometryOwnsSources();
     VisualRange();
+    PortalBatchesExcluded();
     if (failures != 0)
         return EXIT_FAILURE;
     std::cout << "mounted camera tests passed\n";

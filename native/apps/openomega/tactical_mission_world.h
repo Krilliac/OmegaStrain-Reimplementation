@@ -6059,8 +6059,11 @@ private:
             const float clamped_du = door.half_span > 0.8F
                 ? std::clamp(du, -(door.half_span - 0.8F), door.half_span - 0.8F)
                 : 0.0F;
-            const float probe_z =
-                std::clamp(pos.z + 1.0F, door.sill_min_z + 1.0F, door.head_max_z - 0.5F);
+            const float probe_lo = door.sill_min_z + 1.0F;
+            const float probe_hi = door.head_max_z - 0.5F;
+            const float probe_z = probe_lo <= probe_hi
+                ? std::clamp(pos.z + 1.0F, probe_lo, probe_hi)
+                : (0.5F * (door.sill_min_z + door.head_max_z));
             const asset::Float3IR origin{pos.x, pos.y, probe_z};
             const asset::Float3IR target{
                 door.center.x + door.axis_u.x * clamped_du,
