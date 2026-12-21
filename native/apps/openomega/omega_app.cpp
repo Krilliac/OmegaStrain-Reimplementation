@@ -8020,6 +8020,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     std::uint32_t micro_detail_batches = 0U;
     presentation->environment_texture_slots.clear();
     presentation->environment_texture_slots.reserve(assets.vum_render_batches.size());
+    presentation->environment_bounds.reserve(assets.vum_render_batches.size());
     for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch : assets.vum_render_batches)
     {
         const bool mapped = batch.texture_slot < uploaded_tex_count;
@@ -8064,6 +8065,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
             .fog_enabled = batch.fog_enabled,
             .spherical_reflection_uv = batch.spherical_reflection_uv,
         });
+        presentation->environment_bounds.push_back(mounted_draw::MeasureBatch(batch.positions));
         presentation->environment_texture_slots.push_back(
             mapped ? static_cast<std::uint16_t>(batch.texture_slot) : kUnmappedTexture);
     }
@@ -20691,8 +20693,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         presentation.environment_draw_list.commands();
     auto& mesh_commands = presentation.draw_command_scratch;
     mesh_commands.clear();
-    const std::size_t desired_capacity = std::min<std::size_t>(
-        runtime::kMaximumRenderMeshDrawsPerFrame, existing_commands.size() + 64U);
+    constexpr auto desired_capacity = runtime::kMaximumRenderMeshDrawsPerFrame;
     if (mesh_commands.capacity() < desired_capacity)
     {
         try
@@ -20715,7 +20716,30 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         (fade_foreground && presentation.tactical_runtime != nullptr)
             ? presentation.tactical_runtime->session.character.position
             : asset::Float3IR{};
+    // Preserve the complete source list and existing ordering on light
+    // scenes. Use a conservative upper bound so firing a single shot does
+    // not cause the renderer to switch policies from one frame to the next.
+    const auto* tactical = presentation.tactical_runtime.get();
+    const bool under_pressure = [&]() {
+        if (!tactical || !tactical->mission_world)
+            return false;
+        const auto& world = *tactical->mission_world;
+        auto largest = tactical->iso_actor_gpu.parts.size();
+        for (const auto& variant : tactical->npc_actor_variants)
+            largest = std::max(largest, variant.actor_gpu.parts.size());
+        const auto peers = tactical->mp_session ? Sandbox3DState::kMaximumSandboxRemotePeers : 0U;
+        const auto actors = 1U + peers + world.npcs().size();
+        // Each actor may have a weapon and shadow. Also allow for sky,
+        // flash, pickups, projectiles and the entire tracer pool.
+        const auto dynamic = actors * (largest + 2U) + 2U + world.pickups().size() +
+            tactical->visual_throwables.size() + tactical->tracers.size();
+        return existing_commands.size() > mounted_draw::Limit(dynamic);
+    }();
+    const bool have_bounds = under_pressure &&
+        presentation.environment_bounds.size() == existing_commands.size();
     auto append_env_command = [&](const std::size_t cmd_i) {
+        if (have_bounds && !mounted_draw::Visible(presentation.environment_bounds[cmd_i], *updated_clip))
+            return;
         runtime::RenderMeshDrawCommand command = existing_commands[cmd_i];
         command.object_to_clip = *updated_clip;
         if (fade_foreground &&
@@ -20778,8 +20802,20 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     }
 
     std::optional<asset::Matrix4x4IR> local_player_clip;
+    // Preserve the pass order while keeping room for live gameplay effects.
+    const std::size_t flash_slots = graphics_settings_.enhanced_lighting &&
+        muzzle_flash_remaining_seconds_ > 0.0F ? 1U : 0U;
+    const std::size_t shot_slots = flash_slots +
+        (graphics_settings_.enhanced_lighting && tactical ? tactical->tracer_count : 0U);
+    const std::size_t effect_slots = shot_slots +
+        (tactical && tactical->mission_world && tactical->mission_world->active_throwable_count()
+            ? tactical->visual_throwable_count : 0U);
+    constexpr std::size_t max_drawn_npcs = kMaxMissionNpcs;
+    std::array<std::size_t, max_drawn_npcs> drawn_npcs{};
+    std::size_t npc_drawn = 0U;
+    std::array<bool, Sandbox3DState::kMaximumSandboxRemotePeers> drawn_peers{};
     const auto actor_begin = mesh_commands.size();
-    // Append live multi-part/multi-texture ISO player + up to 16 NPC actor draw
+    // Append live multi-part/multi-texture ISO player and whole NPC draw
     // commands after environment draws while keeping environment_command_count exact.
     if (presentation.tactical_runtime != nullptr &&
         (presentation.tactical_runtime->iso_actor_gpu.valid() ||
@@ -20787,6 +20823,12 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
          presentation.tactical_runtime->npc_actor_variant_count > 0U))
     {
         const auto& rt = *presentation.tactical_runtime;
+        const auto can_draw = [&](const UploadedIsoActorGpu& gpu, bool armed, std::size_t reserve) {
+            const auto parts = std::count_if(gpu.parts.begin(), gpu.parts.end(),
+                [](const auto& part) { return part.mesh.valid(); });
+            return mounted_draw::CanFitActor(mesh_commands.size(), static_cast<std::size_t>(parts),
+                armed && presentation.player_weapon_count > 0U, reserve);
+        };
         const auto emit_actor_gpu_parts =
             [&](const UploadedIsoActorGpu& actor_gpu,
                 const asset::Matrix4x4IR& clip,
@@ -20801,8 +20843,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     : shared_textures;
             for (const UploadedIsoActorPart& part : actor_gpu.parts)
             {
-                if (!part.mesh.valid() ||
-                    mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                if (!part.mesh.valid())
                 {
                     continue;
                 }
@@ -20850,7 +20891,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         }
         if (!suppress_close_local_player &&
             rt.iso_actor_gpu.valid() &&
-            mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
+            can_draw(rt.iso_actor_gpu, rt.iso_actor_gpu.hand_grip_transform.has_value(), effect_slots))
         {
             const float player_yaw = std::atan2(rt.aim_forward[0U], rt.aim_forward[1U]);
             const asset::Float3IR player_feet{
@@ -20902,18 +20943,49 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 }
             }
         }
-        if (rt.mission_world != nullptr)
-        {
-            constexpr std::size_t kMaxNonSandboxActorNpcDraws = 16U;
-            std::size_t npc_drawn = 0U;
+        const auto emit_npcs = [&]() {
+            if (!rt.mission_world)
+                return;
             const auto& npcs = rt.mission_world->npcs();
-            for (std::size_t npc_idx = 0U; npc_idx < npcs.size(); ++npc_idx)
+            const auto& pickups = rt.mission_world->pickups();
+            const auto live_pickups = static_cast<std::size_t>(std::count_if(
+                pickups.begin(), pickups.end(), [](const auto& p) { return !p.collected; }));
+            // Order candidates only under pressure. The view estimate is a
+            // priority hint, never a reason to reject a body or its weapon.
+            struct Candidate
             {
-                if (npc_drawn >= kMaxNonSandboxActorNpcDraws ||
-                    mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+                std::size_t index;
+                bool in_view;
+                float distance;
+            };
+            std::array<Candidate, kMaxMissionNpcs> order{};
+            const auto count = std::min(npcs.size(), order.size());
+            const auto eye = ExtractCameraWorldPosition(updated_camera);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (!under_pressure)
                 {
-                    break;
+                    order[i].index = i;
+                    continue;
                 }
+                const auto p = npcs[i].character.position;
+                constexpr float pad = kIsoActorNativeHeight;
+                const bool in_view = runtime::IsBoxPossiblyVisible(*updated_clip,
+                    {p.x - pad, p.y - pad, p.z - pad}, {p.x + pad, p.y + pad, p.z + pad});
+                const float d = std::hypot(p.x - eye.x, p.y - eye.y, p.z - eye.z);
+                order[i] = {i, in_view, std::isfinite(d) ? d : std::numeric_limits<float>::max()};
+            }
+            if (under_pressure)
+            {
+                std::sort(order.begin(), order.begin() + count, [](const Candidate& a, const Candidate& b) {
+                    if (a.in_view != b.in_view)
+                        return a.in_view;
+                    return a.distance != b.distance ? a.distance < b.distance : a.index < b.index;
+                });
+            }
+            for (std::size_t i = 0; i < count && npc_drawn < max_drawn_npcs; ++i)
+            {
+                const std::size_t npc_idx = order[i].index;
                 const MissionNpcEntry& npc = npcs[npc_idx];
                 const UploadedIsoActorGpu* npc_gpu =
                     rt.iso_actor_gpu.valid() ? &rt.iso_actor_gpu : nullptr;
@@ -20944,7 +21016,9 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         }
                     }
                 }
-                if (npc_gpu == nullptr || !npc_gpu->valid())
+                if (npc_gpu == nullptr || !npc_gpu->valid() ||
+                    !can_draw(*npc_gpu, npc.health.alive && npc_gpu->hand_grip_transform.has_value(),
+                        effect_slots + live_pickups))
                     continue;
                 const float npc_yaw = std::atan2(npc.facing.x, npc.facing.y);
                 const bool apply_crouch_squash =
@@ -21028,10 +21102,10 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                             }
                         }
                     }
-                    ++npc_drawn;
+                    drawn_npcs[npc_drawn++] = npc_idx;
                 }
             }
-        }
+        };
         if (rt.mp_session != nullptr && rt.iso_actor_gpu.valid())
         {
             const auto& remote_peers = rt.mp_session->RemotePeerSnapshots();
@@ -21083,11 +21157,15 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 if (const auto peer_clip = runtime::ComposeObjectToClip(
                         oriented_camera, peer_world))
                 {
+                    const auto& peer_grip = peer_gpu.hand_grip_transform.has_value()
+                        ? peer_gpu : rt.iso_actor_gpu;
+                    if (!can_draw(peer_gpu, !peer_down && peer_grip.hand_grip_transform.has_value(),
+                            effect_slots))
+                        continue;
+                    drawn_peers[pi] = true;
                     emit_actor_gpu_parts(peer_gpu, *peer_clip,
                         peer_textured_tint, peer_untextured_tint, peer_feet, peer_yaw,
                         peer_shared_tex);
-                    const auto& peer_grip = peer_gpu.hand_grip_transform.has_value()
-                        ? peer_gpu : rt.iso_actor_gpu;
                     if (!peer_down &&
                         presentation.player_weapon_count > 0U &&
                         peer_grip.hand_grip_transform.has_value() &&
@@ -21130,6 +21208,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 }
             }
         }
+        emit_npcs();
     }
 
     // 3D INV: world pickups (beveled multi-panel IPCA tactical supply cases, lazy mesh
@@ -21151,7 +21230,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         const auto& col_bvh = rt.mission_world->collision_bvh();
         for (std::size_t pi = 0U; pi < pickups.size(); ++pi)
         {
-            if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+            if (mesh_commands.size() >= mounted_draw::Limit(effect_slots))
                 break;
             const MissionPickupState& p = pickups[pi];
             if (p.collected)
@@ -21218,7 +21297,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         const auto& rt = *presentation.tactical_runtime;
         for (std::size_t vi = 0U; vi < rt.visual_throwable_count; ++vi)
         {
-            if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+            if (mesh_commands.size() >= mounted_draw::Limit(shot_slots))
                 break;
             const auto& v = rt.visual_throwables[vi];
             if (const auto proj_clip = runtime::ComposeObjectToClip(
@@ -21247,7 +21326,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         const auto& rt = *presentation.tactical_runtime;
         for (std::size_t ti = 0U; ti < rt.tracer_count; ++ti)
         {
-            if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
+            if (mesh_commands.size() >= mounted_draw::Limit(flash_slots))
                 break;
             const auto& beam = rt.tracers[ti];
             if (const auto beam_xform = MakeSandboxTracerTransform(beam.start, beam.end))
@@ -21328,15 +21407,10 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         });
         if (rt.mission_world != nullptr)
         {
-            constexpr std::size_t kMaxNonSandboxActorShadowDraws = 16U;
-            std::size_t npc_shadows = 0U;
-            for (const MissionNpcEntry& npc : rt.mission_world->npcs())
+            const auto& npcs = rt.mission_world->npcs();
+            for (std::size_t i = 0U; i < npc_drawn; ++i)
             {
-                if (npc_shadows >= kMaxNonSandboxActorShadowDraws ||
-                    mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
-                {
-                    break;
-                }
+                const auto& npc = npcs[drawn_npcs[i]];
                 if (!npc.health.alive)
                     continue;
                 emit_contact_shadow(asset::Float3IR{
@@ -21344,7 +21418,6 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     .y = npc.character.position.y,
                     .z = npc.character.position.z - foot_offset,
                 });
-                ++npc_shadows;
             }
         }
         if (rt.mp_session != nullptr)
@@ -21357,7 +21430,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
                     break;
                 const multiplayer_net::RemotePeerPoseSnapshot& peer = remote_peers[pi];
-                if (!peer.has_pose ||
+                if (!drawn_peers[pi] || !peer.has_pose ||
                     (peer.interpolated_pose.flags &
                         multiplayer::kSandboxPoseFlagNeutralized) != 0U)
                 {

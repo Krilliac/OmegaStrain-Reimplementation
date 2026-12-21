@@ -402,6 +402,31 @@ from the gameplay shot ray. A single local plane and a capped turn cannot
 guarantee clearance at corners, on steep surfaces or during every blend.
 NPCs, remote peers and sandbox shots retain their own presentation paths.
 
+### Mounted draw capacity
+
+The Toronto replay exhausted all 768 mesh commands on the previous
+build. The first eight NPCs were complete, the ninth had only 9 of 11
+parts, and both sampled shots lost their tracer and muzzle-flash draws.
+
+The renderer now keeps the complete environment list for each camera
+update. When estimated demand can exceed capacity, it checks each
+batch's upload-time bounds against the current clip volume. Missing or
+invalid bounds keep the draw. The local player and peers precede NPCs.
+NPCs compete by view and distance under pressure, up to the existing
+mission limit of 24. Each actor must fit with its weapon before its
+first part is emitted. Later passes retain room for active throwables,
+tracers and the flash. NPC and peer shadows follow submitted actors.
+
+All six Toronto samples now submitted 24 complete NPCs within 687 to
+710 commands. Per frame, 335 to 357 of 654 source environment batches
+were submitted. Matching mesh handles and camera matrices confirmed all
+omitted batches were outside the view according to the bounds test.
+Both shots submitted one flash and one tracer. Tracer pixels were visible
+in the gameplay captures. All twelve Training images matched the baseline
+byte for byte. These are submission counts, not an assertion that every
+character or flash is visible from every camera. A fully occupied scene
+can still lack room for additional objects.
+
 ### Standing aim visibility
 
 In Training the agent's right sleeve covered the aiming point at the
@@ -736,7 +761,9 @@ runs on every available level.
 | 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Resolved on the recorded approach. Rim and tilt handling kept all sampled gaps nonnegative. Probing from above the curb yielded all 200 ground measurements. |
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
-| 2026-12-20 | Toronto mesh capacity | Six samples reached the 768-command limit with 654 environment commands. Only nine of eleven parts of the ninth NPC were submitted. Two shots had active tracer and flash state but neither mesh appeared in the list. | Open. Verify actor admission, effect capacity and safe handling of excess off-screen actors. |
+| 2026-12-20 | Toronto mesh capacity | Six samples reached the 768-command limit with 654 environment commands. Only nine of eleven parts of the ninth NPC were submitted. Two shots had active tracer and flash state but neither mesh appeared in the list. | Resolved on the recorded Toronto and Training routes. All NPCs submitted complete and both shots retained their effects. |
+| 2026-12-20 | Light scene draw order | Unconditional environment culling broke 18 scene checks, including small scenes without a visible batch. | Restricted culling to capacity pressure. Original checks and a new saturated-shot test passed. |
+| 2026-12-20 | Test inventory | A sandboxed CTest listing could not write its temporary log. | Read the generated test catalog and ran the suite with log access. |
 | 2026-12-20 | Strafe height | Ten matched positions per direction over 1.63 cycles gave a mean head height of 3.959 to the right and 4.317 to the left. Head-to-root height was stable. | Resolved for the sampled walk. Matched the gait by speed and checked reflection, reversal, crouch and fallback on the mounted and synthetic rigs. |
 | 2026-12-20 | Obstruction turn continuity | Review found a direction flip around the centerline, then a snap when the retained turn ended. | Kept the last uploaded side and bounded the return rate. Added sign-crossing and exit tests. Re-review passed. |
 | 2026-12-20 | Close-quarters aim alignment | The rendered barrel turns aside while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |

@@ -1,5 +1,6 @@
 #include "create_agent_framing.h"
 #include "support_hand.h"
+#include "mounted_draw_budget.h"
 #include "ipca_ui_theme.h"
 #include "level_details_view.h"
 #include "level_scene_framing.h"
@@ -1394,6 +1395,37 @@ struct OmegaAppTestAccess final
         return HasNonSandboxTacticalRuntime(app)
             ? app.diagnostic_scene_presentation_->tactical_runtime->tracer_count
             : 0U;
+    }
+
+    [[nodiscard]] static bool CrowdedFramePreservesShot(OmegaApp& app)
+    {
+        auto& scene = *app.diagnostic_scene_presentation_;
+        const auto& rt = *scene.tactical_runtime;
+        if (rt.tracer_count == 0 || scene.environment_draw_list.empty() ||
+            !scene.muzzle_flash_mesh.valid() || !rt.tracer_mesh_handle.valid())
+            return false;
+        const auto original = std::make_unique<runtime::RenderMeshDrawList>(scene.environment_draw_list);
+        const auto camera = scene.camera;
+        // Fill every slot except sky, active beams and flash. Repeated
+        // commands have no bounds and must be retained conservatively.
+        const auto count = runtime::kMaximumRenderMeshDrawsPerFrame - rt.tracer_count - 2U;
+        std::vector<runtime::RenderMeshDrawCommand> crowd(count, original->commands().front());
+        if (!scene.environment_draw_list.Assign(crowd))
+            return false;
+        scene.environment_command_count = count;
+        const bool built = app.ApplyTexturedLevelSceneCamera(camera).has_value();
+        const auto draws = scene.draw_list.commands();
+        const auto submitted = [&](runtime::RenderMeshHandle mesh) {
+            return static_cast<std::size_t>(std::count_if(draws.begin(), draws.end(),
+                [mesh](const auto& command) { return command.mesh == mesh; }));
+        };
+        const bool complete = built && draws.size() == runtime::kMaximumRenderMeshDrawsPerFrame &&
+            submitted(crowd.front().mesh) == count &&
+            submitted(rt.tracer_mesh_handle) == rt.tracer_count &&
+            submitted(scene.muzzle_flash_mesh) == 1U;
+        scene.environment_draw_list = *original;
+        scene.environment_command_count = original->size();
+        return app.ApplyTexturedLevelSceneCamera(camera).has_value() && complete;
     }
 
     [[nodiscard]] static float NonSandboxMuzzleFlashRemainingSeconds(
@@ -7792,6 +7824,8 @@ void TestWave28PauseMenuMissionSelectEnhancedHudTracersFootstepsAndCreateDeploy(
                   has_additive_flash &&
                   app.hit_marker_active(),
             "Wave 28 player shot spawns non-sandbox tracer beam, additive muzzle-flash star, and active hit marker");
+        Check(Access::CrowdedFramePreservesShot(app),
+            "a crowded mounted draw list preserves every tracer and the muzzle flash");
         Check(PushKey(SDL_SCANCODE_F, false) && step_one(), "Wave 28 F key releases cleanly");
 
         // Second INS reverts to PS2 Classic and frees Enhanced HUD, sky dome, shadow, tracer, and flash GPU resources with zero leaks!
@@ -9410,6 +9444,74 @@ void TestCreateAgentFraming()
                   widest <= 96.01F && (top < 80.1F || widest > 95.9F),
             "full yaw stays clear of labels and footer and uses the available height or width");
     }
+}
+
+void TestMountedDrawBudget()
+{
+    using namespace omega::app::mounted_draw;
+    using Point = omega::asset::Float3IR;
+    constexpr std::size_t capacity = omega::runtime::kMaximumRenderMeshDrawsPerFrame;
+    constexpr std::size_t largest = std::numeric_limits<std::size_t>::max();
+    Check(CanFitActor(capacity - 7U, 4U, true, 2U) &&
+              CanFitActor(capacity - 6U, 4U, false, 2U) &&
+              CanFitActor(0U, capacity, false, 0U),
+        "a complete actor fits exactly when its parts, optional weapon and reserve fit");
+    Check(!CanFitActor(capacity - 6U, 4U, true, 2U) &&
+              !CanFitActor(capacity - 5U, 4U, false, 2U) &&
+              CanFitActor(capacity - 4U, 4U, false, 0U) &&
+              !CanFitActor(capacity - 4U, 4U, true, 0U),
+        "an actor cannot consume reserved draws or leave its equipped weapon without room");
+    Check(!CanFitActor(0U, 0U, false, 0U) &&
+              !CanFitActor(0U, 0U, true, 0U) &&
+              !CanFitActor(capacity, 1U, false, 0U) &&
+              !CanFitActor(capacity + 1U, 1U, false, 0U) &&
+              !CanFitActor(0U, 1U, false, capacity + 1U),
+        "empty actors and draw counts beyond capacity are rejected");
+    Check(!CanFitActor(largest, 1U, false, 0U) &&
+              !CanFitActor(0U, largest, true, 0U) &&
+              !CanFitActor(0U, 1U, false, largest) &&
+              !CanFitActor(largest, largest, true, largest),
+        "maximum-size inputs cannot wrap the actor capacity calculation");
+
+    const std::array<Point, 4> points{{
+        {-0.4F, 0.2F, 0.3F}, {0.6F, -0.5F, 0.8F},
+        {0.1F, 0.7F, 0.2F}, {-0.2F, 0.1F, 0.4F},
+    }};
+    const auto measured = MeasureBatch(points);
+    Check(measured.minimum == Point{-0.4F, -0.5F, 0.2F} &&
+              measured.maximum == Point{0.6F, 0.7F, 0.8F},
+        "batch bounds include each position across all three axes");
+    const auto identity = omega::asset::kIdentityMatrix4x4IR;
+    Check(Visible(measured, identity), "a measured actor wholly inside the clip volume remains visible");
+    const BatchBounds centered{{-0.2F, -0.2F, 0.2F}, {0.2F, 0.2F, 0.8F}};
+    for (const std::size_t axis : {0U, 1U, 2U})
+    {
+        for (const float direction : {-1.0F, 1.0F})
+        {
+            auto transform = identity;
+            transform.row_major[axis * 4U + 3U] = 3.0F * direction;
+            Check(!Visible(centered, transform),
+                "an actor completely beyond any one of the six clip planes is culled");
+        }
+    }
+    Check(Visible(BatchBounds{{0.8F, -0.2F, 0.2F}, {1.2F, 0.2F, 0.8F}}, identity) &&
+              Visible(BatchBounds{{-0.2F, -0.2F, -0.1F}, {0.2F, 0.2F, 0.1F}}, identity) &&
+              Visible(BatchBounds{{1.0F, 0.0F, 0.5F}, {1.0F, 0.0F, 0.5F}}, identity),
+        "partly clipped actors and zero-size bounds touching a plane remain visible");
+    auto outside_transform = identity;
+    outside_transform.row_major[3U] = 10.0F;
+    const std::array<Point, 1> nonfinite{{{NAN, 0.0F, 0.5F}}};
+    const std::array<Point, 2> partially_nonfinite{{{0.0F, 0.0F, 0.5F}, {0.0F, INFINITY, 0.5F}}};
+    Check(Visible(MeasureBatch({}), outside_transform) &&
+              Visible(MeasureBatch(nonfinite), outside_transform) &&
+              Visible(MeasureBatch(partially_nonfinite), outside_transform) &&
+              Visible(BatchBounds{{NAN, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}}, outside_transform) &&
+              Visible(BatchBounds{{1.0F, 0.0F, 0.0F}, {-1.0F, 1.0F, 1.0F}}, outside_transform),
+        "empty, nonfinite and inverted bounds stay conservatively visible even off screen");
+    auto invalid_transform = outside_transform;
+    invalid_transform.row_major[0U] = INFINITY;
+    Check(Visible(centered, invalid_transform),
+        "nonfinite transforms preserve the actor instead of culling it");
 }
 
 void TestSupportHand()
@@ -19418,6 +19520,7 @@ int main()
         TestCreateAgentFraming();
         TestMountedWristAttachment();
         TestSupportHand();
+        TestMountedDrawBudget();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);

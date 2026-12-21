@@ -7,6 +7,7 @@
 #include "level_browser_view.h"
 #include "level_scene_framing.h"
 #include "mounted_camera_geometry.h"
+#include "mounted_draw_budget.h"
 #include "native_persistence.h"
 #include "opening_movie_audio_clock.h"
 #include "opening_movie_audio_fault.h"
@@ -1833,6 +1834,7 @@ private:
         std::optional<std::size_t> active_pop_camera_index{};
         MountedCameraGeometry camera_geometry{};
         std::vector<std::uint16_t> environment_texture_slots{};
+        std::vector<mounted_draw::BatchBounds> environment_bounds{};
         // Heap-owned command scratch pre-sized in BuildDiagnosticScenePresentation
         // so canonical camera/actor draw-list rebuilds avoid 60+ KB stack frames
         // and stay allocation-free in steady state.
