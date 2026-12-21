@@ -524,13 +524,26 @@ or crouched hit volume. The enhanced HUD projects that height with the same
 camera, leaves space for the distance label, and releases the player
 clearance gradually as the target passes a shoulder. The edge chevron
 retains its original anchor and bearing even if the label moves. At a steep
-upward tilt the label returns to the lower edge when the guard leaves view.
+upward tilt the label fades to the lower edge when the guard leaves view.
 Trigger positions and the classic HUD keep their previous layout.
 
 The horizontal sweep's maximum vertical movement while turning fell to
 48 pixels, including the screen edges. This measures one PC replay. The
-nominal hit volume does not track individual animated vertices. Changing
-targets and moving fully off screen can still move the label abruptly.
+nominal hit volume does not track individual animated vertices.
+
+A finer tilt on the same guard exposed a 431-pixel switch between the
+raised marker and its lower cue. The enhanced HUD now fades out the
+diamond and distance, then fades them in at the other anchor. A complete
+transition takes 128 ms of mission time. The direction chevron stays
+solid while the distance briefly fades from view. The transition can
+reverse and it settles at a single position even if the camera stops.
+A new target or a mission clock rewind starts at the current anchor.
+The timing is a native presentation choice.
+
+A local replay matched the gameplay traces across 33 fine and 22 coarse
+tilt samples. The reticle and the tips of the arrows were unchanged.
+All 27 horizontal-pan images and nine classic HUD images matched the
+earlier build byte for byte.
 
 ### Nearest guards on crowded radar
 
@@ -1004,6 +1017,8 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Guard tilt | The bottom cue switched abruptly. The first fade could leave two labels when the camera stopped. | A timed single marker fades through the fixed arrow. The held-camera replay settled at both anchors. |
+| 2026-12-20 | Training patrols | In a fresh native Training run two guards fell below the collision surface while remaining alive. After 1,800 steps guard 5 was at Z -693.63 and guard 6 at -544.45. Both were marked grounded despite negative vertical velocity. | Open. Investigate initial floor selection, support loss and recovery of affected saves. |
 | 2026-12-20 | Guard waypoint | The distance label obscured the target during a pan. The first fix introduced a 269-pixel change at the left edge and the next placed the diamond over the reticle at steep pitch. | Separated the edge cue from the label and limited the gradual release to lateral movement. The original install folder was occupied, so verification used a fresh directory. |
 | 2026-12-20 | Unlocked aimed fire | In Training a shot aimed at the crate beside the guard took 23 HP. The projected tracer line passed 3.82 units from the torso centre. | Fixed for manual follow-camera aim. Four regression assertions reproduced the old issue. Seven angles now yield one centred hit. The duplicate variable in the original measurement probe was fixed before capture. |
 | 2026-12-20 | Aimed cover damage | Review and a failing low-cover test caught a head threshold above the new crouched hit area. | Fixed the threshold and height check. Exposed and covered shots deal 22 and 11 damage in the test. A shot above the guard misses. |

@@ -29,6 +29,7 @@
 #include "tactical_gameplay_session.h"
 #include "tactical_mission_world.h"
 #include "vanilla_fnt_text_renderer.h"
+#include "waypoint_transition.h"
 
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/game_data_service.h"
@@ -1904,6 +1905,7 @@ private:
             float camera_stance_height_offset = 0.0F;
             float cover_peek_shoulder_blend = 0.0F;
             std::optional<std::size_t> locked_npc_index{};
+            WaypointTransition waypoint_transition{};
             std::string active_level_code{};
             std::vector<std::string> available_level_codes{};
             std::uint32_t level_switch_count = 0U;

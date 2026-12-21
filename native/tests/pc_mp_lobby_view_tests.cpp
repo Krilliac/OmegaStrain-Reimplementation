@@ -1,6 +1,7 @@
 #include "enhanced_tactical_hud_view.h"
 #include "pc_mp_lobby_view.h"
 #include "pc_pause_menu_view.h"
+#include "waypoint_transition.h"
 
 #include <algorithm>
 #include <array>
@@ -783,6 +784,51 @@ void TestEnhancedTacticalHudSubRectsAndStates()
     Check(arrow_preserved && PixelAtU8(lifted, kW, 617U, 230U)[3] > 150U &&
               PixelAtU8(lifted, kW, 604U, 148U)[0] > 200U,
         "a displaced NPC waypoint retains the direction cue at the original screen edge");
+
+    WaypointTransition transfer;
+    Check(transfer.Step(7U, 1000U, false) == 0U &&
+              transfer.Step(7U, 1032U, true) == 64U &&
+              transfer.Step(7U, 1032U, true) == 64U &&
+              transfer.Step(7U, 1048U, false) == 32U &&
+              transfer.Step(7U, 1144U, true) == 223U &&
+              transfer.Step(7U, 1160U, true) == 255U &&
+              transfer.Step(7U, 1320U, true) == 255U,
+        "a held view settles at one cue, with reversible progress and no repeated-tick advance");
+    Check(transfer.Step(8U, 1336U, false) == 0U &&
+              transfer.Step(8U, 200U, true) == 255U &&
+              transfer.Step(8U, 328U, false) == 0U,
+        "a new target or a rewind resets the handoff to the current view");
+    edge.projected_objective_x = 320.0F;
+    edge.projected_objective_y = 100.0F;
+    edge.objective_edge_y = 304.0F;
+    std::vector<std::uint8_t> transition(kBytes);
+    RasterizeEnhancedHudPanelRgba8(lifted, kW, kH, edge, TestGlyph);
+    edge.objective_edge_blend = 255U;
+    RasterizeEnhancedHudPanelRgba8(at_edge, kW, kH, edge, TestGlyph);
+    const auto arrow = PixelAtU8(lifted, kW, 320U, 316U);
+    constexpr std::size_t mid_begin = 148U * kW * 4U;
+    constexpr std::size_t mid_end = 260U * kW * 4U;
+    for (const auto phase : {64U, 128U, 191U})
+    {
+        edge.objective_edge_blend = static_cast<std::uint8_t>(phase);
+        RasterizeEnhancedHudPanelRgba8(transition, kW, kH, edge, TestGlyph);
+        const auto& full = phase < 128U ? lifted : at_edge;
+        const auto faded = [&](std::uint32_t y) {
+            return PixelAtU8(transition, kW, 320U, y)[3] < PixelAtU8(full, kW, 320U, y)[3];
+        };
+        Check(faded(phase < 128U ? 100U : 304U) && faded(phase < 128U ? 117U : 286U) &&
+                  PixelAtU8(transition, kW, 320U, phase < 128U ? 304U : 100U) ==
+                      PixelAtU8(full, kW, 320U, phase < 128U ? 304U : 100U),
+            "only one of the two anchors draws a fading diamond and distance pill");
+        Check(arrow[3] > 150U && PixelAtU8(transition, kW, 320U, 316U) == arrow &&
+                  std::equal(lifted.begin() + mid_begin, lifted.begin() + mid_end,
+                      transition.begin() + mid_begin),
+            "the edge arrow stays solid and the transition never draws through the reticle");
+    }
+    edge.objective_edge_y.reset();
+    edge.projected_objective_y = 304.0F;
+    RasterizeEnhancedHudPanelRgba8(transition, kW, kH, edge, TestGlyph);
+    Check(transition == at_edge, "a fully transferred marker matches the normal lower cue");
 
     using enhanced_tactical_hud_detail::WaypointYAbovePlayer;
     using enhanced_tactical_hud_detail::WaypointYAboveActor;

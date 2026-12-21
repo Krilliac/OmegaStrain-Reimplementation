@@ -6232,10 +6232,9 @@ struct HeldWeaponDrawBinding final
             if (std::isfinite(top_w) && top_w > 1.0e-4F)
             {
                 const float top_y = (1.0F - (cy + m[6U] * dz) / top_w) * kCenterY;
-                // Release sideways as the guard exits. A vertical release
-                // would drag the pill across the reticle and the player.
-                // Return to the bottom cue once even the head is off screen.
-                if (top_y < static_cast<float>(kEnhancedHudHeight))
+                // Keep the projected height through the bottom transition.
+                // Only lateral motion releases the marker across the screen.
+                if (std::isfinite(top_y))
                 {
                     out_npc_y = top_y;
                     out_release = 0.5F * std::max({0.0F, -sx,
@@ -39760,7 +39759,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
 
         if (non_sandbox_live)
         {
-            const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
+            auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
             level_code_storage = rt.active_level_code;
             data.level_code = level_code_storage;
             const float hp_clamped = std::isfinite(rt.session.health.hitpoints)
@@ -39845,7 +39844,10 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     static_cast<std::uint32_t>(rt.mission_world->completed_bonus_objective_count());
                 data.bonus_total =
                     static_cast<std::uint32_t>(rt.mission_world->total_bonus_objective_count());
-                if (const auto waypoint = rt.mission_world->active_objective_waypoint())
+                const auto waypoint = rt.mission_world->active_objective_waypoint();
+                if (!waypoint || !waypoint->npc_id || data.vanilla_style)
+                    rt.waypoint_transition = {};
+                if (waypoint)
                 {
                     const auto& target = waypoint->position;
                     const float dx = target.x - px;
@@ -39893,8 +39895,17 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                                     y, npc_target);
                             // Keep the chevron at the true edge intersection. Release
                             // the label gradually as the actor leaves the viewport.
-                            if (data.projected_objective_clamped)
-                                data.objective_edge_y = raw_y;
+                            if (npc_target)
+                            {
+                                const auto blend = rt.waypoint_transition.Step(waypoint->npc_id,
+                                    rt.session.mission_elapsed_ms,
+                                    npc_top_y >= static_cast<float>(kEnhancedHudHeight));
+                                if (data.projected_objective_clamped)
+                                {
+                                    data.objective_edge_y = raw_y;
+                                    data.objective_edge_blend = blend;
+                                }
+                            }
                             data.projected_objective_y = std::min(raw_y, y + release);
                         }
                     }
@@ -40393,7 +40404,10 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             mix(static_cast<std::uint64_t>(px_clamped * 2.0F + 0.5F));
             mix(static_cast<std::uint64_t>(py_clamped * 2.0F + 0.5F));
             if (data.objective_edge_y)
+            {
                 mix(static_cast<std::uint64_t>(*data.objective_edge_y * 2.0F + 0.5F));
+                mix(data.objective_edge_blend);
+            }
         }
         if (data.target_locked)
         {

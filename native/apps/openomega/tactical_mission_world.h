@@ -291,6 +291,7 @@ struct MissionWaypoint final
 {
     asset::Float3IR position{};
     std::optional<float> npc_top_z;
+    std::uint32_t npc_id = 0U;
 };
 
 struct MissionTriggerEntry final
@@ -4278,7 +4279,7 @@ private:
             {
                 best_dist_sq = d2;
                 best = MissionWaypoint{npc.character.position,
-                    npc.upper_cap_centre_z() + kMissionPlayerColliderRadius};
+                    npc.upper_cap_centre_z() + kMissionPlayerColliderRadius, npc.id};
             }
         }
         return best;

@@ -101,6 +101,7 @@ struct EnhancedTacticalHudData
     float projected_objective_x = 0.0F;
     float projected_objective_y = 0.0F;
     std::optional<float> objective_edge_y{};
+    std::uint8_t objective_edge_blend = 0U;
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
     std::span<const std::uint8_t> disc_composed_rgba8{};
@@ -1344,26 +1345,64 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         const Rgba8 halo_fill =
             data.high_contrast ? Rgba8{0U, 0U, 0U, 216U} : Rgba8{7U, 16U, 30U, 152U};
 
-        // Recessed translucent circular halo so the waypoint remains legible over bright sky.
-        DrawFilledCircleAa(s, ox, oy, 9.5F, halo_fill);
+        const float edge_y = data.objective_edge_y && std::isfinite(*data.objective_edge_y)
+            ? std::clamp(*data.objective_edge_y, 58.0F, 304.0F) : oy;
+        // Preserve the projected bearing at the lower edge. Place the label
+        // above the diamond there to clear the radar, cover badge and weapon arc.
+        StackText dist_txt;
+        dist_txt.AppendU32(data.objective_distance_meters);
+        dist_txt.AppendChar('M');
+        const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
+        const float pill_w = std::max(28.0F, dw + 10.0F);
+        const float pill_h = 12.5F;
+        const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
+            std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
+        const auto draw_marker = [&](float marker_y, std::uint8_t opacity) {
+            if (opacity == 0U)
+                return;
+            const auto fade = [opacity](Rgba8 color) {
+                return WithAlpha(color, static_cast<std::uint8_t>(
+                    (static_cast<unsigned>(color[3]) * opacity + 127U) / 255U));
+            };
+            const auto cyan = fade(p.cyan_bright);
+            const auto glow = fade(p.electric_glow);
+            const auto amber = fade(amber_core);
+            // Recessed translucent circular halo so the waypoint remains legible over bright sky.
+            DrawFilledCircleAa(s, ox, marker_y, 9.5F, fade(halo_fill));
 
-        // Glowing outer diamond frame.
-        constexpr float kOuterR = 8.5F;
-        DrawLineAa(s, ox, oy - kOuterR, ox + kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
-        DrawLineAa(s, ox + kOuterR, oy, ox, oy + kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
-        DrawLineAa(s, ox, oy + kOuterR, ox - kOuterR, oy, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
-        DrawLineAa(s, ox - kOuterR, oy, ox, oy - kOuterR, 1.5F, p.cyan_bright, p.electric_glow, 2.0F);
+            // Glowing outer diamond frame.
+            constexpr float kOuterR = 8.5F;
+            DrawLineAa(s, ox, marker_y - kOuterR, ox + kOuterR, marker_y, 1.5F, cyan, glow, 2.0F);
+            DrawLineAa(s, ox + kOuterR, marker_y, ox, marker_y + kOuterR, 1.5F, cyan, glow, 2.0F);
+            DrawLineAa(s, ox, marker_y + kOuterR, ox - kOuterR, marker_y, 1.5F, cyan, glow, 2.0F);
+            DrawLineAa(s, ox - kOuterR, marker_y, ox, marker_y - kOuterR, 1.5F, cyan, glow, 2.0F);
 
-        // Inner glowing amber/gold objective diamond.
-        constexpr float kInnerR = 4.4F;
-        DrawFilledTriangleAa(s, ox, oy - kInnerR, ox - kInnerR, oy, ox + kInnerR, oy, amber_core);
-        DrawFilledTriangleAa(s, ox, oy + kInnerR, ox - kInnerR, oy, ox + kInnerR, oy, amber_core);
+            // Inner glowing amber/gold objective diamond.
+            constexpr float kInnerR = 4.4F;
+            DrawFilledTriangleAa(s, ox, marker_y - kInnerR, ox - kInnerR, marker_y, ox + kInnerR, marker_y, amber);
+            DrawFilledTriangleAa(s, ox, marker_y + kInnerR, ox - kInnerR, marker_y, ox + kInnerR, marker_y, amber);
+
+            const float pill_y = marker_y >= 288.0F ? marker_y - 11.5F - pill_h : marker_y + 11.5F;
+            FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
+                fade(data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U}),
+                fade(WithAlpha(amber_core, 210U)), 1.0F);
+            DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
+                7.5F, fade(data.high_contrast ? p.ink : p.gold), 0.11F, false);
+        };
+
+        // Fade through the solid chevron. Never draw two copies of the
+        // distance or move the label through the player's sight line.
+        const auto blend = data.projected_objective_clamped ? data.objective_edge_blend : 0U;
+        if (edge_y == oy)
+            draw_marker(oy, 255U);
+        else if (blend < 128U)
+            draw_marker(oy, static_cast<std::uint8_t>(255U - 2U * blend));
+        else
+            draw_marker(edge_y, static_cast<std::uint8_t>(2U * blend - 255U));
 
         // Directional edge-clamp chevron when the objective projects outside the viewport.
         if (data.projected_objective_clamped)
         {
-            const float edge_y = data.objective_edge_y && std::isfinite(*data.objective_edge_y)
-                ? std::clamp(*data.objective_edge_y, 58.0F, 304.0F) : oy;
             float dx = ox - static_cast<float>(width) * 0.5F;
             float dy = edge_y - static_cast<float>(height) * 0.5F;
             const float len = std::hypot(dx, dy);
@@ -1391,23 +1430,6 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             DrawLineAa(s, tip_x, tip_y, base_x - px * 4.0F, base_y - py * 4.0F, 1.0F,
                 p.cyan_bright, amber_glow, 1.4F);
         }
-
-        // Preserve the projected bearing at the lower edge. Place the label
-        // above the diamond there to clear the radar, cover badge and weapon arc.
-        StackText dist_txt;
-        dist_txt.AppendU32(data.objective_distance_meters);
-        dist_txt.AppendChar('M');
-        const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
-        const float pill_w = std::max(28.0F, dw + 10.0F);
-        const float pill_h = 12.5F;
-        const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
-            std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
-        const float pill_y = oy >= 288.0F ? oy - 11.5F - pill_h : oy + 11.5F;
-        FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
-            data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U},
-            WithAlpha(amber_core, 210U), 1.0F);
-        DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
-            7.5F, data.high_contrast ? p.ink : p.gold, 0.11F, false);
     }
 
     if (data.squad_mate_count > 0U)
