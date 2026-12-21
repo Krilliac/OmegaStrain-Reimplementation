@@ -7126,6 +7126,8 @@ struct OmegaApp::LoadedLevelSandboxAssets
     std::vector<retail::PopSoundEmitter> pop_sound_emitters;
     std::optional<content::LoadedSkinnedActorBundle> iso_actor_bundle;
     std::uint32_t player_variant = 0U;
+    std::optional<content::AgentAppearanceSpec> player_appearance;
+    bool player_custom_appearance = false;
     std::string active_level_code;
 };
 
@@ -7138,7 +7140,9 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
     runtime::LogService* const log,
     const asset::CookedAssetPackage* const cooked_package,
     const asset::LevelContentIR* const level_content, const bool preview_audio,
-    const bool visual_only, const std::uint32_t agent_variant_index)
+    const bool visual_only, const std::uint32_t agent_variant_index,
+    const content::AgentAppearanceSpec* const custom_agent_appearance,
+    const content::AgentCustomizationCatalog* const cached_agent_catalog)
 {
     try
     {
@@ -7250,14 +7254,29 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             result->pop_sound_emitters.push_back(emitter);
                         }
                     }
-                    if (auto actor_bundle = game_data->LoadSkinnedActorBundle(
-                            level_code, {}, agent_variant_index))
+                    const bool use_custom_agent =
+                        custom_agent_appearance != nullptr &&
+                        cached_agent_catalog != nullptr &&
+                        cached_agent_catalog->available &&
+                        content::UnpackAgentBodyVariant(agent_variant_index) <= 1U;
+                    auto actor_bundle = use_custom_agent
+                        ? game_data->LoadCustomAgentBundle(
+                              level_code, *custom_agent_appearance,
+                              content::ActorClipSource::Gameplay, cached_agent_catalog)
+                        : game_data->LoadSkinnedActorBundle(
+                              level_code, {}, agent_variant_index);
+                    if (actor_bundle)
                     {
                         if (!actor_bundle->model.mesh.positions.empty() &&
                             !actor_bundle->model.mesh.triangle_indices.empty())
                         {
                             result->iso_actor_bundle = std::move(*actor_bundle);
                             result->player_variant = agent_variant_index;
+                            if (use_custom_agent)
+                            {
+                                result->player_appearance = *custom_agent_appearance;
+                                result->player_custom_appearance = true;
+                            }
                         }
                     }
                 }
@@ -8461,7 +8480,9 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
     const runtime::CookedSandboxScene* const cooked_scene,
     runtime::LogService* const log,
     const asset::CookedAssetPackage* const cooked_package, const bool preview_audio,
-    const std::uint32_t agent_variant_index)
+    const std::uint32_t agent_variant_index,
+    const content::AgentAppearanceSpec* const custom_agent_appearance,
+    const content::AgentCustomizationCatalog* const cached_agent_catalog)
 {
     const content::GameDataService* const game_data =
         (content != nullptr && content->game_data.has_value())
@@ -8481,7 +8502,8 @@ OmegaApp::BuildLoadedLevelSandboxAssets(
             : nullptr;
     return BuildLoadedLevelSandboxAssetsFromParts(
         game_data, manifest, tex_store, cooked_scene, log, cooked_package, level_content,
-        preview_audio, /*visual_only=*/false, agent_variant_index);
+        preview_audio, /*visual_only=*/false, agent_variant_index,
+        custom_agent_appearance, cached_agent_catalog);
 }
 
 std::expected<std::unique_ptr<OmegaApp::DiagnosticScenePresentation>, std::string>
@@ -10502,6 +10524,9 @@ OmegaApp::BuildSandbox3DScenePresentation(
             {
                 sandbox.iso_player_gpu = std::move(*player_gpu);
                 sandbox.iso_player_gpu.player_variant = loaded_assets->player_variant;
+                sandbox.iso_player_gpu.player_appearance = loaded_assets->player_appearance;
+                sandbox.iso_player_gpu.player_custom_appearance =
+                    loaded_assets->player_custom_appearance;
             }
             if (auto npc_gpu = UploadIsoActorGpu(
                     host, *sandbox.iso_actor_bundle, first_clip, 0.0F,
@@ -14005,6 +14030,8 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
         assets_.reset();
         content_ = std::move(content);
         assets_ = std::move(next_assets);
+        cached_agent_catalog_.reset();
+        cached_weapons_db_.reset();
     }
     content_stage_ = *classified;
 
@@ -14014,9 +14041,16 @@ std::expected<void, std::string> OmegaApp::AdoptLevelContent(
             content_->level_content ? &content_->level_content->spatial : nullptr;
         const runtime::CookedSandboxScene* const cooked_ptr =
             cooked_sandbox_scene ? &*cooked_sandbox_scene : nullptr;
+        const content::AgentCustomizationCatalog* const agent_catalog =
+            EnsureAgentCustomizationCatalog();
+        const bool use_custom_agent =
+            ShouldUseCustomAgentAppearance(active_agent_variant_index_);
+        const content::AgentAppearanceSpec custom_spec =
+            EffectiveCustomAgentAppearance(active_agent_variant_index_);
         auto loaded_assets = BuildLoadedLevelSandboxAssets(
             content_.get(), cooked_ptr, log_.get(), nullptr, !mp_host_port_ && !mp_join_target_,
-            active_agent_variant_index_);
+            active_agent_variant_index_,
+            use_custom_agent ? &custom_spec : nullptr, agent_catalog);
         auto created_sandbox = BuildSandbox3DScenePresentation(
             *host_, spatial, cooked_ptr, log_.get(), loaded_assets.get(),
             !mp_host_port_ && !mp_join_target_, accessibility_settings_);
@@ -15979,16 +16013,35 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                         if (pointer->pressed)
                         {
+                            const auto* const pill_catalog = EnsureAgentCustomizationCatalog();
+                            const bool pill_modular =
+                                pill_catalog != nullptr && pill_catalog->available;
                             if (pill_hit == 0)
                             {
-                                active_agent_variant_index_ =
-                                    StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
+                                if (pill_modular)
+                                {
+                                    static_cast<void>(StepFocusedOrFallbackAgentTrait(
+                                        create_agent_focused_control_, "bodyshape", -1));
+                                }
+                                else
+                                {
+                                    active_agent_variant_index_ =
+                                        StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
+                                }
                                 menu_pointer = nullptr;
                             }
                             else if (pill_hit == 1)
                             {
-                                active_agent_variant_index_ =
-                                    StepPackedAgentHeadVariant(active_agent_variant_index_, 1);
+                                if (pill_modular)
+                                {
+                                    static_cast<void>(StepFocusedOrFallbackAgentTrait(
+                                        create_agent_focused_control_, "bodyshape", 1));
+                                }
+                                else
+                                {
+                                    active_agent_variant_index_ =
+                                        StepPackedAgentHeadVariant(active_agent_variant_index_, 1);
+                                }
                                 menu_pointer = nullptr;
                             }
                             else if (CreateAgentTurntableActive() &&
@@ -16061,6 +16114,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             // Use remapped press edges, not raw buttons. Navigation, activation,
             // pointer clicks and direct shortcuts take precedence in this pump.
             int creation_step = 0;
+            const auto* const create_agent_catalog =
+                creating ? EnsureAgentCustomizationCatalog() : nullptr;
+            const bool has_modular_agent_catalog =
+                create_agent_catalog != nullptr && create_agent_catalog->available;
             if (creating && !controls_modal && !events.window_focus_lost &&
                 command == frontend::presentation::RetailFrontEndNavInput{} &&
                 !mouse_press && !fire_pressed &&
@@ -16072,6 +16129,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             {
                 creation_step = static_cast<int>(input_snapshot.WasPressed(kSandboxPadNextLevelAction)) -
                     static_cast<int>(input_snapshot.WasPressed(kSandboxPadPreviousLevelAction));
+                if (creation_step == 0 && has_modular_agent_catalog)
+                {
+                    creation_step =
+                        static_cast<int>(input_snapshot.WasPressed(kDebugMoveRightAction)) -
+                        static_cast<int>(input_snapshot.WasPressed(kDebugMoveLeftAction));
+                }
             }
             const bool options = !handled && UpdateRetailFrontEndPresentation(
                 command, creation_step != 0 ? nullptr : menu_pointer,
@@ -16091,22 +16154,46 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         command.accept || command.back || creation_step != 0;
                     if (input_snapshot.WasPressed(kSandboxCameraDownAction))
                     {
-                        active_agent_variant_index_ =
-                            StepPackedAgentBodyVariant(active_agent_variant_index_, -1);
+                        if (has_modular_agent_catalog)
+                        {
+                            static_cast<void>(StepFocusedOrFallbackAgentTrait(
+                                create_agent_focused_control_, "bodyshape", -1));
+                        }
+                        else
+                        {
+                            active_agent_variant_index_ =
+                                StepPackedAgentBodyVariant(active_agent_variant_index_, -1);
+                        }
                         create_key_nav = true;
                     }
                     else if (input_snapshot.WasPressed(kSandboxCameraUpAction))
                     {
-                        active_agent_variant_index_ =
-                            StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
+                        if (has_modular_agent_catalog)
+                        {
+                            static_cast<void>(StepFocusedOrFallbackAgentTrait(
+                                create_agent_focused_control_, "bodyshape", 1));
+                        }
+                        else
+                        {
+                            active_agent_variant_index_ =
+                                StepPackedAgentBodyVariant(active_agent_variant_index_, 1);
+                        }
                         create_key_nav = true;
                     }
                     if (input_snapshot.WasPressed(kSandboxReloadAction) ||
                         input_snapshot.WasPressed(kToggleFlashlightAction) ||
                         (on_create_agent_with_shortcuts && fire_pressed && !mouse_press))
                     {
-                        active_agent_variant_index_ =
-                            StepPackedAgentHeadVariant(active_agent_variant_index_, 1);
+                        if (has_modular_agent_catalog)
+                        {
+                            static_cast<void>(StepFocusedOrFallbackAgentTrait(
+                                "face", "face", 1));
+                        }
+                        else
+                        {
+                            active_agent_variant_index_ =
+                                StepPackedAgentHeadVariant(active_agent_variant_index_, 1);
+                        }
                         create_key_nav = true;
                     }
                     if (create_key_nav && CreateAgentTurntableActive())
@@ -16127,9 +16214,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 const float turntable_dt = frame_indexed
                     ? (1.0F / 60.0F)
                     : std::clamp(static_cast<float>(elapsed.count()) * 1.0e-9F, 0.0F, 0.1F);
-                const float held_dir =
-                    (input_snapshot.IsHeld(kDebugMoveRightAction) ? 1.0F : 0.0F) -
-                    (input_snapshot.IsHeld(kDebugMoveLeftAction) ? 1.0F : 0.0F);
+                const float held_dir = (has_modular_agent_catalog && creation_step != 0)
+                    ? 0.0F
+                    : ((input_snapshot.IsHeld(kDebugMoveRightAction) ? 1.0F : 0.0F) -
+                          (input_snapshot.IsHeld(kDebugMoveLeftAction) ? 1.0F : 0.0F));
                 const float manual_yaw = held_dir * 2.2F * turntable_dt + drag_yaw_delta;
                 UpdateCreateAgentTurntable(turntable_dt, manual_yaw);
             }
@@ -19862,13 +19950,26 @@ void OmegaApp::CommitPublishedRetailNavigation(
         retail_nav_.screen == Screen::Title && !variant_before_new_agent_)
     {
         variant_before_new_agent_ = active_agent_variant_index_;
+        appearance_before_new_agent_ = active_agent_appearance_;
+        custom_appearance_before_new_agent_ = custom_agent_appearance_active_;
         active_agent_variant_index_ = 0U;
+        active_agent_appearance_ = {};
+        custom_agent_appearance_active_ = false;
     }
     else if (next.screen != Screen::CreateAgent && variant_before_new_agent_)
     {
         active_agent_variant_index_ = *variant_before_new_agent_;
         variant_before_new_agent_.reset();
+        if (appearance_before_new_agent_.has_value())
+        {
+            active_agent_appearance_ = *appearance_before_new_agent_;
+            appearance_before_new_agent_.reset();
+        }
+        custom_agent_appearance_active_ = custom_appearance_before_new_agent_;
+        custom_appearance_before_new_agent_ = false;
     }
+    if (next.screen != Screen::CreateAgent)
+        create_agent_focused_control_.clear();
     if (next.screen != Screen::CreateAgent || retail_nav_.screen != Screen::CreateAgent)
     {
         creation_name_ = {};
@@ -19916,6 +20017,8 @@ bool OmegaApp::TryAdoptRetailScreen(
         retail_animation_remainder_ = {};
         retail_screen_has_animation_ = candidate_has_animation;
         CommitPublishedRetailNavigation(candidate);
+        if (screen == content::FrontEndScreenKey::CreateAgent)
+            create_agent_focused_control_.assign(selected_identifier);
         return true;
     }
     catch (...)
@@ -20289,6 +20392,15 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
         std::uint32_t button_count = 0U;
         std::optional<content::FrontEndScreenKey> button_target;
         std::optional<std::uint32_t> pending_appearance;
+        std::optional<content::AgentAppearanceSpec> pending_custom_appearance;
+        std::uint32_t candidate_randomize_seed = agent_randomize_seed_;
+        std::string pending_focused_control;
+        const content::AgentCustomizationCatalog* const agent_catalog =
+            (proposed.screen == content::FrontEndScreenKey::CreateAgent)
+                ? EnsureAgentCustomizationCatalog()
+                : nullptr;
+        const bool has_modular_catalog =
+            agent_catalog != nullptr && agent_catalog->available;
         auto pending_name = creation_name_;
         if (name_input && proposed.screen == content::FrontEndScreenKey::CreateAgent)
             pending_name.Apply(*name_input);
@@ -20315,14 +20427,26 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
             {
                 const auto& button = buttons[proposed.selected];
                 button_target = button.target;
+                if (proposed.screen == content::FrontEndScreenKey::CreateAgent)
+                    pending_focused_control = button.identifier;
                 options = proposed.screen == content::FrontEndScreenKey::Title &&
                     command.accept && !command.back &&
                     button.identifier == content::kKnownFrontEndOptionsIdentifier;
                 if (proposed.screen == content::FrontEndScreenKey::CreateAgent &&
-                    creation_step != 0 && !button.target)
+                    creation_step != 0 && !command.back && !command.previous &&
+                    !command.next && !button.target)
                 {
-                    pending_appearance = CycleCreateAgentControlIdentifier(
-                        active_agent_variant_index_, button.identifier, creation_step);
+                    if (has_modular_catalog)
+                    {
+                        pending_custom_appearance = content::StepAgentAppearanceControl(
+                            active_agent_appearance_, *agent_catalog, button.identifier,
+                            creation_step, candidate_randomize_seed);
+                    }
+                    else
+                    {
+                        pending_appearance = CycleCreateAgentControlIdentifier(
+                            active_agent_variant_index_, button.identifier, creation_step);
+                    }
                 }
                 if (proposed.screen == content::FrontEndScreenKey::CreateAgent &&
                     command.accept && !command.back && !button.target.has_value())
@@ -20331,6 +20455,28 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                     if (ContainsAsciiInsensitive(id, "name"))
                     {
                         pending_name.Begin();
+                    }
+                    else if (has_modular_catalog)
+                    {
+                        if (pending_custom_appearance.has_value())
+                        {
+                            // Already stepped by creation_step on this pump.
+                        }
+                        else if (const auto stepped = content::StepAgentAppearanceControl(
+                                active_agent_appearance_, *agent_catalog, id, 1,
+                                candidate_randomize_seed))
+                        {
+                            pending_custom_appearance = *stepped;
+                        }
+                        else if (ContainsAsciiInsensitive(id, "save") ||
+                                 ContainsAsciiInsensitive(id, "accept") ||
+                                 ContainsAsciiInsensitive(id, "done") ||
+                                 ContainsAsciiInsensitive(id, "deploy") ||
+                                 ContainsAsciiInsensitive(id, "create"))
+                        {
+                            if (TryCreateAndDeployAgentFromCreateScreen())
+                                return false;
+                        }
                     }
                     else if (const auto cycled =
                             CycleCreateAgentControlIdentifier(active_agent_variant_index_, id))
@@ -20414,8 +20560,20 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
             if (retail_screen_has_animation_)
                 retail_animation_remainder_ = remainder;
             // The requested row is already published for this static frame.
-            if (pending_appearance)
+            if (candidate.screen == content::FrontEndScreenKey::CreateAgent &&
+                !pending_focused_control.empty())
+            {
+                create_agent_focused_control_ = std::move(pending_focused_control);
+            }
+            if (pending_custom_appearance)
+            {
+                agent_randomize_seed_ = candidate_randomize_seed;
+                CommitCustomAgentAppearance(*pending_custom_appearance);
+            }
+            else if (pending_appearance)
+            {
                 active_agent_variant_index_ = *pending_appearance;
+            }
             explicit_attempt = false;
             if (load_attempt_failed)
                 log_->Warning(
@@ -20427,6 +20585,7 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
             frontend::presentation::RetailFrontEndPresentOutcome::
                 BundleUnavailable;
         bool candidate_has_animation = false;
+        std::string candidate_selected_identifier;
         if (const auto* const candidate_bundle =
                 CachedRetailBundleForScreen(candidate.screen))
         {
@@ -20434,7 +20593,10 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
                 RetailScreenSelectableButtons(*candidate_bundle);
             std::string_view selected_identifier;
             if (candidate.selected < buttons.size())
+            {
                 selected_identifier = buttons[candidate.selected].identifier;
+                candidate_selected_identifier.assign(selected_identifier);
+            }
 
             outcome = ComposeRetailScreenPresentation(*candidate_bundle,
                 selected_identifier, candidate_tick, candidate_has_animation, nullptr,
@@ -20453,12 +20615,20 @@ bool OmegaApp::UpdateRetailFrontEndPresentation(
             CommitPublishedRetailNavigation(commit.nav);
             if (commit.nav.screen == content::FrontEndScreenKey::CreateAgent)
             {
+                create_agent_focused_control_ = std::move(candidate_selected_identifier);
                 if (creation_name_.open != pending_name.open && sdl_input_)
                     sdl_input_->RequestControlReset();
                 creation_name_ = pending_name;
+                if (pending_custom_appearance)
+                {
+                    agent_randomize_seed_ = candidate_randomize_seed;
+                    CommitCustomAgentAppearance(*pending_custom_appearance);
+                }
+                else if (pending_appearance)
+                {
+                    active_agent_variant_index_ = *pending_appearance;
+                }
             }
-            if (pending_appearance)
-                active_agent_variant_index_ = *pending_appearance;
             if (commit.nav.screen != content::FrontEndScreenKey::LoadAgent)
             {
                 pc_agent_menu_ = {};
@@ -22647,6 +22817,14 @@ runtime::RenderSceneAtmosphere OmegaApp::CurrentRenderAtmosphere() const noexcep
     {
         runtime::RenderSceneAtmosphere atm{};
         atm.alpha_cutout_threshold = 0.50F;
+        if (cached_agent_catalog_.has_value() &&
+            cached_agent_catalog_->available &&
+            cached_agent_catalog_->studio_lighting.from_disc)
+        {
+            const asset::Float3IR& d = cached_agent_catalog_->studio_lighting.key_direction;
+            if (std::isfinite(d.x) && std::isfinite(d.y) && std::isfinite(d.z))
+                atm.key_light_direction = d;
+        }
         return atm;
     }
     if (!RetailPreviewActive() &&
@@ -24488,8 +24666,15 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
         }
         world->ConfirmPlayerSpawnFloor(runtime_state->session.character.position);
         runtime_state->spawn_aim_forward = runtime_state->aim_forward;
+        const content::LoadedWeaponDatabaseEntry* matched_wdb_primary = nullptr;
+        const content::LoadedWeaponDatabaseEntry* matched_wdb_sidearm = nullptr;
+        std::array<bool, 3U> wdb_archetype_applied{false, false, false};
         if (game_data != nullptr && !active_level_code.empty())
         {
+            LoadPlayerWeaponsForPresentation(
+                presentation, active_level_code, /*allow_procedural_fallback=*/false);
+            std::string primary_curve_stem;
+            std::string sidearm_curve_stem;
             if (auto curves = game_data->LoadLevelWeaponCurves(active_level_code);
                 curves && !curves->empty())
             {
@@ -24606,6 +24791,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     if (best_primary_idx.has_value())
                     {
                         const auto& pcurve = (*curves)[*best_primary_idx];
+                        primary_curve_stem = pcurve.stem;
                         primary_curve_arch = ResolvePrimaryWeaponArchetype(
                             pcurve.archetype != content::WeaponMeshArchetype::Unknown
                                 ? pcurve.archetype
@@ -24616,6 +24802,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     }
                     if (best_sidearm_idx.has_value())
                     {
+                        sidearm_curve_stem = (*curves)[*best_sidearm_idx].stem;
                         sidearm_spec = curve_to_spec((*curves)[*best_sidearm_idx],
                             kTacticalSidearmItemId, gameplay::LoadoutSlot::Sidearm);
                     }
@@ -24649,6 +24836,291 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                         ? std::clamp(s_reload, 0.90F, 2.40F)
                                         : 0.0F;
                             }
+                        }
+                    }
+                }
+            }
+
+            if (const auto* const weapons_db = EnsureWeaponsDatabase(game_data);
+                weapons_db != nullptr && !weapons_db->empty())
+            {
+                auto strip_ext_upper = [](std::string_view raw) -> std::string {
+                    if (const std::size_t slash = raw.find_last_of("/\\");
+                        slash != std::string_view::npos)
+                    {
+                        raw.remove_prefix(slash + 1U);
+                    }
+                    if (const std::size_t dot = raw.rfind('.');
+                        dot != std::string_view::npos && dot > 0U)
+                    {
+                        raw = raw.substr(0U, dot);
+                    }
+                    std::string out;
+                    out.reserve(raw.size());
+                    for (const char ch : raw)
+                    {
+                        if (ch >= 'a' && ch <= 'z')
+                            out.push_back(static_cast<char>(ch - 'a' + 'A'));
+                        else
+                            out.push_back(ch);
+                    }
+                    return out;
+                };
+                auto format_wdb_display = [](const std::string_view raw) -> std::string {
+                    std::string out;
+                    out.reserve(std::min<std::size_t>(raw.size(), 32U));
+                    for (const char ch : raw)
+                    {
+                        if (out.size() >= 32U)
+                            break;
+                        const auto b = static_cast<unsigned char>(ch);
+                        if (b >= 'a' && b <= 'z')
+                            out.push_back(static_cast<char>(b - 'a' + 'A'));
+                        else if (b >= 0x20U && b <= 0x7EU)
+                            out.push_back(ch);
+                    }
+                    while (!out.empty() && out.back() == ' ')
+                        out.pop_back();
+                    return out;
+                };
+
+                const std::string mesh_primary_stem =
+                    !presentation.weapon_cpu_meshes.empty()
+                        ? strip_ext_upper(presentation.weapon_cpu_meshes[0U].stem)
+                        : std::string{};
+                const std::string mesh_sidearm_stem =
+                    presentation.weapon_cpu_meshes.size() >= 2U
+                        ? strip_ext_upper(presentation.weapon_cpu_meshes[1U].stem)
+                        : std::string{};
+                const std::string gun_primary_stem = strip_ext_upper(primary_curve_stem);
+                const std::string gun_sidearm_stem = strip_ext_upper(sidearm_curve_stem);
+
+                auto find_by_stem = [&](const std::string_view target_stem,
+                                        const bool want_sidearm,
+                                        const bool strict_role,
+                                        const std::optional<std::uint16_t> exclude_record)
+                    -> const content::LoadedWeaponDatabaseEntry* {
+                    if (target_stem.empty())
+                        return nullptr;
+                    for (const content::LoadedWeaponDatabaseEntry& entry : *weapons_db)
+                    {
+                        if (exclude_record && entry.record_index == *exclude_record)
+                            continue;
+                        if (entry.magazine_capacity == 0U ||
+                            entry.archetype == content::WeaponMeshArchetype::Gadget)
+                        {
+                            continue;
+                        }
+                        if (strict_role && entry.is_sidearm != want_sidearm)
+                            continue;
+                        if (strip_ext_upper(entry.model_skl) == target_stem)
+                            return &entry;
+                    }
+                    return nullptr;
+                };
+
+                matched_wdb_primary = find_by_stem(mesh_primary_stem, false, true, std::nullopt);
+                if (matched_wdb_primary == nullptr)
+                    matched_wdb_primary = find_by_stem(gun_primary_stem, false, true, std::nullopt);
+                if (matched_wdb_primary == nullptr)
+                    matched_wdb_primary = find_by_stem(mesh_primary_stem, false, false, std::nullopt);
+                if (matched_wdb_primary == nullptr && !runtime_state->slot_weapon_from_gun[0U])
+                {
+                    for (const content::LoadedWeaponDatabaseEntry& entry : *weapons_db)
+                    {
+                        if (!entry.is_sidearm &&
+                            entry.archetype != content::WeaponMeshArchetype::Gadget &&
+                            entry.magazine_capacity >= 20U && !entry.fire_sound_cue.empty())
+                        {
+                            matched_wdb_primary = &entry;
+                            break;
+                        }
+                    }
+                }
+                if (matched_wdb_primary == nullptr && !runtime_state->slot_weapon_from_gun[0U])
+                {
+                    for (const content::LoadedWeaponDatabaseEntry& entry : *weapons_db)
+                    {
+                        if (!entry.is_sidearm &&
+                            entry.archetype != content::WeaponMeshArchetype::Gadget &&
+                            entry.magazine_capacity > 0U)
+                        {
+                            matched_wdb_primary = &entry;
+                            break;
+                        }
+                    }
+                }
+
+                const std::optional<std::uint16_t> primary_rec =
+                    matched_wdb_primary != nullptr
+                        ? std::optional<std::uint16_t>{matched_wdb_primary->record_index}
+                        : std::nullopt;
+                matched_wdb_sidearm = find_by_stem(mesh_sidearm_stem, true, true, primary_rec);
+                if (matched_wdb_sidearm == nullptr)
+                    matched_wdb_sidearm = find_by_stem(gun_sidearm_stem, true, true, primary_rec);
+                if (matched_wdb_sidearm == nullptr)
+                    matched_wdb_sidearm = find_by_stem(mesh_sidearm_stem, true, false, primary_rec);
+                if (matched_wdb_sidearm == nullptr && !runtime_state->slot_weapon_from_gun[1U])
+                {
+                    for (const content::LoadedWeaponDatabaseEntry& entry : *weapons_db)
+                    {
+                        if (primary_rec && entry.record_index == *primary_rec)
+                            continue;
+                        if (entry.is_sidearm && entry.magazine_capacity >= 6U &&
+                            !entry.fire_sound_cue.empty())
+                        {
+                            matched_wdb_sidearm = &entry;
+                            break;
+                        }
+                    }
+                }
+                if (matched_wdb_sidearm == nullptr && !runtime_state->slot_weapon_from_gun[1U])
+                {
+                    for (const content::LoadedWeaponDatabaseEntry& entry : *weapons_db)
+                    {
+                        if (primary_rec && entry.record_index == *primary_rec)
+                            continue;
+                        if (entry.is_sidearm && entry.magazine_capacity > 0U)
+                        {
+                            matched_wdb_sidearm = &entry;
+                            break;
+                        }
+                    }
+                }
+
+                const auto cur_primary = gameplay::GetEquippedItem(
+                    runtime_state->session.loadout, gameplay::LoadoutSlot::Primary);
+                const auto cur_sidearm = gameplay::GetEquippedItem(
+                    runtime_state->session.loadout, gameplay::LoadoutSlot::Sidearm);
+                if (cur_primary.has_value() && cur_sidearm.has_value() &&
+                    (matched_wdb_primary != nullptr || matched_wdb_sidearm != nullptr))
+                {
+                    gameplay::InventoryItemSpec primary_spec = cur_primary->spec;
+                    gameplay::InventoryItemSpec sidearm_spec = cur_sidearm->spec;
+
+                    const auto wdb_to_spec =
+                        [](const content::LoadedWeaponDatabaseEntry& e,
+                           const gameplay::InventoryItemSpec& base,
+                           const bool keep_gun_interval,
+                           const std::uint16_t item_id,
+                           const gameplay::LoadoutSlot slot) noexcept -> gameplay::InventoryItemSpec {
+                        const std::uint16_t mag = static_cast<std::uint16_t>(
+                            std::clamp<std::uint32_t>(
+                                e.magazine_capacity, 1U, gameplay::kMaxAmmoCapacity));
+                        const std::uint64_t reserve_mags =
+                            std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(e.reserve_magazines));
+                        const std::uint64_t raw_res =
+                            static_cast<std::uint64_t>(mag) * reserve_mags;
+                        const std::uint16_t max_res = static_cast<std::uint16_t>(
+                            std::clamp<std::uint64_t>(raw_res, mag, gameplay::kMaxAmmoCapacity));
+                        const float dmg = (e.damage > 0U)
+                            ? std::clamp(static_cast<float>(e.damage), 1.0F, 500.0F)
+                            : base.base_damage;
+                        const std::uint32_t raw_range =
+                            e.effective_range > 0U ? e.effective_range : e.max_range;
+                        const float range = (raw_range > 0U)
+                            ? std::clamp(static_cast<float>(raw_range), 1.0F,
+                                  gameplay::kMaxEffectiveRange)
+                            : base.effective_range;
+                        float interval = base.fire_interval_seconds;
+                        if (!keep_gun_interval)
+                        {
+                            switch (e.archetype)
+                            {
+                            case content::WeaponMeshArchetype::Smg:
+                                interval = 0.09F;
+                                break;
+                            case content::WeaponMeshArchetype::Carbine:
+                                interval = 0.12F;
+                                break;
+                            case content::WeaponMeshArchetype::Marksman:
+                                interval = 0.45F;
+                                break;
+                            case content::WeaponMeshArchetype::Sidearm:
+                                interval = 0.22F;
+                                break;
+                            default:
+                                break;
+                            }
+                        }
+                        interval = std::clamp(interval, 0.06F, gameplay::kMaxFireIntervalSeconds);
+                        return gameplay::InventoryItemSpec{
+                            .item_id = item_id,
+                            .slot = slot,
+                            .magazine_capacity = mag,
+                            .max_reserve_ammo = max_res,
+                            .max_uses = 0U,
+                            .base_damage = dmg,
+                            .fire_interval_seconds = interval,
+                            .spread_radians = base.spread_radians,
+                            .effective_range = range,
+                            .recoil_kick_radians = base.recoil_kick_radians,
+                        };
+                    };
+
+                    if (matched_wdb_primary != nullptr)
+                    {
+                        primary_spec = wdb_to_spec(*matched_wdb_primary, primary_spec,
+                            runtime_state->slot_weapon_from_gun[0U],
+                            kTacticalPrimaryItemId, gameplay::LoadoutSlot::Primary);
+                    }
+                    if (matched_wdb_sidearm != nullptr)
+                    {
+                        sidearm_spec = wdb_to_spec(*matched_wdb_sidearm, sidearm_spec,
+                            runtime_state->slot_weapon_from_gun[1U],
+                            kTacticalSidearmItemId, gameplay::LoadoutSlot::Sidearm);
+                    }
+                    if (world->ApplyWeaponSpecs(
+                            runtime_state->session, primary_spec, sidearm_spec))
+                    {
+                        runtime_state->weapon_curves_applied = true;
+                        if (matched_wdb_primary != nullptr)
+                        {
+                            if (matched_wdb_primary->archetype !=
+                                content::WeaponMeshArchetype::Unknown)
+                            {
+                                runtime_state->slot_weapon_archetypes[0U] =
+                                    ResolvePrimaryWeaponArchetype(matched_wdb_primary->archetype);
+                                wdb_archetype_applied[0U] = true;
+                            }
+                            if (std::isfinite(matched_wdb_primary->reload_duration_seconds) &&
+                                matched_wdb_primary->reload_duration_seconds > 0.0F)
+                            {
+                                runtime_state->slot_weapon_reload_durations[0U] =
+                                    std::clamp(matched_wdb_primary->reload_duration_seconds,
+                                        0.90F, 2.40F);
+                            }
+                            runtime_state->primary_weapon_display_name =
+                                format_wdb_display(matched_wdb_primary->display_name);
+                        }
+                        if (matched_wdb_sidearm != nullptr)
+                        {
+                            runtime_state->slot_weapon_archetypes[1U] =
+                                content::WeaponMeshArchetype::Sidearm;
+                            wdb_archetype_applied[1U] = true;
+                            if (std::isfinite(matched_wdb_sidearm->reload_duration_seconds) &&
+                                matched_wdb_sidearm->reload_duration_seconds > 0.0F)
+                            {
+                                runtime_state->slot_weapon_reload_durations[1U] =
+                                    std::clamp(matched_wdb_sidearm->reload_duration_seconds,
+                                        0.90F, 2.40F);
+                            }
+                            runtime_state->sidearm_weapon_display_name =
+                                format_wdb_display(matched_wdb_sidearm->display_name);
+                        }
+                        if (log_ != nullptr)
+                        {
+                            log_->Info("weapons",
+                                "applied WEAPONS.WDB loadout (" +
+                                    std::to_string(weapons_db->size()) + " db entries)" +
+                                    (!runtime_state->primary_weapon_display_name.empty()
+                                        ? (" primary=" +
+                                              runtime_state->primary_weapon_display_name)
+                                        : std::string{}) +
+                                    (!runtime_state->sidearm_weapon_display_name.empty()
+                                        ? (" sidearm=" +
+                                              runtime_state->sidearm_weapon_display_name)
+                                        : std::string{}));
                         }
                     }
                 }
@@ -24687,6 +25159,58 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                         ++runtime_state->mounted_audio_clips_loaded;
                     }
                 };
+                if (matched_wdb_primary != nullptr && !matched_wdb_primary->fire_sound_cue.empty())
+                {
+                    if (auto named = game_data->LoadLevelNamedSoundBankCue(
+                            active_level_code, matched_wdb_primary->fire_sound_cue);
+                        named && named->has_value())
+                    {
+                        try_load_bnk_cue(*named, runtime_state->fire_clip);
+                        if (!runtime_state->fire_clip.IsNull())
+                        {
+                            runtime_state->primary_fire_cue_name =
+                                matched_wdb_primary->fire_sound_cue;
+                            bnk_bank_present = true;
+                        }
+                    }
+                }
+                if (matched_wdb_sidearm != nullptr && !matched_wdb_sidearm->fire_sound_cue.empty())
+                {
+                    if (auto named = game_data->LoadLevelNamedSoundBankCue(
+                            active_level_code, matched_wdb_sidearm->fire_sound_cue);
+                        named && named->has_value())
+                    {
+                        try_load_bnk_cue(*named, runtime_state->sidearm_fire_clip);
+                        if (!runtime_state->sidearm_fire_clip.IsNull())
+                        {
+                            runtime_state->sidearm_fire_cue_name =
+                                matched_wdb_sidearm->fire_sound_cue;
+                            bnk_bank_present = true;
+                        }
+                    }
+                }
+                if (runtime_state->reload_clip.IsNull())
+                {
+                    const std::string_view wdb_reload_cue =
+                        (matched_wdb_primary != nullptr &&
+                         !matched_wdb_primary->reload_sound_cue.empty())
+                            ? std::string_view{matched_wdb_primary->reload_sound_cue}
+                            : ((matched_wdb_sidearm != nullptr &&
+                                !matched_wdb_sidearm->reload_sound_cue.empty())
+                                   ? std::string_view{matched_wdb_sidearm->reload_sound_cue}
+                                   : std::string_view{});
+                    if (!wdb_reload_cue.empty())
+                    {
+                        if (auto named = game_data->LoadLevelNamedSoundBankCue(
+                                active_level_code, wdb_reload_cue);
+                            named && named->has_value())
+                        {
+                            try_load_bnk_cue(*named, runtime_state->reload_clip);
+                            if (!runtime_state->reload_clip.IsNull())
+                                bnk_bank_present = true;
+                        }
+                    }
+                }
                 if (auto combat_cues = game_data->LoadLevelCombatSoundBankCues(active_level_code))
                 {
                     const bool any_combat_cue =
@@ -24727,10 +25251,16 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             runtime_state->npc_death_clip);
                         try_load_bnk_cue(combat_cues->npc_hit_clip,
                             runtime_state->npc_hit_clip);
-                        runtime_state->primary_fire_cue_name =
-                            combat_cues->primary_fire_cue_name;
-                        runtime_state->sidearm_fire_cue_name =
-                            combat_cues->sidearm_fire_cue_name;
+                        if (runtime_state->primary_fire_cue_name.empty())
+                        {
+                            runtime_state->primary_fire_cue_name =
+                                combat_cues->primary_fire_cue_name;
+                        }
+                        if (runtime_state->sidearm_fire_cue_name.empty())
+                        {
+                            runtime_state->sidearm_fire_cue_name =
+                                combat_cues->sidearm_fire_cue_name;
+                        }
                         if (log_ != nullptr && runtime_state->bnk_audio_cues_loaded > 0U)
                         {
                             log_->Info("audio",
@@ -24980,8 +25510,18 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
 
         if (game_data != nullptr && !active_level_code.empty() && host_ != nullptr)
         {
-            if (auto actor_bundle = game_data->LoadSkinnedActorBundle(
-                    active_level_code, {}, active_agent_variant_index_))
+            const bool use_member_service =
+                content_ != nullptr && content_->game_data.has_value() &&
+                game_data == &*content_->game_data;
+            const bool use_custom_agent = use_member_service &&
+                ShouldUseCustomAgentAppearance(active_agent_variant_index_);
+            const content::AgentAppearanceSpec custom_spec =
+                EffectiveCustomAgentAppearance(active_agent_variant_index_);
+            auto actor_bundle = use_member_service
+                ? LoadPlayerAgentBundle(active_level_code, content::ActorClipSource::Gameplay)
+                : game_data->LoadSkinnedActorBundle(
+                      active_level_code, {}, active_agent_variant_index_);
+            if (actor_bundle)
             {
                 const std::size_t init_clip_idx =
                     gameplay::SelectPlayerClipIndex(actor_bundle->clips, actor_bundle->player_clips, {});
@@ -24992,6 +25532,11 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 {
                     runtime_state->iso_actor_gpu = std::move(*uploaded_gpu);
                     runtime_state->iso_actor_gpu.player_variant = active_agent_variant_index_;
+                    if (use_custom_agent)
+                    {
+                        runtime_state->iso_actor_gpu.player_appearance = custom_spec;
+                        runtime_state->iso_actor_gpu.player_custom_appearance = true;
+                    }
                     runtime_state->iso_actor_mesh_handle =
                         runtime_state->iso_actor_gpu.parts.front().mesh;
                     for (const runtime::RenderTextureHandle& th :
@@ -25157,10 +25702,30 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
 
         presentation.tactical_runtime = std::move(runtime_state);
         actor_gpu_rollback.committed = true;
-        if (game_data != nullptr && !active_level_code.empty())
+        if (presentation.tactical_runtime != nullptr)
         {
-            LoadPlayerWeaponsForPresentation(
-                presentation, active_level_code, /*allow_procedural_fallback=*/false);
+            auto& rt = *presentation.tactical_runtime;
+            if (!rt.slot_weapon_from_gun[0U] && !wdb_archetype_applied[0U] &&
+                presentation.player_weapon_count >= 1U &&
+                presentation.player_weapons[0U].archetype !=
+                    content::WeaponMeshArchetype::Unknown)
+            {
+                rt.slot_weapon_archetypes[0U] =
+                    ResolvePrimaryWeaponArchetype(presentation.player_weapons[0U].archetype);
+            }
+            if (!rt.slot_weapon_from_gun[1U] && !wdb_archetype_applied[1U] &&
+                presentation.player_weapon_count >= 2U &&
+                presentation.player_weapons[1U].archetype !=
+                    content::WeaponMeshArchetype::Unknown)
+            {
+                rt.slot_weapon_archetypes[1U] = presentation.player_weapons[1U].archetype;
+            }
+            if (presentation.player_weapon_count >= 3U &&
+                presentation.player_weapons[2U].archetype !=
+                    content::WeaponMeshArchetype::Unknown)
+            {
+                rt.slot_weapon_archetypes[2U] = presentation.player_weapons[2U].archetype;
+            }
         }
         const bool use_follow_camera =
             presentation.tactical_runtime != nullptr &&
@@ -25204,6 +25769,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
     }
     catch (...)
     {
+        if (presentation.tactical_runtime == nullptr)
+            ReleasePlayerWeapons(presentation);
         presentation.tactical_runtime.reset();
     }
 }
@@ -25393,6 +25960,8 @@ void OmegaApp::InitializeCookedNonSandboxTacticalRuntime(
     }
     catch (...)
     {
+        if (presentation.tactical_runtime == nullptr)
+            ReleasePlayerWeapons(presentation);
         presentation.tactical_runtime.reset();
     }
 }
@@ -30893,10 +31462,17 @@ std::expected<std::string, std::string> OmegaApp::SwitchSandboxLevel(
         return std::unexpected(
             "3D sandbox level switch texture store failed: " + tex_store.error().message);
     }
+    const content::AgentCustomizationCatalog* const agent_catalog =
+        EnsureAgentCustomizationCatalog();
+    const bool use_custom_agent =
+        ShouldUseCustomAgentAppearance(active_agent_variant_index_);
+    const content::AgentAppearanceSpec custom_spec =
+        EffectiveCustomAgentAppearance(active_agent_variant_index_);
     auto loaded_assets = BuildLoadedLevelSandboxAssetsFromParts(
         &*content_->game_data, &*manifest, &*tex_store, nullptr, log_.get(),
         nullptr, &*level_content, !mp_host_port_ && !mp_join_target_,
-        /*visual_only=*/false, active_agent_variant_index_);
+        /*visual_only=*/false, active_agent_variant_index_,
+        use_custom_agent ? &custom_spec : nullptr, agent_catalog);
 
     // Pre-resolve level catalog, normalized code, return copy, and fallback
     // debug image BEFORE Stage 2 GPU upload so Stage 4 commit is strictly
@@ -31421,7 +31997,8 @@ static_assert(kMountedDiagnosticSlotBase + content::kRetailLevelCount <=
 }
 } // namespace
 
-std::string_view OmegaApp::MountedMissionTitle(const std::string_view code) const noexcept
+std::string_view OmegaApp::RetailFrontEndBundleMissionTitle(
+    const std::string_view code) const noexcept
 {
     // Level codes double as keys in the mounted localization table. Only
     // borrow labels the PC bitmap renderer and briefing list can display.
@@ -31435,6 +32012,65 @@ std::string_view OmegaApp::MountedMissionTitle(const std::string_view code) cons
         if (ch < 0x20U || ch > 0x7EU)
             return {};
     return entry->value;
+}
+
+std::string_view OmegaApp::MountedMissionTitle(const std::string_view code) const noexcept
+{
+    if (code.empty())
+        return {};
+    if (telemetry_and_panel_state_ != nullptr)
+    {
+        for (const BriefingSceneEntry& scene :
+             telemetry_and_panel_state_->briefing_room_session.scenes())
+        {
+            if (!AsciiEqualIgnoreCase(scene.scene_id, code))
+                continue;
+            if (!scene.display_label.empty() &&
+                scene.display_label.size() <= kMaxBriefingDisplayLabelBytes)
+            {
+                const bool is_generic_level_label =
+                    scene.display_label.size() == (6U + code.size()) &&
+                    AsciiEqualIgnoreCase(
+                        std::string_view(scene.display_label).substr(0U, 6U), "LEVEL ") &&
+                    AsciiEqualIgnoreCase(
+                        std::string_view(scene.display_label).substr(6U), code);
+                if (!is_generic_level_label)
+                    return scene.display_label;
+            }
+            break;
+        }
+    }
+    return RetailFrontEndBundleMissionTitle(code);
+}
+
+std::vector<std::string> OmegaApp::FormatMissionBriefingLinesForCode(
+    const std::string_view code, const std::size_t max_columns,
+    const std::size_t max_lines) const
+{
+    if (telemetry_and_panel_state_ == nullptr || code.empty() ||
+        max_columns == 0U || max_lines == 0U)
+    {
+        return {};
+    }
+    const BriefingRoomSession& session = telemetry_and_panel_state_->briefing_room_session;
+    if (const BriefingSceneEntry* const selected = session.selected_scene();
+        selected != nullptr && AsciiEqualIgnoreCase(selected->scene_id, code))
+    {
+        return session.FormatSelectedSceneBriefingLines(max_columns, max_lines);
+    }
+    const auto& scenes = session.scenes();
+    for (std::size_t i = 0U; i < scenes.size(); ++i)
+    {
+        if (AsciiEqualIgnoreCase(scenes[i].scene_id, code))
+        {
+            if (scenes[i].briefing_text.empty())
+                return {};
+            BriefingRoomSession tmp = session;
+            static_cast<void>(tmp.SelectScene(i));
+            return tmp.FormatSelectedSceneBriefingLines(max_columns, max_lines);
+        }
+    }
+    return {};
 }
 
 void OmegaApp::SyncBriefingRoomToMountedLevels(
@@ -31451,10 +32087,31 @@ void OmegaApp::SyncBriefingRoomToMountedLevels(
             return;
         for (auto& scene : mounted_scenes)
         {
-            if (const auto title = MountedMissionTitle(scene.scene_id); !title.empty())
+            if (const auto title = RetailFrontEndBundleMissionTitle(scene.scene_id); !title.empty())
                 scene.display_label.assign(title);
             if (const auto slot = MountedDiagnosticSlot(scene.scene_id))
                 scene.mission_slot = *slot;
+        }
+        if (content_ != nullptr && content_->game_data.has_value())
+        {
+            std::vector<MountedBriefingMetadataPatch> patches;
+            patches.reserve(mounted_scenes.size());
+            for (const BriefingSceneEntry& scene : mounted_scenes)
+            {
+                if (auto meta = content_->game_data->LoadLevelBriefingMetadata(scene.scene_id);
+                    meta && meta->from_strings_dat)
+                {
+                    patches.push_back(MountedBriefingMetadataPatch{
+                        .scene_id = scene.scene_id,
+                        .display_label = std::move(meta->level_name),
+                        .location_line = std::move(meta->location_line),
+                        .sublocation_line = std::move(meta->sublocation_line),
+                        .briefing_text = std::move(meta->briefing_text),
+                    });
+                }
+            }
+            if (!patches.empty())
+                ApplyMountedBriefingMetadata(mounted_scenes, patches);
         }
         if (telemetry_and_panel_state_->briefing_room_session
                 .SetScenes(std::move(mounted_scenes))
@@ -34601,6 +35258,10 @@ std::expected<void, std::string> OmegaApp::SavePcSlotWithName(
     auto written = store.WriteSlot(slot_index, record);
     if (!written)
         return std::unexpected("PC save slot write failed: " + written.error().message);
+    if (custom_agent_appearance_active_)
+        PersistSlotCustomAppearance(slot_index);
+    else
+        EraseSlotCustomAppearance(slot_index);
     if (save_slots_panel_open())
         static_cast<void>(RefreshPcSaveSlotsPanel());
     return {};
@@ -34609,14 +35270,23 @@ std::expected<void, std::string> OmegaApp::SavePcSlotWithName(
 bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) noexcept
 {
     const std::uint32_t clamped = NormalizePackedAgentVariant(variant_index);
+    const bool want_custom = ShouldUseCustomAgentAppearance(clamped);
+    const content::AgentAppearanceSpec target_spec = EffectiveCustomAgentAppearance(clamped);
     const UploadedIsoActorGpu* current = nullptr;
     if (textured_level_scene_active() && diagnostic_scene_presentation_->tactical_runtime)
         current = &diagnostic_scene_presentation_->tactical_runtime->iso_actor_gpu;
     else if (sandbox_3d_active())
         current = &diagnostic_scene_presentation_->sandbox->iso_player_gpu;
-    if (current != nullptr && current->valid() && current->player_variant == clamped)
+    const bool appearance_matches = !want_custom
+        ? (current != nullptr && !current->player_custom_appearance)
+        : (current != nullptr && current->player_custom_appearance &&
+           current->player_appearance == target_spec);
+    if (current != nullptr && current->valid() && current->player_variant == clamped &&
+        appearance_matches)
     {
         active_agent_variant_index_ = clamped;
+        if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+            custom_agent_appearance_active_ = false;
         return true;
     }
 
@@ -34624,6 +35294,8 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
         diagnostic_scene_presentation_ == nullptr)
     {
         active_agent_variant_index_ = clamped;
+        if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+            custom_agent_appearance_active_ = false;
         return true;
     }
 
@@ -34636,10 +35308,12 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             if (rt.active_level_code.empty())
             {
                 active_agent_variant_index_ = clamped;
+                if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+                    custom_agent_appearance_active_ = false;
                 return true;
             }
-            auto actor_bundle = content_->game_data->LoadSkinnedActorBundle(
-                rt.active_level_code, {}, clamped);
+            auto actor_bundle = LoadPlayerAgentBundle(
+                rt.active_level_code, content::ActorClipSource::Gameplay, clamped);
             if (!actor_bundle)
                 return false;
             const std::size_t init_clip_idx =
@@ -34663,6 +35337,10 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
 
             rt.iso_actor_gpu = std::move(*uploaded_gpu);
             rt.iso_actor_gpu.player_variant = clamped;
+            rt.iso_actor_gpu.player_custom_appearance = want_custom;
+            rt.iso_actor_gpu.player_appearance =
+                want_custom ? std::optional<content::AgentAppearanceSpec>{target_spec}
+                            : std::nullopt;
             rt.iso_actor_mesh_handle = rt.iso_actor_gpu.parts.front().mesh;
             rt.iso_actor_texture_handle = {};
             for (const runtime::RenderTextureHandle& th : rt.iso_actor_gpu.textures)
@@ -34708,6 +35386,8 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
                     static_cast<void>(host_->ReleaseTexture(old_tex));
             }
             active_agent_variant_index_ = clamped;
+            if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+                custom_agent_appearance_active_ = false;
             return true;
         }
         if (sandbox_3d_active())
@@ -34716,10 +35396,12 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             if (sb.active_level_code.empty())
             {
                 active_agent_variant_index_ = clamped;
+                if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+                    custom_agent_appearance_active_ = false;
                 return true;
             }
-            auto actor_bundle = content_->game_data->LoadSkinnedActorBundle(
-                sb.active_level_code, {}, clamped);
+            auto actor_bundle = LoadPlayerAgentBundle(
+                sb.active_level_code, content::ActorClipSource::Gameplay, clamped);
             if (!actor_bundle)
                 return false;
             const std::size_t init_clip_idx =
@@ -34744,6 +35426,10 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             sb.mp_remote_peer_pose_slots = {};
             sb.iso_player_gpu = std::move(*uploaded_gpu);
             sb.iso_player_gpu.player_variant = clamped;
+            sb.iso_player_gpu.player_custom_appearance = want_custom;
+            sb.iso_player_gpu.player_appearance =
+                want_custom ? std::optional<content::AgentAppearanceSpec>{target_spec}
+                            : std::nullopt;
             const auto old_pose = sb.iso_player_pose_blend;
             const auto old_legs = sb.leg_pose_blend;
             sb.iso_player_pose_blend = {};
@@ -34767,9 +35453,13 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             if (old_gpu.valid())
                 ReleaseIsoActorGpu(host_.get(), old_gpu);
             active_agent_variant_index_ = clamped;
+            if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+                custom_agent_appearance_active_ = false;
             return true;
         }
         active_agent_variant_index_ = clamped;
+        if (content::UnpackAgentBodyVariant(clamped) >= 2U)
+            custom_agent_appearance_active_ = false;
         return true;
     }
     catch (...)
@@ -34819,6 +35509,28 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
     const persistence::PcSaveSlotRecord& record = **read;
     const std::uint32_t target_variant =
         NormalizePackedAgentVariant(record.summary.agent_variant_index);
+    const std::optional<content::AgentAppearanceSpec> saved_appearance =
+        LoadSlotCustomAppearance(slot_index);
+    const std::uint32_t prior_variant = active_agent_variant_index_;
+    const content::AgentAppearanceSpec prior_appearance = active_agent_appearance_;
+    const bool prior_custom_appearance = custom_agent_appearance_active_;
+    const auto stage_target_appearance = [&]() noexcept {
+        if (saved_appearance.has_value())
+        {
+            active_agent_appearance_ = *saved_appearance;
+            custom_agent_appearance_active_ = true;
+        }
+        else
+        {
+            custom_agent_appearance_active_ = false;
+            active_agent_appearance_ = EffectiveCustomAgentAppearance(target_variant);
+        }
+    };
+    const auto restore_prior_appearance = [&]() noexcept {
+        active_agent_variant_index_ = prior_variant;
+        active_agent_appearance_ = prior_appearance;
+        custom_agent_appearance_active_ = prior_custom_appearance;
+    };
 
     if (textured_level_scene_active() &&
         diagnostic_scene_presentation_->tactical_runtime != nullptr &&
@@ -34843,18 +35555,19 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
             if (!ApplyTacticalWorldSnapshotBlob(record.checkpoint_blob, probe_snap))
                 return std::unexpected(std::string{"PC save slot snapshot payload is invalid"});
 
-            const std::uint32_t prior_variant = active_agent_variant_index_;
             active_agent_variant_index_ = target_variant;
+            stage_target_appearance();
             auto switched = SwitchNonSandboxTexturedLevel(*target_code, &record);
             if (!switched)
             {
-                active_agent_variant_index_ = prior_variant;
+                restore_prior_appearance();
                 return std::unexpected(std::move(switched.error()));
             }
             if (!textured_level_scene_active() ||
                 diagnostic_scene_presentation_->tactical_runtime == nullptr ||
                 diagnostic_scene_presentation_->tactical_runtime->mission_world == nullptr)
             {
+                restore_prior_appearance();
                 return std::unexpected(
                     std::string{"PC save slot level switch produced no active tactical runtime"});
             }
@@ -34867,11 +35580,17 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
                 return std::unexpected(std::string{"PC save slot snapshot payload is invalid"});
             bool appearance_ok = true;
             if (!rt.mission_world->RestoreCheckpointIf(rt.session, restored, [&]() noexcept {
-                    appearance_ok = (target_variant == active_agent_variant_index_ &&
-                        !rt.iso_actor_gpu.valid()) || ApplyPlayerAgentVariantLive(target_variant);
+                    stage_target_appearance();
+                    const bool same_non_custom = !saved_appearance.has_value() &&
+                        !prior_custom_appearance && target_variant == prior_variant;
+                    appearance_ok = (same_non_custom && !rt.iso_actor_gpu.valid()) ||
+                        ApplyPlayerAgentVariantLive(target_variant);
+                    if (!appearance_ok)
+                        restore_prior_appearance();
                     return appearance_ok;
                 }))
             {
+                restore_prior_appearance();
                 return std::unexpected(std::string{appearance_ok
                     ? "PC save slot checkpoint failed validation"
                     : "PC save slot appearance unavailable"});
@@ -34934,21 +35653,33 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
                 return std::unexpected(
                     std::string{"PC save slot level is unavailable in mounted content"});
             }
-            const std::uint32_t prior_variant = active_agent_variant_index_;
             active_agent_variant_index_ = target_variant;
+            stage_target_appearance();
             auto switched = SwitchSandboxLevel(*target_code, /*require_mounted_view=*/false);
             if (!switched)
             {
-                active_agent_variant_index_ = prior_variant;
+                restore_prior_appearance();
                 return std::unexpected(std::move(switched.error()));
             }
             if (!sandbox_3d_active())
+            {
+                restore_prior_appearance();
                 return std::unexpected(std::string{"sandbox level switch lost active sandbox"});
+            }
         }
-        else if ((target_variant != active_agent_variant_index_ || sb_initial.iso_player_gpu.valid()) &&
-                 !ApplyPlayerAgentVariantLive(target_variant))
+        else
         {
-            return std::unexpected(std::string{"PC save slot appearance unavailable"});
+            stage_target_appearance();
+            const bool appearance_changed =
+                (target_variant != prior_variant) ||
+                (saved_appearance.has_value() != prior_custom_appearance) ||
+                (saved_appearance.has_value() && *saved_appearance != prior_appearance);
+            if ((appearance_changed || sb_initial.iso_player_gpu.valid()) &&
+                !ApplyPlayerAgentVariantLive(target_variant))
+            {
+                restore_prior_appearance();
+                return std::unexpected(std::string{"PC save slot appearance unavailable"});
+            }
         }
 
         auto& sb = *diagnostic_scene_presentation_->sandbox;
@@ -35000,6 +35731,7 @@ std::expected<void, std::string> OmegaApp::DeletePcSlot(const std::uint8_t slot_
     auto deleted = store.DeleteSlot(slot_index);
     if (!deleted)
         return std::unexpected("PC save slot delete failed: " + deleted.error().message);
+    EraseSlotCustomAppearance(slot_index);
     if (save_slots_panel_open())
         static_cast<void>(RefreshPcSaveSlotsPanel());
     return {};
@@ -36454,6 +37186,237 @@ void OmegaApp::ReleaseCreateAgentTurntable() noexcept
     }
 }
 
+const content::AgentCustomizationCatalog* OmegaApp::EnsureAgentCustomizationCatalog() noexcept
+{
+    if (content_ == nullptr || !content_->game_data.has_value())
+        return nullptr;
+    if (!cached_agent_catalog_.has_value())
+    {
+        try
+        {
+            if (auto discovered = content_->game_data->DiscoverAgentCustomizationCatalog())
+                cached_agent_catalog_.emplace(std::move(*discovered));
+            else
+                cached_agent_catalog_.emplace(content::AgentCustomizationCatalog{});
+        }
+        catch (...)
+        {
+            cached_agent_catalog_.emplace(content::AgentCustomizationCatalog{});
+        }
+    }
+    return &*cached_agent_catalog_;
+}
+
+const std::vector<content::LoadedWeaponDatabaseEntry>* OmegaApp::EnsureWeaponsDatabase(
+    const content::GameDataService* const game_data) noexcept
+{
+    if (game_data == nullptr || content_ == nullptr || !content_->game_data.has_value() ||
+        game_data != &*content_->game_data)
+    {
+        return nullptr;
+    }
+    if (!cached_weapons_db_.has_value())
+    {
+        try
+        {
+            if (auto loaded = game_data->LoadWeaponsDatabase())
+                cached_weapons_db_.emplace(std::move(*loaded));
+            else
+                cached_weapons_db_.emplace();
+        }
+        catch (...)
+        {
+            cached_weapons_db_.emplace();
+        }
+    }
+    return &*cached_weapons_db_;
+}
+
+content::AgentAppearanceSpec OmegaApp::EffectiveCustomAgentAppearance(
+    const std::uint32_t packed_variant) const noexcept
+{
+    const std::uint32_t norm = NormalizePackedAgentVariant(packed_variant);
+    if (custom_agent_appearance_active_)
+        return active_agent_appearance_;
+    content::AgentAppearanceSpec spec{};
+    const std::uint32_t body = content::UnpackAgentBodyVariant(norm);
+    const std::uint32_t head = content::UnpackAgentHeadVariant(norm);
+    spec.gender = (body == 1U) ? content::AgentGender::Female : content::AgentGender::Male;
+    if (head > 0U)
+        spec.face_index = static_cast<std::uint8_t>(head);
+    else
+        spec.face_index = (spec.gender == content::AgentGender::Female) ? 3U : 2U;
+    return spec;
+}
+
+bool OmegaApp::ShouldUseCustomAgentAppearance(const std::uint32_t packed_variant) noexcept
+{
+    const auto* const catalog = EnsureAgentCustomizationCatalog();
+    if (catalog == nullptr || !catalog->available)
+        return false;
+    const std::uint32_t norm = NormalizePackedAgentVariant(packed_variant);
+    return content::UnpackAgentBodyVariant(norm) <= 1U;
+}
+
+std::expected<content::LoadedSkinnedActorBundle, content::GameDataError>
+OmegaApp::LoadPlayerAgentBundle(
+    const std::string_view level_code,
+    const content::ActorClipSource clip_source,
+    const std::optional<std::uint32_t> variant_override) noexcept
+{
+    if (content_ == nullptr || !content_->game_data.has_value())
+    {
+        return std::unexpected(content::GameDataError{
+            .code = content::GameDataErrorCode::ForeignService,
+            .message = "game-data service unavailable",
+        });
+    }
+    const std::uint32_t packed =
+        NormalizePackedAgentVariant(variant_override.value_or(active_agent_variant_index_));
+    try
+    {
+        const auto* const catalog = EnsureAgentCustomizationCatalog();
+        if (catalog != nullptr && catalog->available &&
+            content::UnpackAgentBodyVariant(packed) <= 1U)
+        {
+            const content::AgentAppearanceSpec spec = EffectiveCustomAgentAppearance(packed);
+            return content_->game_data->LoadCustomAgentBundle(
+                level_code, spec, clip_source, catalog);
+        }
+        return content_->game_data->LoadSkinnedActorBundle(
+            level_code, {}, packed, clip_source);
+    }
+    catch (...)
+    {
+        return std::unexpected(content::GameDataError{
+            .code = content::GameDataErrorCode::ReadFailed,
+            .message = "failed to load player agent bundle",
+        });
+    }
+}
+
+void OmegaApp::CommitCustomAgentAppearance(const content::AgentAppearanceSpec& spec) noexcept
+{
+    const auto* const catalog = EnsureAgentCustomizationCatalog();
+    active_agent_appearance_ = (catalog != nullptr && catalog->available)
+        ? content::NormalizeAgentAppearance(spec, *catalog)
+        : spec;
+    custom_agent_appearance_active_ = true;
+    const std::uint32_t gender_body =
+        (active_agent_appearance_.gender == content::AgentGender::Female) ? 1U : 0U;
+    const std::uint32_t head_idx =
+        static_cast<std::uint32_t>(active_agent_appearance_.face_index) %
+        content::kMaxAgentHeadVariants;
+    active_agent_variant_index_ = content::PackAgentVariant(gender_body, head_idx);
+}
+
+bool OmegaApp::StepFocusedOrFallbackAgentTrait(
+    const std::string_view preferred_control,
+    const std::string_view fallback_control,
+    const int direction) noexcept
+{
+    const auto* const catalog = EnsureAgentCustomizationCatalog();
+    if (catalog == nullptr || !catalog->available)
+        return false;
+    std::uint32_t seed = agent_randomize_seed_;
+    auto stepped = content::StepAgentAppearanceControl(
+        active_agent_appearance_, *catalog, preferred_control, direction, seed);
+    if (!stepped && !fallback_control.empty() && fallback_control != preferred_control)
+    {
+        seed = agent_randomize_seed_;
+        stepped = content::StepAgentAppearanceControl(
+            active_agent_appearance_, *catalog, fallback_control, direction, seed);
+    }
+    if (!stepped)
+        return false;
+    agent_randomize_seed_ = seed;
+    CommitCustomAgentAppearance(*stepped);
+    return true;
+}
+
+void OmegaApp::PersistSlotCustomAppearance(const std::uint8_t slot_index) noexcept
+{
+    if (native_persistence_ == nullptr || slot_index >= persistence::kMaxPcSaveSlots)
+        return;
+    try
+    {
+        const std::string key =
+            "pc_save_slots/slot_" + std::to_string(static_cast<unsigned>(slot_index)) +
+            "/appearance";
+        const persistence::SaveDatabaseConfig* const cfg =
+            native_persistence_->database().config();
+        if (cfg == nullptr || key.size() > cfg->limits.max_key_bytes)
+            return;
+        const std::string encoded = content::SerializeAgentAppearance(active_agent_appearance_);
+        std::vector<std::byte> bytes;
+        bytes.reserve(encoded.size());
+        for (const char ch : encoded)
+            bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+        const std::array<persistence::SaveMutation, 1U> mutations{{
+            persistence::SaveMutation::Put(
+                key, 1U, std::move(bytes), persistence::SaveWriteCondition::Unconditional()),
+        }};
+        static_cast<void>(native_persistence_->database().Commit(mutations));
+    }
+    catch (...)
+    {
+        // Fail-soft: save slot remains intact even if appearance sidecar cannot commit.
+    }
+}
+
+std::optional<content::AgentAppearanceSpec> OmegaApp::LoadSlotCustomAppearance(
+    const std::uint8_t slot_index) const noexcept
+{
+    if (native_persistence_ == nullptr || slot_index >= persistence::kMaxPcSaveSlots)
+        return std::nullopt;
+    try
+    {
+        const std::string key =
+            "pc_save_slots/slot_" + std::to_string(static_cast<unsigned>(slot_index)) +
+            "/appearance";
+        const persistence::SaveDatabaseConfig* const cfg =
+            native_persistence_->database().config();
+        if (cfg == nullptr || key.size() > cfg->limits.max_key_bytes)
+            return std::nullopt;
+        const auto rec = native_persistence_->database().Read(key);
+        if (!rec || !rec->has_value() || (*rec)->value.empty())
+            return std::nullopt;
+        const std::string_view text(
+            reinterpret_cast<const char*>((*rec)->value.data()), (*rec)->value.size());
+        return content::ParseAgentAppearance(text);
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
+
+void OmegaApp::EraseSlotCustomAppearance(const std::uint8_t slot_index) noexcept
+{
+    if (native_persistence_ == nullptr || slot_index >= persistence::kMaxPcSaveSlots)
+        return;
+    try
+    {
+        const std::string key =
+            "pc_save_slots/slot_" + std::to_string(static_cast<unsigned>(slot_index)) +
+            "/appearance";
+        const persistence::SaveDatabaseConfig* const cfg =
+            native_persistence_->database().config();
+        if (cfg == nullptr || key.size() > cfg->limits.max_key_bytes)
+            return;
+        const auto existing = native_persistence_->database().Read(key);
+        if (!existing || !existing->has_value())
+            return;
+        const std::array<persistence::SaveMutation, 1U> mutations{{
+            persistence::SaveMutation::Erase(key, persistence::SaveWriteCondition::MustExist()),
+        }};
+        static_cast<void>(native_persistence_->database().Commit(mutations));
+    }
+    catch (...)
+    {
+    }
+}
+
 void OmegaApp::UpdateCreateAgentTurntable(
     const float dt_seconds, const float manual_yaw_delta) noexcept
 {
@@ -36511,7 +37474,20 @@ void OmegaApp::UpdateCreateAgentTurntable(
             slot->backdrop_mesh = *uploaded_backdrop;
         }
 
-        if (!slot->actor_gpu.valid() || slot->loaded_variant != active_agent_variant_index_)
+        const content::AgentCustomizationCatalog* const agent_catalog =
+            EnsureAgentCustomizationCatalog();
+        const bool has_modular_catalog =
+            agent_catalog != nullptr && agent_catalog->available;
+        const bool want_custom = ShouldUseCustomAgentAppearance(active_agent_variant_index_);
+        const content::AgentAppearanceSpec target_appearance =
+            EffectiveCustomAgentAppearance(active_agent_variant_index_);
+        const bool needs_actor_reload =
+            !slot->actor_gpu.valid() ||
+            slot->loaded_variant != active_agent_variant_index_ ||
+            slot->loaded_custom_appearance != want_custom ||
+            (want_custom && slot->loaded_appearance != target_appearance);
+
+        if (needs_actor_reload)
         {
             std::string level_code;
             if (textured_level_scene_active() &&
@@ -36536,8 +37512,8 @@ void OmegaApp::UpdateCreateAgentTurntable(
                 ReleaseCreateAgentTurntable();
                 return;
             }
-            auto actor_bundle = content_->game_data->LoadSkinnedActorBundle(
-                level_code, {}, active_agent_variant_index_, content::ActorClipSource::CreationPreview);
+            auto actor_bundle =
+                LoadPlayerAgentBundle(level_code, content::ActorClipSource::CreationPreview);
             if (!actor_bundle)
             {
                 if (!slot->actor_gpu.valid())
@@ -36563,6 +37539,8 @@ void OmegaApp::UpdateCreateAgentTurntable(
             slot->preview_projection = projection;
             slot->bundle = std::move(*actor_bundle);
             slot->loaded_variant = active_agent_variant_index_;
+            slot->loaded_appearance = target_appearance;
+            slot->loaded_custom_appearance = want_custom;
             slot->anim_time = 0.0F;
         }
 
@@ -36570,9 +37548,75 @@ void OmegaApp::UpdateCreateAgentTurntable(
         slot->yaw_radians += safe_dt * 0.65F + SanitizeFiniteOrZero(manual_yaw_delta);
         slot->anim_time += safe_dt;
 
+        const content::AgentCameraZone target_zone = has_modular_catalog
+            ? content::CameraZoneForAgentControl(create_agent_focused_control_)
+            : content::AgentCameraZone::FullBody;
+        float target_dist = CreateAgentFraming::kDistance;
+        float target_eye_z = CreateAgentFraming::kEyeHeight;
+        if (has_modular_catalog && target_zone != content::AgentCameraZone::FullBody)
+        {
+            switch (target_zone)
+            {
+            case content::AgentCameraZone::Head:
+                target_dist = 0.42F * CreateAgentFraming::kDistance;
+                target_eye_z = 0.80F * kIsoActorNativeHeight;
+                break;
+            case content::AgentCameraZone::UpperBody:
+                target_dist = 0.65F * CreateAgentFraming::kDistance;
+                target_eye_z = 0.62F * kIsoActorNativeHeight;
+                break;
+            case content::AgentCameraZone::LowerBody:
+                target_dist = 0.78F * CreateAgentFraming::kDistance;
+                target_eye_z = 0.30F * kIsoActorNativeHeight;
+                break;
+            case content::AgentCameraZone::FullBody:
+            default:
+                break;
+            }
+            const auto full_idx = static_cast<std::size_t>(content::AgentCameraZone::FullBody);
+            const auto zone_idx = static_cast<std::size_t>(target_zone);
+            const content::AgentStudioCameraPreset& full_preset =
+                agent_catalog->camera_presets[full_idx];
+            const content::AgentStudioCameraPreset& zone_preset =
+                agent_catalog->camera_presets[zone_idx];
+            if (full_preset.valid && zone_preset.valid)
+            {
+                const float full_y = std::fabs(full_preset.location.y);
+                const float zone_y = std::fabs(zone_preset.location.y);
+                if (std::isfinite(full_y) && std::isfinite(zone_y) &&
+                    full_y > 0.25F && zone_y > 0.10F)
+                {
+                    const float ratio = std::clamp(zone_y / full_y, 0.30F, 1.05F);
+                    target_dist = CreateAgentFraming::kDistance * ratio;
+                }
+                if (std::isfinite(full_preset.location.z) &&
+                    std::isfinite(zone_preset.location.z))
+                {
+                    const float z_offset = (zone_preset.location.z - full_preset.location.z) * 0.80F;
+                    target_eye_z = std::clamp(
+                        CreateAgentFraming::kEyeHeight + z_offset,
+                        0.18F * kIsoActorNativeHeight,
+                        0.88F * kIsoActorNativeHeight);
+                }
+            }
+        }
+        if (!slot->cam_framing_initialized || !(safe_dt > 0.0F))
+        {
+            slot->current_cam_distance = target_dist;
+            slot->current_cam_eye_z = target_eye_z;
+            slot->cam_framing_initialized = true;
+        }
+        else
+        {
+            const float lerp_alpha = 1.0F - std::exp(-safe_dt * 10.0F);
+            slot->current_cam_distance += (target_dist - slot->current_cam_distance) * lerp_alpha;
+            slot->current_cam_eye_z += (target_eye_z - slot->current_cam_eye_z) * lerp_alpha;
+        }
+        slot->current_camera_zone = target_zone;
+
         const auto view = runtime::LookAtViewMatrix(
-            asset::Float3IR{0.0F, -CreateAgentFraming::kDistance, CreateAgentFraming::kEyeHeight},
-            asset::Float3IR{0.0F, 0.0F, CreateAgentFraming::kEyeHeight},
+            asset::Float3IR{0.0F, -slot->current_cam_distance, slot->current_cam_eye_z},
+            asset::Float3IR{0.0F, 0.0F, slot->current_cam_eye_z},
             asset::Float3IR{0.0F, 0.0F, 1.0F});
         if (!view)
         {
@@ -36629,8 +37673,8 @@ void OmegaApp::UpdateCreateAgentTurntable(
         }
         slot->mesh_draw_list = std::move(*mesh_list);
 
-        // Lazily rasterize & cache the translucent IPCA modular variant pill
-        // ("BODY X/12  //  HEAD Y/12") at dest = {348, 56, 264, 20} in 640x448 space.
+        // Lazily rasterize & cache the translucent IPCA modular trait/variant pill
+        // at dest = {348, 56, 264, 20} in 640x448 space.
         constexpr std::uint32_t kPillWidth = 264U;
         constexpr std::uint32_t kPillHeight = 20U;
         const std::uint32_t norm_variant =
@@ -36639,7 +37683,15 @@ void OmegaApp::UpdateCreateAgentTurntable(
         const int hover_half = (slot->pill_hover_half == 0 || slot->pill_hover_half == 1)
             ? slot->pill_hover_half
             : -1;
+        const std::string pill_label = has_modular_catalog
+            ? content::FormatAgentAppearanceTraitReadout(
+                  target_appearance, *agent_catalog, create_agent_focused_control_)
+            : ("BODY " + std::to_string(content::UnpackAgentBodyVariant(norm_variant) + 1U) + "/" +
+                  std::to_string(content::kMaxAgentBodyVariants) + "  //  HEAD " +
+                  std::to_string(content::UnpackAgentHeadVariant(norm_variant) + 1U) + "/" +
+                  std::to_string(content::kMaxAgentHeadVariants));
         if (!slot->pill_texture.valid() || slot->pill_variant != norm_variant ||
+            slot->pill_last_label != pill_label ||
             slot->pill_high_contrast != hc ||
             slot->pill_rendered_hover_half != hover_half ||
             slot->border_draw_list.empty())
@@ -36647,14 +37699,6 @@ void OmegaApp::UpdateCreateAgentTurntable(
             constexpr std::size_t kPillBytes =
                 static_cast<std::size_t>(kPillWidth) * kPillHeight * 4U;
             slot->pill_pixels.assign(kPillBytes, std::uint8_t{0U});
-            const std::uint32_t body_1 =
-                content::UnpackAgentBodyVariant(norm_variant) + 1U;
-            const std::uint32_t head_1 =
-                content::UnpackAgentHeadVariant(norm_variant) + 1U;
-            const std::string pill_label = "BODY " + std::to_string(body_1) + "/" +
-                std::to_string(content::kMaxAgentBodyVariants) + "  //  HEAD " +
-                std::to_string(head_1) + "/" +
-                std::to_string(content::kMaxAgentHeadVariants);
             RasterizeCreateAgentVariantPillRgba8(
                 std::span<std::uint8_t>{slot->pill_pixels}, kPillWidth, kPillHeight,
                 pill_label, hc, hover_half);
@@ -36696,6 +37740,7 @@ void OmegaApp::UpdateCreateAgentTurntable(
                 {
                     slot->border_draw_list = std::move(*pill_list);
                     slot->pill_variant = norm_variant;
+                    slot->pill_last_label = pill_label;
                     slot->pill_high_contrast = hc;
                     slot->pill_rendered_hover_half = hover_half;
                 }
@@ -38301,47 +39346,63 @@ OmegaApp::CommandCenterSubViewContent OmegaApp::BuildCommandCenterSubViewContent
         out.heading = "MISSION BRIEFING";
         out.subheading = std::string(data.active_zone_code) + " - " +
             std::string(data.active_zone_label);
+        const std::vector<std::string> disc_briefing_lines =
+            FormatMissionBriefingLinesForCode(data.active_zone_code, 54U, 5U);
         std::snprintf(fmt_buf.data(), fmt_buf.size(), "SECTOR %u / %u: %.*s%s",
             static_cast<unsigned>(mission_index + 1U),
             static_cast<unsigned>(std::max<std::size_t>(1U, mission_count)),
             static_cast<int>(data.active_zone_code.size()), data.active_zone_code.data(),
             data.selected_zone_locked ? " [LOCKED]" : " [READY]");
         push_line(fmt_buf.data());
-        if (const profiles::MissionProgressRecord* const sector_rec =
-                FindCommandCenterSectorRecord(
-                    briefing_room_session().progress(), data.active_zone_code, mission_index))
+        if (!disc_briefing_lines.empty())
         {
-            std::string status_upper(profiles::MissionProgressStatusName(sector_rec->status));
-            for (char& ch : status_upper)
-            {
-                if (ch >= 'a' && ch <= 'z')
-                    ch = static_cast<char>(ch - 'a' + 'A');
-            }
-            const std::string best_time_str =
-                profiles::FormatCampaignBestTime(sector_rec->best_time_milliseconds);
-            const auto cp_count = static_cast<unsigned>(
-                std::popcount(sector_rec->checkpoint_mask));
-            std::snprintf(fmt_buf.data(), fmt_buf.size(), "STATUS: %s   CHECKPOINTS: %u",
-                status_upper.c_str(), cp_count);
+            for (const std::string& bline : disc_briefing_lines)
+                push_line(bline);
+            std::snprintf(fmt_buf.data(), fmt_buf.size(),
+                "CAMPAIGN ZONES CLEARED: %u / %u   MEDALS: %u / %u",
+                data.zones_completed, data.zones_total,
+                medals_summary.earned_count, medals_summary.total_count);
             push_line(fmt_buf.data());
-            std::snprintf(fmt_buf.data(), fmt_buf.size(), "BEST SCORE: %u   BEST TIME: %s",
-                static_cast<unsigned>(sector_rec->best_score), best_time_str.c_str());
-            push_line(fmt_buf.data());
+            push_line("ZONE SELECT: [ / ]   DEPLOY: ENTER OR F4");
         }
         else
         {
-            push_line("STATUS: NOT STARTED   CHECKPOINTS: 0");
-            push_line("BEST SCORE: 0   BEST TIME: --:--");
+            if (const profiles::MissionProgressRecord* const sector_rec =
+                    FindCommandCenterSectorRecord(
+                        briefing_room_session().progress(), data.active_zone_code, mission_index))
+            {
+                std::string status_upper(profiles::MissionProgressStatusName(sector_rec->status));
+                for (char& ch : status_upper)
+                {
+                    if (ch >= 'a' && ch <= 'z')
+                        ch = static_cast<char>(ch - 'a' + 'A');
+                }
+                const std::string best_time_str =
+                    profiles::FormatCampaignBestTime(sector_rec->best_time_milliseconds);
+                const auto cp_count = static_cast<unsigned>(
+                    std::popcount(sector_rec->checkpoint_mask));
+                std::snprintf(fmt_buf.data(), fmt_buf.size(), "STATUS: %s   CHECKPOINTS: %u",
+                    status_upper.c_str(), cp_count);
+                push_line(fmt_buf.data());
+                std::snprintf(fmt_buf.data(), fmt_buf.size(), "BEST SCORE: %u   BEST TIME: %s",
+                    static_cast<unsigned>(sector_rec->best_score), best_time_str.c_str());
+                push_line(fmt_buf.data());
+            }
+            else
+            {
+                push_line("STATUS: NOT STARTED   CHECKPOINTS: 0");
+                push_line("BEST SCORE: 0   BEST TIME: --:--");
+            }
+            std::snprintf(fmt_buf.data(), fmt_buf.size(), "CAMPAIGN ZONES CLEARED: %u / %u",
+                data.zones_completed, data.zones_total);
+            push_line(fmt_buf.data());
+            if (!data.campaign_stats_line.empty())
+                push_line(std::string(data.campaign_stats_line));
+            std::snprintf(fmt_buf.data(), fmt_buf.size(), "MEDALS EARNED: %u / %u",
+                medals_summary.earned_count, medals_summary.total_count);
+            push_line(fmt_buf.data());
+            push_line("ZONE SELECT: [ / ]   DEPLOY: ENTER OR F4");
         }
-        std::snprintf(fmt_buf.data(), fmt_buf.size(), "CAMPAIGN ZONES CLEARED: %u / %u",
-            data.zones_completed, data.zones_total);
-        push_line(fmt_buf.data());
-        if (!data.campaign_stats_line.empty())
-            push_line(std::string(data.campaign_stats_line));
-        std::snprintf(fmt_buf.data(), fmt_buf.size(), "MEDALS EARNED: %u / %u",
-            medals_summary.earned_count, medals_summary.total_count);
-        push_line(fmt_buf.data());
-        push_line("ZONE SELECT: [ / ]   DEPLOY: ENTER OR F4");
     }
     else if (active_tab == gameplay::CommandCenterSubViewTab::Medals && show_ranks)
     {
@@ -39974,8 +41035,15 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                 preview_slot_override.has_value() && (slot_idx != live_slot_idx);
             dossier.loadout_modify_subview = on_loadout_tab && panel.loadout_modify_subview;
             dossier.active_slot_label.assign(gameplay::LoadoutPreviewSlotLabel(slot_idx));
-            dossier.weapon_class_label.assign(
-                WeaponArchetypeClassLabel(rt.slot_weapon_archetypes[slot_idx], slot_idx));
+            if (slot_idx == 0U && !rt.primary_weapon_display_name.empty())
+                dossier.weapon_class_label = rt.primary_weapon_display_name;
+            else if (slot_idx == 1U && !rt.sidearm_weapon_display_name.empty())
+                dossier.weapon_class_label = rt.sidearm_weapon_display_name;
+            else
+            {
+                dossier.weapon_class_label.assign(
+                    WeaponArchetypeClassLabel(rt.slot_weapon_archetypes[slot_idx], slot_idx));
+            }
             dossier.weapon_curve_from_gun = rt.slot_weapon_from_gun[slot_idx];
             populate_loadout_item(rt.session.loadout, slot_idx);
             {
@@ -40298,8 +41366,13 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             mix_pause(dossier.coop_peer_health_percents[pi]);
             mix_pause(dossier.coop_peer_downed[pi] ? 1U : 0U);
         }
+        const std::vector<std::string> pause_briefing_lines =
+            FormatMissionBriefingLinesForCode(active_code, 52U, 4U);
         mix_pause_str(active_code);
         mix_pause_str(active_title);
+        mix_pause(pause_briefing_lines.size());
+        for (const std::string& bline : pause_briefing_lines)
+            mix_pause_str(bline);
         mix_pause_str(dossier.stage_label);
         mix_pause_str(pause_rank_str);
         mix_pause_str(pause_progress_str);
@@ -40472,6 +41545,8 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                                 dossier.objectives_completed, dossier.objectives_total,
                                 dossier.bonus_completed, dossier.bonus_total);
                             push_line(fmt_buf.data());
+                            for (const std::string& bline : pause_briefing_lines)
+                                push_line(bline);
                             if (pause_failed_owned.empty())
                             {
                                 push_line("FAILED OBJECTIVES: NONE FAILED");
@@ -41289,6 +42364,10 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
             data.aiming = rt.player_aiming;
             data.crouching = rt.prev_player_crouching;
             slot_to_index_and_label(rt.session.loadout.active_slot, data.weapon_slot, data.weapon_label);
+            if (data.weapon_slot == 0U && !rt.primary_weapon_display_name.empty())
+                data.weapon_label = rt.primary_weapon_display_name;
+            else if (data.weapon_slot == 1U && !rt.sidearm_weapon_display_name.empty())
+                data.weapon_label = rt.sidearm_weapon_display_name;
             hud_weapon_archetype =
                 rt.slot_weapon_archetypes[std::min<std::size_t>(data.weapon_slot, 2U)];
             data.weapon_silhouette = WeaponArchetypeToHudSilhouette(
@@ -42336,6 +43415,8 @@ bool OmegaApp::TryCreateAndDeployAgentFromCreateScreen() noexcept
         creation_name_ = {};
         creation_start_ = CreationStart::Closed;
         variant_before_new_agent_.reset();
+        appearance_before_new_agent_.reset();
+        custom_appearance_before_new_agent_ = false;
         FinishAgentDeployment(FrontEndMainRow::CreateAgent);
         return true;
     }
@@ -42361,14 +43442,36 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
         const auto& rec = **read;
         const std::uint32_t target_variant =
             NormalizePackedAgentVariant(rec.summary.agent_variant_index);
+        const std::optional<content::AgentAppearanceSpec> saved_appearance =
+            LoadSlotCustomAppearance(slot_index);
+        const std::uint32_t prior_variant = active_agent_variant_index_;
+        const content::AgentAppearanceSpec prior_appearance = active_agent_appearance_;
+        const bool prior_custom_appearance = custom_agent_appearance_active_;
+        const auto stage_target_appearance = [&]() noexcept {
+            active_agent_variant_index_ = target_variant;
+            if (saved_appearance.has_value())
+            {
+                active_agent_appearance_ = *saved_appearance;
+                custom_agent_appearance_active_ = true;
+            }
+            else
+            {
+                custom_agent_appearance_active_ = false;
+                active_agent_appearance_ = EffectiveCustomAgentAppearance(target_variant);
+            }
+        };
+        const auto restore_prior_appearance = [&]() noexcept {
+            active_agent_variant_index_ = prior_variant;
+            active_agent_appearance_ = prior_appearance;
+            custom_agent_appearance_active_ = prior_custom_appearance;
+        };
         if (!textured_level_scene_active() && !sandbox_3d_active())
         {
-            const std::uint32_t prior_variant = active_agent_variant_index_;
-            active_agent_variant_index_ = target_variant;
+            stage_target_appearance();
             const bool has_checkpoint = !rec.checkpoint_blob.empty();
             if (!BootTexturedLevelSceneIfNeeded(rec.summary.level_code, &rec))
             {
-                active_agent_variant_index_ = prior_variant;
+                restore_prior_appearance();
                 return false;
             }
             if (has_checkpoint)
@@ -42397,19 +43500,25 @@ bool OmegaApp::TryLaunchPcSaveSlotFromLoadAgent(const std::uint8_t slot_index) n
             {
                 // Build the requested appearance in the candidate scene. Do not
                 // commit a level switch and only then discover it cannot bind.
-                const auto prior_variant = active_agent_variant_index_;
-                active_agent_variant_index_ = target_variant;
+                stage_target_appearance();
                 const auto switched = change_scene
                     ? SwitchNonSandboxTexturedLevel(rec.summary.level_code, &rec)
                     : SwitchSandboxLevel(rec.summary.level_code, false, true);
                 if (!switched)
                 {
-                    active_agent_variant_index_ = prior_variant;
+                    restore_prior_appearance();
                     return false;
                 }
             }
-            else if (!ApplyPlayerAgentVariantLive(target_variant))
-                return false;
+            else
+            {
+                stage_target_appearance();
+                if (!ApplyPlayerAgentVariantLive(target_variant))
+                {
+                    restore_prior_appearance();
+                    return false;
+                }
+            }
         }
         active_pc_agent_name_.Assign(rec.summary.agent_name);
         FinishAgentDeployment(FrontEndMainRow::LoadAgent);

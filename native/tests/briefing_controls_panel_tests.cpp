@@ -27,6 +27,7 @@
 
 namespace
 {
+using omega::app::ApplyMountedBriefingMetadata;
 using omega::app::BriefingRoomSession;
 using omega::app::BriefingSceneEntry;
 using omega::app::BriefingSceneErrorCode;
@@ -36,7 +37,11 @@ using omega::app::DefaultProjectBriefingScenes;
 using omega::app::FormatBindingDisplayToken;
 using omega::app::FormatConflictMessage;
 using omega::app::InteractiveControlsEditor;
+using omega::app::kMaxBriefingDisplayLabelBytes;
+using omega::app::kMaxBriefingMetadataLineBytes;
 using omega::app::kMaxBriefingScenes;
+using omega::app::kMaxBriefingTextBytes;
+using omega::app::MountedBriefingMetadataPatch;
 using omega::persistence::SaveDatabase;
 using omega::persistence::SaveDatabaseConfig;
 using omega::profiles::CampaignProgress;
@@ -1588,6 +1593,246 @@ void TestExpandedKeyDisplayTokensAndSlotRebinding()
               DetectConflicts(editor.profile()).empty(),
         "ClearSelected unbinds Secondary slot and sets SECONDARY CLEARED");
 }
+
+void TestApplyMountedBriefingMetadataAndBriefingLines()
+{
+    const auto is_clean_upper_ascii_line =
+        [](const std::string_view line, const std::size_t max_cols) noexcept {
+            if (line.empty() || line.size() > max_cols)
+                return false;
+            if (line.front() == ' ' || line.back() == ' ')
+                return false;
+            for (const char ch : line)
+            {
+                const auto byte = static_cast<unsigned char>(ch);
+                if (byte < 0x20U || byte >= 0x7FU)
+                    return false;
+                if (ch >= 'a' && ch <= 'z')
+                    return false;
+            }
+            return true;
+        };
+
+    // 1. Default project scenes and freshly built mounted scenes leave optional metadata empty.
+    {
+        const std::vector<BriefingSceneEntry> defaults = DefaultProjectBriefingScenes();
+        bool defaults_empty_meta = !defaults.empty();
+        for (const BriefingSceneEntry &entry : defaults)
+        {
+            if (!entry.location_line.empty() || !entry.sublocation_line.empty() ||
+                !entry.briefing_text.empty())
+            {
+                defaults_empty_meta = false;
+                break;
+            }
+        }
+        Check(defaults_empty_meta,
+            "DefaultProjectBriefingScenes leaves optional metadata fields empty");
+
+        BriefingRoomSession default_session;
+        Check(default_session.FormatSelectedSceneBriefingLines().empty(),
+            "FormatSelectedSceneBriefingLines returns empty vector when briefing_text is empty");
+    }
+
+    // 2. ApplyMountedBriefingMetadata case-insensitively patches scenes, preserves punctuation,
+    //    rejects control/non-ASCII bytes, preserves LEVEL CODE fallbacks, and bounds lengths.
+    const std::vector<std::string> level_codes{"LVL01", "LVL02", "LVL03", "LVL04"};
+    std::vector<BriefingSceneEntry> scenes = BuildMountedLevelBriefingScenes(level_codes);
+    Check(scenes.size() == 4U, "build 4 synthetic mounted level scenes for metadata patching");
+
+    const std::vector<BriefingSceneEntry> unpatched_snapshot = scenes;
+    ApplyMountedBriefingMetadata(scenes, {});
+    Check(scenes == unpatched_snapshot,
+        "ApplyMountedBriefingMetadata with empty patch span leaves scenes unchanged");
+
+    const std::vector<MountedBriefingMetadataPatch> patches{
+        MountedBriefingMetadataPatch{
+            .scene_id = "LVL01",
+            .display_label = "  Sector Alpha: North, Pier-7's Gate.  ",
+            .location_line = "  Northern District, Sector 4:\r\n",
+            .sublocation_line = "  Perimeter-Gate, Pier 7's Dock  ",
+            .briefing_text =
+                "  Infiltrate Pier-7's north gate, disable the relay.\r\n\r\n"
+                "Extract at Sector-4's harbor beacon.\r"
+                "Hold position.\tCheck\x07 comms.  \r\n",
+        },
+        MountedBriefingMetadataPatch{
+            .scene_id = "Lvl02",
+            .display_label = "Bad\x01" "Control\nLabel",
+            .location_line = "North\x07" "District",
+            .sublocation_line = "Pier\x1B" "[31mGate",
+            .briefing_text = "   \x01\x02\r\n\t\x7F  ",
+        },
+        MountedBriefingMetadataPatch{
+            .scene_id = "lvl03",
+            .display_label = "   \t\r\n  ",
+            .location_line = "Sector\x80" "NonAscii",
+            .sublocation_line = "Valid Sub-Zone: East",
+            .briefing_text = "",
+        },
+        MountedBriefingMetadataPatch{
+            .scene_id = "LVL04",
+            .display_label = std::string(110U, 'A'),
+            .location_line = std::string(78U, 'B') + "   EXTRA",
+            .sublocation_line = std::string(95U, 'C'),
+            .briefing_text = std::string(3000U, 'D'),
+        },
+        MountedBriefingMetadataPatch{
+            .scene_id = "UNKNOWN_99",
+            .display_label = "Should Not Match",
+            .location_line = "Ignored",
+            .sublocation_line = "Ignored",
+            .briefing_text = "Ignored",
+        },
+        MountedBriefingMetadataPatch{
+            .scene_id = "",
+            .display_label = "Empty Scene Id Ignored",
+        },
+        MountedBriefingMetadataPatch{
+            .scene_id = "lvl01",
+            .display_label = std::string(85U, 'Z') + "\x07",
+        },
+    };
+    ApplyMountedBriefingMetadata(scenes, patches);
+
+    const std::string expected_briefing =
+        "Infiltrate Pier-7's north gate, disable the relay.\n\n"
+        "Extract at Sector-4's harbor beacon.\n"
+        "Hold position. Check comms.";
+    Check(scenes[0].display_label == "Sector Alpha: North, Pier-7's Gate." &&
+              scenes[0].location_line == "Northern District, Sector 4:" &&
+              scenes[0].sublocation_line == "Perimeter-Gate, Pier 7's Dock" &&
+              scenes[0].briefing_text == expected_briefing,
+        "ApplyMountedBriefingMetadata patches case-insensitively, trims whitespace, collapses CR/LF, and preserves punctuation");
+
+    Check(scenes[1].display_label == "LEVEL LVL02" && scenes[1].location_line.empty() &&
+              scenes[1].sublocation_line.empty() && scenes[1].briefing_text.empty(),
+        "ApplyMountedBriefingMetadata rejects control chars and preserves LEVEL CODE fallback");
+
+    Check(scenes[2].display_label == "LEVEL LVL03" && scenes[2].location_line.empty() &&
+              scenes[2].sublocation_line == "Valid Sub-Zone: East" &&
+              scenes[2].briefing_text.empty(),
+        "ApplyMountedBriefingMetadata skips whitespace-only labels and non-ASCII lines while applying valid fields");
+
+    Check(kMaxBriefingDisplayLabelBytes == 80U && kMaxBriefingMetadataLineBytes == 80U &&
+              kMaxBriefingTextBytes == 2048U &&
+              scenes[3].display_label == std::string(80U, 'A') &&
+              scenes[3].location_line == std::string(78U, 'B') &&
+              scenes[3].sublocation_line == std::string(80U, 'C') &&
+              scenes[3].briefing_text == std::string(2048U, 'D'),
+        "ApplyMountedBriefingMetadata bounds labels/locations to 80 bytes and briefing_text to 2048 bytes");
+
+    // 3. Patched roster passes BriefingRoomSession::SetScenes; invalid labels fail closed.
+    BriefingRoomSession session;
+    const auto set_ok = session.SetScenes(scenes);
+    Check(set_ok.has_value() && session.scenes() == scenes && session.selected_index() == 0U &&
+              session.FormatSelectedSceneHudLine() ==
+                  "SCENE 1/4 SECTOR ALPHA: NORTH, PIER-7'S GATE. - READY",
+        "BriefingRoomSession::SetScenes accepts patched punctuation and 80-char display labels");
+
+    const std::array<std::string, 9U> invalid_labels{
+        "",
+        "    ",
+        std::string(81U, 'A'),
+        "Bad\nLabel",
+        "Bad\rLabel",
+        "Bad\tLabel",
+        "Bad\x01" "Label",
+        "Bad\x7F" "Label",
+        "Bad\x80" "Label",
+    };
+    for (const std::string &bad_label : invalid_labels)
+    {
+        const auto bad_res = session.SetScenes({BriefingSceneEntry{
+            .mission_slot = 0U,
+            .scene_id = "bad_label_scene",
+            .display_label = bad_label,
+            .relative_package_path = "level/bad_label_scene.oocook",
+        }});
+        Check(!bad_res && bad_res.error().code == BriefingSceneErrorCode::InvalidDisplayLabel,
+            "SetScenes rejects empty, overlong (>80), control-char, and non-ASCII display labels");
+    }
+    Check(session.scenes() == scenes,
+        "failed SetScenes display_label checks preserve the valid patched roster");
+
+    // 4. FormatSelectedSceneBriefingLines wraps cleanly within max_columns and max_lines.
+    const std::vector<std::string> default_lines = session.FormatSelectedSceneBriefingLines();
+    Check(default_lines.size() == 3U &&
+              default_lines[0] == "INFILTRATE PIER-7'S NORTH GATE, DISABLE THE RELAY." &&
+              default_lines[1] == "EXTRACT AT SECTOR-4'S HARBOR BEACON." &&
+              default_lines[2] == "HOLD POSITION. CHECK COMMS.",
+        "FormatSelectedSceneBriefingLines uppercases ASCII, preserves punctuation, and honors explicit newlines");
+    bool default_lines_valid = !default_lines.empty() && default_lines.size() <= 8U;
+    for (const std::string &line : default_lines)
+        default_lines_valid = default_lines_valid && is_clean_upper_ascii_line(line, 56U);
+    Check(default_lines_valid,
+        "default FormatSelectedSceneBriefingLines output obeys 56-column, 8-line, uppercase ASCII invariants");
+
+    const std::vector<std::string> wrapped_24 = session.FormatSelectedSceneBriefingLines(24U, 8U);
+    Check(wrapped_24.size() == 7U && wrapped_24[0] == "INFILTRATE PIER-7'S" &&
+              wrapped_24[1] == "NORTH GATE, DISABLE THE" && wrapped_24[2] == "RELAY." &&
+              wrapped_24[3] == "EXTRACT AT SECTOR-4'S" && wrapped_24[4] == "HARBOR BEACON." &&
+              wrapped_24[5] == "HOLD POSITION. CHECK" && wrapped_24[6] == "COMMS.",
+        "FormatSelectedSceneBriefingLines word-wraps cleanly within narrow 24-column bounds");
+
+    const std::vector<std::string> capped_2 = session.FormatSelectedSceneBriefingLines(24U, 2U);
+    Check(capped_2.size() == 2U && capped_2[0] == "INFILTRATE PIER-7'S" &&
+              capped_2[1] == "NORTH GATE, DISABLE..." &&
+              is_clean_upper_ascii_line(capped_2[0], 24U) &&
+              is_clean_upper_ascii_line(capped_2[1], 24U),
+        "FormatSelectedSceneBriefingLines caps at max_lines and appends bounded ellipsis on overflow");
+
+    Check(session.FormatSelectedSceneBriefingLines(0U, 8U).empty() &&
+              session.FormatSelectedSceneBriefingLines(56U, 0U).empty(),
+        "FormatSelectedSceneBriefingLines returns empty for zero max_columns or max_lines");
+
+    Check(session.SelectScene(1U) && session.FormatSelectedSceneBriefingLines().empty(),
+        "FormatSelectedSceneBriefingLines returns empty for selected scene without briefing_text");
+
+    Check(session.SelectScene(3U), "select scene 3 for unbroken long-word wrapping");
+    const std::vector<std::string> long_word_lines =
+        session.FormatSelectedSceneBriefingLines(20U, 3U);
+    Check(long_word_lines.size() == 3U && long_word_lines[0] == std::string(20U, 'D') &&
+              long_word_lines[1] == std::string(20U, 'D') &&
+              long_word_lines[2] == std::string(17U, 'D') + "...",
+        "FormatSelectedSceneBriefingLines hard-wraps single words exceeding max_columns");
+
+    const std::vector<std::string> tiny_col_lines =
+        session.FormatSelectedSceneBriefingLines(2U, 2U);
+    Check(tiny_col_lines.size() == 2U && tiny_col_lines[0] == "DD" && tiny_col_lines[1] == "DD",
+        "FormatSelectedSceneBriefingLines never exceeds tiny max_columns (< 3) on truncation");
+
+    // 5. Exact-fit non-truncated wrapping and defensive control-char filtering on direct scenes.
+    BriefingRoomSession direct_session;
+    const auto direct_ok = direct_session.SetScenes({
+        BriefingSceneEntry{
+            .mission_slot = 0U,
+            .scene_id = "exact_fit",
+            .display_label = "EXACT FIT",
+            .relative_package_path = "level/exact_fit.oocook",
+            .briefing_text = "Alpha beta\nGamma delta  \r\n",
+        },
+        BriefingSceneEntry{
+            .mission_slot = 1U,
+            .scene_id = "direct_ctrl",
+            .display_label = "DIRECT CTRL",
+            .relative_package_path = "level/direct_ctrl.oocook",
+            .briefing_text = "\x01  hello\x07 world\t!\r\n",
+        },
+    });
+    Check(direct_ok.has_value(), "direct SetScenes accepts optional briefing_text entries");
+    const std::vector<std::string> exact_lines =
+        direct_session.FormatSelectedSceneBriefingLines(12U, 2U);
+    Check(exact_lines.size() == 2U && exact_lines[0] == "ALPHA BETA" &&
+              exact_lines[1] == "GAMMA DELTA",
+        "FormatSelectedSceneBriefingLines does not add ellipsis when text fits max_lines exactly");
+
+    Check(direct_session.SelectScene(1U), "select direct control-char scene");
+    const std::vector<std::string> cleaned_lines =
+        direct_session.FormatSelectedSceneBriefingLines(32U, 4U);
+    Check(cleaned_lines.size() == 1U && cleaned_lines[0] == "HELLO WORLD !",
+        "FormatSelectedSceneBriefingLines defensively strips control bytes from unpatched briefing_text");
+}
 } // namespace
 
 int main()
@@ -1596,6 +1841,7 @@ int main()
     TestBriefingRoomRefreshFromStore();
     TestBriefingRoomSetScenesValidation();
     TestBuildMountedLevelBriefingScenes();
+    TestApplyMountedBriefingMetadataAndBriefingLines();
     TestLevelBrowserRasterBounds();
     TestLevelBrowserRasterSlotsAndStates();
     TestLevelBrowserRasterPagination();

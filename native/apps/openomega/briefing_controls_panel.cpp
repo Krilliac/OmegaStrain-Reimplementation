@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,7 +18,8 @@ namespace omega::app
 namespace
 {
 constexpr std::size_t kMaxSceneIdBytes = 64U;
-constexpr std::size_t kMaxDisplayLabelBytes = 64U;
+constexpr std::size_t kMaxDisplayLabelBytes = kMaxBriefingDisplayLabelBytes;
+constexpr std::size_t kMaxMountedLevelDisplayLabelBytes = 64U;
 constexpr std::size_t kMaxRelativePackagePathBytes = 256U;
 
 constexpr std::array<runtime::NeutralKeyCode, 27U> kCycleableKeys{{
@@ -224,6 +226,99 @@ constexpr std::array<runtime::NeutralKeyCode, 27U> kCycleableKeys{{
     }
     return out;
 }
+
+[[nodiscard]] bool IsAsciiWhitespace(const char ch) noexcept
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
+}
+
+[[nodiscard]] std::string SanitizeSingleLineMetadata(
+    const std::string_view raw, const std::size_t max_bytes)
+{
+    if (raw.empty() || max_bytes == 0U)
+        return {};
+
+    std::size_t begin = 0U;
+    while (begin < raw.size() && IsAsciiWhitespace(raw[begin]))
+        ++begin;
+
+    std::size_t end = raw.size();
+    while (end > begin && IsAsciiWhitespace(raw[end - 1U]))
+        --end;
+
+    const std::string_view trimmed = raw.substr(begin, end - begin);
+    if (trimmed.empty())
+        return {};
+
+    for (const char ch : trimmed)
+    {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte >= 0x7FU)
+            return {};
+    }
+
+    std::string_view bounded =
+        trimmed.size() > max_bytes ? trimmed.substr(0U, max_bytes) : trimmed;
+    while (!bounded.empty() && bounded.back() == ' ')
+        bounded.remove_suffix(1U);
+
+    if (bounded.empty())
+        return {};
+
+    return std::string(bounded);
+}
+
+[[nodiscard]] std::string SanitizeBriefingText(
+    const std::string_view raw, const std::size_t max_bytes)
+{
+    if (raw.empty() || max_bytes == 0U)
+        return {};
+
+    std::string out;
+    out.reserve(std::min<std::size_t>(raw.size(), max_bytes));
+
+    bool seen_visible = false;
+    for (std::size_t i = 0U; i < raw.size() && out.size() < max_bytes; ++i)
+    {
+        const char ch = raw[i];
+        if (ch == '\r' || ch == '\n')
+        {
+            if (ch == '\r' && (i + 1U) < raw.size() && raw[i + 1U] == '\n')
+                ++i;
+            if (seen_visible)
+            {
+                while (!out.empty() && out.back() == ' ')
+                    out.pop_back();
+                if (out.size() < max_bytes)
+                    out.push_back('\n');
+            }
+            continue;
+        }
+        if (ch == '\t')
+        {
+            if (seen_visible)
+                out.push_back(' ');
+            continue;
+        }
+
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte >= 0x7FU)
+            continue;
+
+        if (!seen_visible)
+        {
+            if (ch == ' ')
+                continue;
+            seen_visible = true;
+        }
+        out.push_back(ch);
+    }
+
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\n'))
+        out.pop_back();
+
+    return out;
+}
 } // namespace
 
 std::string_view BriefingSceneErrorCodeName(const BriefingSceneErrorCode code) noexcept
@@ -313,7 +408,8 @@ std::vector<BriefingSceneEntry> BuildMountedLevelBriefingScenes(
 
         std::string display_label = "LEVEL ";
         display_label += UppercaseAscii(raw_code);
-        if (!IsValidDisplayLabel(display_label))
+        if (display_label.size() > kMaxMountedLevelDisplayLabelBytes ||
+            !IsValidDisplayLabel(display_label))
             continue;
 
         std::string relative_package_path = "level/";
@@ -333,6 +429,58 @@ std::vector<BriefingSceneEntry> BuildMountedLevelBriefingScenes(
     }
 
     return out;
+}
+
+void ApplyMountedBriefingMetadata(
+    std::vector<BriefingSceneEntry> &scenes,
+    const std::span<const MountedBriefingMetadataPatch> patches)
+{
+    if (scenes.empty() || patches.empty())
+        return;
+
+    for (const MountedBriefingMetadataPatch &patch : patches)
+    {
+        if (patch.scene_id.empty())
+            continue;
+
+        for (BriefingSceneEntry &entry : scenes)
+        {
+            if (!AsciiEqualIgnoreCase(entry.scene_id, patch.scene_id))
+                continue;
+
+            if (!patch.display_label.empty())
+            {
+                std::string sanitized_label =
+                    SanitizeSingleLineMetadata(patch.display_label, kMaxBriefingDisplayLabelBytes);
+                if (!sanitized_label.empty() && IsValidDisplayLabel(sanitized_label))
+                    entry.display_label = std::move(sanitized_label);
+            }
+
+            if (!patch.location_line.empty())
+            {
+                std::string sanitized_location =
+                    SanitizeSingleLineMetadata(patch.location_line, kMaxBriefingMetadataLineBytes);
+                if (!sanitized_location.empty())
+                    entry.location_line = std::move(sanitized_location);
+            }
+
+            if (!patch.sublocation_line.empty())
+            {
+                std::string sanitized_sublocation = SanitizeSingleLineMetadata(
+                    patch.sublocation_line, kMaxBriefingMetadataLineBytes);
+                if (!sanitized_sublocation.empty())
+                    entry.sublocation_line = std::move(sanitized_sublocation);
+            }
+
+            if (!patch.briefing_text.empty())
+            {
+                std::string sanitized_briefing =
+                    SanitizeBriefingText(patch.briefing_text, kMaxBriefingTextBytes);
+                if (!sanitized_briefing.empty())
+                    entry.briefing_text = std::move(sanitized_briefing);
+            }
+        }
+    }
 }
 
 BriefingRoomSession::BriefingRoomSession()
@@ -515,7 +663,7 @@ std::string BriefingRoomSession::FormatSelectedSceneHudLine() const
         return "SCENE NONE - LOCKED";
 
     std::string line;
-    line.reserve(64U);
+    line.reserve(scene->display_label.size() + 32U);
     line += "SCENE ";
     line += std::to_string(selected_index_ + 1U);
     line += '/';
@@ -524,6 +672,164 @@ std::string BriefingRoomSession::FormatSelectedSceneHudLine() const
     line += UppercaseAscii(scene->display_label);
     line += IsSceneUnlocked(selected_index_) ? " - READY" : " - LOCKED";
     return line;
+}
+
+std::vector<std::string> BriefingRoomSession::FormatSelectedSceneBriefingLines(
+    const std::size_t max_columns, const std::size_t max_lines) const
+{
+    const BriefingSceneEntry *const scene = selected_scene();
+    if (scene == nullptr || scene->briefing_text.empty() || max_columns == 0U || max_lines == 0U)
+        return {};
+
+    std::vector<std::string> lines;
+    lines.reserve(std::min<std::size_t>(max_lines, 16U));
+
+    std::string current_line;
+    current_line.reserve(std::min<std::size_t>(max_columns, 128U));
+    std::string word;
+    bool truncated = false;
+
+    const std::size_t max_word_needed =
+        (max_lines <= (std::numeric_limits<std::size_t>::max() - 1U) / max_columns)
+            ? (max_lines * max_columns + 1U)
+            : std::numeric_limits<std::size_t>::max();
+
+    const auto flush_line = [&]() -> bool {
+        if (current_line.empty())
+            return true;
+        if (lines.size() >= max_lines)
+        {
+            truncated = true;
+            current_line.clear();
+            return false;
+        }
+        lines.push_back(std::move(current_line));
+        current_line.clear();
+        return true;
+    };
+
+    const auto commit_word = [&]() -> bool {
+        if (word.empty())
+            return true;
+
+        if (!current_line.empty())
+        {
+            if (current_line.size() < max_columns &&
+                word.size() <= (max_columns - current_line.size() - 1U))
+            {
+                current_line.push_back(' ');
+                current_line += word;
+                word.clear();
+                return true;
+            }
+            if (!flush_line())
+            {
+                word.clear();
+                return false;
+            }
+        }
+
+        if (lines.size() >= max_lines)
+        {
+            truncated = true;
+            word.clear();
+            return false;
+        }
+
+        std::size_t offset = 0U;
+        while (offset < word.size())
+        {
+            const std::size_t remaining = word.size() - offset;
+            if (remaining <= max_columns)
+            {
+                current_line.assign(word.data() + offset, remaining);
+                offset = word.size();
+            }
+            else
+            {
+                current_line.assign(word.data() + offset, max_columns);
+                offset += max_columns;
+                if (!flush_line())
+                {
+                    word.clear();
+                    return false;
+                }
+                if (lines.size() >= max_lines && offset < word.size())
+                {
+                    truncated = true;
+                    word.clear();
+                    return false;
+                }
+            }
+        }
+
+        word.clear();
+        return true;
+    };
+
+    const std::string_view text = scene->briefing_text;
+    for (std::size_t i = 0U; i < text.size(); ++i)
+    {
+        const char ch = text[i];
+        if (ch == '\r' || ch == '\n')
+        {
+            if (ch == '\r' && (i + 1U) < text.size() && text[i + 1U] == '\n')
+                ++i;
+            if (!commit_word() || !flush_line())
+                break;
+            continue;
+        }
+        if (ch == ' ' || ch == '\t')
+        {
+            if (!commit_word())
+                break;
+            continue;
+        }
+
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20U || byte >= 0x7FU)
+            continue;
+
+        if (word.size() < max_word_needed)
+        {
+            if (ch >= 'a' && ch <= 'z')
+                word.push_back(static_cast<char>(ch - 'a' + 'A'));
+            else
+                word.push_back(ch);
+        }
+    }
+
+    if (!truncated)
+    {
+        if (commit_word())
+            (void)flush_line();
+    }
+
+    if (truncated && !lines.empty() && max_columns >= 3U)
+    {
+        std::string &last = lines.back();
+        const std::size_t keep = max_columns - 3U;
+        if (last.size() <= keep)
+        {
+            last += "...";
+        }
+        else
+        {
+            std::size_t cut = keep;
+            if (cut < last.size() && last[cut] != ' ')
+            {
+                const std::size_t prev_space = last.rfind(' ', cut);
+                if (prev_space != std::string::npos && prev_space > 0U)
+                    cut = prev_space;
+            }
+            last.resize(cut);
+            while (!last.empty() && last.back() == ' ')
+                last.pop_back();
+            last += "...";
+        }
+    }
+
+    return lines;
 }
 
 std::string_view FormatBindingDisplayToken(const runtime::NeutralControlBinding binding) noexcept

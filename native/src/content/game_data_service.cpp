@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1730,6 +1731,145 @@ template <typename Map>
     }
     return normalized;
 }
+struct CustomAgentAssemblyOverrides
+{
+    AgentAppearanceSpec spec{};
+    std::string bon_stem;
+    std::string face_tdx_stem;
+    std::string neck_tdx_stem;
+    std::string hand_tdx_stem;
+    bool omit_hair = false;
+    bool omit_beard = false;
+    std::string hair_skm_stem;
+    std::string hair_tdx_stem;
+    std::string eye_tdx_stem;
+    std::string beard_tdx_stem;
+    std::string makeup_tdx_stem;
+    std::string hat_skm_stem;
+    std::string hat_tdx_stem;
+    std::string eyewear_skm_stem;
+    std::string eyewear_tdx_stem;
+    std::string shirt_skm_stem;
+    std::string shirt_tdx_stem;
+    std::string vest_skm_stem;
+    std::string vest_tdx_stem;
+    std::string pants_skm_stem;
+    std::string pants_tdx_stem;
+    std::string boots_skm_stem;
+    std::string boots_tdx_stem;
+};
+
+[[nodiscard]] bool CompositeRgba8Over(
+    OwnedRgba8Texture& destination, const OwnedRgba8Texture& overlay) noexcept
+{
+    if (destination.width == 0U || destination.height == 0U ||
+        overlay.width == 0U || overlay.height == 0U)
+    {
+        return false;
+    }
+    const auto checked_rgba_bytes = [](const std::uint32_t w,
+                                       const std::uint32_t h) noexcept -> std::optional<std::size_t> {
+        const std::uint64_t pixels = static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h);
+        if (pixels > std::numeric_limits<std::size_t>::max() / 4U)
+            return std::nullopt;
+        return static_cast<std::size_t>(pixels * 4ULL);
+    };
+    const auto dst_expected = checked_rgba_bytes(destination.width, destination.height);
+    const auto src_expected = checked_rgba_bytes(overlay.width, overlay.height);
+    if (!dst_expected || !src_expected ||
+        destination.rgba8_pixels.size() != *dst_expected ||
+        overlay.rgba8_pixels.size() != *src_expected)
+    {
+        return false;
+    }
+
+    const bool exact_size =
+        (destination.width == overlay.width && destination.height == overlay.height);
+    for (std::uint32_t y = 0U; y < destination.height; ++y)
+    {
+        for (std::uint32_t x = 0U; x < destination.width; ++x)
+        {
+            float sr = 0.0F;
+            float sg = 0.0F;
+            float sb = 0.0F;
+            float sa = 0.0F;
+            if (exact_size)
+            {
+                const std::size_t soff =
+                    (static_cast<std::size_t>(y) * overlay.width + x) * 4U;
+                sr = static_cast<float>(overlay.rgba8_pixels[soff + 0U]);
+                sg = static_cast<float>(overlay.rgba8_pixels[soff + 1U]);
+                sb = static_cast<float>(overlay.rgba8_pixels[soff + 2U]);
+                sa = static_cast<float>(overlay.rgba8_pixels[soff + 3U]);
+            }
+            else
+            {
+                const float u =
+                    (static_cast<float>(x) + 0.5F) *
+                        (static_cast<float>(overlay.width) /
+                         static_cast<float>(destination.width)) -
+                    0.5F;
+                const float v =
+                    (static_cast<float>(y) + 0.5F) *
+                        (static_cast<float>(overlay.height) /
+                         static_cast<float>(destination.height)) -
+                    0.5F;
+                const float cu = std::clamp(u, 0.0F, static_cast<float>(overlay.width - 1U));
+                const float cv = std::clamp(v, 0.0F, static_cast<float>(overlay.height - 1U));
+                const auto x0 = static_cast<std::uint32_t>(std::floor(cu));
+                const auto y0 = static_cast<std::uint32_t>(std::floor(cv));
+                const std::uint32_t x1 = (x0 + 1U < overlay.width) ? (x0 + 1U) : (overlay.width - 1U);
+                const std::uint32_t y1 = (y0 + 1U < overlay.height) ? (y0 + 1U) : (overlay.height - 1U);
+                const float fx = cu - static_cast<float>(x0);
+                const float fy = cv - static_cast<float>(y0);
+
+                const std::size_t o00 = (static_cast<std::size_t>(y0) * overlay.width + x0) * 4U;
+                const std::size_t o10 = (static_cast<std::size_t>(y0) * overlay.width + x1) * 4U;
+                const std::size_t o01 = (static_cast<std::size_t>(y1) * overlay.width + x0) * 4U;
+                const std::size_t o11 = (static_cast<std::size_t>(y1) * overlay.width + x1) * 4U;
+
+                const float w00 = (1.0F - fx) * (1.0F - fy);
+                const float w10 = fx * (1.0F - fy);
+                const float w01 = (1.0F - fx) * fy;
+                const float w11 = fx * fy;
+
+                sr = overlay.rgba8_pixels[o00 + 0U] * w00 + overlay.rgba8_pixels[o10 + 0U] * w10 +
+                     overlay.rgba8_pixels[o01 + 0U] * w01 + overlay.rgba8_pixels[o11 + 0U] * w11;
+                sg = overlay.rgba8_pixels[o00 + 1U] * w00 + overlay.rgba8_pixels[o10 + 1U] * w10 +
+                     overlay.rgba8_pixels[o01 + 1U] * w01 + overlay.rgba8_pixels[o11 + 1U] * w11;
+                sb = overlay.rgba8_pixels[o00 + 2U] * w00 + overlay.rgba8_pixels[o10 + 2U] * w10 +
+                     overlay.rgba8_pixels[o01 + 2U] * w01 + overlay.rgba8_pixels[o11 + 2U] * w11;
+                sa = overlay.rgba8_pixels[o00 + 3U] * w00 + overlay.rgba8_pixels[o10 + 3U] * w10 +
+                     overlay.rgba8_pixels[o01 + 3U] * w01 + overlay.rgba8_pixels[o11 + 3U] * w11;
+            }
+
+            const float alpha = std::clamp(sa / 255.0F, 0.0F, 1.0F);
+            if (!(alpha > 0.0F))
+                continue;
+            const float inv_alpha = 1.0F - alpha;
+            const std::size_t doff =
+                (static_cast<std::size_t>(y) * destination.width + x) * 4U;
+            destination.rgba8_pixels[doff + 0U] = static_cast<std::uint8_t>(std::clamp(
+                std::lround(sr * alpha + static_cast<float>(destination.rgba8_pixels[doff + 0U]) *
+                                             inv_alpha),
+                0L, 255L));
+            destination.rgba8_pixels[doff + 1U] = static_cast<std::uint8_t>(std::clamp(
+                std::lround(sg * alpha + static_cast<float>(destination.rgba8_pixels[doff + 1U]) *
+                                             inv_alpha),
+                0L, 255L));
+            destination.rgba8_pixels[doff + 2U] = static_cast<std::uint8_t>(std::clamp(
+                std::lround(sb * alpha + static_cast<float>(destination.rgba8_pixels[doff + 2U]) *
+                                             inv_alpha),
+                0L, 255L));
+            const float dst_alpha =
+                static_cast<float>(destination.rgba8_pixels[doff + 3U]) / 255.0F;
+            const float out_alpha = std::clamp(alpha + dst_alpha * inv_alpha, 0.0F, 1.0F);
+            destination.rgba8_pixels[doff + 3U] = static_cast<std::uint8_t>(
+                std::clamp(std::lround(out_alpha * 255.0F), 0L, 255L));
+        }
+    }
+    return true;
+}
 } // namespace
 
 struct GameDataService::Impl
@@ -1737,7 +1877,8 @@ struct GameDataService::Impl
     [[nodiscard]] std::expected<LoadedSkinnedActorBundle, GameDataError> LoadActorFromScopes(
         const std::string& level, std::string_view model_stem,
         std::uint32_t variant, std::string_view creation_preset,
-        ActorClipSource clips = ActorClipSource::Gameplay) const;
+        ActorClipSource clips = ActorClipSource::Gameplay,
+        const CustomAgentAssemblyOverrides* custom_overrides = nullptr) const;
 
     GameDataIdentity identity;
     vfs::VirtualFileSystem files;
@@ -5337,7 +5478,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
 std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::LoadActorFromScopes(
     const std::string& level, const std::string_view model_stem,
     const std::uint32_t agent_variant_index, const std::string_view creation_preset,
-    const ActorClipSource clip_source) const
+    const ActorClipSource clip_source,
+    const CustomAgentAssemblyOverrides* const custom_overrides) const
 {
     constexpr std::uint32_t kMaxHogDepth = 3U;
     constexpr std::size_t kMaxScopeFiles = 8192U;
@@ -5541,6 +5683,13 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             extract_stem_and_ext(entry.game_path, estem, eext);
             if (eext == ".HOG")
             {
+                // MORPH.HOG contains base head/neck/hand/eye/mouth/beard .SKM meshes; only skip
+                // non-actor UI and sound archives when assembling a custom front-end agent.
+                if (reading_creation && custom_overrides != nullptr &&
+                    (estem == "NTSC" || estem == "SND" || estem == "SNDVAG"))
+                {
+                    continue;
+                }
                 VfsReadContext ctx{.files = &files, .path = entry.game_path};
                 scan_hog_recursive(scan_hog_recursive, ctx, entry.byte_size, 0U, entry.byte_size,
                     0U, from_shared_scope);
@@ -5650,7 +5799,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
         auto assemble_from_skm_list = [&](const std::vector<std::string>& skm_names,
                                           const std::vector<std::string>& tdx_names,
                                           const std::optional<asset::SkeletonIR>& skeleton,
-                                          const std::string_view bon_stem)
+                                          const std::string_view bon_stem,
+                                          std::vector<std::string>* out_assembled_skm_stems = nullptr)
             -> std::optional<LoadedSkinnedActorBundle> {
             std::optional<retail::BonScaleTable> bon_scales;
             if (!bon_stem.empty())
@@ -5793,6 +5943,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                     .index_count = part_model.mesh.triangle_indices.size(),
                     .texture_index = part_tex_index,
                 });
+                if (out_assembled_skm_stems != nullptr)
+                    out_assembled_skm_stems->push_back(mstem);
                 ++bundle.decoded_part_count;
                 bundle.total_triangles += skm->triangle_count;
             }
@@ -6431,6 +6583,304 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             }
 
             const auto skeleton = load_skeleton_by_name(manifest->skel_filename);
+            if (custom_overrides != nullptr)
+            {
+                const char g_char =
+                    (custom_overrides->spec.gender == AgentGender::Female) ? '2' : '1';
+                const char tone_char = static_cast<char>(
+                    '1' + std::min<std::uint8_t>(custom_overrides->spec.skin_tone, 3U));
+
+                auto resolve_toned_clothing_tdx = [&](std::string tstem) -> std::string {
+                    if (tstem.size() >= 10U && tstem[9U] >= '1' && tstem[9U] <= '4')
+                    {
+                        std::string candidate = tstem;
+                        candidate[9U] = tone_char;
+                        if (tdx_by_stem.find(candidate) != tdx_by_stem.end())
+                            return candidate;
+                    }
+                    return tstem;
+                };
+
+                std::string base_shirt_skm;
+                for (const retail::SklPartBinding& part : manifest->parts)
+                {
+                    std::string mstem;
+                    std::string mext;
+                    extract_stem_and_ext(part.skm_name, mstem, mext);
+                    if (mstem.size() >= 5U && mstem[0U] == g_char &&
+                        mstem.compare(1U, 4U, "SHIR") == 0)
+                    {
+                        base_shirt_skm = std::move(mstem);
+                        break;
+                    }
+                }
+                const bool shirt_changed =
+                    !custom_overrides->shirt_skm_stem.empty() &&
+                    custom_overrides->shirt_skm_stem != base_shirt_skm;
+
+                std::vector<std::string> skm_names;
+                std::vector<std::string> tdx_names;
+                skm_names.reserve(manifest->parts.size() + 4U);
+                tdx_names.reserve(manifest->parts.size() + 4U);
+
+                bool has_hair_part = false;
+                bool has_hat_part = false;
+                bool has_eyewear_part = false;
+                bool has_vest_part = false;
+
+                for (const retail::SklPartBinding& part : manifest->parts)
+                {
+                    std::string mstem;
+                    std::string mext;
+                    std::string tstem;
+                    std::string text;
+                    extract_stem_and_ext(part.skm_name, mstem, mext);
+                    extract_stem_and_ext(part.tdx_name, tstem, text);
+
+                    const std::string_view slot =
+                        (mstem.size() >= 5U && mstem[0U] == g_char)
+                            ? std::string_view(mstem).substr(1U, 4U)
+                            : std::string_view{};
+
+                    if (slot == "HEAD")
+                    {
+                        if (!custom_overrides->face_tdx_stem.empty())
+                            tstem = custom_overrides->face_tdx_stem;
+                    }
+                    else if (slot == "NECK")
+                    {
+                        if (!custom_overrides->neck_tdx_stem.empty())
+                            tstem = custom_overrides->neck_tdx_stem;
+                    }
+                    else if (slot == "HAND")
+                    {
+                        if (!custom_overrides->hand_tdx_stem.empty())
+                            tstem = custom_overrides->hand_tdx_stem;
+                    }
+                    else if (slot == "HAIR")
+                    {
+                        has_hair_part = true;
+                        if (custom_overrides->omit_hair)
+                            continue;
+                        if (!custom_overrides->hair_skm_stem.empty())
+                            mstem = custom_overrides->hair_skm_stem;
+                        if (!custom_overrides->hair_tdx_stem.empty())
+                            tstem = custom_overrides->hair_tdx_stem;
+                    }
+                    else if (slot == "EYE-")
+                    {
+                        if (!custom_overrides->eye_tdx_stem.empty())
+                            tstem = custom_overrides->eye_tdx_stem;
+                    }
+                    else if (slot == "BEAR")
+                    {
+                        if (custom_overrides->omit_beard)
+                            continue;
+                        if (!custom_overrides->beard_tdx_stem.empty())
+                            tstem = custom_overrides->beard_tdx_stem;
+                    }
+                    else if (slot == "SHIR")
+                    {
+                        if (!custom_overrides->shirt_skm_stem.empty())
+                            mstem = custom_overrides->shirt_skm_stem;
+                        if (!custom_overrides->shirt_tdx_stem.empty())
+                            tstem = resolve_toned_clothing_tdx(custom_overrides->shirt_tdx_stem);
+                    }
+                    else if (slot == "LEGS")
+                    {
+                        if (!custom_overrides->pants_skm_stem.empty())
+                            mstem = custom_overrides->pants_skm_stem;
+                        if (!custom_overrides->pants_tdx_stem.empty())
+                            tstem = resolve_toned_clothing_tdx(custom_overrides->pants_tdx_stem);
+                    }
+                    else if (slot == "BOOT")
+                    {
+                        if (!custom_overrides->boots_skm_stem.empty())
+                            mstem = custom_overrides->boots_skm_stem;
+                        if (!custom_overrides->boots_tdx_stem.empty())
+                            tstem = resolve_toned_clothing_tdx(custom_overrides->boots_tdx_stem);
+                    }
+                    else if (slot == "VEST")
+                    {
+                        has_vest_part = true;
+                        if (!custom_overrides->vest_skm_stem.empty())
+                            mstem = custom_overrides->vest_skm_stem;
+                        if (!custom_overrides->vest_tdx_stem.empty())
+                            tstem = resolve_toned_clothing_tdx(custom_overrides->vest_tdx_stem);
+                    }
+                    else if (slot == "HAT-")
+                    {
+                        has_hat_part = true;
+                        if (!custom_overrides->hat_skm_stem.empty())
+                            mstem = custom_overrides->hat_skm_stem;
+                        if (!custom_overrides->hat_tdx_stem.empty())
+                            tstem = resolve_toned_clothing_tdx(custom_overrides->hat_tdx_stem);
+                    }
+                    else if (slot == "GLAS")
+                    {
+                        has_eyewear_part = true;
+                        if (!custom_overrides->eyewear_skm_stem.empty())
+                            mstem = custom_overrides->eyewear_skm_stem;
+                        if (!custom_overrides->eyewear_tdx_stem.empty())
+                            tstem = resolve_toned_clothing_tdx(custom_overrides->eyewear_tdx_stem);
+                    }
+                    else if (slot == "STRA")
+                    {
+                        if (custom_overrides->vest_skm_stem.size() >= 15U)
+                        {
+                            const std::string candidate =
+                                std::string(1U, g_char) + "STRA_NYL_" +
+                                custom_overrides->vest_skm_stem.substr(10U);
+                            if (skm_by_stem.find(candidate) != skm_by_stem.end())
+                                mstem = candidate;
+                        }
+                    }
+                    else if (slot == "BELT")
+                    {
+                        if (custom_overrides->pants_skm_stem.size() >= 15U && mstem.size() >= 10U)
+                        {
+                            const std::string candidate =
+                                mstem.substr(0U, 10U) +
+                                custom_overrides->pants_skm_stem.substr(10U);
+                            if (skm_by_stem.find(candidate) != skm_by_stem.end())
+                                mstem = candidate;
+                        }
+                    }
+                    else if (slot == "PATC")
+                    {
+                        if (shirt_changed && custom_overrides->shirt_skm_stem.size() >= 15U &&
+                            mstem.size() >= 10U)
+                        {
+                            const std::string candidate =
+                                mstem.substr(0U, 10U) +
+                                custom_overrides->shirt_skm_stem.substr(10U);
+                            if (skm_by_stem.find(candidate) != skm_by_stem.end())
+                                mstem = candidate;
+                            else
+                                continue;
+                        }
+                    }
+
+                    skm_names.push_back(std::move(mstem));
+                    tdx_names.push_back(std::move(tstem));
+                }
+
+                if (!has_hair_part && !custom_overrides->omit_hair &&
+                    !custom_overrides->hair_skm_stem.empty())
+                {
+                    skm_names.push_back(custom_overrides->hair_skm_stem);
+                    tdx_names.push_back(custom_overrides->hair_tdx_stem);
+                }
+
+                // Append matching exposed-arm torso skin part for short-sleeve/sleeveless shirts.
+                if (custom_overrides->shirt_skm_stem.size() >= 15U)
+                {
+                    const std::string tors_skm =
+                        std::string(1U, g_char) + "TORS_BAR_" +
+                        custom_overrides->shirt_skm_stem.substr(10U);
+                    if (skm_by_stem.find(tors_skm) != skm_by_stem.end())
+                    {
+                        const std::string tors_tdx =
+                            std::string(1U, g_char) + "TORS_BAR" + std::string(1U, tone_char) +
+                            "PC1-0";
+                        skm_names.push_back(tors_skm);
+                        tdx_names.push_back(
+                            tdx_by_stem.find(tors_tdx) != tdx_by_stem.end() ? tors_tdx : "");
+                    }
+                }
+
+                if (!has_vest_part && !custom_overrides->vest_skm_stem.empty())
+                {
+                    skm_names.push_back(custom_overrides->vest_skm_stem);
+                    tdx_names.push_back(
+                        resolve_toned_clothing_tdx(custom_overrides->vest_tdx_stem));
+                }
+                if (!has_hat_part && !custom_overrides->hat_skm_stem.empty())
+                {
+                    skm_names.push_back(custom_overrides->hat_skm_stem);
+                    tdx_names.push_back(
+                        resolve_toned_clothing_tdx(custom_overrides->hat_tdx_stem));
+                }
+                if (!has_eyewear_part && !custom_overrides->eyewear_skm_stem.empty())
+                {
+                    skm_names.push_back(custom_overrides->eyewear_skm_stem);
+                    tdx_names.push_back(
+                        resolve_toned_clothing_tdx(custom_overrides->eyewear_tdx_stem));
+                }
+
+                std::vector<std::string> assembled_skms;
+                if (auto assembled = assemble_from_skm_list(
+                        skm_names, tdx_names, skeleton, custom_overrides->bon_stem,
+                        &assembled_skms))
+                {
+                    if (!custom_overrides->makeup_tdx_stem.empty())
+                    {
+                        if (auto makeup_tex = try_decode_tdx(custom_overrides->makeup_tdx_stem))
+                        {
+                            for (std::size_t ri = 0U;
+                                 ri < assembled_skms.size() && ri < assembled->part_ranges.size();
+                                 ++ri)
+                            {
+                                const std::string& rskm = assembled_skms[ri];
+                                if (rskm.size() < 5U || rskm[0U] != g_char ||
+                                    rskm.compare(1U, 4U, "HEAD") != 0)
+                                {
+                                    continue;
+                                }
+                                std::size_t tex_slot = assembled->part_ranges[ri].texture_index;
+                                if (tex_slot >= assembled->part_textures.size())
+                                    break;
+                                const auto ref_count = std::count_if(
+                                    assembled->part_ranges.begin(), assembled->part_ranges.end(),
+                                    [tex_slot](const LoadedActorPartRange& r) {
+                                        return r.texture_index == tex_slot;
+                                    });
+                                if (ref_count > 1)
+                                {
+                                    OwnedRgba8Texture cloned = assembled->part_textures[tex_slot];
+                                    tex_slot = assembled->part_textures.size();
+                                    assembled->part_textures.push_back(std::move(cloned));
+                                    assembled->part_ranges[ri].texture_index = tex_slot;
+                                }
+                                (void)CompositeRgba8Over(
+                                    assembled->part_textures[tex_slot], *makeup_tex);
+                                if (tex_slot == 0U)
+                                    assembled->texture = assembled->part_textures[0U];
+                                break;
+                            }
+                        }
+                    }
+
+                    // Populate creation_hair_slot when there is one unshared hair texture binding.
+                    std::optional<std::size_t> hair_slot;
+                    bool ambiguous_hair = false;
+                    for (std::size_t ri = 0U;
+                         ri < assembled_skms.size() && ri < assembled->part_ranges.size(); ++ri)
+                    {
+                        const std::string& rskm = assembled_skms[ri];
+                        if (!rskm.starts_with("1HAIR_") && !rskm.starts_with("2HAIR_"))
+                            continue;
+                        const std::size_t slot = assembled->part_ranges[ri].texture_index;
+                        if (hair_slot.has_value() || slot >= assembled->part_textures.size() ||
+                            std::count_if(assembled->part_ranges.begin(),
+                                assembled->part_ranges.end(),
+                                [slot](const LoadedActorPartRange& r) {
+                                    return r.texture_index == slot;
+                                }) != 1)
+                        {
+                            ambiguous_hair = true;
+                            break;
+                        }
+                        hair_slot = slot;
+                    }
+                    if (!ambiguous_hair)
+                        assembled->creation_hair_slot = hair_slot;
+
+                    return assembled;
+                }
+                return std::nullopt;
+            }
+
             std::vector<std::string> skm_names;
             std::vector<std::string> tdx_names;
             for (const retail::SklPartBinding& part : manifest->parts)
@@ -6474,6 +6924,13 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
 
         if (!creation_preset.empty())
         {
+            if (custom_overrides != nullptr)
+            {
+                if (auto actor = try_assemble_skl(skl_refs.front(), false))
+                    return std::move(*actor);
+                return std::unexpected(Error(GameDataErrorCode::MissingRequiredFile,
+                    "custom front-end agent preset could not be assembled"));
+            }
             if (auto actor = try_assemble_skl(skl_refs.front(), true);
                 actor && has_vertical_coverage(*actor))
                 return std::move(*actor);
@@ -10571,6 +11028,1219 @@ std::expected<LevelObjectsBundleIR, GameDataError> GameDataService::LoadLevelObj
     {
         return std::unexpected(Error(
             GameDataErrorCode::ReadFailed, "allocation failed while loading OBJECTS.HOG bundle"));
+    }
+}
+
+namespace
+{
+constexpr std::string_view kWeaponsDatabaseGamePath = "GAMEDATA/COMMON/WEAPONS.WDB";
+constexpr std::size_t kWeaponsDatabaseHeaderBytes = 16U;
+constexpr std::size_t kWeaponsDatabaseRecordBytes = 320U;
+constexpr std::uint32_t kWeaponsDatabaseExpectedVersion = 4U;
+constexpr std::uint32_t kWeaponsDatabaseMaximumRecords = 1024U;
+constexpr std::uint64_t kMaxFrontEndTextAssetBytes = 256ULL * 1024ULL;
+constexpr std::size_t kMaxCustomizationSlotOptions = 250U;
+
+[[nodiscard]] std::string ContentToUpperAscii(const std::string_view input)
+{
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input)
+    {
+        if (ch >= 'a' && ch <= 'z')
+            out.push_back(static_cast<char>(ch - 'a' + 'A'));
+        else
+            out.push_back(ch);
+    }
+    return out;
+}
+
+void SplitUpperStemAndExt(
+    const std::string_view raw_path, std::string& out_stem, std::string& out_ext)
+{
+    std::string upper = ContentToUpperAscii(raw_path);
+    if (const std::size_t slash = upper.find_last_of("/\\"); slash != std::string::npos)
+        upper.erase(0U, slash + 1U);
+    const std::size_t dot = upper.rfind('.');
+    if (dot == std::string::npos || dot == 0U)
+    {
+        out_stem = std::move(upper);
+        out_ext.clear();
+    }
+    else
+    {
+        out_stem = upper.substr(0U, dot);
+        out_ext = upper.substr(dot);
+    }
+}
+
+[[nodiscard]] std::string SanitizeCp1252TextForUi(
+    const std::string_view raw, const bool preserve_newlines)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0U; i < raw.size(); ++i)
+    {
+        const auto byte = static_cast<unsigned char>(raw[i]);
+        if (byte == '\r')
+        {
+            if (i + 1U < raw.size() && raw[i + 1U] == '\n')
+                ++i;
+            out.push_back(preserve_newlines ? '\n' : ' ');
+            continue;
+        }
+        if (byte == '\n')
+        {
+            out.push_back(preserve_newlines ? '\n' : ' ');
+            continue;
+        }
+        if (byte == '\t')
+        {
+            out.push_back(' ');
+            continue;
+        }
+        if (byte >= 0x20U && byte <= 0x7EU)
+        {
+            out.push_back(static_cast<char>(byte));
+            continue;
+        }
+        switch (byte)
+        {
+        case 0x85U:
+            out += "...";
+            break;
+        case 0x91U:
+        case 0x92U:
+            out.push_back('\'');
+            break;
+        case 0x93U:
+        case 0x94U:
+            out.push_back('"');
+            break;
+        case 0x95U:
+        case 0x96U:
+        case 0x97U:
+            out.push_back('-');
+            break;
+        case 0xA0U:
+            out.push_back(' ');
+            break;
+        default:
+            if (byte >= 0xC0U && byte <= 0xC5U)
+                out.push_back('A');
+            else if (byte == 0xC7U)
+                out.push_back('C');
+            else if (byte >= 0xC8U && byte <= 0xCBU)
+                out.push_back('E');
+            else if (byte >= 0xCCU && byte <= 0xCFU)
+                out.push_back('I');
+            else if (byte == 0xD1U)
+                out.push_back('N');
+            else if ((byte >= 0xD2U && byte <= 0xD6U) || byte == 0xD8U)
+                out.push_back('O');
+            else if (byte >= 0xD9U && byte <= 0xDCU)
+                out.push_back('U');
+            else if (byte == 0xDDU)
+                out.push_back('Y');
+            else if (byte >= 0xE0U && byte <= 0xE5U)
+                out.push_back('a');
+            else if (byte == 0xE7U)
+                out.push_back('c');
+            else if (byte >= 0xE8U && byte <= 0xEBU)
+                out.push_back('e');
+            else if (byte >= 0xECU && byte <= 0xEFU)
+                out.push_back('i');
+            else if (byte == 0xF1U)
+                out.push_back('n');
+            else if ((byte >= 0xF2U && byte <= 0xF6U) || byte == 0xF8U)
+                out.push_back('o');
+            else if (byte >= 0xF9U && byte <= 0xFCU)
+                out.push_back('u');
+            else if (byte == 0xFDU || byte == 0xFFU)
+                out.push_back('y');
+            break;
+        }
+    }
+
+    auto is_trim_ws = [preserve_newlines](const char ch) noexcept {
+        return ch == ' ' || (!preserve_newlines && ch == '\n');
+    };
+    while (!out.empty() && is_trim_ws(out.back()))
+        out.pop_back();
+    if (!preserve_newlines)
+    {
+        std::size_t lead = 0U;
+        while (lead < out.size() && out[lead] == ' ')
+            ++lead;
+        if (lead > 0U)
+            out.erase(0U, lead);
+    }
+    return out;
+}
+
+[[nodiscard]] asset::DecodeResult<std::string> ExtractFixedAsciiField(
+    const std::span<const std::byte> field, const std::uint64_t maximum_string_bytes)
+{
+    std::size_t len = 0U;
+    while (len < field.size() && field[len] != std::byte{0})
+        ++len;
+    if (len > maximum_string_bytes)
+    {
+        return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+            "weapons database string field exceeds string limit"));
+    }
+    std::string out;
+    out.reserve(len);
+    for (std::size_t i = 0U; i < len; ++i)
+    {
+        const auto ch = std::to_integer<unsigned char>(field[i]);
+        if (ch < 0x20U || ch > 0x7EU)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Malformed,
+                "weapons database string field contains non-printable byte"));
+        }
+        out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+[[nodiscard]] std::string FormatWeaponKeyDisplayName(const std::string_view key)
+{
+    std::string out;
+    out.reserve(key.size());
+    bool prev_space = true;
+    for (const char ch : key)
+    {
+        const char mapped = (ch == '_') ? ' ' : ch;
+        if (mapped == ' ')
+        {
+            if (!prev_space)
+            {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        }
+        else
+        {
+            out.push_back(mapped);
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    return out;
+}
+
+[[nodiscard]] WeaponMeshArchetype ClassifyWeaponDatabaseEntry(
+    const std::uint32_t category_id,
+    const std::uint32_t max_range,
+    const std::uint32_t magazine_capacity,
+    bool& out_is_sidearm) noexcept
+{
+    out_is_sidearm = false;
+    switch (category_id)
+    {
+    case 3U:
+        out_is_sidearm = true;
+        return WeaponMeshArchetype::Sidearm;
+    case 5U:
+        return WeaponMeshArchetype::Smg;
+    case 2U:
+        if (max_range >= 230U && magazine_capacity > 0U && magazine_capacity <= 12U)
+            return WeaponMeshArchetype::Marksman;
+        return WeaponMeshArchetype::Carbine;
+    case 6U:
+    case 7U:
+    case 8U:
+    case 9U:
+        return WeaponMeshArchetype::Gadget;
+    default:
+        return WeaponMeshArchetype::Unknown;
+    }
+}
+
+[[nodiscard]] std::string MakeCustomizationOptionLabel(
+    const std::string_view skm_stem, const std::string_view tdx_stem)
+{
+    std::string style;
+    if (skm_stem.size() >= 9U)
+        style.assign(skm_stem.substr(6U, 3U));
+    std::string color;
+    if (tdx_stem.size() >= 11U)
+    {
+        std::string_view tail = tdx_stem.substr(10U);
+        if (!tail.empty() && tail.back() >= '0' && tail.back() <= '9')
+            tail.remove_suffix(1U);
+        while (!tail.empty() && tail.back() == '-')
+            tail.remove_suffix(1U);
+        color.assign(tail);
+    }
+    if (style.empty())
+        return color;
+    if (color.empty())
+        return style;
+    return style + " " + color;
+}
+
+[[nodiscard]] std::string CanonicalToneTextureKey(const std::string_view tdx_stem)
+{
+    std::string key(tdx_stem);
+    if (key.size() >= 10U && key[9U] >= '1' && key[9U] <= '4')
+        key[9U] = '#';
+    return key;
+}
+
+[[nodiscard]] std::vector<AgentMeshTexOption> BuildCustomizationSlotOptions(
+    const char gender_prefix,
+    const std::string_view slot_tag,
+    const std::vector<std::string>& all_skms,
+    const std::vector<std::string>& all_tdxs,
+    const bool optional_slot,
+    const std::string_view default_skm,
+    const std::string_view default_tdx)
+{
+    std::vector<std::string> slot_skms;
+    for (const std::string& stem : all_skms)
+    {
+        if (stem.size() >= 10U && stem[0U] == gender_prefix &&
+            stem.compare(1U, 4U, slot_tag) == 0 && stem.compare(6U, 3U, "BLA") != 0)
+        {
+            slot_skms.push_back(stem);
+        }
+    }
+    std::sort(slot_skms.begin(), slot_skms.end());
+    slot_skms.erase(std::unique(slot_skms.begin(), slot_skms.end()), slot_skms.end());
+
+    std::vector<std::string> slot_tdxs;
+    for (const std::string& stem : all_tdxs)
+    {
+        if (stem.size() >= 10U && (stem[0U] == gender_prefix || stem[0U] == '_') &&
+            stem.compare(1U, 4U, slot_tag) == 0)
+        {
+            slot_tdxs.push_back(stem);
+        }
+    }
+    std::sort(slot_tdxs.begin(), slot_tdxs.end());
+    slot_tdxs.erase(std::unique(slot_tdxs.begin(), slot_tdxs.end()), slot_tdxs.end());
+
+    std::vector<AgentMeshTexOption> options;
+    std::set<std::pair<std::string, std::string>> seen_pairs;
+
+    auto push_option = [&](const std::string& skm, const std::string& tdx) {
+        if (options.size() >= kMaxCustomizationSlotOptions)
+            return;
+        const std::pair<std::string, std::string> key{skm, CanonicalToneTextureKey(tdx)};
+        if (!seen_pairs.insert(key).second)
+            return;
+        options.push_back(AgentMeshTexOption{
+            .label = MakeCustomizationOptionLabel(skm, tdx),
+            .skm_stem = skm,
+            .tdx_stem = tdx,
+        });
+    };
+
+    if (optional_slot)
+    {
+        options.push_back(AgentMeshTexOption{
+            .label = "NONE",
+            .skm_stem = {},
+            .tdx_stem = {},
+        });
+    }
+    else if (!default_skm.empty())
+    {
+        push_option(std::string(default_skm), std::string(default_tdx));
+    }
+
+    auto matching_tdxs_for_style = [&](const std::string_view style) -> std::vector<std::string> {
+        std::vector<std::string> matches;
+        std::set<std::string> seen_canon;
+        for (const std::string& tdx : slot_tdxs)
+        {
+            if (tdx.compare(6U, 3U, style) != 0)
+                continue;
+            const std::string canon = CanonicalToneTextureKey(tdx);
+            if (seen_canon.insert(canon).second)
+                matches.push_back(tdx);
+        }
+        return matches;
+    };
+
+    auto pick_primary_tdx = [](const std::vector<std::string>& matches) -> std::string {
+        if (matches.empty())
+            return {};
+        for (const std::string_view pref : {"BLAC", "BROW", "OLIV", "DEFA"})
+        {
+            for (const std::string& tdx : matches)
+            {
+                if (tdx.find(pref) != std::string::npos)
+                    return tdx;
+            }
+        }
+        return matches.front();
+    };
+
+    // Pass 1: one primary colorway per distinct 3D mesh silhouette so early clicks change shape.
+    std::vector<std::vector<std::string>> matches_by_skm;
+    matches_by_skm.reserve(slot_skms.size());
+    for (const std::string& skm : slot_skms)
+    {
+        std::vector<std::string> matches = matching_tdxs_for_style(std::string_view(skm).substr(6U, 3U));
+        if (skm != default_skm || optional_slot)
+            push_option(skm, pick_primary_tdx(matches));
+        matches_by_skm.push_back(std::move(matches));
+    }
+
+    // Pass 2: remaining distinct colorways across all discovered meshes.
+    for (std::size_t i = 0U; i < slot_skms.size(); ++i)
+    {
+        for (const std::string& tdx : matches_by_skm[i])
+        {
+            if (options.size() >= kMaxCustomizationSlotOptions)
+                return options;
+            push_option(slot_skms[i], tdx);
+        }
+    }
+
+    return options;
+}
+
+[[nodiscard]] bool OpenFrontEndHogMemberNames(
+    const vfs::VirtualFileSystem& files,
+    const std::string_view game_path,
+    std::vector<std::string>& out_names)
+{
+    const auto file_size = files.FileSize(game_path);
+    if (!file_size || *file_size == 0U)
+        return false;
+
+    struct ReadCtx final
+    {
+        const vfs::VirtualFileSystem* vfs = nullptr;
+        std::string path;
+    };
+    ReadCtx ctx{.vfs = &files, .path = std::string(game_path)};
+    const archive::HogReadSource src{
+        .size = *file_size,
+        .context = &ctx,
+        .read_exact = [](void* raw_ctx, const std::uint64_t off,
+                         const std::span<std::byte> out) -> std::expected<void, std::string> {
+            const auto& c = *static_cast<const ReadCtx*>(raw_ctx);
+            return c.vfs->ReadRange(c.path, off, out);
+        },
+    };
+    const auto index = archive::HogIndex::Open(src);
+    if (!index)
+        return false;
+
+    out_names.clear();
+    out_names.reserve(index->entries().size());
+    for (const archive::HogEntry& entry : index->entries())
+        out_names.push_back(entry.name);
+    return true;
+}
+} // namespace
+
+asset::DecodeResult<std::vector<LoadedWeaponDatabaseEntry>> ParseWeaponsDatabase(
+    const std::span<const std::byte> bytes, const asset::DecodeLimits limits)
+{
+    try
+    {
+        if (bytes.size() > limits.maximum_input_bytes)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "weapons database exceeds decoder input byte limit"));
+        }
+        if (bytes.size() < kWeaponsDatabaseHeaderBytes)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Truncated,
+                "weapons database header is truncated"));
+        }
+
+        const std::uint32_t version = ReadU32(bytes, 0U);
+        const std::uint32_t count = ReadU32(bytes, 4U);
+        if (version != kWeaponsDatabaseExpectedVersion)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::UnsupportedVariant,
+                "weapons database version is unsupported"));
+        }
+        if (count > kWeaponsDatabaseMaximumRecords || count > limits.maximum_items)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "weapons database record count exceeds limit"));
+        }
+
+        std::uint64_t payload_bytes = 0U;
+        std::uint64_t expected_bytes = 0U;
+        if (!Multiply(count, kWeaponsDatabaseRecordBytes, payload_bytes) ||
+            !Add(kWeaponsDatabaseHeaderBytes, payload_bytes, expected_bytes))
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Overflow,
+                "weapons database byte length overflows"));
+        }
+        if (bytes.size() < expected_bytes)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Truncated,
+                "weapons database payload is truncated"));
+        }
+        if (bytes.size() > expected_bytes)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Malformed,
+                "weapons database contains unexpected trailing bytes"));
+        }
+
+        std::uint64_t estimated_output = 0U;
+        if (!Multiply(count, sizeof(LoadedWeaponDatabaseEntry), estimated_output))
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::Overflow,
+                "weapons database output size overflows"));
+        }
+        if (estimated_output > limits.maximum_output_bytes)
+        {
+            return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+                "weapons database output exceeds decoder output byte limit"));
+        }
+
+        std::vector<LoadedWeaponDatabaseEntry> entries;
+        entries.reserve(count);
+        for (std::uint32_t i = 0U; i < count; ++i)
+        {
+            const std::span<const std::byte> rec = bytes.subspan(
+                kWeaponsDatabaseHeaderBytes + static_cast<std::size_t>(i) * kWeaponsDatabaseRecordBytes,
+                kWeaponsDatabaseRecordBytes);
+
+            auto model_skl = ExtractFixedAsciiField(rec.subspan(0U, 16U), limits.maximum_string_bytes);
+            if (!model_skl)
+                return std::unexpected(model_skl.error());
+            auto fire_cue = ExtractFixedAsciiField(rec.subspan(16U, 16U), limits.maximum_string_bytes);
+            if (!fire_cue)
+                return std::unexpected(fire_cue.error());
+            auto reload_cue = ExtractFixedAsciiField(rec.subspan(32U, 16U), limits.maximum_string_bytes);
+            if (!reload_cue)
+                return std::unexpected(reload_cue.error());
+            auto name_key = ExtractFixedAsciiField(rec.subspan(128U, 16U), limits.maximum_string_bytes);
+            if (!name_key)
+                return std::unexpected(name_key.error());
+
+            const std::uint32_t category_id = ReadU32(rec, 48U);
+            const std::uint32_t damage = ReadU32(rec, 52U);
+            const std::uint32_t effective_range = ReadU32(rec, 56U);
+            const std::uint32_t max_range = ReadU32(rec, 60U);
+            const float fire_rate_param = std::bit_cast<float>(ReadU32(rec, 80U));
+            const float reload_duration = std::bit_cast<float>(ReadU32(rec, 84U));
+            if (!std::isfinite(fire_rate_param) || !std::isfinite(reload_duration))
+            {
+                return std::unexpected(AssetError(asset::DecodeErrorCode::Malformed,
+                    "weapons database record contains non-finite float field"));
+            }
+            const std::uint32_t magazine_capacity = ReadU32(rec, 112U);
+            const std::uint32_t reserve_magazines = ReadU32(rec, 116U);
+
+            bool is_sidearm = false;
+            const WeaponMeshArchetype archetype = ClassifyWeaponDatabaseEntry(
+                category_id, max_range, magazine_capacity, is_sidearm);
+
+            entries.push_back(LoadedWeaponDatabaseEntry{
+                .record_index = static_cast<std::uint16_t>(i),
+                .model_skl = std::move(*model_skl),
+                .fire_sound_cue = std::move(*fire_cue),
+                .reload_sound_cue = std::move(*reload_cue),
+                .display_name = FormatWeaponKeyDisplayName(*name_key),
+                .category_id = category_id,
+                .damage = damage,
+                .effective_range = effective_range,
+                .max_range = max_range,
+                .magazine_capacity = magazine_capacity,
+                .reserve_magazines = reserve_magazines,
+                .fire_rate_param = fire_rate_param,
+                .reload_duration_seconds = reload_duration,
+                .archetype = archetype,
+                .is_sidearm = is_sidearm,
+            });
+        }
+        return entries;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(AssetError(asset::DecodeErrorCode::LimitExceeded,
+            "weapons database allocation failed"));
+    }
+}
+
+std::expected<AgentCustomizationCatalog, GameDataError>
+GameDataService::DiscoverAgentCustomizationCatalog() const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    constexpr std::string_view kManSkmPath = "GAMEDATA/FRONTEND/MANSKM.HOG";
+    constexpr std::string_view kManTexPath = "GAMEDATA/FRONTEND/MANTEX.HOG";
+    constexpr std::string_view kMaleSklPath = "GAMEDATA/FRONTEND/MALE.SKL";
+    constexpr std::string_view kFemaleSklPath = "GAMEDATA/FRONTEND/FEMALE.SKL";
+    constexpr std::string_view kManSortPath = "GAMEDATA/FRONTEND/MANSORT2.TXT";
+    constexpr std::string_view kManLightPath = "GAMEDATA/FRONTEND/MANLIGHT.TXT";
+
+    try
+    {
+        if (!impl_->files.Contains(kManSkmPath) || !impl_->files.Contains(kManTexPath))
+            return AgentCustomizationCatalog{};
+
+        std::vector<std::string> skm_archive_members;
+        std::vector<std::string> tex_archive_members;
+        if (!OpenFrontEndHogMemberNames(impl_->files, kManSkmPath, skm_archive_members) ||
+            !OpenFrontEndHogMemberNames(impl_->files, kManTexPath, tex_archive_members))
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                "front-end agent customization archive is malformed"));
+        }
+
+        std::vector<std::string> all_skms;
+        std::set<std::string> bon_stems;
+        for (const std::string& name : skm_archive_members)
+        {
+            std::string stem;
+            std::string ext;
+            SplitUpperStemAndExt(name, stem, ext);
+            if (stem.empty())
+                continue;
+            if (ext == ".SKM")
+                all_skms.push_back(std::move(stem));
+            else if (ext == ".BON")
+                bon_stems.insert(std::move(stem));
+        }
+        std::sort(all_skms.begin(), all_skms.end());
+        all_skms.erase(std::unique(all_skms.begin(), all_skms.end()), all_skms.end());
+
+        std::vector<std::string> all_tdxs;
+        all_tdxs.reserve(tex_archive_members.size());
+        for (const std::string& name : tex_archive_members)
+        {
+            std::string stem;
+            std::string ext;
+            SplitUpperStemAndExt(name, stem, ext);
+            if (!stem.empty() && ext == ".TDX")
+                all_tdxs.push_back(std::move(stem));
+        }
+        std::sort(all_tdxs.begin(), all_tdxs.end());
+        all_tdxs.erase(std::unique(all_tdxs.begin(), all_tdxs.end()), all_tdxs.end());
+
+        auto has_tdx = [&](const std::string_view stem) -> bool {
+            return std::binary_search(all_tdxs.begin(), all_tdxs.end(), std::string(stem));
+        };
+
+        AgentCustomizationCatalog catalog{};
+        catalog.body_shape_bon_stems.push_back({});
+        if (bon_stems.contains("PC_JACKED"))
+            catalog.body_shape_bon_stems.emplace_back("PC_JACKED");
+        if (bon_stems.contains("PC_SKINNY"))
+            catalog.body_shape_bon_stems.emplace_back("PC_SKINNY");
+
+        const std::array<std::string_view, 2U> skl_paths{kMaleSklPath, kFemaleSklPath};
+        const std::array<std::string_view, 2U> skl_stems{"MALE", "FEMALE"};
+        const std::array<char, 2U> gender_prefixes{'1', '2'};
+
+        bool any_gender_present = false;
+        for (std::size_t g_idx = 0U; g_idx < 2U; ++g_idx)
+        {
+            if (!impl_->files.Contains(skl_paths[g_idx]))
+                continue;
+            const auto skl_bytes = impl_->files.Read(skl_paths[g_idx], kMaxFrontEndTextAssetBytes);
+            if (!skl_bytes)
+                continue;
+            const auto manifest = retail::DecodeSklManifest(*skl_bytes, impl_->config.decode_limits);
+            if (!manifest)
+                continue;
+
+            any_gender_present = true;
+            const char g_char = gender_prefixes[g_idx];
+            AgentGenderCatalog& gc = catalog.genders[g_idx];
+            gc.base_skl_stem = std::string(skl_stems[g_idx]);
+            gc.skeleton_filename = ContentToUpperAscii(manifest->skel_filename);
+
+            std::string default_hair_skm;
+            std::string default_hair_tdx;
+            std::string default_eye_tdx;
+            std::string default_shirt_skm;
+            std::string default_shirt_tdx;
+            std::string default_pants_skm;
+            std::string default_pants_tdx;
+            std::string default_boots_skm;
+            std::string default_boots_tdx;
+            bool has_beard_part = false;
+
+            for (const retail::SklPartBinding& part : manifest->parts)
+            {
+                std::string mstem;
+                std::string mext;
+                std::string tstem;
+                std::string text;
+                SplitUpperStemAndExt(part.skm_name, mstem, mext);
+                SplitUpperStemAndExt(part.tdx_name, tstem, text);
+                if (mstem.size() < 5U || mstem[0U] != g_char)
+                    continue;
+                const std::string_view slot = std::string_view(mstem).substr(1U, 4U);
+                if (slot == "HAIR")
+                {
+                    default_hair_skm = std::move(mstem);
+                    default_hair_tdx = std::move(tstem);
+                }
+                else if (slot == "EYE-")
+                {
+                    default_eye_tdx = std::move(tstem);
+                }
+                else if (slot == "BEAR")
+                {
+                    has_beard_part = true;
+                }
+                else if (slot == "SHIR")
+                {
+                    default_shirt_skm = std::move(mstem);
+                    default_shirt_tdx = std::move(tstem);
+                }
+                else if (slot == "LEGS")
+                {
+                    default_pants_skm = std::move(mstem);
+                    default_pants_tdx = std::move(tstem);
+                }
+                else if (slot == "BOOT")
+                {
+                    default_boots_skm = std::move(mstem);
+                    default_boots_tdx = std::move(tstem);
+                }
+            }
+
+            // Faces, neck, and hand skin-tone textures (tones '1'..'4').
+            const std::string head_prefix = std::string(1U, g_char) + "HEAD_PLA";
+            const std::string neck_prefix = std::string(1U, g_char) + "NECK_PLA";
+            const std::string hand_prefix = std::string(1U, g_char) + "HAND_BAR";
+            for (const std::string& tdx : all_tdxs)
+            {
+                if (tdx.size() >= 10U && tdx.starts_with(head_prefix) &&
+                    tdx[9U] >= '1' && tdx[9U] <= '4')
+                {
+                    const auto tone = static_cast<std::size_t>(tdx[9U] - '1');
+                    gc.face_tdx_by_tone[tone].push_back(tdx);
+                }
+                else if (tdx.size() >= 10U && tdx.starts_with(neck_prefix) &&
+                         tdx[9U] >= '1' && tdx[9U] <= '4')
+                {
+                    const auto tone = static_cast<std::size_t>(tdx[9U] - '1');
+                    if (gc.neck_tdx_by_tone[tone].empty() ||
+                        tdx == (neck_prefix + tdx[9U] + "----0"))
+                    {
+                        gc.neck_tdx_by_tone[tone] = tdx;
+                    }
+                }
+                else if (tdx.size() >= 10U && tdx.starts_with(hand_prefix) &&
+                         tdx[9U] >= '1' && tdx[9U] <= '4')
+                {
+                    const auto tone = static_cast<std::size_t>(tdx[9U] - '1');
+                    if (gc.hand_tdx_by_tone[tone].empty() ||
+                        tdx == (hand_prefix + tdx[9U] + "----0"))
+                    {
+                        gc.hand_tdx_by_tone[tone] = tdx;
+                    }
+                }
+            }
+
+            // Hair styles (<G>HAIR_<STYLE>_HAIR0 + _HAT-0) and matching colors (<G>HAIR_<STYLE>_*).
+            const std::string hair_prefix = std::string(1U, g_char) + "HAIR_";
+            std::map<std::string, AgentHairOption> hair_by_style;
+            for (const std::string& skm : all_skms)
+            {
+                if (skm.size() < 10U || !skm.starts_with(hair_prefix))
+                    continue;
+                const std::string style = skm.substr(6U, 3U);
+                if (style == "BLA")
+                    continue;
+                AgentHairOption& opt = hair_by_style[style];
+                opt.style_code = style;
+                if (skm.find("_HAT") != std::string::npos)
+                    opt.hat_hair_skm = skm;
+                else
+                    opt.hair_skm = skm;
+            }
+            std::string default_hair_style;
+            if (default_hair_skm.size() >= 9U && default_hair_skm.starts_with(hair_prefix))
+                default_hair_style = default_hair_skm.substr(6U, 3U);
+
+            auto finalize_hair_option = [&](AgentHairOption& opt, const bool is_default) {
+                const std::string cprefix = hair_prefix + opt.style_code + "_";
+                for (const std::string& tdx : all_tdxs)
+                {
+                    if (tdx.starts_with(cprefix))
+                        opt.color_tdx_stems.push_back(tdx);
+                }
+                if (is_default && !default_hair_tdx.empty())
+                {
+                    const auto it = std::find(
+                        opt.color_tdx_stems.begin(), opt.color_tdx_stems.end(), default_hair_tdx);
+                    if (it != opt.color_tdx_stems.end())
+                        std::rotate(opt.color_tdx_stems.begin(), it, it + 1);
+                }
+            };
+
+            if (!default_hair_style.empty())
+            {
+                if (const auto it = hair_by_style.find(default_hair_style);
+                    it != hair_by_style.end())
+                {
+                    AgentHairOption def_opt = it->second;
+                    finalize_hair_option(def_opt, true);
+                    gc.hair_styles.push_back(std::move(def_opt));
+                }
+            }
+            for (auto& [style, opt] : hair_by_style)
+            {
+                if (style == default_hair_style)
+                    continue;
+                AgentHairOption copy = opt;
+                finalize_hair_option(copy, false);
+                gc.hair_styles.push_back(std::move(copy));
+            }
+            gc.hair_styles.push_back(AgentHairOption{
+                .style_code = "NONE",
+                .hair_skm = {},
+                .hat_hair_skm = {},
+                .color_tdx_stems = {},
+            });
+
+            // Eye colors: default gender eye first, then shared _EYE-_PLA_*.
+            if (!default_eye_tdx.empty() && has_tdx(default_eye_tdx))
+                gc.eye_tdx_stems.push_back(default_eye_tdx);
+            for (const std::string& tdx : all_tdxs)
+            {
+                if (tdx.starts_with("_EYE-_PLA_") && tdx != default_eye_tdx)
+                    gc.eye_tdx_stems.push_back(tdx);
+            }
+
+            // Beards (present on genders carrying a BEAR part in base SKL).
+            if (has_beard_part)
+            {
+                if (has_tdx("_BEAR_BLA_NONE0"))
+                    gc.beard_tdx_stems.emplace_back("_BEAR_BLA_NONE0");
+                else
+                    gc.beard_tdx_stems.emplace_back();
+                const std::string g_bear_prefix = std::string(1U, g_char) + "BEAR_";
+                for (const std::string& tdx : all_tdxs)
+                {
+                    if ((tdx.starts_with("_BEAR_") || tdx.starts_with(g_bear_prefix)) &&
+                        tdx != "_BEAR_BLA_NONE0")
+                    {
+                        gc.beard_tdx_stems.push_back(tdx);
+                    }
+                }
+            }
+
+            // Makeup / scars / facepaint (_MAKE_* + <G>MAKE_*).
+            if (has_tdx("_MAKE_BLA_NONE0"))
+                gc.makeup_tdx_stems.emplace_back("_MAKE_BLA_NONE0");
+            else
+                gc.makeup_tdx_stems.emplace_back();
+            const std::string g_make_prefix = std::string(1U, g_char) + "MAKE_";
+            for (const std::string& tdx : all_tdxs)
+            {
+                if (tdx.starts_with("_MAKE_") && tdx != "_MAKE_BLA_NONE0")
+                    gc.makeup_tdx_stems.push_back(tdx);
+            }
+            for (const std::string& tdx : all_tdxs)
+            {
+                if (tdx.starts_with(g_make_prefix))
+                    gc.makeup_tdx_stems.push_back(tdx);
+            }
+
+            // Modular headgear, eyewear, and outfit slots.
+            gc.hats = BuildCustomizationSlotOptions(
+                g_char, "HAT-", all_skms, all_tdxs, true, {}, {});
+            gc.eyewear = BuildCustomizationSlotOptions(
+                g_char, "GLAS", all_skms, all_tdxs, true, {}, {});
+            gc.shirts = BuildCustomizationSlotOptions(
+                g_char, "SHIR", all_skms, all_tdxs, false, default_shirt_skm, default_shirt_tdx);
+            gc.vests = BuildCustomizationSlotOptions(
+                g_char, "VEST", all_skms, all_tdxs, true, {}, {});
+            gc.pants = BuildCustomizationSlotOptions(
+                g_char, "LEGS", all_skms, all_tdxs, false, default_pants_skm, default_pants_tdx);
+            gc.boots = BuildCustomizationSlotOptions(
+                g_char, "BOOT", all_skms, all_tdxs, false, default_boots_skm, default_boots_tdx);
+        }
+
+        if (!any_gender_present)
+            return AgentCustomizationCatalog{};
+
+        if (impl_->files.Contains(kManSortPath))
+        {
+            if (const auto bytes = impl_->files.Read(kManSortPath, kMaxFrontEndTextAssetBytes))
+            {
+                const std::string_view text(
+                    reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                catalog.camera_presets = ParseManSortCameraPresets(text);
+            }
+        }
+        if (impl_->files.Contains(kManLightPath))
+        {
+            if (const auto bytes = impl_->files.Read(kManLightPath, kMaxFrontEndTextAssetBytes))
+            {
+                const std::string_view text(
+                    reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                catalog.studio_lighting = ParseManLightStudioLighting(text);
+            }
+        }
+
+        catalog.available = true;
+        return catalog;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "allocation failed while discovering agent customization catalog"));
+    }
+}
+
+std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadCustomAgentBundle(
+    const std::string_view level_code,
+    const AgentAppearanceSpec& spec,
+    const ActorClipSource clips,
+    const AgentCustomizationCatalog* const cached_catalog) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    std::optional<AgentCustomizationCatalog> local_catalog;
+    const AgentCustomizationCatalog* catalog = cached_catalog;
+    if (catalog == nullptr)
+    {
+        auto discovered = DiscoverAgentCustomizationCatalog();
+        if (!discovered)
+            return std::unexpected(discovered.error());
+        local_catalog.emplace(std::move(*discovered));
+        catalog = &*local_catalog;
+    }
+
+    if (!catalog->available)
+    {
+        return LoadSkinnedActorBundle(
+            *normalized_level, {},
+            PackAgentVariant(spec.gender == AgentGender::Female ? 1U : 0U, spec.face_index),
+            clips);
+    }
+
+    const AgentAppearanceSpec norm = NormalizeAgentAppearance(spec, *catalog);
+    const std::size_t g_idx = (norm.gender == AgentGender::Female) ? 1U : 0U;
+    const AgentGenderCatalog& gc = catalog->genders[g_idx];
+    if (gc.base_skl_stem.empty())
+    {
+        return LoadSkinnedActorBundle(
+            *normalized_level, {},
+            PackAgentVariant(norm.gender == AgentGender::Female ? 1U : 0U, norm.face_index),
+            clips);
+    }
+
+    CustomAgentAssemblyOverrides overrides{};
+    overrides.spec = norm;
+
+    const auto body_idx = static_cast<std::size_t>(norm.body_shape);
+    if (body_idx < catalog->body_shape_bon_stems.size())
+        overrides.bon_stem = catalog->body_shape_bon_stems[body_idx];
+
+    if (norm.skin_tone < gc.face_tdx_by_tone.size())
+    {
+        const auto& tone_faces = gc.face_tdx_by_tone[norm.skin_tone];
+        if (norm.face_index < tone_faces.size())
+            overrides.face_tdx_stem = tone_faces[norm.face_index];
+        overrides.neck_tdx_stem = gc.neck_tdx_by_tone[norm.skin_tone];
+        overrides.hand_tdx_stem = gc.hand_tdx_by_tone[norm.skin_tone];
+    }
+
+    const bool has_hat = norm.hat_index > 0U && norm.hat_index < gc.hats.size() &&
+                         !gc.hats[norm.hat_index].skm_stem.empty();
+    if (has_hat)
+    {
+        overrides.hat_skm_stem = gc.hats[norm.hat_index].skm_stem;
+        overrides.hat_tdx_stem = gc.hats[norm.hat_index].tdx_stem;
+    }
+
+    if (norm.eyewear_index > 0U && norm.eyewear_index < gc.eyewear.size() &&
+        !gc.eyewear[norm.eyewear_index].skm_stem.empty())
+    {
+        overrides.eyewear_skm_stem = gc.eyewear[norm.eyewear_index].skm_stem;
+        overrides.eyewear_tdx_stem = gc.eyewear[norm.eyewear_index].tdx_stem;
+    }
+
+    if (norm.hair_style < gc.hair_styles.size())
+    {
+        const AgentHairOption& hopt = gc.hair_styles[norm.hair_style];
+        if (hopt.hair_skm.empty() && hopt.hat_hair_skm.empty())
+        {
+            overrides.omit_hair = true;
+        }
+        else
+        {
+            overrides.hair_skm_stem =
+                (has_hat && !hopt.hat_hair_skm.empty())
+                    ? hopt.hat_hair_skm
+                    : (!hopt.hair_skm.empty() ? hopt.hair_skm : hopt.hat_hair_skm);
+            if (norm.hair_color < hopt.color_tdx_stems.size())
+                overrides.hair_tdx_stem = hopt.color_tdx_stems[norm.hair_color];
+        }
+    }
+
+    if (norm.eye_color < gc.eye_tdx_stems.size())
+        overrides.eye_tdx_stem = gc.eye_tdx_stems[norm.eye_color];
+
+    if (norm.beard_index < gc.beard_tdx_stems.size())
+    {
+        if (gc.beard_tdx_stems[norm.beard_index].empty())
+            overrides.omit_beard = true;
+        else
+            overrides.beard_tdx_stem = gc.beard_tdx_stems[norm.beard_index];
+    }
+
+    if (norm.makeup_index > 0U && norm.makeup_index < gc.makeup_tdx_stems.size())
+    {
+        const std::string& mstem = gc.makeup_tdx_stems[norm.makeup_index];
+        if (!mstem.empty() && mstem.find("_NONE") == std::string::npos)
+            overrides.makeup_tdx_stem = mstem;
+    }
+
+    if (norm.shirt_index < gc.shirts.size() && !gc.shirts[norm.shirt_index].skm_stem.empty())
+    {
+        overrides.shirt_skm_stem = gc.shirts[norm.shirt_index].skm_stem;
+        overrides.shirt_tdx_stem = gc.shirts[norm.shirt_index].tdx_stem;
+    }
+
+    if (norm.vest_index > 0U && norm.vest_index < gc.vests.size() &&
+        !gc.vests[norm.vest_index].skm_stem.empty())
+    {
+        overrides.vest_skm_stem = gc.vests[norm.vest_index].skm_stem;
+        overrides.vest_tdx_stem = gc.vests[norm.vest_index].tdx_stem;
+    }
+
+    if (norm.pants_index < gc.pants.size() && !gc.pants[norm.pants_index].skm_stem.empty())
+    {
+        overrides.pants_skm_stem = gc.pants[norm.pants_index].skm_stem;
+        overrides.pants_tdx_stem = gc.pants[norm.pants_index].tdx_stem;
+    }
+
+    if (norm.boots_index < gc.boots.size() && !gc.boots[norm.boots_index].skm_stem.empty())
+    {
+        overrides.boots_skm_stem = gc.boots[norm.boots_index].skm_stem;
+        overrides.boots_tdx_stem = gc.boots[norm.boots_index].tdx_stem;
+    }
+
+    return impl_->LoadActorFromScopes(
+        *normalized_level, {}, 0U, gc.base_skl_stem, clips, &overrides);
+}
+
+std::expected<LevelBriefingMetadata, GameDataError>
+GameDataService::LoadLevelBriefingMetadata(const std::string_view level_code) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    LevelBriefingMetadata metadata{};
+    metadata.level_code = *normalized_level;
+
+    try
+    {
+        const std::string strings_path = "GAMEDATA/" + *normalized_level + "/STRINGS.DAT";
+        if (!impl_->files.Contains(strings_path))
+            return metadata;
+
+        const std::uint64_t max_bytes = std::min<std::uint64_t>(
+            retail::kRetailStringTableMaximumInputBytes,
+            impl_->config.decode_limits.maximum_input_bytes);
+        const auto raw_bytes = impl_->files.Read(strings_path, max_bytes);
+        if (!raw_bytes)
+        {
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "level string table could not be read"));
+        }
+
+        const auto table = retail::ParseRetailStringTable(*raw_bytes, impl_->config.decode_limits);
+        if (!table)
+            return std::unexpected(DecodeFailure("level string table decode failed", table.error()));
+
+        if (const auto* entry = table->Find("level_name"))
+            metadata.level_name = SanitizeCp1252TextForUi(entry->value, false);
+        if (const auto* entry = table->Find("level_techname1"))
+            metadata.location_line = SanitizeCp1252TextForUi(entry->value, false);
+        if (const auto* entry = table->Find("level_techname2"))
+            metadata.sublocation_line = SanitizeCp1252TextForUi(entry->value, false);
+        if (const auto* entry = table->Find("level_briefing"))
+            metadata.briefing_text = SanitizeCp1252TextForUi(entry->value, true);
+        metadata.from_strings_dat = true;
+        return metadata;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "allocation failed while loading level briefing metadata"));
+    }
+}
+
+std::expected<std::vector<LoadedWeaponDatabaseEntry>, GameDataError>
+GameDataService::LoadWeaponsDatabase() const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+
+    try
+    {
+        if (!impl_->files.Contains(kWeaponsDatabaseGamePath))
+            return std::vector<LoadedWeaponDatabaseEntry>{};
+
+        constexpr std::uint64_t kMaxWdbBytes =
+            kWeaponsDatabaseHeaderBytes +
+            static_cast<std::uint64_t>(kWeaponsDatabaseMaximumRecords) *
+                kWeaponsDatabaseRecordBytes;
+        const std::uint64_t read_limit = std::min<std::uint64_t>(
+            kMaxWdbBytes, impl_->config.decode_limits.maximum_input_bytes);
+        const auto wdb_bytes = impl_->files.Read(kWeaponsDatabaseGamePath, read_limit);
+        if (!wdb_bytes)
+        {
+            return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+                "weapons database could not be read"));
+        }
+
+        auto parsed = ParseWeaponsDatabase(*wdb_bytes, impl_->config.decode_limits);
+        if (!parsed)
+            return std::unexpected(DecodeFailure("weapons database decode failed", parsed.error()));
+
+        // Resolve human-friendly display names against COMMON/STRINGS.DAT when available.
+        if (!parsed->empty() && impl_->files.Contains(kStringTableGamePath))
+        {
+            const std::uint64_t max_str_bytes = std::min<std::uint64_t>(
+                retail::kRetailStringTableMaximumInputBytes,
+                impl_->config.decode_limits.maximum_input_bytes);
+            if (const auto str_bytes = impl_->files.Read(kStringTableGamePath, max_str_bytes))
+            {
+                if (const auto table =
+                        retail::ParseRetailStringTable(*str_bytes, impl_->config.decode_limits))
+                {
+                    for (std::size_t i = 0U; i < parsed->size(); ++i)
+                    {
+                        const std::span<const std::byte> key_field = std::span<const std::byte>(
+                            *wdb_bytes).subspan(
+                            kWeaponsDatabaseHeaderBytes + i * kWeaponsDatabaseRecordBytes + 128U,
+                            16U);
+                        std::size_t key_len = 0U;
+                        while (key_len < key_field.size() && key_field[key_len] != std::byte{0})
+                            ++key_len;
+                        if (key_len == 0U)
+                            continue;
+                        const std::string_view key_view(
+                            reinterpret_cast<const char*>(key_field.data()), key_len);
+                        if (const auto* localized = table->Find(key_view))
+                        {
+                            std::string clean = SanitizeCp1252TextForUi(localized->value, false);
+                            if (!clean.empty())
+                                (*parsed)[i].display_name = std::move(clean);
+                        }
+                    }
+                }
+            }
+        }
+
+        return std::move(*parsed);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "allocation failed while loading weapons database"));
+    }
+}
+
+std::expected<std::optional<asset::MonoPcm16IR>, GameDataError>
+GameDataService::LoadLevelNamedSoundBankCue(
+    const std::string_view level_code, const std::string_view cue_name) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ForeignService,
+            "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+
+    std::string_view trimmed = cue_name;
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t'))
+        trimmed.remove_prefix(1U);
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t'))
+        trimmed.remove_suffix(1U);
+    if (trimmed.empty() || trimmed.size() > 64U)
+        return std::optional<asset::MonoPcm16IR>{std::nullopt};
+
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMaxScannedBanks = 24U;
+
+    try
+    {
+        const std::string upper_cue = BnkToUpperAscii(trimmed);
+        const bool allow_vox =
+            upper_cue.starts_with("V_") || upper_cue.starts_with("VOX_");
+
+        const std::vector<ScopedBnkRef> bnk_refs =
+            DiscoverScopedSoundBanks(impl_->files, *normalized_level);
+        if (bnk_refs.empty())
+            return std::optional<asset::MonoPcm16IR>{std::nullopt};
+
+        const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+        std::size_t scanned_banks = 0U;
+        for (const ScopedBnkRef& ref : bnk_refs)
+        {
+            if (scanned_banks >= kMaxScannedBanks)
+                break;
+            if (!allow_vox && ref.role == BnkBankRole::Vox)
+                continue;
+            if (ref.size < retail::kBnkMinimumBytes || ref.size > kMaxMemberReadBytes)
+                continue;
+
+            std::vector<std::byte> buf(static_cast<std::size_t>(ref.size));
+            if (!impl_->files.ReadRange(ref.vfs_path, ref.offset, buf))
+                continue;
+            ++scanned_banks;
+
+            const auto named_cues = retail::InspectBnkNamedCues(buf, decode_limits);
+            if (!named_cues || named_cues->empty())
+                continue;
+
+            for (const retail::BnkNamedCueEntry& entry : *named_cues)
+            {
+                if (BnkToUpperAscii(entry.name) != upper_cue)
+                    continue;
+                auto decoded = retail::DecodeBnkNamedCue(buf, entry, 22050U, decode_limits);
+                if (!decoded || decoded->sample_rate_hz == 0U || decoded->samples.empty())
+                    continue;
+                if (PeakAbsPcm16(*decoded) < retail::kBnkMinimumClipPeakSample)
+                    continue;
+                return std::optional<asset::MonoPcm16IR>{std::move(*decoded)};
+            }
+        }
+        return std::optional<asset::MonoPcm16IR>{std::nullopt};
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(GameDataErrorCode::ReadFailed,
+            "allocation failed while loading named sound bank cue"));
     }
 }
 } // namespace omega::content

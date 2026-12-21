@@ -6225,6 +6225,1049 @@ void RunCombatSoundBankCuesTests(const std::uint64_t nonce)
     }
     std::filesystem::remove_all(raw_root, fs_err);
 }
+
+void RunAgentAppearanceHelpersTests()
+{
+    using namespace omega::content;
+
+    // 1. ParseManSortCameraPresets: parses all 4 zones, strips comments, prioritizes exact tags.
+    const std::string_view mansort_text =
+        "// Synthetic ManSort table\r\n"
+        "0BODY.xxxx1xxx 1 0.523599 -2.35 10.15 0.39 0.0 0.0 3.14\r\n"
+        "0BOOT.xxxx2xxx 2 0.523599 -1.00 5.00 -0.50 0.0 0.0 -1.00\r\n"
+        "0LEGS.xxxx2xxx 2 0.523599 -2.00 7.88 -1.10 0.0 0.0 -3.04 // preferred lower\r\n"
+        "1VEST.xxxx2xxx 2 0.523599 -1.10 5.10 1.10 0.0 0.0 -2.00\r\n"
+        "1SHIR.xxxx3xxx 3 0.523599 -1.63 6.31 1.49 0.0 0.0 -2.91\r\n"
+        "2EYE-.xxxx3xxx 3 0.523599 -0.50 2.00 2.00 0.0 0.0 -2.00\r\n"
+        "2HEAD.xxxx3xxx 3 0.523599 -0.99 3.78 2.32 0.0 0.0 -3.04\r\n"
+        "BAD_LINE_ONLY_THREE 1 0.5\r\n"
+        "2HAIR.xxxx2xxx 2 9.99 0 0 0 0 0 0\r\n";
+    const auto presets = ParseManSortCameraPresets(mansort_text);
+    const auto full_zone = static_cast<std::size_t>(AgentCameraZone::FullBody);
+    const auto head_zone = static_cast<std::size_t>(AgentCameraZone::Head);
+    const auto upper_zone = static_cast<std::size_t>(AgentCameraZone::UpperBody);
+    const auto lower_zone = static_cast<std::size_t>(AgentCameraZone::LowerBody);
+    Check(presets[full_zone].valid && presets[head_zone].valid &&
+              presets[upper_zone].valid && presets[lower_zone].valid,
+        "ParseManSortCameraPresets populates all 4 camera zones");
+    Check(std::fabs(presets[full_zone].location.y - 10.15F) < 1e-3F &&
+              std::fabs(presets[head_zone].location.z - 2.32F) < 1e-3F &&
+              std::fabs(presets[upper_zone].location.y - 6.31F) < 1e-3F &&
+              std::fabs(presets[lower_zone].location.z - (-1.10F)) < 1e-3F,
+        "ParseManSortCameraPresets prioritizes 2HEAD, 1SHIR, and 0LEGS coordinates cleanly");
+
+    const auto empty_presets = ParseManSortCameraPresets("// comments only\n");
+    Check(!empty_presets[full_zone].valid && !empty_presets[head_zone].valid &&
+              !empty_presets[upper_zone].valid && !empty_presets[lower_zone].valid,
+        "ParseManSortCameraPresets leaves zones invalid on empty/comment-only input");
+
+    // 2. ParseManLightStudioLighting: leading '+' floats, selects strongest DIRECT key light.
+    const std::string_view manlight_text =
+        "; Synthetic lighting file\r\n"
+        "LIGHT : header\r\n"
+        "{\r\n"
+        "\tFill01, -1, false, DIRECT, +1.0 0.0 0.0  0.0 1.0 0.0  -0.6000 +0.8000 +0.0000  0 0 0, 0.25 0.25 0.40, 1.0000 ; fill\r\n"
+        "\tKey01,  -1, false, DIRECT, -0.7034 +0.7108 +0.0000  -0.3189 -0.3156 +0.8937  +0.6000 +0.8000 +0.0000  +5.0 +5.0 +4.0, 0.95 0.90 0.85, 1.0000 ; key\r\n"
+        "\tSpot01, -1, false, SPOT,   1 0 0 0 1 0 0 0 1 0 0 0, 1.0 1.0 1.0, 5.0\r\n"
+        "}\r\n";
+    const AgentStudioLighting lighting = ParseManLightStudioLighting(manlight_text);
+    Check(lighting.from_disc &&
+              std::fabs(lighting.key_direction.x - 0.60F) < 1e-3F &&
+              std::fabs(lighting.key_direction.y - 0.80F) < 1e-3F &&
+              std::fabs(lighting.key_direction.z) < 1e-3F &&
+              std::fabs(lighting.key_color_rgb.x - 0.95F) < 1e-3F &&
+              std::fabs(lighting.key_color_rgb.z - 0.85F) < 1e-3F,
+        "ParseManLightStudioLighting selects strongest DIRECT light with leading '+' floats");
+    const AgentStudioLighting default_lighting = ParseManLightStudioLighting("invalid data");
+    Check(!default_lighting.from_disc && default_lighting.key_color_rgb.x == 1.0F,
+        "ParseManLightStudioLighting falls back cleanly on invalid input");
+
+    // 3. CameraZoneForAgentControl mapping.
+    Check(CameraZoneForAgentControl("head") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("FaceShape") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl(" haircolor ") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("eyecolor") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("makeup") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("beard") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("hat") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("eyewear") == AgentCameraZone::Head &&
+              CameraZoneForAgentControl("shirt") == AgentCameraZone::UpperBody &&
+              CameraZoneForAgentControl("vest") == AgentCameraZone::UpperBody &&
+              CameraZoneForAgentControl("pants") == AgentCameraZone::LowerBody &&
+              CameraZoneForAgentControl("boots") == AgentCameraZone::LowerBody &&
+              CameraZoneForAgentControl("gender") == AgentCameraZone::FullBody &&
+              CameraZoneForAgentControl("bodyshape") == AgentCameraZone::FullBody &&
+              CameraZoneForAgentControl("skintone") == AgentCameraZone::FullBody &&
+              CameraZoneForAgentControl("randomize") == AgentCameraZone::FullBody,
+        "CameraZoneForAgentControl maps every agent control to its studio framing zone");
+
+    // 4. StepAgentAppearanceControl, NormalizeAgentAppearance, FormatAgentAppearanceTraitReadout.
+    AgentCustomizationCatalog synth_cat{};
+    synth_cat.available = true;
+    synth_cat.body_shape_bon_stems = {"", "PC_JACKED", "PC_SKINNY"};
+    synth_cat.genders[0].base_skl_stem = "MALE";
+    synth_cat.genders[0].face_tdx_by_tone[0] = {"1HEAD_PLA1PC010", "1HEAD_PLA1PC020", "1HEAD_PLA1PC030"};
+    synth_cat.genders[0].face_tdx_by_tone[1] = {"1HEAD_PLA2PC010", "1HEAD_PLA2PC020"};
+    synth_cat.genders[0].hair_styles = {
+        AgentHairOption{"A01", "1HAIR_A01_HAIR0", "1HAIR_A01_HAT-0", {"1HAIR_A01_BLAC0", "1HAIR_A01_BROW0"}},
+        AgentHairOption{"A02", "1HAIR_A02_HAIR0", "1HAIR_A02_HAT-0", {"1HAIR_A02_BLON0"}},
+        AgentHairOption{"NONE", "", "", {}},
+    };
+    synth_cat.genders[0].eye_tdx_stems = {"1EYE-_PLA_DEFA0", "_EYE-_PLA_BLUE0"};
+    synth_cat.genders[0].beard_tdx_stems = {"_BEAR_BLA_NONE0", "_BEAR_GOA_BLAC0"};
+    synth_cat.genders[0].makeup_tdx_stems = {"_MAKE_BLA_NONE0", "_MAKE_CRA_SCAR0"};
+    synth_cat.genders[0].hats = {{"NONE", "", ""}, {"H01 BLAC", "1HAT-_H01_HAT-0", "_HAT-_H01_BLAC0"}};
+    synth_cat.genders[0].eyewear = {{"NONE", "", ""}, {"SUN BLAC", "1GLAS_SUN_E01-0", "_GLAS_SUN_BLAC0"}};
+    synth_cat.genders[0].shirts = {{"CRE BLAC", "1SHIR_CRE_U03-0", "_SHIR_CRE_BLAC0"}, {"OXF NAVY", "1SHIR_OXF_U06-0", "_SHIR_OXF_NAVY0"}};
+    synth_cat.genders[0].vests = {{"NONE", "", ""}, {"TAC BLAC", "1VEST_TAC_V01-0", "_VEST_TAC_BLAC0"}};
+    synth_cat.genders[0].pants = {{"PAN BROW", "1LEGS_PAN_L01-0", "_LEGS_PAN_BROW0"}, {"BAG BLAC", "1LEGS_BAG_L09-0", "_LEGS_BAG_BLAC0"}};
+    synth_cat.genders[0].boots = {{"COM BLAC", "1BOOT_COM_B01-0", "_BOOT_COM_BLAC0"}, {"HIK BROW", "1BOOT_HIK_B03-0", "_BOOT_HIK_BROW0"}};
+    synth_cat.genders[1].base_skl_stem = "FEMALE";
+    synth_cat.genders[1].face_tdx_by_tone[0] = {"2HEAD_PLA1PC010", "2HEAD_PLA1PC020"};
+    synth_cat.genders[1].hair_styles = {
+        AgentHairOption{"A01", "2HAIR_A01_HAIR0", "2HAIR_A01_HAT-0", {"2HAIR_A01_BLAC0"}},
+    };
+    synth_cat.genders[1].eye_tdx_stems = {"2EYE-_PLA_DEFA0"};
+    synth_cat.genders[1].makeup_tdx_stems = {"_MAKE_BLA_NONE0", "2MAKE_EYE_BLAC0"};
+
+    AgentAppearanceSpec spec{};
+    std::uint32_t seed = 42U;
+    Check(!StepAgentAppearanceControl(spec, synth_cat, "agentname", 1, seed).has_value(),
+        "StepAgentAppearanceControl returns nullopt for non-appearance controls");
+
+    auto stepped = StepAgentAppearanceControl(spec, synth_cat, "bodyshape", 1, seed);
+    Check(stepped && stepped->body_shape == AgentBodyShape::Muscular,
+        "StepAgentAppearanceControl steps bodyshape forward");
+    stepped = StepAgentAppearanceControl(*stepped, synth_cat, "body", -1, seed);
+    Check(stepped && stepped->body_shape == AgentBodyShape::Standard,
+        "StepAgentAppearanceControl steps body backward");
+    stepped = StepAgentAppearanceControl(*stepped, synth_cat, "body", -1, seed);
+    Check(stepped && stepped->body_shape == AgentBodyShape::Lean,
+        "StepAgentAppearanceControl wraps body backward to Lean");
+
+    stepped = StepAgentAppearanceControl(spec, synth_cat, "skintone", 1, seed);
+    Check(stepped && stepped->skin_tone == 1U && stepped->face_index == 1U,
+        "StepAgentAppearanceControl advances skintone and clamps face_index to tone count");
+    stepped = StepAgentAppearanceControl(*stepped, synth_cat, "hairstyle", 1, seed);
+    Check(stepped && stepped->hair_style == 1U && stepped->hair_color == 0U,
+        "StepAgentAppearanceControl advances hairstyle and clamps hair_color");
+    stepped = StepAgentAppearanceControl(*stepped, synth_cat, "beard", 1, seed);
+    Check(stepped && stepped->beard_index == 1U,
+        "StepAgentAppearanceControl advances beard on Male");
+    stepped = StepAgentAppearanceControl(*stepped, synth_cat, "gender", 1, seed);
+    Check(stepped && stepped->gender == AgentGender::Female && stepped->beard_index == 0U,
+        "StepAgentAppearanceControl toggles gender to Female and resets unsupported beard index");
+
+    for (const std::string_view ctrl :
+         {"head", "face", "faceshape", "haircolor", "eyecolor", "makeup", "hat", "eyewear",
+          "shirt", "vest", "pants", "boots"})
+    {
+        Check(StepAgentAppearanceControl(spec, synth_cat, ctrl, 1, seed).has_value(),
+            "StepAgentAppearanceControl accepts all front-end appearance control identifiers");
+    }
+
+    std::uint32_t rand_seed_a = 1337U;
+    std::uint32_t rand_seed_b = 1337U;
+    const auto rand_a = StepAgentAppearanceControl(spec, synth_cat, "randomize", 1, rand_seed_a);
+    const auto rand_b = StepAgentAppearanceControl(spec, synth_cat, "randomize", 1, rand_seed_b);
+    Check(rand_a && rand_b && *rand_a == *rand_b && rand_seed_a == rand_seed_b &&
+              rand_seed_a != 1337U && *rand_a != spec,
+        "StepAgentAppearanceControl randomize is deterministic and advances seed");
+
+    const std::string hair_pill = FormatAgentAppearanceTraitReadout(spec, synth_cat, "hairstyle");
+    const std::string tone_pill = FormatAgentAppearanceTraitReadout(spec, synth_cat, "skintone");
+    const std::string build_pill = FormatAgentAppearanceTraitReadout(spec, synth_cat, "bodyshape");
+    Check(hair_pill.find("HAIR STYLE 1/3") != std::string::npos &&
+              hair_pill.find("COLOR 1/2") != std::string::npos &&
+              tone_pill.find("SKIN TONE 1/2") != std::string::npos &&
+              tone_pill.find("FACE 3/3") != std::string::npos &&
+              build_pill.find("STANDARD") != std::string::npos &&
+              build_pill.find("MALE") != std::string::npos,
+        "FormatAgentAppearanceTraitReadout formats clear uppercase trait summaries");
+
+    // 5. SerializeAgentAppearance / ParseAgentAppearance round-trip & fail-closed rejections.
+    const AgentAppearanceSpec custom_spec{
+        .gender = AgentGender::Female,
+        .body_shape = AgentBodyShape::Lean,
+        .skin_tone = 3U,
+        .face_index = 17U,
+        .hair_style = 12U,
+        .hair_color = 4U,
+        .eye_color = 6U,
+        .beard_index = 0U,
+        .makeup_index = 9U,
+        .hat_index = 5U,
+        .eyewear_index = 3U,
+        .shirt_index = 8U,
+        .vest_index = 2U,
+        .pants_index = 11U,
+        .boots_index = 4U,
+    };
+    const std::string serialized_default = SerializeAgentAppearance(AgentAppearanceSpec{});
+    const std::string serialized_custom = SerializeAgentAppearance(custom_spec);
+    Check(ParseAgentAppearance(serialized_default) == AgentAppearanceSpec{} &&
+              ParseAgentAppearance(serialized_custom) == custom_spec,
+        "SerializeAgentAppearance and ParseAgentAppearance round-trip all 15 fields cleanly");
+
+    Check(!ParseAgentAppearance("").has_value() &&
+              !ParseAgentAppearance("v2:g=0,b=0,st=0,f=0,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=0,st=0").has_value() &&
+              !ParseAgentAppearance(serialized_default + ",").has_value() &&
+              !ParseAgentAppearance("v1:g=2,b=0,st=0,f=0,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=3,st=0,f=0,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=0,st=4,f=0,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=0,st=0,f=256,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,g=0,st=0,f=0,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=0,st=0,f=-1,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=0,st=0,f=abc,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0").has_value() &&
+              !ParseAgentAppearance("v1:g=0,b=0,st=0,f=0,hs=0,hc=0,ec=0,bd=0,mk=0,ht=0,ew=0,sh=0,vs=0,pt=0,bt=0,zz=1").has_value(),
+        "ParseAgentAppearance fails closed on malformed, partial, duplicate, or out-of-range records");
+}
+
+void RunAgentCustomizationCatalogAndLoaderTests(const std::int64_t nonce)
+{
+    using namespace omega::content;
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-agent-custom-" + std::to_string(nonce));
+    std::error_code fs_err;
+    std::filesystem::remove_all(root, fs_err);
+    Check(MakeValidTree(root), "agent customization synthetic root is created");
+
+    // 1. Without FRONTEND customization archives, DiscoverAgentCustomizationCatalog returns available == false.
+    {
+        auto svc = GameDataService::Open({.root = root});
+        Check(svc.has_value(), "agent customization absent-fixture service opens");
+        if (svc)
+        {
+            const auto absent_cat = svc->DiscoverAgentCustomizationCatalog();
+            Check(absent_cat.has_value() && !absent_cat->available,
+                "DiscoverAgentCustomizationCatalog returns available == false cleanly when absent");
+        }
+    }
+
+    auto push_u8 = [](std::vector<std::byte>& out, const std::uint8_t v) {
+        out.push_back(static_cast<std::byte>(v));
+    };
+    auto push_u16 = [&](std::vector<std::byte>& out, const std::uint16_t v) {
+        push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+        push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    };
+    auto push_u32 = [&](std::vector<std::byte>& out, const std::uint32_t v) {
+        for (unsigned s = 0U; s < 32U; s += 8U)
+            push_u8(out, static_cast<std::uint8_t>((v >> s) & 0xFFU));
+    };
+    auto push_f32 = [&](std::vector<std::byte>& out, const float v) {
+        push_u32(out, std::bit_cast<std::uint32_t>(v));
+    };
+    auto push_vif = [&](std::vector<std::byte>& out, const std::uint8_t cmd,
+                        const std::uint8_t num, const std::uint16_t imm) {
+        push_u32(out, static_cast<std::uint32_t>(imm) |
+                          (static_cast<std::uint32_t>(num) << 16U) |
+                          (static_cast<std::uint32_t>(cmd) << 24U));
+    };
+    auto write_u64 = [](std::vector<std::byte>& b, const std::size_t off, const std::uint64_t v) {
+        for (unsigned s = 0U; s < 64U; s += 8U)
+            b[off + s / 8U] = static_cast<std::byte>((v >> s) & 0xFFU);
+    };
+
+    auto build_skel21 = [&]() {
+        std::vector<std::byte> out;
+        push_u32(out, 21U);
+        push_u32(out, 0U);
+        push_u32(out, 0U);
+        push_u32(out, 0U);
+        for (std::uint32_t i = 0U; i < 21U; ++i)
+        {
+            const std::int8_t parent =
+                (i == 0U) ? static_cast<std::int8_t>(-1) : static_cast<std::int8_t>(i - 1U);
+            push_u8(out, static_cast<std::uint8_t>(parent));
+            push_u8(out, static_cast<std::uint8_t>(i));
+            push_u8(out, 0U);
+            push_u8(out, 0U);
+            push_u32(out, 0U);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+            push_f32(out, i == 0U ? 0.0F : 0.12F);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+            push_f32(out, 0.0F);
+        }
+        return out;
+    };
+
+    auto build_bon = [&](const float scale_xyz) {
+        std::vector<std::byte> out;
+        out.reserve(21U * 16U);
+        for (std::uint32_t i = 0U; i < 21U; ++i)
+        {
+            push_f32(out, scale_xyz);
+            push_f32(out, scale_xyz);
+            push_f32(out, scale_xyz);
+            push_f32(out, 1.0F);
+        }
+        return out;
+    };
+
+    auto build_quad_skm = [&](const std::uint32_t bone_index, const float x0,
+                              const float z0, const float z1) {
+        const auto to_fp = [](const float v) -> std::int16_t {
+            return static_cast<std::int16_t>(std::lround(v * 256.0F));
+        };
+        const std::array<std::array<std::int16_t, 3>, 4> pts{{
+            {to_fp(x0), 0, to_fp(z0)},
+            {to_fp(x0 + 0.4F), 0, to_fp(z0)},
+            {to_fp(x0), 0, to_fp(z1)},
+            {to_fp(x0 + 0.4F), 0, to_fp(z1)},
+        }};
+        const auto vu1_reg = static_cast<std::uint16_t>(133U + bone_index * 7U);
+        std::vector<std::byte> chunk;
+        push_vif(chunk, 0x6CU, 1U, 117U);
+        push_f32(chunk, 0.0F);
+        push_f32(chunk, 1.0F);
+        push_f32(chunk, -1.0F);
+        push_f32(chunk, 16.0F);
+        push_vif(chunk, 0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, vu1_reg);
+        push_u16(chunk, 0U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 4U);
+        push_u16(chunk, 1U);
+        push_u16(chunk, 3U);
+        push_vif(chunk, 0x05U, 0U, 1U);
+        push_vif(chunk, 0x6DU, 8U, 0x4004U);
+        for (const auto& pt : pts)
+        {
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[0]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[1]) + 32768));
+            push_u16(chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(pt[2]) + 32768));
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U);
+            push_u16(chunk, 32768U + 256U);
+        }
+        push_vif(chunk, 0x05U, 0U, 0U);
+        push_vif(chunk, 0x6EU, 1U, 80U);
+        push_u8(chunk, 0x80U);
+        push_u8(chunk, 0x81U);
+        push_u8(chunk, 0x02U);
+        push_u8(chunk, 0x03U);
+        push_vif(chunk, 0x14U, 0U, 0U);
+        while ((chunk.size() % 16U) != 0U || chunk.size() < 64U)
+            push_u32(chunk, 0U);
+        std::vector<std::byte> skm;
+        push_u8(skm, 1U);
+        push_u8(skm, 3U);
+        push_u8(skm, static_cast<std::uint8_t>(chunk.size() / 16U));
+        push_u8(skm, 4U);
+        while ((skm.size() % 16U) != 0U)
+            push_u8(skm, 0U);
+        skm.insert(skm.end(), chunk.begin(), chunk.end());
+        return skm;
+    };
+
+    auto build_indexed8_tdx = [&](const std::array<std::uint8_t, 4> lo_rgba,
+                                  const std::array<std::uint8_t, 4> hi_rgba,
+                                  const bool split_half) {
+        constexpr std::size_t kHdr = 64U;
+        constexpr std::size_t kPalObj = kHdr + 0x40U;
+        constexpr std::size_t kPriObj = kHdr + 0xC0U;
+        constexpr std::size_t kPalData = kHdr + 0x120U;
+        constexpr std::size_t kPriData = kHdr + 0x520U;
+        constexpr std::uint16_t width = 32U;
+        constexpr std::uint16_t height = 32U;
+        constexpr std::uint16_t up_w = 16U;
+        constexpr std::uint16_t up_h = 16U;
+        constexpr std::uint32_t pri_bytes = up_w * up_h * 4U;
+        constexpr std::uint32_t pal_bytes = 16U * 16U * 4U;
+        constexpr std::uint32_t stride = 0x520U + pri_bytes;
+        std::vector<std::byte> b(kHdr + stride, std::byte{0});
+        WriteU16(b, 0x00U, 5U);
+        WriteU16(b, 0x02U, 5U);
+        WriteU16(b, 0x04U, width);
+        WriteU16(b, 0x06U, height);
+        WriteU16(b, 0x08U, 8U);
+        WriteU16(b, 0x0AU, 0x13U);
+        WriteU16(b, 0x0CU, 2U);
+        WriteU16(b, 0x0EU, 4U);
+        WriteU16(b, 0x10U, 16U);
+        WriteU16(b, 0x12U, 16U);
+        WriteU16(b, 0x14U, 32U);
+        WriteU16(b, 0x18U, 1U);
+        WriteU16(b, 0x1AU, 4U);
+        WriteU16(b, 0x22U, 1U);
+        WriteU16(b, 0x24U, 1U);
+        WriteU16(b, 0x26U, 1U);
+        WriteU16(b, 0x34U, 128U);
+        WriteU16(b, 0x36U, 128U);
+        WriteU32(b, 0x38U, stride);
+        WriteU32(b, kHdr + 0x00U, 0x20U);
+        WriteU32(b, kHdr + 0x14U, 0x20U);
+        WriteU32(b, kHdr + 0x18U, 0xA0U);
+        WriteU32(b, kHdr + 0x1CU, 0x20U);
+        for (const std::size_t p : {kHdr + 0x20U, kHdr + 0xA0U})
+        {
+            WriteU32(b, p + 0x00U, (1U << 28U) | 6U);
+            write_u64(b, p + 0x10U, (1ULL << 60U) | 4U);
+            write_u64(b, p + 0x18U, 0x0EULL);
+        }
+        auto write_pkt = [&](const std::size_t obj, const std::uint16_t w, const std::uint16_t h,
+                             const std::uint32_t payload) {
+            const std::uint32_t qw = payload / 16U;
+            WriteU32(b, obj + 0x04U, 1U << 16U);
+            write_u64(b, obj + 0x08U, 0x50U);
+            write_u64(b, obj + 0x18U, 0x51U);
+            WriteU32(b, obj + 0x20U, w);
+            WriteU32(b, obj + 0x24U, h);
+            write_u64(b, obj + 0x28U, 0x52U);
+            write_u64(b, obj + 0x38U, 0x53U);
+            WriteU32(b, obj + 0x40U, qw);
+            WriteU32(b, obj + 0x44U, 0x08000000U);
+            WriteU32(b, obj + 0x50U, 0x30000000U | qw);
+        };
+        write_pkt(kPriObj, up_w, up_h, pri_bytes);
+        write_pkt(kPalObj, 16U, 16U, pal_bytes);
+        for (std::uint32_t i = 0U; i < 256U; ++i)
+        {
+            const auto& rgba = (i < 128U) ? lo_rgba : hi_rgba;
+            b[kPalData + i * 4U + 0U] = static_cast<std::byte>(rgba[0]);
+            b[kPalData + i * 4U + 1U] = static_cast<std::byte>(rgba[1]);
+            b[kPalData + i * 4U + 2U] = static_cast<std::byte>(rgba[2]);
+            b[kPalData + i * 4U + 3U] = static_cast<std::byte>(rgba[3]);
+        }
+        for (std::uint32_t i = 0U; i < pri_bytes; ++i)
+            b[kPriData + i] = static_cast<std::byte>((split_half && i >= pri_bytes / 2U) ? 255U : 0U);
+        return b;
+    };
+    auto build_solid_tdx = [&](const std::uint8_t r, const std::uint8_t g, const std::uint8_t b,
+                               const std::uint8_t ps2_a = 0x80U) {
+        return build_indexed8_tdx({r, g, b, ps2_a}, {r, g, b, ps2_a}, false);
+    };
+
+    auto build_skl = [](const std::string_view skel_file,
+                        const std::initializer_list<std::pair<std::string_view, std::string_view>> parts) {
+        std::string text = "BONENOSCALE\r\nSHAPE_PCBASE\r\n1HARD_DEF_V99-0\r\n";
+        text.append(skel_file);
+        text += "\r\n";
+        for (const auto& [skm, tdx] : parts)
+        {
+            text.append(skm);
+            text += "\r\n";
+            text.append(tdx);
+            text += "\r\n";
+        }
+        text += "\r\n_MAKE_BLA_NONE0\r\n";
+        return Bytes(text);
+    };
+
+    const auto male_skl = build_skl("MALE.SKEL", {
+        {"1BOOT_COM_B01-0", "_BOOT_COM_BLAC0"},
+        {"1LEGS_PAN_L01-0", "_LEGS_PAN_BROW0"},
+        {"1HAND1BAR_NONE0", "1HAND_BAR1----0"},
+        {"1HAND2BAR_NONE0", "1HAND_BAR1----0"},
+        {"1NECK_PLA_DEFA0", "1NECK_PLA1----0"},
+        {"1EYE-_PLA_DEFA0", "1EYE-_PLA_DEFA0"},
+        {"1BEAR_PLA_DEFA0", "_BEAR_BLA_NONE0"},
+        {"1HEAD_PLA_DEFA0", "1HEAD_PLA1PC010"},
+        {"1HAIR_A01_HAIR0", "1HAIR_A01_BLAC0"},
+        {"1SHIR_CRE_U03-0", "_SHIR_CRE_BLAC0"},
+    });
+    const auto female_skl = build_skl("FEMALE.SKEL", {
+        {"2BOOT_COM_B01-0", "_BOOT_COM_BLAC0"},
+        {"2LEGS_PAN_L01-0", "_LEGS_PAN_BROW0"},
+        {"2HAND1BAR_NONE0", "2HAND_BAR1----0"},
+        {"2HAND2BAR_NONE0", "2HAND_BAR1----0"},
+        {"2NECK_PLA_DEFA0", "2NECK_PLA1----0"},
+        {"2EYE-_PLA_DEFA0", "2EYE-_PLA_DEFA0"},
+        {"2HEAD_PLA_DEFA0", "2HEAD_PLA1PC010"},
+        {"2HAIR_A01_HAIR0", "2HAIR_A01_BLAC0"},
+        {"2SHIR_CRE_U03-0", "_SHIR_CRE_BLAC0"},
+    });
+
+    const auto skel_hog = MakeHog({
+        HogMember{.name = "MALE.SKEL", .payload = build_skel21()},
+        HogMember{.name = "FEMALE.SKEL", .payload = build_skel21()},
+    });
+    const auto morph_hog = MakeHog({
+        HogMember{.name = "1HAND1BAR_NONE0.SKM", .payload = build_quad_skm(17U, -0.5F, 0.2F, 0.6F)},
+        HogMember{.name = "1HAND2BAR_NONE0.SKM", .payload = build_quad_skm(18U, 0.5F, 0.2F, 0.6F)},
+        HogMember{.name = "1NECK_PLA_DEFA0.SKM", .payload = build_quad_skm(9U, 0.0F, 1.5F, 1.8F)},
+        HogMember{.name = "1EYE-_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.0F, 2.1F)},
+        HogMember{.name = "1BEAR_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 1.8F, 1.95F)},
+        HogMember{.name = "1HEAD_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 1.8F, 2.3F)},
+        HogMember{.name = "2HAND1BAR_NONE0.SKM", .payload = build_quad_skm(17U, -0.5F, 0.2F, 0.6F)},
+        HogMember{.name = "2HAND2BAR_NONE0.SKM", .payload = build_quad_skm(18U, 0.5F, 0.2F, 0.6F)},
+        HogMember{.name = "2NECK_PLA_DEFA0.SKM", .payload = build_quad_skm(9U, 0.0F, 1.5F, 1.8F)},
+        HogMember{.name = "2EYE-_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.0F, 2.1F)},
+        HogMember{.name = "2HEAD_PLA_DEFA0.SKM", .payload = build_quad_skm(14U, 0.0F, 1.8F, 2.3F)},
+    });
+    const auto manskm_hog = MakeHog({
+        HogMember{.name = "PC_JACKED.BON", .payload = build_bon(1.5F)},
+        HogMember{.name = "1BOOT_COM_B01-0.SKM", .payload = build_quad_skm(12U, 0.0F, -2.9F, -2.2F)},
+        HogMember{.name = "1LEGS_PAN_L01-0.SKM", .payload = build_quad_skm(1U, 0.0F, -2.2F, 0.0F)},
+        HogMember{.name = "1HAIR_A01_HAIR0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.2F, 2.85F)},
+        HogMember{.name = "1HAIR_A01_HAT-0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.05F, 2.25F)},
+        HogMember{.name = "1HAIR_BLA_HAT-0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.0F, 2.1F)},
+        HogMember{.name = "1HAT-_BLA_HAIR0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.3F, 2.4F)},
+        HogMember{.name = "1HAT-_H01_HAT-0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.3F, 2.55F)},
+        HogMember{.name = "1GLAS_BLA_NONE0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.0F, 2.05F)},
+        HogMember{.name = "1GLAS_SUN_E01-0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.0F, 2.12F)},
+        HogMember{.name = "1SHIR_CRE_U03-0.SKM", .payload = build_quad_skm(5U, 0.0F, 0.0F, 1.5F)},
+        HogMember{.name = "1VEST_BLA_V99-0.SKM", .payload = build_quad_skm(5U, 0.0F, 0.2F, 1.2F)},
+        HogMember{.name = "1VEST_TAC_V01-0.SKM", .payload = build_quad_skm(5U, 0.0F, 0.2F, 1.3F)},
+        HogMember{.name = "2BOOT_COM_B01-0.SKM", .payload = build_quad_skm(12U, 0.0F, -2.9F, -2.2F)},
+        HogMember{.name = "2LEGS_PAN_L01-0.SKM", .payload = build_quad_skm(1U, 0.0F, -2.2F, 0.0F)},
+        HogMember{.name = "2HAIR_A01_HAIR0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.2F, 2.85F)},
+        HogMember{.name = "2HAIR_A01_HAT-0.SKM", .payload = build_quad_skm(14U, 0.0F, 2.05F, 2.25F)},
+        HogMember{.name = "2SHIR_CRE_U03-0.SKM", .payload = build_quad_skm(5U, 0.0F, 0.0F, 1.5F)},
+    });
+
+    const auto mantex_hog = MakeHog({
+        HogMember{.name = "1HEAD_PLA1PC010.TDX", .payload = build_solid_tdx(200U, 160U, 130U)},
+        HogMember{.name = "1HEAD_PLA1PC020.TDX", .payload = build_solid_tdx(190U, 150U, 120U)},
+        HogMember{.name = "1HEAD_PLA2PC010.TDX", .payload = build_solid_tdx(120U, 80U, 50U)},
+        HogMember{.name = "1HEAD_PLA2PC020.TDX", .payload = build_solid_tdx(110U, 70U, 40U)},
+        HogMember{.name = "1NECK_PLA1----0.TDX", .payload = build_solid_tdx(201U, 161U, 131U)},
+        HogMember{.name = "1NECK_PLA2----0.TDX", .payload = build_solid_tdx(121U, 81U, 51U)},
+        HogMember{.name = "1HAND_BAR1----0.TDX", .payload = build_solid_tdx(202U, 162U, 132U)},
+        HogMember{.name = "1HAND_BAR2----0.TDX", .payload = build_solid_tdx(122U, 82U, 52U)},
+        HogMember{.name = "1HAIR_A01_BLAC0.TDX", .payload = build_solid_tdx(20U, 20U, 20U)},
+        HogMember{.name = "1HAIR_A01_BROW0.TDX", .payload = build_solid_tdx(90U, 50U, 20U)},
+        HogMember{.name = "1EYE-_PLA_DEFA0.TDX", .payload = build_solid_tdx(60U, 60U, 60U)},
+        HogMember{.name = "_EYE-_PLA_BLUE0.TDX", .payload = build_solid_tdx(40U, 100U, 220U)},
+        HogMember{.name = "_BEAR_BLA_NONE0.TDX", .payload = build_solid_tdx(0U, 0U, 0U, 0x00U)},
+        HogMember{.name = "_BEAR_GOA_BLAC0.TDX", .payload = build_solid_tdx(30U, 25U, 20U)},
+        HogMember{.name = "_MAKE_BLA_NONE0.TDX", .payload = build_solid_tdx(0U, 0U, 0U, 0x00U)},
+        HogMember{.name = "_MAKE_CRA_SCAR0.TDX",
+                  .payload = build_indexed8_tdx({0U, 0U, 0U, 0x00U}, {240U, 20U, 20U, 0x80U}, true)},
+        HogMember{.name = "_HAT-_H01_BLAC0.TDX", .payload = build_solid_tdx(45U, 45U, 45U)},
+        HogMember{.name = "_GLAS_SUN_BLAC0.TDX", .payload = build_solid_tdx(15U, 15U, 15U)},
+        HogMember{.name = "_SHIR_CRE_BLAC0.TDX", .payload = build_solid_tdx(35U, 35U, 35U)},
+        HogMember{.name = "_VEST_TAC_BLAC0.TDX", .payload = build_solid_tdx(55U, 65U, 55U)},
+        HogMember{.name = "_LEGS_PAN_BROW0.TDX", .payload = build_solid_tdx(85U, 70U, 50U)},
+        HogMember{.name = "_BOOT_COM_BLAC0.TDX", .payload = build_solid_tdx(25U, 25U, 25U)},
+        HogMember{.name = "2HEAD_PLA1PC010.TDX", .payload = build_solid_tdx(205U, 165U, 135U)},
+        HogMember{.name = "2NECK_PLA1----0.TDX", .payload = build_solid_tdx(205U, 165U, 135U)},
+        HogMember{.name = "2HAND_BAR1----0.TDX", .payload = build_solid_tdx(205U, 165U, 135U)},
+        HogMember{.name = "2HAIR_A01_BLAC0.TDX", .payload = build_solid_tdx(22U, 22U, 22U)},
+        HogMember{.name = "2EYE-_PLA_DEFA0.TDX", .payload = build_solid_tdx(62U, 62U, 62U)},
+        HogMember{.name = "2MAKE_EYE_BLAC0.TDX", .payload = build_solid_tdx(10U, 10U, 10U)},
+    });
+
+    const std::string_view mansort =
+        "0BODY.xxxx1xxx 1 0.523599 -2.35 10.15 0.39 0.0 0.0 3.14\r\n"
+        "2HEAD.xxxx3xxx 3 0.523599 -0.99 3.78 2.32 0.0 0.0 -3.04\r\n"
+        "1SHIR.xxxx3xxx 3 0.523599 -1.63 6.31 1.49 0.0 0.0 -2.91\r\n"
+        "0LEGS.xxxx2xxx 2 0.523599 -2.00 7.88 -1.10 0.0 0.0 -3.04\r\n";
+    const std::string_view manlight =
+        "LIGHT : synth\r\n{\r\n"
+        "  Key01, -1, false, DIRECT, 1 0 0 0 1 0 +0.6352 +0.6287 +0.4487 5 5 4, 1.0 0.98 0.88, 1.0\r\n"
+        "}\r\n";
+
+    std::filesystem::create_directories(root / "GAMEDATA" / "FRONTEND", fs_err);
+    const bool wrote =
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "MALE.SKL", male_skl) &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "FEMALE.SKL", female_skl) &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "SKEL.HOG", skel_hog) &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "MORPH.HOG", morph_hog) &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "MANSKM.HOG", manskm_hog) &&
+        WriteBytes(root / "GAMEDATA" / "FRONTEND" / "MANTEX.HOG", mantex_hog) &&
+        WriteText(root / "GAMEDATA" / "FRONTEND" / "MANSORT2.TXT", mansort) &&
+        WriteText(root / "GAMEDATA" / "FRONTEND" / "MANLIGHT.TXT", manlight);
+    Check(wrote, "synthetic FRONTEND customization fixture is written");
+
+    auto svc = GameDataService::Open({.root = root});
+    Check(svc.has_value(), "agent customization fixture service opens");
+    if (svc)
+    {
+        const auto cat = svc->DiscoverAgentCustomizationCatalog();
+        Check(cat.has_value() && cat->available,
+            "DiscoverAgentCustomizationCatalog discovers synthetic FRONTEND fixture");
+        if (cat && cat->available)
+        {
+            const AgentGenderCatalog& male = cat->genders[0U];
+            const AgentGenderCatalog& female = cat->genders[1U];
+            Check(cat->body_shape_bon_stems.size() == 2U &&
+                      cat->body_shape_bon_stems[0U].empty() &&
+                      cat->body_shape_bon_stems[1U] == "PC_JACKED",
+                "DiscoverAgentCustomizationCatalog discovers PC_JACKED.BON physique scale");
+            Check(male.face_tdx_by_tone[0U].size() == 2U &&
+                      male.face_tdx_by_tone[1U].size() == 2U &&
+                      male.neck_tdx_by_tone[0U] == "1NECK_PLA1----0" &&
+                      male.neck_tdx_by_tone[1U] == "1NECK_PLA2----0" &&
+                      male.hand_tdx_by_tone[0U] == "1HAND_BAR1----0" &&
+                      male.hand_tdx_by_tone[1U] == "1HAND_BAR2----0",
+                "DiscoverAgentCustomizationCatalog indexes faces, necks, and hands by skin tone");
+            Check(male.hair_styles.size() == 2U &&
+                      male.hair_styles[0U].hair_skm == "1HAIR_A01_HAIR0" &&
+                      male.hair_styles[0U].hat_hair_skm == "1HAIR_A01_HAT-0" &&
+                      male.hair_styles[0U].color_tdx_stems.size() == 2U &&
+                      male.hair_styles[1U].style_code == "NONE",
+                "DiscoverAgentCustomizationCatalog pairs _HAIR0/_HAT-0 hair meshes, colors, and NONE");
+            Check(male.eye_tdx_stems.size() == 2U && male.beard_tdx_stems.size() == 2U &&
+                      male.makeup_tdx_stems.size() == 2U && male.hats.size() == 2U &&
+                      male.eyewear.size() == 2U && male.vests.size() == 2U,
+                "DiscoverAgentCustomizationCatalog skips BLA placeholders and indexes gear slots");
+            Check(female.base_skl_stem == "FEMALE" && female.beard_tdx_stems.empty() &&
+                      female.makeup_tdx_stems.size() == 3U,
+                "DiscoverAgentCustomizationCatalog includes 2MAKE_* for Female and omits beards");
+            Check(cat->camera_presets[0U].valid && cat->camera_presets[1U].valid &&
+                      cat->camera_presets[2U].valid && cat->camera_presets[3U].valid &&
+                      cat->studio_lighting.from_disc,
+                "DiscoverAgentCustomizationCatalog parses MANSORT2.TXT and MANLIGHT.TXT");
+
+            auto range_max_z = [](const LoadedSkinnedActorBundle& bundle,
+                                  const std::size_t range_idx) -> float {
+                float best = -1e9F;
+                const auto& r = bundle.part_ranges[range_idx];
+                for (std::size_t k = 0U; k < r.index_count; ++k)
+                {
+                    const std::uint32_t vi = bundle.model.mesh.triangle_indices[r.first_index + k];
+                    best = std::max(best, bundle.model.mesh.positions[vi].z);
+                }
+                return best;
+            };
+            auto tex_first_rgb = [](const LoadedSkinnedActorBundle& bundle,
+                                    const std::size_t range_idx) -> std::array<std::uint8_t, 3> {
+                const auto& tex = bundle.part_textures[bundle.part_ranges[range_idx].texture_index];
+                return {tex.rgba8_pixels[0U], tex.rgba8_pixels[1U], tex.rgba8_pixels[2U]};
+            };
+
+            // Baseline Male: tone 0, face 0, standard build, no hat, no makeup.
+            AgentAppearanceSpec base_spec{};
+            base_spec.skin_tone = 0U;
+            base_spec.face_index = 0U;
+            const auto base_actor = svc->LoadCustomAgentBundle(
+                "MINSK", base_spec, ActorClipSource::CreationPreview, &*cat);
+            Check(base_actor.has_value() && base_actor->decoded_part_count == 10U &&
+                      base_actor->has_skeleton,
+                "LoadCustomAgentBundle assembles baseline Male custom agent");
+            if (base_actor && base_actor->decoded_part_count == 10U)
+            {
+                // Parts order in MALE.SKL: 0=BOOT, 1=LEGS, 2=HAND1, 3=HAND2, 4=NECK,
+                // 5=EYE-, 6=BEAR, 7=HEAD, 8=HAIR, 9=SHIR.
+                Check(tex_first_rgb(*base_actor, 2U) == std::array<std::uint8_t, 3>{202U, 162U, 132U} &&
+                          tex_first_rgb(*base_actor, 4U) == std::array<std::uint8_t, 3>{201U, 161U, 131U} &&
+                          tex_first_rgb(*base_actor, 7U) == std::array<std::uint8_t, 3>{200U, 160U, 130U},
+                    "baseline Male agent binds Tone-1 textures to HAND, NECK, and HEAD");
+                Check(std::fabs(range_max_z(*base_actor, 8U) - 2.85F) < 0.05F,
+                    "baseline Male without hat uses standalone _HAIR0 mesh");
+                Check(std::fabs(base_actor->model.skeleton->joints[1U].local_bind_transform.row_major[11U] -
+                                0.12F) < 1e-4F,
+                    "baseline Standard build leaves skeleton bind translations unscaled");
+            }
+
+            // Customized Male: Muscular (PC_JACKED), tone 1, face 1, brown hair, hat, eyewear,
+            // vest, and split alpha makeup scar.
+            AgentAppearanceSpec custom_spec{};
+            custom_spec.gender = AgentGender::Male;
+            custom_spec.body_shape = AgentBodyShape::Muscular;
+            custom_spec.skin_tone = 1U;
+            custom_spec.face_index = 1U;
+            custom_spec.hair_style = 0U;
+            custom_spec.hair_color = 1U;
+            custom_spec.eye_color = 1U;
+            custom_spec.beard_index = 1U;
+            custom_spec.makeup_index = 1U;
+            custom_spec.hat_index = 1U;
+            custom_spec.eyewear_index = 1U;
+            custom_spec.vest_index = 1U;
+            const auto custom_actor = svc->LoadCustomAgentBundle(
+                "MINSK", custom_spec, ActorClipSource::CreationPreview, &*cat);
+            Check(custom_actor.has_value() && custom_actor->decoded_part_count == 13U &&
+                      custom_actor->has_skeleton,
+                "LoadCustomAgentBundle appends vest, hat, and eyewear parts");
+            if (custom_actor && custom_actor->decoded_part_count == 13U)
+            {
+                Check(std::fabs(custom_actor->model.skeleton->joints[1U].local_bind_transform.row_major[11U] -
+                                0.18F) < 1e-3F,
+                    "Muscular physique applies PC_JACKED.BON scale table to skeleton");
+                Check(tex_first_rgb(*custom_actor, 2U) == std::array<std::uint8_t, 3>{122U, 82U, 52U} &&
+                          tex_first_rgb(*custom_actor, 3U) == std::array<std::uint8_t, 3>{122U, 82U, 52U} &&
+                          tex_first_rgb(*custom_actor, 4U) == std::array<std::uint8_t, 3>{121U, 81U, 51U},
+                    "skin tone selection propagates to both HANDs and NECK textures");
+                Check(std::fabs(range_max_z(*custom_actor, 8U) - 2.25F) < 0.05F,
+                    "equipping a hat switches hair mesh from _HAIR0 to hat-fitted _HAT-0");
+                Check(custom_actor->creation_hair_slot.has_value() &&
+                          tex_first_rgb(*custom_actor, 8U) == std::array<std::uint8_t, 3>{90U, 50U, 20U},
+                    "hair color override selects alternate hair texture and preserves hair slot");
+
+                // Verify split-alpha makeup scar composited onto Tone-2 face (110, 70, 40).
+                const auto& head_tex =
+                    custom_actor->part_textures[custom_actor->part_ranges[7U].texture_index];
+                std::size_t skin_pixels = 0U;
+                std::size_t scar_pixels = 0U;
+                for (std::size_t p = 0U; p + 3U < head_tex.rgba8_pixels.size(); p += 4U)
+                {
+                    const auto r = head_tex.rgba8_pixels[p + 0U];
+                    const auto g = head_tex.rgba8_pixels[p + 1U];
+                    const auto b = head_tex.rgba8_pixels[p + 2U];
+                    if (r == 110U && g == 70U && b == 40U)
+                        ++skin_pixels;
+                    else if (r == 240U && g == 20U && b == 20U)
+                        ++scar_pixels;
+                }
+                Check(skin_pixels == 512U && scar_pixels == 512U,
+                    "makeup TDX alpha-composites opaque scar onto Tone-2 HEAD while preserving transparent skin");
+            }
+
+            // Bald Male omits hair mesh cleanly.
+            AgentAppearanceSpec bald_spec = base_spec;
+            bald_spec.hair_style = 1U;
+            const auto bald_actor = svc->LoadCustomAgentBundle(
+                "MINSK", bald_spec, ActorClipSource::CreationPreview, &*cat);
+            Check(bald_actor.has_value() && bald_actor->decoded_part_count == 9U &&
+                      !bald_actor->creation_hair_slot.has_value(),
+                "LoadCustomAgentBundle omits hair mesh cleanly when NONE hair style is chosen");
+
+            // Female custom agent loads FEMALE.SKL + FEMALE.SKEL cleanly.
+            AgentAppearanceSpec female_spec{};
+            female_spec.gender = AgentGender::Female;
+            female_spec.face_index = 0U;
+            const auto female_actor = svc->LoadCustomAgentBundle(
+                "MINSK", female_spec, ActorClipSource::CreationPreview, &*cat);
+            Check(female_actor.has_value() && female_actor->decoded_part_count == 9U,
+                "LoadCustomAgentBundle assembles Female custom agent from FEMALE.SKL");
+        }
+    }
+
+    std::filesystem::remove_all(root, fs_err);
+}
+
+void RunBriefingWeaponsDbAndNamedCueTests(const std::int64_t nonce)
+{
+    using namespace omega::content;
+
+    auto make_strings_dat =
+        [](const std::initializer_list<std::pair<std::string_view, std::string_view>> entries) {
+            std::vector<std::byte> out;
+            AppendU32(out, static_cast<std::uint32_t>(entries.size()));
+            for (const auto& [key, val] : entries)
+            {
+                const std::size_t key_start = out.size();
+                out.resize(key_start + 16U, std::byte{0});
+                WriteText(out, key_start, key);
+                const auto span = static_cast<std::uint32_t>(val.size() + 1U);
+                AppendU32(out, span);
+                AppendText(out, val);
+                out.push_back(std::byte{0});
+                while ((out.size() % 4U) != 0U)
+                    out.push_back(std::byte{0});
+            }
+            return out;
+        };
+
+    struct SynthWdbSpec
+    {
+        std::string_view model_skl;
+        std::string_view fire_cue;
+        std::string_view reload_cue;
+        std::uint32_t category = 2U;
+        std::uint32_t damage = 40U;
+        std::uint32_t effective_range = 120U;
+        std::uint32_t max_range = 200U;
+        float fire_rate_param = 1.0F;
+        float reload_seconds = 3.0F;
+        std::uint32_t magazine_capacity = 30U;
+        std::uint32_t reserve_magazines = 3U;
+        std::string_view name_key;
+    };
+
+    auto make_wdb = [](const std::vector<SynthWdbSpec>& recs, const std::uint32_t version = 4U) {
+        std::vector<std::byte> out(16U + recs.size() * 320U, std::byte{0});
+        WriteU32(out, 0U, version);
+        WriteU32(out, 4U, static_cast<std::uint32_t>(recs.size()));
+        WriteU32(out, 8U, 0U);
+        WriteU32(out, 12U, 0U);
+        for (std::size_t i = 0U; i < recs.size(); ++i)
+        {
+            const std::size_t base = 16U + i * 320U;
+            WriteText(out, base + 0U, recs[i].model_skl);
+            WriteText(out, base + 16U, recs[i].fire_cue);
+            WriteText(out, base + 32U, recs[i].reload_cue);
+            WriteU32(out, base + 48U, recs[i].category);
+            WriteU32(out, base + 52U, recs[i].damage);
+            WriteU32(out, base + 56U, recs[i].effective_range);
+            WriteU32(out, base + 60U, recs[i].max_range);
+            WriteF32(out, base + 80U, recs[i].fire_rate_param);
+            WriteF32(out, base + 84U, recs[i].reload_seconds);
+            WriteU32(out, base + 112U, recs[i].magazine_capacity);
+            WriteU32(out, base + 116U, recs[i].reserve_magazines);
+            WriteText(out, base + 128U, recs[i].name_key);
+        }
+        return out;
+    };
+
+    // 1. Pure ParseWeaponsDatabase unit checks & rejections.
+    const std::vector<SynthWdbSpec> wdb_specs{
+        {"s_carbine.skl", "G_SYNTH_RIFLE", "G_SYNTH_RELOAD", 2U, 45U, 150U, 220U, 1.0F, 2.5F, 30U, 3U, "Synth_Carbine"},
+        {"s_pistol.skl", "G_SYNTH_PISTOL", "G_HGUN_RELOAD", 3U, 25U, 70U, 130U, 0.0F, 3.5F, 12U, 10U, "Synth_Sidearm"},
+        {"s_smg.skl", "G_SYNTH_SMG", "G_HGUN_RELOAD", 5U, 20U, 100U, 150U, 0.2F, 3.0F, 32U, 5U, "Synth_SMG"},
+        {"s_sniper.skl", "G_SYNTH_SNIPER", "G_SYNTH_RELOAD", 2U, 120U, 170U, 250U, 2.0F, 4.0F, 8U, 3U, "Synth_Marksman"},
+        {"s_gadget.skl", "G_SYNTH_TOSS", "G_SYNTH_BOUNCE", 8U, 32U, 80U, 120U, 0.1F, 5.0F, 1U, 5U, "Synth_Device"},
+    };
+    const auto wdb_bytes = make_wdb(wdb_specs);
+    const auto parsed_wdb = ParseWeaponsDatabase(wdb_bytes);
+    Check(parsed_wdb.has_value() && parsed_wdb->size() == 5U,
+        "ParseWeaponsDatabase decodes valid 320-byte WEAPONS.WDB records");
+    if (parsed_wdb && parsed_wdb->size() == 5U)
+    {
+        Check((*parsed_wdb)[0].record_index == 0U &&
+                  (*parsed_wdb)[0].model_skl == "s_carbine.skl" &&
+                  (*parsed_wdb)[0].fire_sound_cue == "G_SYNTH_RIFLE" &&
+                  (*parsed_wdb)[0].reload_sound_cue == "G_SYNTH_RELOAD" &&
+                  (*parsed_wdb)[0].display_name == "Synth Carbine" &&
+                  (*parsed_wdb)[0].damage == 45U && (*parsed_wdb)[0].magazine_capacity == 30U &&
+                  (*parsed_wdb)[0].archetype == WeaponMeshArchetype::Carbine &&
+                  !(*parsed_wdb)[0].is_sidearm,
+            "ParseWeaponsDatabase decodes carbine fields and formats underscore display name");
+        Check((*parsed_wdb)[1].is_sidearm &&
+                  (*parsed_wdb)[1].archetype == WeaponMeshArchetype::Sidearm &&
+                  (*parsed_wdb)[2].archetype == WeaponMeshArchetype::Smg &&
+                  (*parsed_wdb)[3].archetype == WeaponMeshArchetype::Marksman &&
+                  (*parsed_wdb)[4].archetype == WeaponMeshArchetype::Gadget,
+            "ParseWeaponsDatabase classifies Sidearm, Smg, Marksman, and Gadget archetypes");
+    }
+
+    const auto empty_wdb = make_wdb({});
+    Check(ParseWeaponsDatabase(empty_wdb).has_value() && ParseWeaponsDatabase(empty_wdb)->empty(),
+        "ParseWeaponsDatabase accepts valid empty 16-byte WDB header");
+
+    const std::vector<std::byte> short_header(12U, std::byte{0});
+    Check(!ParseWeaponsDatabase(short_header).has_value() &&
+              ParseWeaponsDatabase(short_header).error().code == omega::asset::DecodeErrorCode::Truncated,
+        "ParseWeaponsDatabase rejects truncated header");
+
+    const auto bad_ver_wdb = make_wdb({wdb_specs[0]}, 3U);
+    Check(!ParseWeaponsDatabase(bad_ver_wdb).has_value() &&
+              ParseWeaponsDatabase(bad_ver_wdb).error().code ==
+                  omega::asset::DecodeErrorCode::UnsupportedVariant,
+        "ParseWeaponsDatabase rejects unsupported WDB version");
+
+    std::vector<std::byte> oversized_count_wdb(16U, std::byte{0});
+    WriteU32(oversized_count_wdb, 0U, 4U);
+    WriteU32(oversized_count_wdb, 4U, 1025U);
+    Check(!ParseWeaponsDatabase(oversized_count_wdb).has_value() &&
+              ParseWeaponsDatabase(oversized_count_wdb).error().code ==
+                  omega::asset::DecodeErrorCode::LimitExceeded,
+        "ParseWeaponsDatabase rejects count exceeding 1024 ceiling");
+
+    std::vector<std::byte> truncated_payload = wdb_bytes;
+    truncated_payload.pop_back();
+    Check(!ParseWeaponsDatabase(truncated_payload).has_value() &&
+              ParseWeaponsDatabase(truncated_payload).error().code ==
+                  omega::asset::DecodeErrorCode::Truncated,
+        "ParseWeaponsDatabase rejects truncated record payload");
+
+    std::vector<std::byte> trailing_payload = wdb_bytes;
+    trailing_payload.push_back(std::byte{0});
+    Check(!ParseWeaponsDatabase(trailing_payload).has_value() &&
+              ParseWeaponsDatabase(trailing_payload).error().code ==
+                  omega::asset::DecodeErrorCode::Malformed,
+        "ParseWeaponsDatabase rejects trailing bytes after counted records");
+
+    std::vector<std::byte> nan_float_wdb = make_wdb({wdb_specs[0]});
+    WriteU32(nan_float_wdb, 16U + 80U, 0x7FC00000U);
+    Check(!ParseWeaponsDatabase(nan_float_wdb).has_value() &&
+              ParseWeaponsDatabase(nan_float_wdb).error().code ==
+                  omega::asset::DecodeErrorCode::Malformed,
+        "ParseWeaponsDatabase rejects non-finite float fields");
+
+    // 2. Service-level LoadLevelBriefingMetadata, LoadWeaponsDatabase, LoadLevelNamedSoundBankCue.
+    const auto root = std::filesystem::temp_directory_path() /
+        ("openomega-briefing-wdb-cue-" + std::to_string(nonce));
+    std::error_code fs_err;
+    std::filesystem::remove_all(root, fs_err);
+    Check(MakeValidTree(root), "briefing/WDB/cue synthetic root is created");
+
+    // Absent WEAPONS.WDB and absent level STRINGS.DAT return cleanly without error.
+    {
+        auto empty_svc = GameDataService::Open({.root = root});
+        Check(empty_svc.has_value(), "absent WDB/briefing service opens");
+        if (empty_svc)
+        {
+            const auto absent_wdb = empty_svc->LoadWeaponsDatabase();
+            Check(absent_wdb.has_value() && absent_wdb->empty(),
+                "LoadWeaponsDatabase returns empty vector cleanly when WEAPONS.WDB is absent");
+            const auto absent_brief = empty_svc->LoadLevelBriefingMetadata("ABSENTLVL");
+            Check(absent_brief.has_value() && !absent_brief->from_strings_dat &&
+                      absent_brief->level_code == "ABSENTLVL" &&
+                      absent_brief->briefing_text.empty(),
+                "LoadLevelBriefingMetadata returns from_strings_dat == false cleanly when absent");
+        }
+    }
+
+    // Build synthetic SBlk v3 sound banks for LoadLevelNamedSoundBankCue.
+    auto make_adpcm_blocks = [](const std::size_t count, const std::uint8_t nibble_pair) {
+        std::vector<std::byte> out;
+        out.reserve(count * 16U);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            out.push_back(static_cast<std::byte>(0x13U));
+            out.push_back(static_cast<std::byte>(i + 1U == count ? 0x01U : 0x00U));
+            for (std::size_t k = 2U; k < 16U; ++k)
+                out.push_back(static_cast<std::byte>(nibble_pair));
+        }
+        return out;
+    };
+    struct NamedCueFixture
+    {
+        std::string_view name;
+        std::vector<std::byte> adpcm;
+    };
+    auto make_sblk_bnk = [](const std::vector<NamedCueFixture>& cues) {
+        std::vector<std::byte> payload;
+        std::vector<std::uint32_t> adpcm_offs;
+        for (const auto& cue : cues)
+        {
+            adpcm_offs.push_back(static_cast<std::uint32_t>(payload.size()));
+            payload.insert(payload.end(), cue.adpcm.begin(), cue.adpcm.end());
+        }
+        std::vector<std::byte> sblk(0x40U, std::byte{0});
+        WriteText(sblk, 0U, "SBlk");
+        WriteU32(sblk, 4U, 3U);
+        WriteU32(sblk, 8U, 0x40U);
+        WriteU16(sblk, 0x16U, static_cast<std::uint16_t>(cues.size()));
+        const auto sound_table_off = static_cast<std::uint32_t>(sblk.size());
+        sblk.resize(sblk.size() + cues.size() * 12U, std::byte{0});
+        const auto grain_table_off = static_cast<std::uint32_t>(sblk.size());
+        std::vector<std::byte> grain_bytes;
+        std::vector<std::byte> tone_bytes;
+        for (std::size_t i = 0U; i < cues.size(); ++i)
+        {
+            const std::size_t snd_pos = sound_table_off + i * 12U;
+            const auto g_off = static_cast<std::uint32_t>(grain_bytes.size());
+            const auto t_rel = static_cast<std::uint32_t>(tone_bytes.size());
+            const std::size_t tbase = tone_bytes.size();
+            tone_bytes.resize(tbase + 24U, std::byte{0});
+            WriteU32(tone_bytes, tbase + 16U, adpcm_offs[i]);
+            AppendU32(grain_bytes, (1U << 24U) | (t_rel & 0x00FFFFFFU));
+            AppendU32(grain_bytes, 0U);
+            WriteU32(sblk, snd_pos + 4U, 1U);
+            WriteU32(sblk, snd_pos + 8U, g_off);
+        }
+        sblk.insert(sblk.end(), grain_bytes.begin(), grain_bytes.end());
+        const auto samp_table_off = static_cast<std::uint32_t>(sblk.size());
+        sblk.insert(sblk.end(), tone_bytes.begin(), tone_bytes.end());
+        const auto name_tbl_off = static_cast<std::uint32_t>(sblk.size());
+        AppendU32(sblk, 0U);
+        AppendU32(sblk, 0U);
+        AppendU32(sblk, 16U);
+        AppendU32(sblk, 0U);
+        for (std::size_t i = 0U; i < cues.size(); ++i)
+        {
+            const std::size_t rec = sblk.size();
+            sblk.resize(rec + 20U, std::byte{0});
+            WriteText(sblk, rec, cues[i].name.substr(0U, 16U));
+            WriteU32(sblk, rec + 16U, static_cast<std::uint32_t>(i));
+        }
+        const auto name_tbl_end = static_cast<std::uint32_t>(sblk.size());
+        WriteU32(sblk, 0x1CU, sound_table_off);
+        WriteU32(sblk, 0x20U, grain_table_off);
+        WriteU32(sblk, 0x34U, samp_table_off);
+        WriteU32(sblk, 0x38U, name_tbl_off);
+        WriteU32(sblk, 0x3CU, name_tbl_end);
+
+        std::vector<std::byte> out;
+        const auto table_bytes = static_cast<std::uint32_t>(sblk.size());
+        const auto payload_bytes = static_cast<std::uint32_t>(payload.size());
+        AppendU32(out, 3U);
+        AppendU32(out, 2U);
+        AppendU32(out, 24U);
+        AppendU32(out, table_bytes);
+        AppendU32(out, 24U + table_bytes);
+        AppendU32(out, payload_bytes);
+        out.insert(out.end(), sblk.begin(), sblk.end());
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+
+    const std::string raw_briefing =
+        std::string("Briefing") + static_cast<char>(0x97) + "Field team" +
+        static_cast<char>(0x92) + "s objective.\r\nHold position.";
+    const auto level_strings = make_strings_dat({
+        {"level_name", "Synthetic Station Alpha"},
+        {"level_techname1", "Northern Sector:"},
+        {"level_techname2", "Station Alpha"},
+        {"level_briefing", raw_briefing},
+    });
+    const auto common_strings = make_strings_dat({
+        {"Synth_Carbine", "MK-IV Carbine"},
+    });
+    const auto weps_bnk = make_sblk_bnk({
+        {.name = "G_SYNTH_RIFLE", .adpcm = make_adpcm_blocks(7U, 0x5CU)},
+        {.name = "G_SYNTH_PISTOL", .adpcm = make_adpcm_blocks(9U, 0x4AU)},
+        {.name = "G_SYNTH_RELOAD", .adpcm = make_adpcm_blocks(13U, 0x3BU)},
+    });
+    const auto vox_bnk = make_sblk_bnk({
+        {.name = "V_SYNTH_VOICE", .adpcm = make_adpcm_blocks(11U, 0x66U)},
+        {.name = "G_SYNTH_SHADOW", .adpcm = make_adpcm_blocks(8U, 0x55U)},
+    });
+
+    std::filesystem::create_directories(root / "GAMEDATA" / "TESTLVL", fs_err);
+    std::filesystem::create_directories(root / "GAMEDATA" / "COMMON", fs_err);
+    const bool wrote =
+        WriteBytes(root / "GAMEDATA" / "TESTLVL" / "STRINGS.DAT", level_strings) &&
+        WriteBytes(root / "GAMEDATA" / "TESTLVL" / "WEPS.BNK", weps_bnk) &&
+        WriteBytes(root / "GAMEDATA" / "TESTLVL" / "VOX.BNK", vox_bnk) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "WEAPONS.WDB", wdb_bytes) &&
+        WriteBytes(root / "GAMEDATA" / "COMMON" / "STRINGS.DAT", common_strings);
+    Check(wrote, "briefing, WDB, and SBlk v3 WEPS.BNK fixtures are written");
+
+    auto svc = GameDataService::Open({.root = root});
+    Check(svc.has_value(), "populated briefing/WDB/cue service opens");
+    if (svc)
+    {
+        const auto brief = svc->LoadLevelBriefingMetadata("testlvl");
+        Check(brief.has_value() && brief->from_strings_dat &&
+                  brief->level_code == "TESTLVL" &&
+                  brief->level_name == "Synthetic Station Alpha" &&
+                  brief->location_line == "Northern Sector:" &&
+                  brief->sublocation_line == "Station Alpha" &&
+                  brief->briefing_text == "Briefing-Field team's objective.\nHold position.",
+            "LoadLevelBriefingMetadata decodes level STRINGS.DAT and sanitizes CP1252 bytes");
+
+        CheckError(svc->LoadLevelBriefingMetadata("bad/level"),
+            GameDataErrorCode::InvalidLevelCode,
+            "LoadLevelBriefingMetadata rejects invalid level codes");
+
+        const auto loaded_wdb = svc->LoadWeaponsDatabase();
+        Check(loaded_wdb.has_value() && loaded_wdb->size() == 5U &&
+                  (*loaded_wdb)[0].display_name == "MK-IV Carbine" &&
+                  (*loaded_wdb)[1].display_name == "Synth Sidearm",
+            "LoadWeaponsDatabase enriches display_name from COMMON/STRINGS.DAT with clean fallback");
+
+        const auto pistol_cue = svc->LoadLevelNamedSoundBankCue("TESTLVL", "g_synth_pistol");
+        Check(pistol_cue.has_value() && pistol_cue->has_value() &&
+                  (*pistol_cue)->samples.size() == 9U * 28U,
+            "LoadLevelNamedSoundBankCue decodes exact case-insensitive weapon fire cue from WEPS.BNK");
+
+        const auto reload_cue = svc->LoadLevelNamedSoundBankCue("TESTLVL", "G_SYNTH_RELOAD");
+        Check(reload_cue.has_value() && reload_cue->has_value() &&
+                  (*reload_cue)->samples.size() == 13U * 28U,
+            "LoadLevelNamedSoundBankCue decodes exact reload cue from WEPS.BNK");
+
+        const auto vox_excluded = svc->LoadLevelNamedSoundBankCue("TESTLVL", "G_SYNTH_SHADOW");
+        Check(vox_excluded.has_value() && !vox_excluded->has_value(),
+            "LoadLevelNamedSoundBankCue excludes VOX.BNK for non-vocal cue names");
+
+        const auto vox_allowed = svc->LoadLevelNamedSoundBankCue("TESTLVL", "V_SYNTH_VOICE");
+        Check(vox_allowed.has_value() && vox_allowed->has_value() &&
+                  (*vox_allowed)->samples.size() == 11U * 28U,
+            "LoadLevelNamedSoundBankCue allows VOX.BNK lookup for V_* vocal cues");
+
+        const auto missing_cue = svc->LoadLevelNamedSoundBankCue("TESTLVL", "G_UNKNOWN_CUE");
+        const auto empty_cue = svc->LoadLevelNamedSoundBankCue("TESTLVL", "");
+        Check(missing_cue.has_value() && !missing_cue->has_value() &&
+                  empty_cue.has_value() && !empty_cue->has_value(),
+            "LoadLevelNamedSoundBankCue returns std::nullopt cleanly on unmatched or empty cue");
+    }
+
+    std::filesystem::remove_all(root, fs_err);
+}
 } // namespace
 
 int GameDataServiceFailureCount()
@@ -7456,6 +8499,9 @@ int GameDataServiceFailureCount()
     RunWave53ExtendedRetailUiScreenTests(nonce);
     RunWave54ExtendedGuiFactoriesTests(nonce);
     RunCombatSoundBankCuesTests(nonce);
+    RunAgentAppearanceHelpersTests();
+    RunAgentCustomizationCatalogAndLoaderTests(nonce);
+    RunBriefingWeaponsDbAndNamedCueTests(nonce);
 
     std::filesystem::remove_all(root, error);
     Check(!error, "synthetic game-data test tree is removed");

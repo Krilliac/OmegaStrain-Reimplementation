@@ -271,6 +271,7 @@ target_include_directories(omega_frontend_triangle_kernel PUBLIC native/include)
 target_compile_features(omega_frontend_triangle_kernel PUBLIC cxx_std_23)
 
 add_library(omega_content STATIC
+    native/src/content/agent_appearance.cpp
     native/src/content/asset_importer.cpp
     native/src/content/asset_reconnaissance.cpp
     native/src/content/game_data_service.cpp

@@ -2,6 +2,7 @@
 
 #include "boot_sequence.h"
 #include "briefing_controls_panel.h"
+#include "create_agent_framing.h"
 #include "front_end.h"
 #include "level_audio_preview.h"
 #include "level_browser_view.h"
@@ -32,6 +33,7 @@
 #include "vanilla_fnt_text_renderer.h"
 #include "waypoint_transition.h"
 
+#include "omega/content/agent_appearance.h"
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/game_data_service.h"
 #include "omega/content/model_member_source.h"
@@ -789,6 +791,14 @@ public:
     {
         return active_agent_variant_index_;
     }
+    [[nodiscard]] const content::AgentAppearanceSpec& active_agent_appearance() const noexcept
+    {
+        return active_agent_appearance_;
+    }
+    [[nodiscard]] bool custom_agent_appearance_active() const noexcept
+    {
+        return custom_agent_appearance_active_;
+    }
     [[nodiscard]] bool ApplyPlayerAgentVariantLive(
         std::uint32_t variant_index) noexcept;
     [[nodiscard]] bool flashlight_enabled() const noexcept
@@ -961,6 +971,8 @@ public:
         std::optional<asset::Matrix4x4IR> hand_grip_transform{};
         // Menu edits can change the selected variant before replacing live geometry.
         std::optional<std::uint32_t> player_variant;
+        std::optional<content::AgentAppearanceSpec> player_appearance{};
+        bool player_custom_appearance = false;
         ActorUpperBounds upper_body_bounds{};
         mounted_draw::BatchBounds pose_bounds{};
         bool active_clip_is_crouch = false;
@@ -1902,6 +1914,8 @@ private:
             runtime::AudioClipHandle npc_hit_clip{};
             std::string primary_fire_cue_name{};
             std::string sidearm_fire_cue_name{};
+            std::string primary_weapon_display_name{};
+            std::string sidearm_weapon_display_name{};
             float footstep_cooldown_seconds = 0.0F;
             bool footstep_left_next = false;
             std::uint32_t footsteps_played = 0U;
@@ -2223,6 +2237,8 @@ private:
         runtime::RenderMeshHandle backdrop_mesh{};
         UploadedIsoActorGpu actor_gpu{};
         std::uint32_t loaded_variant = 0xFFFFFFFFU;
+        content::AgentAppearanceSpec loaded_appearance{};
+        bool loaded_custom_appearance = false;
         asset::Matrix4x4IR preview_projection = asset::kIdentityMatrix4x4IR;
         float yaw_radians = 3.14159265F - 0.25F;
         float anim_time = 0.0F;
@@ -2232,8 +2248,13 @@ private:
         int pill_rendered_hover_half = -1;
         runtime::RenderTextureHandle pill_texture{};
         std::uint32_t pill_variant = 0xFFFFFFFFU;
+        std::string pill_last_label{};
         bool pill_high_contrast = false;
         std::vector<std::uint8_t> pill_pixels{};
+        content::AgentCameraZone current_camera_zone = content::AgentCameraZone::FullBody;
+        float current_cam_distance = CreateAgentFraming::kDistance;
+        float current_cam_eye_z = CreateAgentFraming::kEyeHeight;
+        bool cam_framing_initialized = false;
         runtime::RenderDrawList border_draw_list{};
         runtime::RenderMeshDrawList mesh_draw_list{};
     };
@@ -2475,7 +2496,9 @@ private:
         const asset::CookedAssetPackage* cooked_package = nullptr,
         const asset::LevelContentIR* level_content = nullptr,
         bool preview_audio = false, bool visual_only = false,
-        std::uint32_t agent_variant_index = 0U);
+        std::uint32_t agent_variant_index = 0U,
+        const content::AgentAppearanceSpec* custom_agent_appearance = nullptr,
+        const content::AgentCustomizationCatalog* cached_agent_catalog = nullptr);
     // [game/main/render thread] Replaces the untextured .COL scene with the textured one
     // when the adopted level has textured batches. False (and nothing published) when it
     // does not or when any step fails; failure leaves no uploaded handle behind.
@@ -2487,7 +2510,9 @@ private:
         runtime::LogService* log,
         const asset::CookedAssetPackage* cooked_package = nullptr,
         bool preview_audio = false,
-        std::uint32_t agent_variant_index = 0U);
+        std::uint32_t agent_variant_index = 0U,
+        const content::AgentAppearanceSpec* custom_agent_appearance = nullptr,
+        const content::AgentCustomizationCatalog* cached_agent_catalog = nullptr);
 
     struct SandboxFollowCameraRig
     {
@@ -2588,7 +2613,11 @@ private:
     // live BriefingRoomSession scene roster to mounted GameDataService level
     // codes (keeping DefaultProjectBriefingScenes intact when empty) and
     // selection sync to the active level code.
+    [[nodiscard]] std::string_view RetailFrontEndBundleMissionTitle(
+        std::string_view code) const noexcept;
     [[nodiscard]] std::string_view MountedMissionTitle(std::string_view code) const noexcept;
+    [[nodiscard]] std::vector<std::string> FormatMissionBriefingLinesForCode(
+        std::string_view code, std::size_t max_columns, std::size_t max_lines) const;
     void SyncBriefingRoomToMountedLevels(
         std::span<const std::string> level_codes,
         std::string_view active_level_code) noexcept;
@@ -2707,6 +2736,29 @@ private:
     void ClearMovieSubtitles() noexcept;
     void ReleaseNonSandboxHudStrip(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt) noexcept;
+    // [game/main thread; no concurrent use] Lazy FRONTEND modular agent customization
+    // discovery, custom bundle resolution, and save-slot appearance sidecar persistence.
+    [[nodiscard]] const content::AgentCustomizationCatalog*
+    EnsureAgentCustomizationCatalog() noexcept;
+    [[nodiscard]] const std::vector<content::LoadedWeaponDatabaseEntry>*
+    EnsureWeaponsDatabase(const content::GameDataService* game_data) noexcept;
+    [[nodiscard]] content::AgentAppearanceSpec EffectiveCustomAgentAppearance(
+        std::uint32_t packed_variant) const noexcept;
+    [[nodiscard]] bool ShouldUseCustomAgentAppearance(
+        std::uint32_t packed_variant) noexcept;
+    [[nodiscard]] std::expected<content::LoadedSkinnedActorBundle, content::GameDataError>
+    LoadPlayerAgentBundle(std::string_view level_code,
+        content::ActorClipSource clip_source,
+        std::optional<std::uint32_t> variant_override = std::nullopt) noexcept;
+    void CommitCustomAgentAppearance(const content::AgentAppearanceSpec& spec) noexcept;
+    [[nodiscard]] bool StepFocusedOrFallbackAgentTrait(
+        std::string_view preferred_control,
+        std::string_view fallback_control,
+        int direction) noexcept;
+    void PersistSlotCustomAppearance(std::uint8_t slot_index) noexcept;
+    [[nodiscard]] std::optional<content::AgentAppearanceSpec>
+    LoadSlotCustomAppearance(std::uint8_t slot_index) const noexcept;
+    void EraseSlotCustomAppearance(std::uint8_t slot_index) noexcept;
     void UpdateCreateAgentTurntable(
         float dt_seconds, float manual_yaw_delta = 0.0F) noexcept;
     void ReleaseCreateAgentTurntable() noexcept;
@@ -3046,6 +3098,14 @@ private:
     runtime::GraphicsSettings graphics_settings_{};
     std::uint32_t active_agent_variant_index_ = 0U;
     std::optional<std::uint32_t> variant_before_new_agent_;
+    std::optional<content::AgentCustomizationCatalog> cached_agent_catalog_{};
+    content::AgentAppearanceSpec active_agent_appearance_{};
+    bool custom_agent_appearance_active_ = false;
+    std::optional<content::AgentAppearanceSpec> appearance_before_new_agent_{};
+    bool custom_appearance_before_new_agent_ = false;
+    std::uint32_t agent_randomize_seed_ = 0x5F0A17C3U;
+    std::string create_agent_focused_control_{};
+    std::optional<std::vector<content::LoadedWeaponDatabaseEntry>> cached_weapons_db_{};
     AgentNameEditor creation_name_{};
     CreationStart creation_start_ = CreationStart::Closed;
     bool PublishCreationStart(CreationStart start) noexcept;
