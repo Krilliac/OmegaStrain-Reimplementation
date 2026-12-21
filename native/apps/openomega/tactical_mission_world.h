@@ -287,6 +287,12 @@ struct MissionNpcEntry final
 
 using MissionNpcState = MissionNpcEntry;
 
+struct MissionWaypoint final
+{
+    asset::Float3IR position{};
+    std::optional<float> npc_top_z;
+};
+
 struct MissionTriggerEntry final
 {
     std::uint32_t objective_id = 0U;
@@ -1923,7 +1929,7 @@ public:
         return highest;
     }
 
-    [[nodiscard]] std::optional<asset::Float3IR> active_objective_target() const noexcept
+    [[nodiscard]] std::optional<MissionWaypoint> active_objective_waypoint() const noexcept
     {
         if (mission_graph_.has_value())
         {
@@ -1936,7 +1942,7 @@ public:
                     continue;
                 const auto state = mission_graph_->StateOf(trigger.objective_id);
                 if (state.has_value() && *state == gameplay::MissionObjectiveState::Active)
-                    return ToFloat3(trigger.center);
+                    return MissionWaypoint{ToFloat3(trigger.center), std::nullopt};
             }
 
             if (const auto neutralize_state =
@@ -1944,17 +1950,24 @@ public:
                 neutralize_state.has_value() &&
                 *neutralize_state == gameplay::MissionObjectiveState::Active)
             {
-                return NearestAliveNpcPosition();
+                return NearestAliveNpcWaypoint();
             }
         }
 
         for (const MissionTriggerEntry& trigger : triggers_)
         {
             if (!trigger.triggered && IsFiniteArray3(trigger.center))
-                return ToFloat3(trigger.center);
+                return MissionWaypoint{ToFloat3(trigger.center), std::nullopt};
         }
 
-        return NearestAliveNpcPosition();
+        return NearestAliveNpcWaypoint();
+    }
+
+    [[nodiscard]] std::optional<asset::Float3IR> active_objective_target() const noexcept
+    {
+        if (const auto waypoint = active_objective_waypoint())
+            return waypoint->position;
+        return std::nullopt;
     }
 
     [[nodiscard]] std::string_view active_objective_stage_label() const noexcept
@@ -4250,9 +4263,9 @@ private:
         return hit.has_value();
     }
 
-    [[nodiscard]] std::optional<asset::Float3IR> NearestAliveNpcPosition() const noexcept
+    [[nodiscard]] std::optional<MissionWaypoint> NearestAliveNpcWaypoint() const noexcept
     {
-        std::optional<asset::Float3IR> best;
+        std::optional<MissionWaypoint> best;
         double best_dist_sq = std::numeric_limits<double>::infinity();
         const asset::Float3IR ref_pos =
             IsFiniteFloat3(last_player_position_) ? last_player_position_ : asset::Float3IR{};
@@ -4264,7 +4277,8 @@ private:
             if (std::isfinite(d2) && (!best.has_value() || d2 < best_dist_sq))
             {
                 best_dist_sq = d2;
-                best = npc.character.position;
+                best = MissionWaypoint{npc.character.position,
+                    npc.upper_cap_centre_z() + kMissionPlayerColliderRadius};
             }
         }
         return best;

@@ -6143,7 +6143,8 @@ struct HeldWeaponDrawBinding final
 
 // Use the actual submitted actor transform, including the mounted Z-up bridge.
 [[nodiscard]] float ClearPlayerFromWaypoint(const asset::Matrix4x4IR& clip,
-    const OmegaApp::ActorUpperBounds& upper, const float x, const float y) noexcept
+    const OmegaApp::ActorUpperBounds& upper, const float x, const float y,
+    const bool npc_target) noexcept
 {
     const auto& m = clip.row_major;
     float left = static_cast<float>(kEnhancedHudWidth);
@@ -6172,7 +6173,8 @@ struct HeldWeaponDrawBinding final
             }
         }
     }
-    return enhanced_tactical_hud_detail::WaypointYAbovePlayer(x, y, left, top, right, bottom);
+    return enhanced_tactical_hud_detail::WaypointYAbovePlayer(
+        x, y, left, top, right, bottom, npc_target);
 }
 
 [[nodiscard]] bool ProjectWorldPointToHud640x448Clamped(
@@ -6181,7 +6183,10 @@ struct HeldWeaponDrawBinding final
     const bool apply_zup_orient,
     float& out_x,
     float& out_y,
-    bool& out_clamped) noexcept
+    bool& out_clamped,
+    const std::optional<float> npc_top_z,
+    float& out_npc_y,
+    float& out_release) noexcept
 {
     if (!std::isfinite(world_pos.x) || !std::isfinite(world_pos.y) ||
         !std::isfinite(world_pos.z))
@@ -6218,6 +6223,26 @@ struct HeldWeaponDrawBinding final
         const float ndc_z = cz / cw;
         const float sx = (ndc_x * 0.5F + 0.5F) * static_cast<float>(kEnhancedHudWidth);
         const float sy = (0.5F - ndc_y * 0.5F) * static_cast<float>(kEnhancedHudHeight);
+        if (npc_top_z && ndc_z >= 0.0F && std::isfinite(sx) && std::isfinite(sy))
+        {
+            // Project the top with the same camera even when the torso has
+            // reached the HUD border. The direction cue keeps the raw anchor.
+            const float dz = *npc_top_z - world_pos.z;
+            const float top_w = cw + m[14U] * dz;
+            if (std::isfinite(top_w) && top_w > 1.0e-4F)
+            {
+                const float top_y = (1.0F - (cy + m[6U] * dz) / top_w) * kCenterY;
+                // Release sideways as the guard exits. A vertical release
+                // would drag the pill across the reticle and the player.
+                // Return to the bottom cue once even the head is off screen.
+                if (top_y < static_cast<float>(kEnhancedHudHeight))
+                {
+                    out_npc_y = top_y;
+                    out_release = 0.5F * std::max({0.0F, -sx,
+                        sx - static_cast<float>(kEnhancedHudWidth)});
+                }
+            }
+        }
         if (std::isfinite(sx) && std::isfinite(sy) &&
             ndc_z >= 0.0F &&
             sx >= kMinX && sx <= kMaxX && sy >= kMinY && sy <= kMaxY)
@@ -39820,10 +39845,11 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     static_cast<std::uint32_t>(rt.mission_world->completed_bonus_objective_count());
                 data.bonus_total =
                     static_cast<std::uint32_t>(rt.mission_world->total_bonus_objective_count());
-                if (const auto target = rt.mission_world->active_objective_target())
+                if (const auto waypoint = rt.mission_world->active_objective_waypoint())
                 {
-                    const float dx = target->x - px;
-                    const float dy = target->y - py;
+                    const auto& target = waypoint->position;
+                    const float dx = target.x - px;
+                    const float dy = target.y - py;
                     const float dist = std::hypot(dx, dy);
                     const float forward_dot = dx * sin_y + dy * cos_y;
                     const float right_dot = dx * cos_y - dy * sin_y;
@@ -39839,24 +39865,37 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     data.objective_bearing_radians =
                         normalize_angle(std::atan2(dx, dy) - player_yaw);
                     const asset::Float3IR marker_world{
-                        .x = target->x,
-                        .y = target->y,
-                        .z = target->z + 1.4F,
+                        .x = target.x,
+                        .y = target.y,
+                        .z = target.z + 1.4F,
                     };
+                    float npc_top_y = std::numeric_limits<float>::quiet_NaN();
+                    float release = 0.0F;
                     if (ProjectWorldPointToHud640x448Clamped(
                             diagnostic_scene_presentation_->camera, marker_world,
                             /*apply_zup_orient=*/true,
                             data.projected_objective_x, data.projected_objective_y,
-                            data.projected_objective_clamped))
+                            data.projected_objective_clamped,
+                            data.vanilla_style ? std::nullopt : waypoint->npc_top_z,
+                            npc_top_y, release))
                     {
                         data.has_projected_objective = true;
                         const auto& player_clip = diagnostic_scene_presentation_->local_player_clip;
-                        // Resolve before hashing. Edge arrows retain their original bearing.
-                        if (!data.projected_objective_clamped && !data.vanilla_style && player_clip)
+                        const bool npc_target = std::isfinite(npc_top_y);
+                        if (!data.vanilla_style && (npc_target || !data.projected_objective_clamped))
                         {
-                            data.projected_objective_y = ClearPlayerFromWaypoint(*player_clip,
-                                rt.iso_actor_gpu.upper_body_bounds, data.projected_objective_x,
-                                data.projected_objective_y);
+                            const float raw_y = data.projected_objective_y;
+                            float y = enhanced_tactical_hud_detail::WaypointYAboveActor(
+                                raw_y, npc_top_y);
+                            if (player_clip)
+                                y = ClearPlayerFromWaypoint(*player_clip,
+                                    rt.iso_actor_gpu.upper_body_bounds, data.projected_objective_x,
+                                    y, npc_target);
+                            // Keep the chevron at the true edge intersection. Release
+                            // the label gradually as the actor leaves the viewport.
+                            if (data.projected_objective_clamped)
+                                data.objective_edge_y = raw_y;
+                            data.projected_objective_y = std::min(raw_y, y + release);
                         }
                     }
                 }
@@ -40353,6 +40392,8 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                 : 0.0F;
             mix(static_cast<std::uint64_t>(px_clamped * 2.0F + 0.5F));
             mix(static_cast<std::uint64_t>(py_clamped * 2.0F + 0.5F));
+            if (data.objective_edge_y)
+                mix(static_cast<std::uint64_t>(*data.objective_edge_y * 2.0F + 0.5F));
         }
         if (data.target_locked)
         {

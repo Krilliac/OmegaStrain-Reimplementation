@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -99,6 +100,7 @@ struct EnhancedTacticalHudData
     bool projected_objective_clamped = false;
     float projected_objective_x = 0.0F;
     float projected_objective_y = 0.0F;
+    std::optional<float> objective_edge_y{};
     bool vanilla_style = false;
     VanillaBitmapFontView vanilla_font{};
     std::span<const std::uint8_t> disc_composed_rgba8{};
@@ -112,18 +114,31 @@ struct EnhancedTacticalHudData
 
 namespace enhanced_tactical_hud_detail
 {
-// Leave space for the 24-pixel lower extent of the distance label and
-// a small gap above the silhouette. Ease the displacement out at the sides
-// so panning across a shoulder does not snap the marker up a full head.
+// The label ends 24 HUD pixels below the diamond. Leave a further
+// seven pixels above the silhouette and stay below the top banner.
+[[nodiscard]] inline float WaypointYAboveActor(float y, float top) noexcept
+{
+    if (!std::isfinite(top))
+        return y;
+    return std::min(y, std::max(62.0F, top - 31.0F));
+}
+
 [[nodiscard]] inline float WaypointYAbovePlayer(const float x, const float y,
-    const float left, const float top, const float right, const float bottom) noexcept
+    const float left, const float top, const float right, const float bottom,
+    const bool npc_target = false) noexcept
 {
     if (right <= left || bottom <= top || bottom <= 0.0F || top >= kEnhancedHudHeight)
         return y;
     const float clearance = std::max({left - x, x - right, y - bottom});
+    const float raised = WaypointYAboveActor(y, top);
+    if (npc_target)
+    {
+        // A nearby guard can cross the shoulder in one camera step. Bound
+        // the vertical release by horizontal travel, independent of depth.
+        return std::min(y, raised + 0.5F * std::max(0.0F, clearance - 22.0F));
+    }
     const float weight = std::clamp((42.0F - clearance) / 20.0F, 0.0F, 1.0F);
-    const float raised = std::max(62.0F, top - 31.0F);
-    return y - weight * std::max(0.0F, y - raised);
+    return y - weight * (y - raised);
 }
 
 [[nodiscard]] constexpr EnhancedHudWeaponSilhouette ResolveWeaponSilhouette(
@@ -1347,8 +1362,10 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         // Directional edge-clamp chevron when the objective projects outside the viewport.
         if (data.projected_objective_clamped)
         {
+            const float edge_y = data.objective_edge_y && std::isfinite(*data.objective_edge_y)
+                ? std::clamp(*data.objective_edge_y, 58.0F, 304.0F) : oy;
             float dx = ox - static_cast<float>(width) * 0.5F;
-            float dy = oy - static_cast<float>(height) * 0.5F;
+            float dy = edge_y - static_cast<float>(height) * 0.5F;
             const float len = std::hypot(dx, dy);
             if (len > 1.0e-3F)
             {
@@ -1363,9 +1380,9 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             const float px = -dy;
             const float py = dx;
             const float tip_x = ox + dx * 15.0F;
-            const float tip_y = oy + dy * 15.0F;
+            const float tip_y = edge_y + dy * 15.0F;
             const float base_x = ox + dx * 10.2F;
-            const float base_y = oy + dy * 10.2F;
+            const float base_y = edge_y + dy * 10.2F;
             DrawFilledTriangleAa(s, tip_x, tip_y,
                 base_x + px * 4.0F, base_y + py * 4.0F,
                 base_x - px * 4.0F, base_y - py * 4.0F, amber_core);

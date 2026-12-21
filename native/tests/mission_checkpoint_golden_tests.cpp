@@ -712,6 +712,12 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
         "fresh mission starts Hidden with zero defeated NPCs and zero collected pickups");
 
     const auto phase1_target = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase1_target && marker->position == *phase1_target &&
+                  !marker->npc_top_z,
+            "trigger waypoint has no actor clearance");
+    }
     Check(phase1_target.has_value() && std::fabs(phase1_target->x - 10.0F) <= 1.0e-3F &&
               std::fabs(phase1_target->y - 12.0F) <= 1.0e-3F,
         "Phase 1 active_objective_target points to un-fired Infiltrate zone");
@@ -723,6 +729,13 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
         "reaching Infiltrate advances to Neutralize elimination phase");
 
     const auto phase2_target_initial = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase2_target_initial && marker->position == *phase2_target_initial &&
+                  marker->npc_top_z == world.npcs()[0].upper_cap_centre_z() +
+                      kMissionPlayerColliderRadius,
+            "waypoint height belongs to the currently selected guard");
+    }
     Check(phase2_target_initial.has_value() &&
               std::fabs(phase2_target_initial->x - world.npcs()[0].character.position.x) <=
                   1.0e-3F &&
@@ -778,6 +791,13 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
             session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
     }
     const auto phase2_target_second = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase2_target_second && marker->position == *phase2_target_second &&
+                  marker->npc_top_z == world.npcs()[1].upper_cap_centre_z() +
+                      kMissionPlayerColliderRadius,
+            "waypoint height belongs to the currently selected guard");
+    }
     Check(world.defeated_npc_count() == 1U && world.live_npc_count() == 1U &&
               phase2_target_second.has_value() &&
               std::fabs(phase2_target_second->x - world.npcs()[1].character.position.x) <=
@@ -793,6 +813,12 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
             session, TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, aim, false));
     }
     const auto phase3_target = world.active_objective_target();
+    {
+        const auto marker = world.active_objective_waypoint();
+        Check(marker && phase3_target && marker->position == *phase3_target &&
+                  !marker->npc_top_z,
+            "trigger waypoint has no actor clearance");
+    }
     Check(world.defeated_npc_count() == 2U && world.live_npc_count() == 0U &&
               phase3_target.has_value() && std::fabs(phase3_target->x - 10.0F) <= 1.0e-3F &&
               std::fabs(phase3_target->y - (-40.0F)) <= 1.0e-3F,

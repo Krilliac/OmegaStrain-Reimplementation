@@ -512,6 +512,26 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Tracking a guard in the enhanced HUD
+
+The Training waypoint covered a guard's head when the player panned past
+a crate. A fixed-distance horizontal sweep recorded a 305-pixel vertical
+change at 1280 by 896 between adjacent turns. The position of the player
+and the 22.3-unit target remained constant.
+
+The objective query now supplies the top of the selected guard's standing
+or crouched hit volume. The enhanced HUD projects that height with the same
+camera, leaves space for the distance label, and releases the player
+clearance gradually as the target passes a shoulder. The edge chevron
+retains its original anchor and bearing even if the label moves. At a steep
+upward tilt the label returns to the lower edge when the guard leaves view.
+Trigger positions and the classic HUD keep their previous layout.
+
+The horizontal sweep's maximum vertical movement while turning fell to
+48 pixels, including the screen edges. This measures one PC replay. The
+nominal hit volume does not track individual animated vertices. Changing
+targets and moving fully off screen can still move the label abruptly.
+
 ### Nearest guards on crowded radar
 
 A MINSK walk had 24 living guards and 16 radar slots. The original list
@@ -984,6 +1004,7 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Guard waypoint | The distance label obscured the target during a pan. The first fix introduced a 269-pixel change at the left edge and the next placed the diamond over the reticle at steep pitch. | Separated the edge cue from the label and limited the gradual release to lateral movement. The original install folder was occupied, so verification used a fresh directory. |
 | 2026-12-20 | Unlocked aimed fire | In Training a shot aimed at the crate beside the guard took 23 HP. The projected tracer line passed 3.82 units from the torso centre. | Fixed for manual follow-camera aim. Four regression assertions reproduced the old issue. Seven angles now yield one centred hit. The duplicate variable in the original measurement probe was fixed before capture. |
 | 2026-12-20 | Aimed cover damage | Review and a failing low-cover test caught a head threshold above the new crouched hit area. | Fixed the threshold and height check. Exposed and covered shots deal 22 and 11 damage in the test. A shot above the guard misses. |
 | 2026-12-20 | Long-range grazing shots | Four of 12,000 comparisons disagreed near the edge of the hit area. | Resolved with a direct perpendicular offset and a two-target regression at 300 units. |

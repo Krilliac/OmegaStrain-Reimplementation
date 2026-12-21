@@ -764,7 +764,41 @@ void TestEnhancedTacticalHudSubRectsAndStates()
         }
     }
 
+    // The label can move away from a partially visible NPC. Its edge
+    // chevron must stay at the same position and bearing.
+    auto edge = proj_on;
+    edge.projected_objective_x = 604.0F;
+    edge.projected_objective_y = 230.0F;
+    edge.projected_objective_clamped = true;
+    std::vector<std::uint8_t> at_edge(kBytes), lifted(kBytes);
+    RasterizeEnhancedHudPanelRgba8(at_edge, kW, kH, edge, TestGlyph);
+    edge.objective_edge_y = edge.projected_objective_y;
+    edge.projected_objective_y = 148.0F;
+    RasterizeEnhancedHudPanelRgba8(lifted, kW, kH, edge, TestGlyph);
+    bool arrow_preserved = true;
+    for (std::uint32_t y = 220U; y < 241U; ++y)
+        for (std::uint32_t x = 616U; x < 624U; ++x)
+            arrow_preserved = arrow_preserved &&
+                PixelAtU8(at_edge, kW, x, y) == PixelAtU8(lifted, kW, x, y);
+    Check(arrow_preserved && PixelAtU8(lifted, kW, 617U, 230U)[3] > 150U &&
+              PixelAtU8(lifted, kW, 604U, 148U)[0] > 200U,
+        "a displaced NPC waypoint retains the direction cue at the original screen edge");
+
     using enhanced_tactical_hud_detail::WaypointYAbovePlayer;
+    using enhanced_tactical_hud_detail::WaypointYAboveActor;
+    const float above_guard = WaypointYAboveActor(232.0F, 190.0F);
+    Check(above_guard == 159.0F && WaypointYAboveActor(120, 190) == 120.0F &&
+              WaypointYAboveActor(110, 64) == 62.0F &&
+              WaypointYAboveActor(160, std::numeric_limits<float>::quiet_NaN()) == 160.0F,
+        "a guard waypoint clears the label without lowering it or moving into the banner");
+    const auto across_guard = [above_guard](float x) {
+        return WaypointYAbovePlayer(x, above_guard, 94, 111, 320, 260, true);
+    };
+    Check(across_guard(320) == 80.0F && across_guard(560) == above_guard &&
+              across_guard(342) == across_guard(320) &&
+              across_guard(386) - across_guard(342) == 22.0F &&
+              across_guard(28) - across_guard(72) == 22.0F,
+        "guard label releases gradually on either side of the player at a fast pan");
     const auto over_head = [](const float x, const float y) {
         return WaypointYAbovePlayer(x, y, 184.0F, 151.0F, 254.0F, 249.0F);
     };
