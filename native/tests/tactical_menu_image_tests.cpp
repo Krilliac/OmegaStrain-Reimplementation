@@ -1128,6 +1128,35 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
               px_c_med != px_v_med,
           "PcDebriefView renders non-empty agency_medals_line distinctly across CustomIpca, WCAG high_contrast, and VanillaDisc");
 
+    // Offline runs have no campaign record. A stale best must not change
+    // the badge or replace the agent name, even when it beats the run.
+    for (const bool hc : {false, true}) {
+      auto offline = deb_c_med;
+      offline.high_contrast = hc;
+      offline.agency_rank_label = {};
+      offline.campaign_progress_line = {};
+      offline.offline_callsign = "ECHO-9";
+      offline.best_time_ms = 0U;
+      const auto unranked = render_debrief(offline);
+      offline.best_time_ms = 1U;
+      offline.best_time_label = "00:00.01";
+      Check(render_debrief(offline) == unranked,
+            "Offline debrief cannot advertise a campaign record or best time");
+      offline.offline_callsign = "OTHER AGENT";
+      const auto renamed = render_debrief(offline);
+      Check(RegionDifferenceBytes(unranked, renamed, kDebW, 246U, 84U, 205U, 36U) > 100U,
+            "Offline debrief shows the current callsign beside the elapsed time");
+      offline.offline_callsign = "ECHO-9";
+      offline.agency_medals_line = "MEDALS: 2/6  [SHARPSHOOTER, GHOST PROTOCOL]";
+      const auto medals = render_debrief(offline);
+      offline.agency_medals_line = "MEDALS: 2/6  [FIELD VETERAN, FIRST DEPLOY]";
+      const auto alternate = render_debrief(offline);
+      Check(RegionDifferenceBytes(medals, alternate, kDebW, 450U, 325U, 144U, 9U) > 50U &&
+                RegionDifferenceBytes(medals, alternate, kDebW, 450U, 339U, 144U, 9U) > 50U &&
+                RegionDifferenceBytes(medals, alternate, kDebW, 450U, 335U, 144U, 2U) == 0U,
+            "Offline medal names occupy two distinct rows with a clear gap");
+    }
+
     // Wave 56: 6-medal Debrief horizontal padding check staying cleanly inside rw - 20.0F
     // (x in [448..596], zero bleed into x=440..447 / x=597..604 corner brackets & card borders)
     // and VanillaDisc kRw - 10.0F (zero bleed into x>=597 right rule).

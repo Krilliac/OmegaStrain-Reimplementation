@@ -35944,9 +35944,18 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         summary.location_label =
             std::string(pc_pause_menu_detail::MissionLocationLabel(rt.active_level_code));
         summary.elapsed_ms = rt.session.mission_elapsed_ms;
-        summary.best_time_ms = rt.session.mission_elapsed_ms;
-        profiles::CampaignSummary camp_summary = briefing_room_session().summary();
-        if (const auto owner = ResolveCampaignReadOwner(/*allow_diagnostic_persisted_fallback=*/true);
+        // Standalone PC agents own a slot, not a campaign leaderboard.
+        // Do not borrow a diagnostic owner's rank, records or campaign totals.
+        const bool standalone = standalone_slot_play_active_ &&
+            !active_profile_id_ && !active_character_id_ && !rt.debrief_preview_seeded;
+        if (standalone)
+            summary.offline_callsign = active_pc_agent_name_.size
+                ? active_pc_agent_name_.View() : std::string_view{"AGENT"};
+        summary.best_time_ms = standalone ? 0U : rt.session.mission_elapsed_ms;
+        profiles::CampaignSummary camp_summary = standalone
+            ? profiles::CampaignSummary{} : briefing_room_session().summary();
+        if (const auto owner = standalone ? std::nullopt :
+                ResolveCampaignReadOwner(/*allow_diagnostic_persisted_fallback=*/true);
             owner.has_value() && native_persistence_ != nullptr)
         {
             const persistence::SaveDatabaseConfig* const db_config =
@@ -36112,8 +36121,11 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
             failed_obj_views.push_back(s);
 
         summary.show_failed_tab = gameplay::DebriefTabShowsFailed(rt.debrief_tab);
-        summary.agency_rank_label = debrief_rank_str;
-        summary.campaign_progress_line = debrief_progress_str;
+        if (!standalone)
+        {
+            summary.agency_rank_label = debrief_rank_str;
+            summary.campaign_progress_line = debrief_progress_str;
+        }
         summary.best_time_label = {};
         summary.agency_medals_line = debrief_medals_str;
         summary.completed_objectives = completed_obj_views;
@@ -36202,13 +36214,15 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
                         .summary_lines = sum_lines,
                         .completed_value = comp_buf.data(),
                         .time_value = time_buf.data(),
-                        .par_value = par_buf.data(),
+                        .par_value = standalone ? "--:--" : par_buf.data(),
                         .missed_notice = missed_txt,
                         .continue_prompt = cont_txt,
                         .adapt_ps2_text_for_pc = true,
                         .failed_lines = failed_obj_views,
-                        .agency_rank_label = summary.agency_rank_label,
-                        .campaign_progress_line = summary.campaign_progress_line,
+                        .agency_rank_label = standalone ? std::string_view{"OFFLINE AGENT"}
+                                                        : summary.agency_rank_label,
+                        .campaign_progress_line = standalone ? summary.offline_callsign
+                                                             : summary.campaign_progress_line,
                         .agency_medals_line = summary.agency_medals_line,
                     };
                     if (auto composed = frontend::presentation::ComposeRetailMissionSummaryFrame(
@@ -36255,6 +36269,7 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         mix_str(summary.agency_rank_label);
         mix_str(summary.campaign_progress_line);
         mix_str(summary.best_time_label);
+        mix_str(summary.offline_callsign);
         mix_str(summary.agency_medals_line);
         mix(summary.completed_objectives.size());
         for (const std::string_view obj : summary.completed_objectives)
