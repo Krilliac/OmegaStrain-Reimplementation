@@ -3495,8 +3495,8 @@ enum class CheckerSwatch
                 const bool right = x >= kTextureExtent / 2U;
                 const std::size_t off =
                     (static_cast<std::size_t>(y) * kTextureExtent + x) * 4U;
-                split_rg_px[off + 0U] = std::byte{right ? 0U : 255U};
-                split_rg_px[off + 1U] = std::byte{right ? 255U : 0U};
+                split_rg_px[off + 0U] = right ? std::byte{0U} : std::byte{255U};
+                split_rg_px[off + 1U] = right ? std::byte{255U} : std::byte{0U};
                 split_rg_px[off + 2U] = std::byte{0U};
                 split_rg_px[off + 3U] = std::byte{255U};
             }
