@@ -471,8 +471,20 @@ point light and tracer start now project within 0.001 pixels of the
 rifle tip on those shots. In the second Training shot the direct path
 from the tip encountered cover after 0.145 of 0.617 units. The original
 origin remained in use. All four endpoints matched the simulation
-within 0.001 projected pixels, with identical hit coordinates across
-builds. All 20 non-firing images matched byte for byte.
+within 0.001 projected pixels, with identical visual segment endpoints
+across builds. All 20 non-firing images matched byte for byte.
+
+### Aiming measurements
+
+The center dot stays at (640, 448) in the four 1280 by 896 captures.
+The Toronto beam ends 39 to 40 pixels from the dot. Both shots reach
+the 25.4-unit visual cap in ResolvePlayerShot, so neither identifies
+the eventual impact. The Training shots meet walls at 4.002 and 2.477
+units and project 150 and 188 pixels from center. Projecting the aim
+direction without spread at those same distances shifted the result
+by about 4 pixels. This estimate does not recast against the collision
+mesh. Check the shoulder camera and aiming ray together before deciding
+how to reconcile the dot and close-range contact.
 
 ### Standing aim visibility
 
@@ -809,6 +821,7 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Close-range reticle | Training wall contacts projected 150 and 188 pixels from the fixed aiming dot. The visible tracer length is capped, so distant tracer endpoints alone cannot establish impacts. | Open. Compare the camera center ray and player aim ray against the same collision mesh. |
 | 2026-12-20 | Mounted shot verification | The local capture check expected both Training shots to change. Only the first differed. | Resolved. A second instrumented replay measured an intervening collision for the other shot and verified the fallback origin, light and beam endpoints. |
 | 2026-12-20 | Mounted tracer extent | A unit cube stretched as a smaller projectile overshot each end by 5.56 percent. | Resolved. Measured both cube face centers and retained the sandbox transform. |
 | 2026-12-20 | Shot build preflight | Low free memory stopped compilation before it started. | Resolved after RAM recovered. Rebuilt serially with the normal preflight. |
