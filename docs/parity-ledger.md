@@ -324,7 +324,33 @@ Toronto samples, grip ranges on X and Y went from 0.463 and 0.502 model
 units to zero at the recorded precision. The height range stayed at
 0.472. Position, upper action and mission time matched the original
 trace. This covers steady rifle aim. Extreme poses can fall back to the
-bounds center. The muzzle can still intersect the side of the ambulance.
+bounds center.
+
+### Close-range rifle and shot effects
+
+During the Toronto replay the original pose put ten sampled points near
+the muzzle up to 1.267 world units beyond the first surface along the
+barrel. The old visual tracer also extended to 25.4 units through the
+ambulance. Damage already used collision. A synthetic target took damage
+in the open and was unharmed behind the test wall.
+
+The mounted mission now returns the actual shot segment for presentation.
+Spread, stance height, weapon range, first wall and NPC hit all contribute
+to the displayed path. The effect retains its distance cap in open space.
+The forward component of the tracer endpoint at the ambulance was 1.791
+units after the change. The unspread reference ray hit at 1.798.
+
+The primary rifle uses its measured tip and a short group of collision
+rays near the player. Both arms pivot together around the shoulder line
+when the weapon needs room. This requires the known 21-joint player
+hierarchy and wrist-local fore-end. The six standing contact samples
+cleared the surface. All twelve open-space views including withdrawal
+matched the original captures byte for byte.
+
+This is an inferred presentation adjustment. A lowered barrel can point
+away from the gameplay shot ray. The four probes do not cover every edge,
+stance or obstacle. NPCs, remote peers and sandbox shots retain their
+own presentation paths.
 
 ### Rifle support hand
 
@@ -631,7 +657,10 @@ runs on every available level.
 | --- | --- | --- | --- |
 | 2026-12-20 | Directional movement | Forward-only cycle for reverse and lateral travel. The first build hit C2678 on a const span. Low RAM stopped a rebuild and a later cmd invocation exceeded the input limit. | Made the local span assignable, waited for headroom, shortened PATH for the process and built serially. Release and isolated install passed. Review requested transition coverage. Added and passed phase, blocked and missing-direction cases. |
 | 2026-12-20 | Strafe framing | A moving foot changes the model bounds and shifts the rendered shoulder and grip despite a steady aim pose. | Centered on the root horizontally and preserved the floor. Confirmed on 16 samples. |
-| 2026-12-20 | Close-range aiming | A diagonal camera shows the muzzle going into the ambulance during the wall slide. | Open. Check weapon clearance and the shot origin together. |
+| 2026-12-20 | Close-range aiming | A diagonal camera shows the muzzle going into the ambulance during the wall slide. | Fixed the sampled rifle intersection and truncated the visual shot at the resolved impact. Other poses and edge cases remain open. |
+| 2026-12-20 | Shoulder check | Review caught an incorrect parent for joint 13. The first build fixed the tracer but reproduced the full barrel overlap. | Shared the player hierarchy check and tested the accepted and rejected shoulder paths. Re-review passed. |
+| 2026-12-20 | Crouch near a curb | A second replay placed the lowered barrel by the knee and pavement. Ten barrel rays clear the collision mesh, but the tip is partly obscured in the diagonal view. | Open. Check ground clearance and knee overlap before applying the same strategy to other weapons. |
+| 2026-12-20 | Close-quarters aim alignment | The rendered barrel lowers while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |
 | 2026-12-20 | Walking aim | Upper-only clips left legs fixed. Review found a torso could inherit a replaced hip and a missing optional stride could discard the crouched stance. | Added a full parent check, stationary fallback, separate stride clock and regression cases for both review findings. The reviewer rechecked and passed. |
 | 2026-12-20 | Support arm | Review found abrupt correction loss between poses. A measurement build used an obsolete scratch header. The dependency gate caught a content-service include in the solver. | Blend both clip endpoints and test mixed elbow weights. Recompiled the measurement against the current header and verified eight pose samples. Use the runtime pose interface for skinning types. |
 | 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |

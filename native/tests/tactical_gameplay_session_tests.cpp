@@ -476,6 +476,85 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
         "danger_level decays cleanly to 0.0 after all hostiles are neutralized");
 }
 
+void TestMountedPlayerShotSegments()
+{
+    using namespace omega::app;
+    using omega::asset::SpatialMeshIR;
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 0.02F; };
+    const auto fire = [](TacticalMissionWorld& world, TacticalGameplaySession& session) {
+        return world.StepWorld(session,
+            TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, {1, 0, 0}, false);
+    };
+    const auto initialize = [](TacticalGameplaySession& session) {
+        session.Initialize({0, 0, kMissionPlayerColliderRadius});
+    };
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        initialize(session);
+        const auto idle = world.StepWorld(session, TacticalStepInput{.step_ms = 16U},
+            {1, 0, 0}, false);
+        Check(!idle.player_shot, "an unfired step has no player shot segment");
+        const auto shot = fire(world, session);
+        Check(shot.player_result.fired && shot.player_shot &&
+                  near(shot.player_shot->start.x, 1.4F) &&
+                  near(shot.player_shot->end.x, 25.4F) &&
+                  near(shot.player_shot->end.y, 0) &&
+                  near(shot.player_shot->start.z, shot.player_shot->end.z),
+            "an unobstructed shot uses the finite presentation range along its actual direction");
+        const auto quiet = world.StepWorld(session, TacticalStepInput{.step_ms = 16U},
+            {1, 0, 0}, false);
+        Check(!quiet.player_shot, "shot segments do not persist into subsequent unfired steps");
+        for (int i = 1; i < 30; ++i)
+            static_cast<void>(fire(world, session));
+        const auto dry = fire(world, session);
+        Check(dry.player_result.dry_fire && !dry.player_result.fired && !dry.player_shot,
+            "an empty magazine creates no player shot segment");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        initialize(session);
+        // Center the synthetic NPC's target sphere at the standing shot height.
+        constexpr float target_z = kMissionPlayerStandingMuzzleHeightAboveFeet -
+            kMissionActorTorsoTargetHeightAboveFeet + kMissionPlayerColliderRadius;
+        world.AddPatrolNpc({20, 0, target_z}, {20, 0, target_z});
+        const auto shot = fire(world, session);
+        Check(shot.player_hit_enemy && world.npcs()[0].health.hitpoints < 100 &&
+                  shot.player_shot && near(shot.player_shot->end.x, 20 - kMissionNpcHitRadius) &&
+                  near(shot.player_shot->start.x, 1.4F),
+            "a clear shot damages the NPC and stops the visible segment at its first sphere contact");
+    }
+    {
+        TacticalMissionWorld world;
+        TacticalGameplaySession session;
+        initialize(session);
+        SpatialMeshIR mesh{};
+        // Two vertical walls cross the shot. The first wall is closer than
+        // the regular tracer start offset, so both visible endpoints must fit.
+        for (const float x : {0.8F, 8.0F})
+        {
+            const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+            mesh.vertices.insert(mesh.vertices.end(),
+                {{x, -20, -20}, {x, 20, -20}, {x, 20, 20}, {x, -20, 20}});
+            mesh.triangles.push_back({{first, first + 1U, first + 2U}});
+            mesh.triangles.push_back({{first, first + 2U, first + 3U}});
+        }
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1));
+        constexpr float target_z = kMissionPlayerStandingMuzzleHeightAboveFeet -
+            kMissionActorTorsoTargetHeightAboveFeet + kMissionPlayerColliderRadius;
+        world.AddPatrolNpc({20, 0, target_z}, {20, 0, target_z});
+        const auto shot = fire(world, session);
+        Check(shot.player_result.fired && !shot.player_hit_enemy &&
+                  near(world.npcs()[0].health.hitpoints, 100) && shot.player_shot &&
+                  near(shot.player_shot->end.x, 0.8F) &&
+                  shot.player_shot->start.x < shot.player_shot->end.x &&
+                  near(shot.player_shot->start.x,
+                      (session.character.position.x + shot.player_shot->end.x) * 0.5F),
+            "the first wall blocks NPC damage and keeps the entire visible shot before contact");
+    }
+}
+
 void TestConfigureWeaponSpecsAndCadenceCooldown()
 {
     using omega::gameplay::InventoryItemSpec;
@@ -606,6 +685,10 @@ void TestPlayerLegLayer()
     for (std::size_t i = 0; i < parents.size(); ++i)
         rig.joints[i + 1].parent_index = parents[i];
 
+    Check(HasPlayerHierarchy(rig), "mounted leg and rifle layers accept the player shoulder chains");
+    rig.joints[13].parent_index = 9U;
+    Check(!HasPlayerHierarchy(rig), "a shoulder attached to the neck cannot drive the rifle layer");
+    rig.joints[13].parent_index = 8U;
     std::array<CookedAnimationClipIR, 5> clips{};
     for (std::size_t i = 0; i < clips.size(); ++i)
     {
@@ -1930,6 +2013,7 @@ int main()
     TestLocomotionStancesAndElapsedSaturation();
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
+    TestMountedPlayerShotSegments();
     TestConfigureWeaponSpecsAndCadenceCooldown();
     TestPlayerLegLayer();
     TestMountedPlayerClips();

@@ -79,6 +79,36 @@ struct Bend
     }
 };
 
+struct Clearance
+{
+    Point tip{}; // Wrist space
+    float forward_limit = 0.0F; // Actor units relative to the animated root
+};
+
+// Rotate both arm chains about their shared shoulder line. This preserves
+// both sockets and the relative position of the two hands on the rifle.
+[[nodiscard]] inline std::optional<Bend> LowerRifle(
+    Point left, Point right, Point tip, float limit, float weight) noexcept
+{
+    const auto line = Sub(right, left);
+    const float width = Length(line);
+    if (!(width > 0.01F && line.x > width * 0.5F && tip.y > limit &&
+            weight > 0.0F && weight <= 1.0F) || !std::isfinite(limit))
+        return {};
+    const auto axis = Scale(line, 1.0F / width);
+    const auto center = Add(right, Scale(axis, Dot(Sub(tip, right), axis)));
+    const auto radial = Sub(tip, center);
+    // After lowering by angle a, forward reach is y*cos(a) + z*sin(a).
+    const float y = radial.y;
+    const float z = -Cross(axis, radial).y;
+    const float radius = std::hypot(y, z);
+    if (!(y > 0.01F && std::isfinite(radius)))
+        return {};
+    const float angle = weight * std::clamp(std::atan2(z, y) +
+        std::acos(std::clamp((limit - center.y) / radius, -1.0F, 1.0F)), 0.0F, 1.40F);
+    return Bend{Scale(axis, -std::sin(angle)), 1.0F / (1.0F + std::cos(angle))};
+}
+
 struct Solution
 {
     Point elbow;

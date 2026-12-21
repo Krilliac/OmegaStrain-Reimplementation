@@ -9421,6 +9421,17 @@ void TestSupportHand()
               BlendWeight(true, false, 1.0F) == 0.0F &&
               BlendWeight(false, false, 0.5F) == 0.0F,
         "support follows aim entry, stance changes and aim release");
+    const Point l{-0.5F, 0, 0}, r{0.5F, 0, 0}, tip{0, 3, 0.15F};
+    const auto lowered = LowerRifle(l, r, tip, 1.5F, 1);
+    const auto entering = LowerRifle(l, r, tip, 1.5F, 0.5F);
+    Check(!LowerRifle(l, r, tip, 4, 1) && !LowerRifle(l, r, tip, 1, 0) &&
+              !LowerRifle(r, r, tip, 1, 1) && !LowerRifle(l, r, tip, NAN, 1),
+        "no clearance correction in open space or for invalid inputs");
+    Check(lowered && entering && std::fabs(lowered->Rotate(tip).y - 1.5F) < 0.001F &&
+              lowered->Rotate(tip).z < 0 && entering->Rotate(tip).y > 1.5F &&
+              entering->Rotate(tip).y < 3.0F && lowered->Rotate(l) == l &&
+              std::fabs(Length(lowered->Rotate(tip)) - Length(tip)) < 0.001F,
+        "shoulder rotation clears a wall, blends with aim and preserves reach");
     const std::array<Point, 4> sleeve{{
         {0.8F, 0.20F, -0.18F}, {1.4F, 0.20F, -0.18F},
         {0.8F, 0.40F, 0.02F}, {1.4F, 0.40F, 0.02F},

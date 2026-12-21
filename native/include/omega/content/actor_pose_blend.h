@@ -1148,23 +1148,28 @@ struct PlayerTravel
         (upper.has_previous && partial(upper.previous_clip_index));
 }
 
+[[nodiscard]] inline bool HasPlayerHierarchy(const asset::SkeletonIR& skeleton) noexcept
+{
+    // Check the entire hierarchy: no torso or socket may inherit from a
+    // replaced chain, even if every leg parent by itself looks correct.
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    if (skeleton.joints.size() != 21U || skeleton.joints[0].parent_index)
+        return false;
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        if (skeleton.joints[i + 1].parent_index != parents[i])
+            return false;
+    return true;
+}
+
 inline void ApplyPlayerLegPose(const asset::SkeletonIR& skeleton,
     std::span<const asset::CookedAnimationClipIR> clips, const ActorPoseBlendState& legs,
     std::span<asset::Matrix4x4IR> local) noexcept
 {
     if (!legs.initialized || legs.active_clip_index >= clips.size() ||
         (legs.has_previous && legs.previous_clip_index >= clips.size()) ||
-        skeleton.joints.size() != 21U || local.size() != 21U)
+        local.size() != 21U || !HasPlayerHierarchy(skeleton))
         return;
-    // Check the entire hierarchy: no torso or socket may inherit from a
-    // replaced chain, even if every leg parent by itself looks correct.
-    constexpr std::array<std::uint32_t, 20> parents{
-        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
-    if (skeleton.joints[0].parent_index)
-        return;
-    for (std::size_t i = 0; i < parents.size(); ++i)
-        if (skeleton.joints[i + 1].parent_index != parents[i])
-            return;
     std::array<asset::Matrix4x4IR, 21> lower{};
     EvaluateBlendedLocalMatrices(skeleton,
         legs.has_previous ? &clips[legs.previous_clip_index] : nullptr,

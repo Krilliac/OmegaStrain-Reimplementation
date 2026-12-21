@@ -308,6 +308,16 @@ struct TacticalWorldSnapshot final
     [[nodiscard]] bool operator==(const TacticalWorldSnapshot&) const = default;
 };
 
+// Value-owned endpoints for presentation of one resolved player shot.
+// Produced and consumed on the simulation thread, with ordinary value copying.
+struct PlayerShotSegment final
+{
+    asset::Float3IR start{};
+    asset::Float3IR end{};
+
+    [[nodiscard]] bool operator==(const PlayerShotSegment&) const = default;
+};
+
 struct TacticalWorldStepResult final
 {
     TacticalStepResult player_result{};
@@ -318,6 +328,7 @@ struct TacticalWorldStepResult final
     bool player_stepped_on_ground = false;
     // Accepted motion before cover snapping. Never carry across frames.
     std::array<float, 2> player_travel{};
+    std::optional<PlayerShotSegment> player_shot{};
     bool player_jumped = false;
     bool player_landed = false;
     float player_landing_speed = 0.0F;
@@ -3900,6 +3911,8 @@ private:
             }
         }
 
+        float visual_distance = std::clamp(effective_max_range, 0.0F, 25.4F);
+
         if (!npcs_.empty())
         {
             std::array<asset::Float3IR, kMaxMissionNpcs> positions{};
@@ -3926,6 +3939,7 @@ private:
 
             if (hit.hit && hit.target < count)
             {
+                visual_distance = std::min(visual_distance, std::max(hit.distance, 0.0F));
                 MissionNpcEntry& target = npcs_[hit.target];
                 if (!target.defeated && target.health.alive)
                 {
@@ -3977,6 +3991,20 @@ private:
                 }
             }
         }
+
+        const float visual_start = std::min(1.4F, visual_distance * 0.5F);
+        result.player_shot = PlayerShotSegment{
+            .start = {
+                shot_origin.x + aim_dir.x * visual_start,
+                shot_origin.y + aim_dir.y * visual_start,
+                shot_origin.z + aim_dir.z * visual_start,
+            },
+            .end = {
+                shot_origin.x + aim_dir.x * visual_distance,
+                shot_origin.y + aim_dir.y * visual_distance,
+                shot_origin.z + aim_dir.z * visual_distance,
+            },
+        };
 
         // Propagate unsuppressed shot auditory stimulus to live NPCs.
         const gameplay::StealthNoiseEvent shot_noise{

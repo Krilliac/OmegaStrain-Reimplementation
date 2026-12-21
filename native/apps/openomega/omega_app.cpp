@@ -4401,7 +4401,8 @@ struct EvaluatedIsoActorBundleMesh
     const float from_time_seconds = 0.0F,
     const float blend_alpha = 1.0F,
     const std::optional<asset::Float3IR> fore_end = {},
-    const gameplay::ActorPoseBlendState* const legs = nullptr) noexcept
+    const gameplay::ActorPoseBlendState* const legs = nullptr,
+    const support_hand::Clearance clearance = {}) noexcept
 {
     constexpr std::size_t kMaxActorVertices = 65536U;
     const asset::ModelIR& model = bundle.model;
@@ -4656,6 +4657,32 @@ struct EvaluatedIsoActorBundleMesh
                     weight > 0.0F)
                 {
                     using namespace support_hand;
+                    if (clearance.forward_limit > 0.0F && player_origin &&
+                        gameplay::HasPlayerHierarchy(*model.skeleton))
+                    {
+                        const Point pivot = ExtractTranslationOrZero(anim_global[15]);
+                        const auto bend = LowerRifle(ExtractTranslationOrZero(anim_global[13]),
+                            pivot, TransformPointMat4(*raw_hand_grip, clearance.tip),
+                            (*player_origin)[1] + clearance.forward_limit, weight);
+                        if (bend)
+                        {
+                            for (const auto j : {13U, 15U, 17U, 18U, 19U, 20U})
+                            {
+                                auto& m = anim_global[j].row_major;
+                                for (std::size_t col = 0; col < 4; ++col)
+                                {
+                                    const Point v{m[col], m[col + 4], m[col + 8]};
+                                    const auto rotated = col == 3
+                                        ? Add(pivot, bend->Rotate(Sub(v, pivot))) : bend->Rotate(v);
+                                    m[col] = rotated.x;
+                                    m[col + 4] = rotated.y;
+                                    m[col + 8] = rotated.z;
+                                }
+                                skin_palette[j] = MultiplyMat4(anim_global[j], inv_bind_global[j]);
+                            }
+                            raw_hand_grip = anim_global[best_grip];
+                        }
+                    }
                     Point palm{};
                     std::size_t count = 0;
                     for (std::size_t v = 0; v < vert_count; ++v)
@@ -5417,11 +5444,12 @@ struct HeldWeaponDrawBinding final
     const float from_time_seconds = 0.0F,
     const float blend_alpha = 1.0F,
     const std::optional<asset::Float3IR> fore_end = {},
-    const gameplay::ActorPoseBlendState* const legs = nullptr) noexcept
+    const gameplay::ActorPoseBlendState* const legs = nullptr,
+    const support_hand::Clearance clearance = {}) noexcept
 {
     auto evaluated = EvaluateIsoSkinnedActorBundleMesh(
         bundle, clip, time_seconds, target_height, from_clip, from_time_seconds,
-        blend_alpha, fore_end, legs);
+        blend_alpha, fore_end, legs, clearance);
     if (!evaluated || evaluated->parts.empty())
         return false;
 
@@ -16429,19 +16457,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.8F);
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "SFX", "WEAPON FIRE");
-                            muzzle_flash_remaining_seconds_ = 0.12F;
-                            muzzle_flash_world_pos_ = asset::Float3IR{
-                                .x = rt.session.character.position.x + rt.aim_forward[0U] * 1.4F,
-                                .y = rt.session.character.position.y + rt.aim_forward[1U] * 1.4F,
-                                .z = rt.session.character.position.z + 2.2F + rt.aim_forward[2U] * 1.4F,
-                            };
-                            const asset::Float3IR tracer_end{
-                                .x = muzzle_flash_world_pos_.x + rt.aim_forward[0U] * 24.0F,
-                                .y = muzzle_flash_world_pos_.y + rt.aim_forward[1U] * 24.0F,
-                                .z = muzzle_flash_world_pos_.z + rt.aim_forward[2U] * 24.0F,
-                            };
-                            SpawnNonSandboxTracer(
-                                rt, muzzle_flash_world_pos_, tracer_end, hit_npc_this_step);
+                            if (world_result.player_shot)
+                            {
+                                const auto& shot = *world_result.player_shot;
+                                muzzle_flash_remaining_seconds_ = 0.12F;
+                                muzzle_flash_world_pos_ = shot.start;
+                                SpawnNonSandboxTracer(rt, shot.start, shot.end, hit_npc_this_step);
+                            }
                         }
                         else if (world_result.player_result.dry_fire)
                         {
@@ -17004,6 +17026,37 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 from_clip = &rt.iso_actor_bundle
                                                  ->clips[rt.iso_actor_pose_blend.previous_clip_index];
                             }
+                            support_hand::Clearance clearance{};
+                            if (active_slot_idx == 0U && rt.mission_world &&
+                                diagnostic_scene_presentation_->player_weapon_count > 0U)
+                            {
+                                const auto& rifle = diagnostic_scene_presentation_->player_weapons[0];
+                                const float units = rt.iso_actor_gpu.hand_unit_scale;
+                                if (rifle.fore_end && rifle.rifle_tip && units > 0.0F &&
+                                    (query.aiming_or_firing || from_clip))
+                                {
+                                    const auto& bvh = rt.mission_world->collision_bvh();
+                                    const auto pos = rt.session.character.position;
+                                    const float height = player_crouching
+                                        ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
+                                        : kMissionPlayerStandingMuzzleHeightAboveFeet;
+                                    // Probe the center and the right shoulder, including the
+                                    // lower edge of the weapon during a moving stance.
+                                    float reach = 5.0F;
+                                    for (const float side : {0.0F, 0.65F})
+                                        for (const float dz : {0.0F, -0.5F})
+                                        {
+                                            const asset::Float3IR start{pos.x + fy * side,
+                                                pos.y - fx * side,
+                                                pos.z - kMissionPlayerColliderRadius + height + dz};
+                                            if (const auto hit = bvh.Raycast(start, {fx, fy, 0}, reach))
+                                                reach = std::min(reach, hit->distance);
+                                        }
+                                    if (reach < 5.0F)
+                                        clearance = {*rifle.rifle_tip,
+                                            std::max(0.05F, reach - 0.12F) / units};
+                                }
+                            }
                             if (ReuploadIsoActorMeshesTransactional(
                                     *host_, rt.iso_actor_gpu, *rt.iso_actor_bundle,
                                     to_clip, rt.iso_actor_pose_blend.active_time_seconds,
@@ -17013,7 +17066,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         diagnostic_scene_presentation_->player_weapon_count > 0U
                                         ? diagnostic_scene_presentation_->player_weapons[0].fore_end
                                         : std::nullopt,
-                                    layer_legs ? &rt.leg_pose_blend : nullptr))
+                                    layer_legs ? &rt.leg_pose_blend : nullptr, clearance))
                             {
                                 rt.iso_actor_mesh_handle = rt.iso_actor_gpu.parts.front().mesh;
                             }
@@ -34201,6 +34254,10 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                             .wrist_local = wrist_local,
                             .fore_end = wrist_local && slot_ordinal == 0U && max_x >= 1.35F
                                 ? support_hand::ForeEnd(raw_pos, wm.model.mesh.triangle_indices)
+                                : std::nullopt,
+                            .rifle_tip = wrist_local && slot_ordinal == 0U && max_x >= 1.35F
+                                ? std::optional{*std::max_element(raw_pos.begin(), raw_pos.end(),
+                                      [](const auto& a, const auto& b) { return a.x < b.x; })}
                                 : std::nullopt,
                             .archetype = wm.archetype,
                         };
