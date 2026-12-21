@@ -23,15 +23,20 @@ namespace omega::app::pop_objects
 // Pure openomega-local helper for POP GOB: placement and fail-open ACL: PVS
 // filtering without adding extra module-dependency edges.
 //
-// Empirically across all 18 NTSC-U retail levels (Pass 4 audit):
-//   - TORONTO1 has 374 INL: cells, 180 ACL: lists, max ACL zone_p2 = 281 (> 180),
-//     141/180 ACL: entries omit their own zone_p2, and symmetry is 13.0% (412/3173).
-// Therefore ACL: PVS queries MUST remain fail-open:
+// Empirically verified across all 18 NTSC-U retail levels (Pass 5 audit):
+//   - Every INL: cell carries (level_id = id, zone_id = param1, acl_index = param2).
+//   - Across all 18/18 levels, every INL: param2 < acl_entries.size() (100% valid
+//     index into ACL:), every (level_id, zone_id) pair is unique per level, 100% of
+//     ACL[inl.param2] entries reference (inl.id, inl.param1) (e.g. TORONTO1 max=281
+//     for lid=2, plus lid=5 subway cells), and 9,056/9,056 GOB: links (level_id, ref_id)
+//     reference (inl.id, inl.param1).
+//   - Still, PVS edges are 77.6% symmetric (one-way portal edges exist) and a tiny
+//     minority of INL: entries omit self (e.g. 1/374 in TORONTO1).
+// Therefore ACL: PVS queries remain strictly fail-open:
 //   - Return fail_open=true whenever ACL: or INL: is empty, the camera is outside every
-//     valid INL: box, or any INL: zone_p2 exceeds acl_entries.size().
-//   - Always mark the camera's containing INL: box(es) and self zone_p2 visible even
-//     when ACL[zone_p2] omits self.
-//   - Consumers treat unlinked GOBs and foreign/out-of-range INL: links as visible.
+//     valid INL: box, any INL: acl_index exceeds acl_entries.size(), or duplicate keys exist.
+//   - Always mark the camera's containing INL: box(es) visible even when ACL omits self.
+//   - Consumers treat unlinked GOBs and unknown/out-of-range zone links as visible.
 struct PopObjectLink final
 {
     std::uint32_t level_id = 0U;
@@ -41,22 +46,31 @@ struct PopObjectLink final
 struct PopAclZoneRef final
 {
     std::uint32_t level_id = 0U;
-    std::uint32_t zone_p2 = 0U;
+    std::uint32_t zone_id = 0U;
 };
 
 struct PopAclPvsBox final
 {
     std::uint32_t level_id = 0U;
-    std::uint32_t zone_p2 = 0U;
+    std::uint32_t zone_id = 0U;
+    std::uint32_t acl_index = 0U;
     asset::Float3IR aabb_min{};
     asset::Float3IR aabb_max{};
     bool valid = false;
 };
 
+[[nodiscard]] constexpr std::uint64_t MakeAclZoneKey(
+    const std::uint32_t level_id, const std::uint32_t zone_id) noexcept
+{
+    return (static_cast<std::uint64_t>(level_id) << 32U) |
+           static_cast<std::uint64_t>(zone_id);
+}
+
 struct PopAclPvsIndex final
 {
     std::vector<PopAclPvsBox> boxes{};
     std::vector<std::vector<PopAclZoneRef>> acl_zones{};
+    std::unordered_map<std::uint64_t, std::size_t> zone_to_box_index{};
     std::uint32_t primary_level_id = 0U;
     bool complete = false;
 };
@@ -70,9 +84,8 @@ struct PopPvsQueryResult final
 
 struct PopPvsQueryScratch final
 {
-    std::vector<std::uint32_t> active_zones{};
+    std::vector<std::uint32_t> active_acl_indices{};
     std::vector<std::size_t> containing_boxes{};
-    std::unordered_set<std::uint32_t> visible_zone_p2s{};
     PopPvsQueryResult result{};
 };
 
@@ -119,8 +132,10 @@ struct PopBundleMeshCandidate final
         return index;
 
     index.boxes.reserve(inl_boxes.size());
+    index.zone_to_box_index.reserve(inl_boxes.size());
     std::unordered_map<std::uint32_t, std::size_t> level_counts;
     bool all_have_valid_acl = true;
+    bool all_unique_zones = true;
     for (const PopAclPvsBox& raw : inl_boxes)
     {
         const bool finite_box = IsFinite3(raw.aabb_min) && IsFinite3(raw.aabb_max) &&
@@ -128,15 +143,26 @@ struct PopBundleMeshCandidate final
             raw.aabb_min.z <= raw.aabb_max.z;
         if (finite_box && raw.level_id != 0U)
             ++level_counts[raw.level_id];
-        if (finite_box && raw.zone_p2 >= acl_zones.size())
+        if (finite_box && raw.acl_index >= acl_zones.size())
             all_have_valid_acl = false;
+        const std::size_t box_index = index.boxes.size();
         index.boxes.push_back(PopAclPvsBox{
             .level_id = raw.level_id,
-            .zone_p2 = raw.zone_p2,
+            .zone_id = raw.zone_id,
+            .acl_index = raw.acl_index,
             .aabb_min = raw.aabb_min,
             .aabb_max = raw.aabb_max,
             .valid = finite_box,
         });
+        if (finite_box)
+        {
+            if (!index.zone_to_box_index
+                     .emplace(MakeAclZoneKey(raw.level_id, raw.zone_id), box_index)
+                     .second)
+            {
+                all_unique_zones = false;
+            }
+        }
     }
 
     std::size_t best_count = 0U;
@@ -150,7 +176,8 @@ struct PopBundleMeshCandidate final
     }
 
     index.acl_zones = std::move(acl_zones);
-    index.complete = best_count > 0U && all_have_valid_acl && !index.acl_zones.empty();
+    index.complete = best_count > 0U && all_have_valid_acl && all_unique_zones &&
+        !index.acl_zones.empty();
     return index;
 }
 
@@ -165,53 +192,46 @@ inline void QueryVisibleZonesInto(
 
     try
     {
-        scratch.active_zones.clear();
+        scratch.active_acl_indices.clear();
         scratch.containing_boxes.clear();
-        scratch.visible_zone_p2s.clear();
         for (std::size_t i = 0U; i < index.boxes.size(); ++i)
         {
             const PopAclPvsBox& box = index.boxes[i];
-            if (!box.valid || box.level_id != index.primary_level_id)
+            if (!box.valid)
                 continue;
             if (camera_pos.x >= box.aabb_min.x && camera_pos.x <= box.aabb_max.x &&
                 camera_pos.y >= box.aabb_min.y && camera_pos.y <= box.aabb_max.y &&
                 camera_pos.z >= box.aabb_min.z && camera_pos.z <= box.aabb_max.z)
             {
                 scratch.containing_boxes.push_back(i);
-                if (box.zone_p2 >= index.acl_zones.size())
+                if (box.acl_index >= index.acl_zones.size())
                     return;
-                scratch.active_zones.push_back(box.zone_p2);
+                scratch.active_acl_indices.push_back(box.acl_index);
             }
         }
         if (scratch.containing_boxes.empty())
             return;
-
-        std::sort(scratch.active_zones.begin(), scratch.active_zones.end());
-        scratch.active_zones.erase(
-            std::unique(scratch.active_zones.begin(), scratch.active_zones.end()),
-            scratch.active_zones.end());
-        for (const std::uint32_t active_p2 : scratch.active_zones)
-        {
-            scratch.visible_zone_p2s.insert(active_p2);
-            for (const PopAclZoneRef& vis : index.acl_zones[active_p2])
-            {
-                if (vis.level_id == index.primary_level_id)
-                    scratch.visible_zone_p2s.insert(vis.zone_p2);
-            }
-        }
 
         scratch.result.inl_visible.resize(index.boxes.size());
         std::fill(scratch.result.inl_visible.begin(), scratch.result.inl_visible.end(),
             std::uint8_t{0U});
         for (const std::size_t idx : scratch.containing_boxes)
             scratch.result.inl_visible[idx] = std::uint8_t{1U};
-        for (std::size_t i = 0U; i < index.boxes.size(); ++i)
+
+        std::sort(scratch.active_acl_indices.begin(), scratch.active_acl_indices.end());
+        scratch.active_acl_indices.erase(
+            std::unique(scratch.active_acl_indices.begin(), scratch.active_acl_indices.end()),
+            scratch.active_acl_indices.end());
+        for (const std::uint32_t acl_idx : scratch.active_acl_indices)
         {
-            const PopAclPvsBox& box = index.boxes[i];
-            if (box.valid && box.level_id == index.primary_level_id &&
-                scratch.visible_zone_p2s.contains(box.zone_p2))
+            for (const PopAclZoneRef& vis : index.acl_zones[acl_idx])
             {
-                scratch.result.inl_visible[i] = std::uint8_t{1U};
+                if (const auto it =
+                        index.zone_to_box_index.find(MakeAclZoneKey(vis.level_id, vis.zone_id));
+                    it != index.zone_to_box_index.end())
+                {
+                    scratch.result.inl_visible[it->second] = std::uint8_t{1U};
+                }
             }
         }
         scratch.result.fail_open = false;
@@ -231,24 +251,24 @@ inline void QueryVisibleZonesInto(
 }
 
 [[nodiscard]] inline bool IsGobPotentiallyVisible(
+    const PopAclPvsIndex& index,
     const PopPvsQueryResult& pvs,
     const std::span<const PopObjectLink> links) noexcept
 {
     if (pvs.fail_open || links.empty() || pvs.inl_visible.empty())
         return true;
 
-    bool saw_primary_in_range = false;
+    bool saw_known_zone = false;
     for (const PopObjectLink& link : links)
     {
-        if (link.level_id != pvs.primary_level_id)
+        const auto it = index.zone_to_box_index.find(MakeAclZoneKey(link.level_id, link.ref_id));
+        if (it == index.zone_to_box_index.end() || it->second >= pvs.inl_visible.size())
             return true;
-        if (link.ref_id >= pvs.inl_visible.size())
-            return true;
-        saw_primary_in_range = true;
-        if (pvs.inl_visible[link.ref_id] != 0U)
+        saw_known_zone = true;
+        if (pvs.inl_visible[it->second] != 0U)
             return true;
     }
-    return !saw_primary_in_range;
+    return !saw_known_zone;
 }
 
 struct PlacedLevelObjectInstance final
@@ -331,20 +351,31 @@ struct SelectedLevelObjectsPlan final
     return out;
 }
 
+[[nodiscard]] inline std::optional<std::size_t> FindBundleTextureByMaterialName(
+    const std::string_view raw_name,
+    const std::unordered_map<std::string, std::size_t>& tex_by_lower_name)
+{
+    if (raw_name.empty())
+        return std::nullopt;
+    const std::string key = LowerAscii(raw_name);
+    if (const auto it = tex_by_lower_name.find(key); it != tex_by_lower_name.end())
+        return it->second;
+    if (!key.ends_with(".tdx"))
+    {
+        if (const auto it2 = tex_by_lower_name.find(key + ".tdx"); it2 != tex_by_lower_name.end())
+            return it2->second;
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] inline std::optional<std::size_t> FindBundleTextureForMesh(
     const std::span<const std::string_view> material_names,
     const std::unordered_map<std::string, std::size_t>& tex_by_lower_name)
 {
     for (const std::string_view raw_name : material_names)
     {
-        const std::string key = LowerAscii(raw_name);
-        if (const auto it = tex_by_lower_name.find(key); it != tex_by_lower_name.end())
-            return it->second;
-        if (!key.ends_with(".tdx"))
-        {
-            if (const auto it2 = tex_by_lower_name.find(key + ".tdx"); it2 != tex_by_lower_name.end())
-                return it2->second;
-        }
+        if (const auto found = FindBundleTextureByMaterialName(raw_name, tex_by_lower_name))
+            return found;
     }
     return std::nullopt;
 }

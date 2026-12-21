@@ -180,6 +180,8 @@ struct PopSkyDescriptor
 };
 
 // One decoded instance link record from the INL: section (36 bytes / 9 words).
+// `id` = level/sub-map ID, `param1` = unique per-level zone ID (referenced by ACL: and
+// GOB: links), `param2` = index into `acl_entries` (0 .. acl_entries.size() - 1).
 struct PopInstanceLink
 {
     std::uint32_t id = 0U;
@@ -193,6 +195,8 @@ struct PopInstanceLink
 };
 
 // One cross-reference link attached to a POP GOB: record.
+// For `links`, `(level_id, ref_id)` references `(INL::id, INL::param1)`; for
+// `attached_links`, `(level_id, ref_id)` references `(GOB::level_id, GOB::object_id)`.
 struct PopGameObjectLink
 {
     std::uint32_t level_id = 0U;
@@ -231,7 +235,8 @@ struct PopGameObject
     bool operator==(const PopGameObject&) const = default;
 };
 
-// One (level_id, zone_p2) PVS reference inside a POP ACL: entry, keyed to INL: param2.
+// One (level_id, zone_p2) PVS reference inside `acl_entries[INL::param2]`.
+// Across all 18 retail levels, `zone_p2` references `INL::param1` (the zone ID).
 struct PopAclVisibleZone
 {
     std::uint32_t level_id = 0U;

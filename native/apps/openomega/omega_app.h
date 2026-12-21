@@ -1843,13 +1843,18 @@ private:
         MountedCameraGeometry camera_geometry{};
         std::vector<std::uint16_t> environment_texture_slots{};
         std::vector<mounted_draw::BatchBounds> environment_bounds{};
-        struct PlacedLevelObjectGpuMesh final
+        struct PlacedLevelObjectGpuSubmesh final
         {
             runtime::RenderMeshHandle mesh{};
             std::size_t texture_slot = static_cast<std::size_t>(-1);
             runtime::RenderMeshBlendMode blend_mode =
                 runtime::RenderMeshBlendMode::OpaqueCutout;
             bool fog_enabled = true;
+            std::uint8_t opacity_alpha = 255U;
+        };
+        struct PlacedLevelObjectGpuMesh final
+        {
+            std::vector<PlacedLevelObjectGpuSubmesh> submeshes{};
         };
         pop_objects::PopAclPvsIndex pop_acl_pvs{};
         pop_objects::PopPvsQueryScratch pop_pvs_scratch{};

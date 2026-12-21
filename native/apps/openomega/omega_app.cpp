@@ -13255,17 +13255,21 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     presentation->level_objects_pvs_culled_count = 0U;
     while (!presentation->level_object_gpu_meshes.empty())
     {
-        const runtime::RenderMeshHandle obj_mesh =
-            presentation->level_object_gpu_meshes.back().mesh;
+        auto gpu_entry = std::move(presentation->level_object_gpu_meshes.back());
         presentation->level_object_gpu_meshes.pop_back();
-        if (host_ == nullptr || !obj_mesh.valid())
-            continue;
-        try
+        while (!gpu_entry.submeshes.empty())
         {
-            static_cast<void>(host_->ReleaseRenderMesh(obj_mesh));
-        }
-        catch (...)
-        {
+            const runtime::RenderMeshHandle obj_mesh = gpu_entry.submeshes.back().mesh;
+            gpu_entry.submeshes.pop_back();
+            if (host_ == nullptr || !obj_mesh.valid())
+                continue;
+            try
+            {
+                static_cast<void>(host_->ReleaseRenderMesh(obj_mesh));
+            }
+            catch (...)
+            {
+            }
         }
     }
     while (!presentation->level_object_texture_handles.empty())
@@ -21711,7 +21715,138 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         }
     }
 
+    std::size_t reserve_prop_effect_draws = flash_slots;
+    if (graphics_settings_.actor_contact_shadows && presentation.tactical_runtime != nullptr)
+    {
+        reserve_prop_effect_draws += 1U + npc_drawn;
+        for (const bool peer_drawn : drawn_peers)
+        {
+            if (peer_drawn)
+                ++reserve_prop_effect_draws;
+        }
+    }
+    const std::size_t object_draw_budget =
+        pop_objects::RemainingObjectDrawBudget(mesh_commands.size(), reserve_prop_effect_draws);
+    std::size_t object_draws_emitted = 0U;
+    bool saw_post_alpha_level_object = false;
+    const bool has_level_objects = !presentation.level_object_instances.empty() &&
+        !presentation.level_object_gpu_meshes.empty();
+    if (has_level_objects)
+    {
+        pop_objects::QueryVisibleZonesInto(
+            presentation.pop_acl_pvs, ExtractCameraWorldPosition(updated_camera),
+            presentation.pop_pvs_scratch);
+        std::uint32_t culled_count = 0U;
+        for (const pop_objects::PlacedLevelObjectInstance& inst :
+             presentation.level_object_instances)
+        {
+            if (!pop_objects::IsGobPotentiallyVisible(
+                    presentation.pop_acl_pvs, presentation.pop_pvs_scratch.result, inst.links))
+            {
+                ++culled_count;
+                continue;
+            }
+            if (inst.mesh_slot >= presentation.level_object_gpu_meshes.size())
+                continue;
+            const auto& gpu_mesh = presentation.level_object_gpu_meshes[inst.mesh_slot];
+            if (gpu_mesh.submeshes.empty())
+                continue;
+            // world_bounds is already in world space; test against world-to-clip (*updated_clip).
+            if (!mounted_draw::Visible(inst.world_bounds, *updated_clip))
+                continue;
+            const auto obj_clip = runtime::ComposeObjectToClip(
+                oriented_camera, inst.local_to_world);
+            if (!obj_clip)
+                continue;
+            for (const auto& sub : gpu_mesh.submeshes)
+            {
+                if (!sub.mesh.valid())
+                    continue;
+                if (sub.blend_mode == runtime::RenderMeshBlendMode::Additive ||
+                    sub.blend_mode == runtime::RenderMeshBlendMode::Subtractive)
+                {
+                    saw_post_alpha_level_object = true;
+                    continue;
+                }
+                if (object_draws_emitted >= object_draw_budget)
+                    break;
+                const bool has_tex =
+                    sub.texture_slot < presentation.level_object_texture_handles.size() &&
+                    presentation.level_object_texture_handles[sub.texture_slot].valid();
+                auto prop_color = kSandboxLevelMeshColor;
+                prop_color.alpha = sub.opacity_alpha;
+                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                    .mesh = sub.mesh,
+                    .object_to_clip = *obj_clip,
+                    .color = prop_color,
+                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .texture = has_tex
+                        ? presentation.level_object_texture_handles[sub.texture_slot]
+                        : runtime::RenderTextureHandle{},
+                    .blend_mode = sub.blend_mode,
+                    .fog_enabled = sub.fog_enabled,
+                });
+                ++object_draws_emitted;
+            }
+            if (object_draws_emitted >= object_draw_budget)
+                break;
+        }
+        presentation.level_objects_pvs_culled_count = culled_count;
+    }
+
     OrderActorTransparency(std::span{mesh_commands}.subspan(actor_begin));
+
+    if (saw_post_alpha_level_object && object_draws_emitted < object_draw_budget)
+    {
+        for (const pop_objects::PlacedLevelObjectInstance& inst :
+             presentation.level_object_instances)
+        {
+            if (object_draws_emitted >= object_draw_budget)
+                break;
+            if (!pop_objects::IsGobPotentiallyVisible(
+                    presentation.pop_acl_pvs, presentation.pop_pvs_scratch.result, inst.links))
+            {
+                continue;
+            }
+            if (inst.mesh_slot >= presentation.level_object_gpu_meshes.size())
+                continue;
+            const auto& gpu_mesh = presentation.level_object_gpu_meshes[inst.mesh_slot];
+            if (gpu_mesh.submeshes.empty() || !mounted_draw::Visible(inst.world_bounds, *updated_clip))
+                continue;
+            const auto obj_clip = runtime::ComposeObjectToClip(
+                oriented_camera, inst.local_to_world);
+            if (!obj_clip)
+                continue;
+            for (const auto& sub : gpu_mesh.submeshes)
+            {
+                if (!sub.mesh.valid() ||
+                    (sub.blend_mode != runtime::RenderMeshBlendMode::Additive &&
+                     sub.blend_mode != runtime::RenderMeshBlendMode::Subtractive))
+                {
+                    continue;
+                }
+                if (object_draws_emitted >= object_draw_budget)
+                    break;
+                const bool has_tex =
+                    sub.texture_slot < presentation.level_object_texture_handles.size() &&
+                    presentation.level_object_texture_handles[sub.texture_slot].valid();
+                auto prop_color = kSandboxLevelMeshColor;
+                prop_color.alpha = sub.opacity_alpha;
+                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                    .mesh = sub.mesh,
+                    .object_to_clip = *obj_clip,
+                    .color = prop_color,
+                    .raster_mode = runtime::RenderMeshRasterMode::Fill,
+                    .texture = has_tex
+                        ? presentation.level_object_texture_handles[sub.texture_slot]
+                        : runtime::RenderTextureHandle{},
+                    .blend_mode = sub.blend_mode,
+                    .fog_enabled = sub.fog_enabled,
+                });
+                ++object_draws_emitted;
+            }
+        }
+    }
 
     // Additive crossed-quad muzzle-flash star (Enhanced PC lazy upload on first shot).
     if (flash_slots != 0U &&
@@ -21804,53 +21939,6 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 });
             }
         }
-    }
-
-    if (!presentation.level_object_instances.empty() &&
-        !presentation.level_object_gpu_meshes.empty())
-    {
-        pop_objects::QueryVisibleZonesInto(
-            presentation.pop_acl_pvs, ExtractCameraWorldPosition(updated_camera),
-            presentation.pop_pvs_scratch);
-        std::uint32_t culled_count = 0U;
-        for (const pop_objects::PlacedLevelObjectInstance& inst :
-             presentation.level_object_instances)
-        {
-            if (!pop_objects::IsGobPotentiallyVisible(
-                    presentation.pop_pvs_scratch.result, inst.links))
-            {
-                ++culled_count;
-                continue;
-            }
-            if (inst.mesh_slot >= presentation.level_object_gpu_meshes.size())
-                continue;
-            if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
-                break;
-            const auto& gpu_mesh = presentation.level_object_gpu_meshes[inst.mesh_slot];
-            if (!gpu_mesh.mesh.valid())
-                continue;
-            // world_bounds is already in world space; test against world-to-clip (*updated_clip).
-            if (!mounted_draw::Visible(inst.world_bounds, *updated_clip))
-                continue;
-            const auto obj_clip = runtime::ComposeObjectToClip(
-                oriented_camera, inst.local_to_world);
-            if (!obj_clip)
-                continue;
-            const bool has_tex =
-                gpu_mesh.texture_slot < presentation.level_object_texture_handles.size() &&
-                presentation.level_object_texture_handles[gpu_mesh.texture_slot].valid();
-            mesh_commands.push_back(runtime::RenderMeshDrawCommand{
-                .mesh = gpu_mesh.mesh,
-                .object_to_clip = *obj_clip,
-                .color = kSandboxLevelMeshColor,
-                .raster_mode = runtime::RenderMeshRasterMode::Fill,
-                .texture = has_tex ? presentation.level_object_texture_handles[gpu_mesh.texture_slot]
-                                   : runtime::RenderTextureHandle{},
-                .blend_mode = gpu_mesh.blend_mode,
-                .fog_enabled = gpu_mesh.fog_enabled,
-            });
-        }
-        presentation.level_objects_pvs_culled_count = culled_count;
     }
 
     auto updated_draw_list = AssignValidatedRenderMeshDrawList(
@@ -22705,35 +22793,43 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 presentation.scene_clear_color = BuildPopSceneClearColor(&*pop);
                 CopyBoundedPopCameras(*pop, presentation.pop_cameras);
                 CopyBoundedPopPointLights(*pop, presentation.pop_point_lights);
-                presentation.pop_acl_pvs = [&]() {
-                    std::vector<pop_objects::PopAclPvsBox> boxes;
-                    boxes.reserve(pop->instance_links.size());
-                    for (const retail::PopInstanceLink& inl : pop->instance_links)
-                    {
-                        boxes.push_back(pop_objects::PopAclPvsBox{
-                            .level_id = inl.id,
-                            .zone_p2 = inl.param2,
-                            .aabb_min = inl.aabb_min,
-                            .aabb_max = inl.aabb_max,
-                        });
-                    }
-                    std::vector<std::vector<pop_objects::PopAclZoneRef>> acl_zones;
-                    acl_zones.reserve(pop->acl_entries.size());
-                    for (const retail::PopAclEntry& entry : pop->acl_entries)
-                    {
-                        std::vector<pop_objects::PopAclZoneRef> zones;
-                        zones.reserve(entry.visible_zones.size());
-                        for (const retail::PopAclVisibleZone& z : entry.visible_zones)
+                try
+                {
+                    presentation.pop_acl_pvs = [&]() {
+                        std::vector<pop_objects::PopAclPvsBox> boxes;
+                        boxes.reserve(pop->instance_links.size());
+                        for (const retail::PopInstanceLink& inl : pop->instance_links)
                         {
-                            zones.push_back(pop_objects::PopAclZoneRef{
-                                .level_id = z.level_id,
-                                .zone_p2 = z.zone_p2,
+                            boxes.push_back(pop_objects::PopAclPvsBox{
+                                .level_id = inl.id,
+                                .zone_id = inl.param1,
+                                .acl_index = inl.param2,
+                                .aabb_min = inl.aabb_min,
+                                .aabb_max = inl.aabb_max,
                             });
                         }
-                        acl_zones.push_back(std::move(zones));
-                    }
-                    return pop_objects::BuildPopAclPvsIndex(boxes, std::move(acl_zones));
-                }();
+                        std::vector<std::vector<pop_objects::PopAclZoneRef>> acl_zones;
+                        acl_zones.reserve(pop->acl_entries.size());
+                        for (const retail::PopAclEntry& entry : pop->acl_entries)
+                        {
+                            std::vector<pop_objects::PopAclZoneRef> zones;
+                            zones.reserve(entry.visible_zones.size());
+                            for (const retail::PopAclVisibleZone& z : entry.visible_zones)
+                            {
+                                zones.push_back(pop_objects::PopAclZoneRef{
+                                    .level_id = z.level_id,
+                                    .zone_id = z.zone_p2,
+                                });
+                            }
+                            acl_zones.push_back(std::move(zones));
+                        }
+                        return pop_objects::BuildPopAclPvsIndex(boxes, std::move(acl_zones));
+                    }();
+                }
+                catch (const std::bad_alloc&)
+                {
+                    presentation.pop_acl_pvs = {};
+                }
                 if (host_ != nullptr && !pop->game_objects.empty())
                 {
                     constexpr std::size_t kMaxLevelObjectUniqueMeshes = 24U;
@@ -22741,70 +22837,130 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     if (auto objects_bundle = game_data->LoadLevelObjectsBundle(active_level_code);
                         objects_bundle && !objects_bundle->meshes.empty())
                     {
-                        presentation.level_objects_loaded_count =
-                            static_cast<std::uint32_t>(objects_bundle->meshes.size());
-                        std::vector<pop_objects::PopObjectCandidate> gob_candidates;
-                        gob_candidates.reserve(pop->game_objects.size());
-                        for (const retail::PopGameObject& gob : pop->game_objects)
+                        pop_objects::SelectedLevelObjectsPlan plan{};
+                        std::unordered_map<std::string, std::size_t> tex_by_lower_name;
+                        try
                         {
-                            std::vector<pop_objects::PopObjectLink> links;
-                            links.reserve(gob.links.size());
-                            for (const retail::PopGameObjectLink& l : gob.links)
+                            std::vector<pop_objects::PopObjectCandidate> gob_candidates;
+                            gob_candidates.reserve(pop->game_objects.size());
+                            for (const retail::PopGameObject& gob : pop->game_objects)
                             {
-                                links.push_back(pop_objects::PopObjectLink{
-                                    .level_id = l.level_id,
-                                    .ref_id = l.ref_id,
+                                std::vector<pop_objects::PopObjectLink> links;
+                                links.reserve(gob.links.size());
+                                for (const retail::PopGameObjectLink& l : gob.links)
+                                {
+                                    links.push_back(pop_objects::PopObjectLink{
+                                        .level_id = l.level_id,
+                                        .ref_id = l.ref_id,
+                                    });
+                                }
+                                gob_candidates.push_back(pop_objects::PopObjectCandidate{
+                                    .name = gob.name,
+                                    .position = gob.position,
+                                    .basis_3x3 = gob.basis_3x3,
+                                    .links = std::move(links),
                                 });
                             }
-                            gob_candidates.push_back(pop_objects::PopObjectCandidate{
-                                .name = gob.name,
-                                .position = gob.position,
-                                .basis_3x3 = gob.basis_3x3,
-                                .links = std::move(links),
-                            });
-                        }
-                        std::vector<pop_objects::PopBundleMeshCandidate> mesh_candidates;
-                        mesh_candidates.reserve(objects_bundle->meshes.size());
-                        for (const content::LevelObjectMeshEntry& me : objects_bundle->meshes)
-                        {
-                            mounted_draw::BatchBounds lb{};
-                            for (const retail::VumVisualMeshIR& sub : me.geometry.meshes)
+                            std::vector<pop_objects::PopBundleMeshCandidate> mesh_candidates;
+                            mesh_candidates.reserve(objects_bundle->meshes.size());
+                            for (const content::LevelObjectMeshEntry& me : objects_bundle->meshes)
                             {
-                                for (const asset::Float3IR& p : sub.positions)
+                                mounted_draw::BatchBounds lb{};
+                                for (const retail::VumVisualMeshIR& sub : me.geometry.meshes)
                                 {
-                                    if (pop_objects::IsFinite3(p))
-                                        lb.IncludeFinite(p);
+                                    for (const asset::Float3IR& p : sub.positions)
+                                    {
+                                        if (pop_objects::IsFinite3(p))
+                                            lb.IncludeFinite(p);
+                                    }
                                 }
+                                std::vector<std::string_view> mat_names;
+                                mat_names.reserve(me.material_catalog.names.size());
+                                for (const std::string& n : me.material_catalog.names)
+                                    mat_names.push_back(n);
+                                mesh_candidates.push_back(pop_objects::PopBundleMeshCandidate{
+                                    .vum_name = me.vum_name,
+                                    .local_bounds = lb,
+                                    .material_names = std::move(mat_names),
+                                });
                             }
-                            std::vector<std::string_view> mat_names;
-                            mat_names.reserve(me.material_catalog.names.size());
-                            for (const std::string& n : me.material_catalog.names)
-                                mat_names.push_back(n);
-                            mesh_candidates.push_back(pop_objects::PopBundleMeshCandidate{
-                                .vum_name = me.vum_name,
-                                .local_bounds = lb,
-                                .material_names = std::move(mat_names),
-                            });
-                        }
-                        std::vector<std::string_view> tex_names;
-                        tex_names.reserve(objects_bundle->textures.size());
-                        for (const content::LevelObjectTextureEntry& te : objects_bundle->textures)
-                            tex_names.push_back(te.tdx_name);
+                            std::vector<std::string_view> tex_names;
+                            tex_names.reserve(objects_bundle->textures.size());
+                            tex_by_lower_name.reserve(objects_bundle->textures.size());
+                            for (std::size_t ti = 0U; ti < objects_bundle->textures.size(); ++ti)
+                            {
+                                const std::string_view tdx_name =
+                                    objects_bundle->textures[ti].tdx_name;
+                                tex_names.push_back(tdx_name);
+                                tex_by_lower_name.emplace(pop_objects::LowerAscii(tdx_name), ti);
+                            }
 
-                        auto plan = pop_objects::SelectPlacedLevelObjects(
-                            gob_candidates, mesh_candidates, tex_names,
-                            kMaxLevelObjectUniqueMeshes, kMaxLevelObjectInstances);
+                            plan = pop_objects::SelectPlacedLevelObjects(
+                                gob_candidates, mesh_candidates, tex_names,
+                                kMaxLevelObjectUniqueMeshes, kMaxLevelObjectInstances);
+                        }
+                        catch (const std::bad_alloc&)
+                        {
+                            plan = {};
+                        }
                         if (!plan.instances.empty() && !plan.bundle_mesh_indices.empty())
                         {
                             bool upload_ok = true;
                             std::vector<DiagnosticScenePresentation::PlacedLevelObjectGpuMesh>
                                 staged_meshes;
                             std::vector<runtime::RenderTextureHandle> staged_textures;
-                            std::unordered_map<std::size_t, std::size_t> bundle_tex_to_slot;
+                            struct StagedBundleTex final
+                            {
+                                std::size_t slot = static_cast<std::size_t>(-1);
+                                bool opaque_or_binary = false;
+                            };
+                            std::unordered_map<std::size_t, StagedBundleTex> bundle_tex_to_slot;
                             try
                             {
                                 staged_meshes.reserve(plan.bundle_mesh_indices.size());
-                                staged_textures.reserve(plan.mesh_bundle_texture_indices.size());
+                                staged_textures.reserve(objects_bundle->textures.size());
+                                const auto ensure_bundle_tex =
+                                    [&](const std::size_t btex_idx) -> StagedBundleTex {
+                                    if (const auto it_t = bundle_tex_to_slot.find(btex_idx);
+                                        it_t != bundle_tex_to_slot.end())
+                                    {
+                                        return it_t->second;
+                                    }
+                                    StagedBundleTex staged{};
+                                    if (btex_idx < objects_bundle->textures.size())
+                                    {
+                                        if (auto expanded = TryExpandTextureForSandbox(
+                                                objects_bundle->textures[btex_idx].texture,
+                                                false))
+                                        {
+                                            const bool opaque_or_bin =
+                                                content::IsOpaqueOrBinaryCutoutRgba8Texture(
+                                                    expanded->base);
+                                            if (auto up_tex = host_->UploadRgba8Texture(
+                                                    runtime::Rgba8TextureUploadView{
+                                                        .width = expanded->base.width,
+                                                        .height = expanded->base.height,
+                                                        .pixels = std::as_bytes(
+                                                            std::span<const std::uint8_t>{
+                                                                expanded->base.rgba8_pixels}),
+                                                    }))
+                                            {
+                                                SandboxTextureRollbackGuard tex_guard(
+                                                    *host_, *up_tex);
+                                                const std::size_t candidate_slot =
+                                                    staged_textures.size();
+                                                staged_textures.push_back(*up_tex);
+                                                tex_guard.Dismiss();
+                                                staged = StagedBundleTex{
+                                                    .slot = candidate_slot,
+                                                    .opaque_or_binary = opaque_or_bin,
+                                                };
+                                                bundle_tex_to_slot.emplace(btex_idx, staged);
+                                            }
+                                        }
+                                    }
+                                    return staged;
+                                };
                                 for (std::size_t slot = 0U;
                                      slot < plan.bundle_mesh_indices.size() && upload_ok; ++slot)
                                 {
@@ -22818,20 +22974,21 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                         staged_meshes.push_back({});
                                         continue;
                                     }
-                                    std::vector<asset::Float3IR> positions;
-                                    std::vector<std::array<float, 2>> uvs;
-                                    std::vector<asset::Float3IR> colors;
-                                    std::vector<std::uint32_t> indices;
-                                    bool all_have_colors = true;
-                                    for (const auto& sub : *built)
+                                    struct SubmeshBucket final
                                     {
-                                        if (sub.colors.size() != sub.positions.size())
-                                            all_have_colors = false;
-                                    }
-                                    runtime::RenderMeshBlendMode blend_mode =
-                                        runtime::RenderMeshBlendMode::OpaqueCutout;
-                                    bool fog_enabled = true;
-                                    bool first_sub = true;
+                                        std::size_t tex_slot = static_cast<std::size_t>(-1);
+                                        runtime::RenderMeshBlendMode blend_mode =
+                                            runtime::RenderMeshBlendMode::OpaqueCutout;
+                                        bool fog_enabled = true;
+                                        std::uint8_t opacity_alpha = 255U;
+                                        std::vector<const content::OwnedTexturedMeshGeometry*>
+                                            subs{};
+                                    };
+                                    std::vector<SubmeshBucket> buckets;
+                                    const std::optional<std::size_t> fallback_btex =
+                                        slot < plan.mesh_bundle_texture_indices.size()
+                                            ? plan.mesh_bundle_texture_indices[slot]
+                                            : std::nullopt;
                                     for (const auto& sub : *built)
                                     {
                                         if (sub.positions.empty() || sub.indices.empty() ||
@@ -22840,95 +22997,126 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                         {
                                             continue;
                                         }
-                                        if (first_sub)
+                                        std::optional<std::size_t> sub_btex =
+                                            pop_objects::FindBundleTextureByMaterialName(
+                                                sub.material_name, tex_by_lower_name);
+                                        if (!sub_btex.has_value() && sub.material_name.empty())
+                                            sub_btex = fallback_btex;
+                                        StagedBundleTex tex_info{};
+                                        if (sub_btex.has_value())
+                                            tex_info = ensure_bundle_tex(*sub_btex);
+                                        const bool tex_valid =
+                                            tex_info.slot < staged_textures.size();
+                                        retail::VumBlendHint effective_hint = sub.blend_hint;
+                                        if (effective_hint == retail::VumBlendHint::AlphaBlend &&
+                                            (!sub.gs_fixed_alpha.has_value() ||
+                                             *sub.gs_fixed_alpha >= 128U) &&
+                                            tex_valid && tex_info.opaque_or_binary)
                                         {
-                                            blend_mode = MapVumBlendHint(sub.blend_hint);
-                                            fog_enabled = sub.gs_fog_enabled;
-                                            first_sub = false;
+                                            effective_hint = retail::VumBlendHint::OpaqueCutout;
                                         }
-                                        const auto base_v =
-                                            static_cast<std::uint32_t>(positions.size());
-                                        positions.insert(positions.end(), sub.positions.begin(),
-                                            sub.positions.end());
-                                        uvs.insert(uvs.end(), sub.uvs.begin(), sub.uvs.end());
-                                        if (all_have_colors)
+                                        const runtime::RenderMeshBlendMode blend_mode =
+                                            MapVumBlendHint(effective_hint);
+                                        std::uint8_t opacity_alpha = 255U;
+                                        if (effective_hint == retail::VumBlendHint::AlphaBlend &&
+                                            sub.gs_fixed_alpha.has_value() &&
+                                            *sub.gs_fixed_alpha < 128U)
                                         {
-                                            colors.insert(colors.end(), sub.colors.begin(),
-                                                sub.colors.end());
+                                            const std::uint8_t clamped_fix =
+                                                std::min<std::uint8_t>(*sub.gs_fixed_alpha, 128U);
+                                            opacity_alpha = static_cast<std::uint8_t>(std::clamp(
+                                                std::lround(static_cast<float>(clamped_fix) *
+                                                    255.0F / 128.0F),
+                                                0L, 254L));
                                         }
-                                        for (const std::uint32_t idx : sub.indices)
-                                            indices.push_back(base_v + idx);
+                                        auto it_b = std::find_if(buckets.begin(), buckets.end(),
+                                            [&](const SubmeshBucket& b) noexcept {
+                                                return b.tex_slot == tex_info.slot &&
+                                                    b.blend_mode == blend_mode &&
+                                                    b.fog_enabled == sub.gs_fog_enabled &&
+                                                    b.opacity_alpha == opacity_alpha;
+                                            });
+                                        if (it_b == buckets.end())
+                                        {
+                                            buckets.push_back(SubmeshBucket{
+                                                .tex_slot = tex_info.slot,
+                                                .blend_mode = blend_mode,
+                                                .fog_enabled = sub.gs_fog_enabled,
+                                                .opacity_alpha = opacity_alpha,
+                                                .subs = {&sub},
+                                            });
+                                        }
+                                        else
+                                        {
+                                            it_b->subs.push_back(&sub);
+                                        }
                                     }
-                                    if (positions.empty() || indices.empty())
+
+                                    staged_meshes.emplace_back();
+                                    DiagnosticScenePresentation::PlacedLevelObjectGpuMesh&
+                                        gpu_mesh_entry = staged_meshes.back();
+                                    gpu_mesh_entry.submeshes.reserve(buckets.size());
+                                    for (const SubmeshBucket& bucket : buckets)
                                     {
-                                        staged_meshes.push_back({});
-                                        continue;
-                                    }
-                                    std::size_t tex_slot = static_cast<std::size_t>(-1);
-                                    if (slot < plan.mesh_bundle_texture_indices.size() &&
-                                        plan.mesh_bundle_texture_indices[slot].has_value())
-                                    {
-                                        const std::size_t btex_idx =
-                                            *plan.mesh_bundle_texture_indices[slot];
-                                        if (const auto it_t = bundle_tex_to_slot.find(btex_idx);
-                                            it_t != bundle_tex_to_slot.end())
+                                        std::vector<asset::Float3IR> positions;
+                                        std::vector<std::array<float, 2>> uvs;
+                                        std::vector<asset::Float3IR> colors;
+                                        std::vector<std::uint32_t> indices;
+                                        const bool all_have_colors = std::all_of(
+                                            bucket.subs.begin(), bucket.subs.end(),
+                                            [](const content::OwnedTexturedMeshGeometry* s) noexcept {
+                                                return s->colors.size() == s->positions.size();
+                                            });
+                                        for (const content::OwnedTexturedMeshGeometry* s :
+                                             bucket.subs)
                                         {
-                                            tex_slot = it_t->second;
-                                        }
-                                        else if (btex_idx < objects_bundle->textures.size())
-                                        {
-                                            if (auto expanded = TryExpandTextureForSandbox(
-                                                    objects_bundle->textures[btex_idx].texture,
-                                                    false))
+                                            const auto base_v =
+                                                static_cast<std::uint32_t>(positions.size());
+                                            positions.insert(positions.end(),
+                                                s->positions.begin(), s->positions.end());
+                                            uvs.insert(uvs.end(), s->uvs.begin(), s->uvs.end());
+                                            if (all_have_colors)
                                             {
-                                                if (auto up_tex = host_->UploadRgba8Texture(
-                                                        runtime::Rgba8TextureUploadView{
-                                                            .width = expanded->base.width,
-                                                            .height = expanded->base.height,
-                                                            .pixels = std::as_bytes(
-                                                                std::span<const std::uint8_t>{
-                                                                    expanded->base.rgba8_pixels}),
-                                                        }))
-                                                {
-                                                    SandboxTextureRollbackGuard tex_guard(
-                                                        *host_, *up_tex);
-                                                    const std::size_t candidate_slot =
-                                                        staged_textures.size();
-                                                    staged_textures.push_back(*up_tex);
-                                                    tex_guard.Dismiss();
-                                                    bundle_tex_to_slot.emplace(
-                                                        btex_idx, candidate_slot);
-                                                    tex_slot = candidate_slot;
-                                                }
+                                                colors.insert(colors.end(), s->colors.begin(),
+                                                    s->colors.end());
                                             }
+                                            for (const std::uint32_t idx : s->indices)
+                                                indices.push_back(base_v + idx);
                                         }
+                                        if (positions.empty() || indices.empty())
+                                            continue;
+                                        const bool has_tex =
+                                            bucket.tex_slot < staged_textures.size();
+                                        const auto lighting = has_tex && !colors.empty()
+                                            ? TexturedMeshLighting::VertexOnly
+                                            : TexturedMeshLighting::Directional;
+                                        auto up_mesh = host_->UploadRenderMesh(
+                                            runtime::RenderMeshUploadView{
+                                                .positions = positions,
+                                                .triangle_indices = indices,
+                                                .uvs = has_tex
+                                                    ? std::span<const std::array<float, 2>>{uvs}
+                                                    : std::span<const std::array<float, 2>>{},
+                                                .vertex_colors = colors,
+                                            },
+                                            lighting);
+                                        if (!up_mesh)
+                                        {
+                                            upload_ok = false;
+                                            break;
+                                        }
+                                        gpu_mesh_entry.submeshes.push_back(
+                                            DiagnosticScenePresentation::
+                                                PlacedLevelObjectGpuSubmesh{
+                                                    .mesh = *up_mesh,
+                                                    .texture_slot = bucket.tex_slot,
+                                                    .blend_mode = bucket.blend_mode,
+                                                    .fog_enabled = bucket.fog_enabled,
+                                                    .opacity_alpha = bucket.opacity_alpha,
+                                                });
                                     }
-                                    const bool has_tex = tex_slot < staged_textures.size();
-                                    const auto lighting = has_tex && !colors.empty()
-                                        ? TexturedMeshLighting::VertexOnly
-                                        : TexturedMeshLighting::Directional;
-                                    auto up_mesh = host_->UploadRenderMesh(
-                                        runtime::RenderMeshUploadView{
-                                            .positions = positions,
-                                            .triangle_indices = indices,
-                                            .uvs = has_tex
-                                                ? std::span<const std::array<float, 2>>{uvs}
-                                                : std::span<const std::array<float, 2>>{},
-                                            .vertex_colors = colors,
-                                        },
-                                        lighting);
-                                    if (!up_mesh)
-                                    {
-                                        upload_ok = false;
+                                    if (!upload_ok)
                                         break;
-                                    }
-                                    staged_meshes.push_back(
-                                        DiagnosticScenePresentation::PlacedLevelObjectGpuMesh{
-                                            .mesh = *up_mesh,
-                                            .texture_slot = tex_slot,
-                                            .blend_mode = blend_mode,
-                                            .fog_enabled = fog_enabled,
-                                        });
                                 }
                             }
                             catch (...)
@@ -22937,6 +23125,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             }
                             if (upload_ok)
                             {
+                                presentation.level_objects_loaded_count =
+                                    static_cast<std::uint32_t>(objects_bundle->meshes.size());
                                 presentation.level_object_gpu_meshes = std::move(staged_meshes);
                                 presentation.level_object_texture_handles =
                                     std::move(staged_textures);
@@ -22964,16 +23154,22 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                             {
                                 while (!staged_meshes.empty())
                                 {
-                                    const runtime::RenderMeshHandle h = staged_meshes.back().mesh;
+                                    auto gpu_entry = std::move(staged_meshes.back());
                                     staged_meshes.pop_back();
-                                    if (!h.valid())
-                                        continue;
-                                    try
+                                    while (!gpu_entry.submeshes.empty())
                                     {
-                                        static_cast<void>(host_->ReleaseRenderMesh(h));
-                                    }
-                                    catch (...)
-                                    {
+                                        const runtime::RenderMeshHandle h =
+                                            gpu_entry.submeshes.back().mesh;
+                                        gpu_entry.submeshes.pop_back();
+                                        if (!h.valid())
+                                            continue;
+                                        try
+                                        {
+                                            static_cast<void>(host_->ReleaseRenderMesh(h));
+                                        }
+                                        catch (...)
+                                        {
+                                        }
                                     }
                                 }
                                 while (!staged_textures.empty())

@@ -448,6 +448,48 @@ struct OmegaAppTestAccess final
                    : 0U;
     }
 
+    [[nodiscard]] static std::uint32_t LevelObjectsLoadedCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_objects_loaded_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t LevelObjectsPlacedCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_objects_placed_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::uint32_t LevelObjectsPvsCulledCount(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->level_objects_pvs_culled_count
+                   : 0U;
+    }
+
+    [[nodiscard]] static std::vector<
+        std::vector<OmegaApp::DiagnosticScenePresentation::PlacedLevelObjectGpuSubmesh>>
+    LevelObjectGpuMeshes(const OmegaApp& app)
+    {
+        std::vector<std::vector<OmegaApp::DiagnosticScenePresentation::PlacedLevelObjectGpuSubmesh>>
+            out;
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return out;
+        for (const auto& m : app.diagnostic_scene_presentation_->level_object_gpu_meshes)
+            out.push_back(m.submeshes);
+        return out;
+    }
+
+    [[nodiscard]] static std::vector<runtime::RenderTextureHandle> LevelObjectTextures(
+        const OmegaApp& app)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return {};
+        return app.diagnostic_scene_presentation_->level_object_texture_handles;
+    }
+
     [[nodiscard]] static asset::SceneCameraIR SceneCamera(const OmegaApp& app) noexcept
     {
         return app.diagnostic_scene_presentation_ != nullptr
@@ -5336,6 +5378,237 @@ void TestNonSandboxPopAtmosphereAndWorldWiring(const std::filesystem::path& work
     Access::ReleaseDiagnosticScene(app);
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "POP-wired non-sandbox level teardown releases all meshes with zero leaks");
+}
+
+void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
+    const omega::runtime::RuntimeSettings& settings,
+    const std::filesystem::path& work_dir)
+{
+    const std::filesystem::path root = work_dir / "objects_hog_e2e_root";
+    Check(WriteMountedRootHeader(root) &&
+              WriteMountedLevel(root, "MINSK", 2U, true, false),
+        "OBJECTS.HOG e2e base mounted level writes cleanly");
+
+    // Build synthetic OBJECTS.HOG with 4 props:
+    //  1) PROP_OPAQUE.VUM (OpaqueCutout, PROP_A.TDX) -> in front of camera, visible zone 281
+    //  2) PROP_GLASS.VUM (AlphaBlend gs_fixed_alpha=64, PROP_B.TDX) -> in front, visible zone 281
+    //  3) PROP_BEHIND.VUM (OpaqueCutout, PROP_A.TDX) -> behind camera, visible zone 281 (frustum-culled)
+    //  4) PROP_HIDDEN.VUM (OpaqueCutout, PROP_A.TDX) -> in front of camera, hidden zone 999 (PVS-culled)
+    const auto vum_opaque = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, false, 0U, true);
+    auto vum_glass = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_B.TDX", -1.0F, 1.0F, -1.0F, 1.0F, true, 0x64U, false);
+    // Set ALPHA_1.FIX (upper dword at payload_a + 0x24U) = 64 so opacity_alpha < 255.
+    // Find payload_a from header offset 92? In MakeVumMaterialMatchedUsn1WithBlend:
+    // names_end = 112 + 24 = 136, materials_end = 136 + 184 = 320, metadata_end = 368, payload_a = 368.
+    WriteU32(vum_glass, 368U + 0x24U, 64U);
+
+    const auto tdx_a = MakeDirect24Tdx8x8(32U);
+    const auto tdx_b = MakeDirect24Tdx8x8(160U);
+    const std::array<HogMember, 2U> opaque_members{{
+        {.name = "PROP_OPAQUE.VUM", .payload = vum_opaque},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> glass_members{{
+        {.name = "PROP_GLASS.VUM", .payload = vum_glass},
+        {.name = "PROP_B.TDX", .payload = tdx_b},
+    }};
+    const std::array<HogMember, 2U> behind_members{{
+        {.name = "PROP_BEHIND.VUM", .payload = vum_opaque},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> hidden_members{{
+        {.name = "PROP_HIDDEN.VUM", .payload = vum_opaque},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 4U> outer_members{{
+        {.name = "PROP_OPAQUE.HOG", .payload = MakeHog(opaque_members)},
+        {.name = "PROP_GLASS.HOG", .payload = MakeHog(glass_members)},
+        {.name = "PROP_BEHIND.HOG", .payload = MakeHog(behind_members)},
+        {.name = "PROP_HIDDEN.HOG", .payload = MakeHog(hidden_members)},
+    }};
+    const auto objects_hog = MakeHog(outer_members);
+    Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "OBJECTS.HOG", objects_hog),
+        "OBJECTS.HOG e2e archive writes cleanly");
+
+    std::vector<std::byte> pop;
+    AppendU32(pop, 70U);
+    AppendText(pop, "TER:");
+    AppendU32(pop, 2U);
+    for (std::uint32_t i = 0U; i < 2U; ++i)
+    {
+        AppendU32(pop, 4U);
+        AppendU32(pop, 10U * (i + 1U));
+        AppendText(pop, i == 0U ? "C000.VUM" : "C001.VUM");
+        pop.push_back(std::byte{0U});
+        while ((pop.size() % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+    }
+
+    auto append_gob = [&](const std::uint32_t oid, const std::string_view vum_name,
+                          const float x, const float y, const float z,
+                          const std::uint32_t link_zone) {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, oid);
+        AppendText(pop, vum_name);
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendU32(pop, 0xFFFFFF00U);
+        AppendF32(pop, x);
+        AppendF32(pop, y);
+        AppendF32(pop, z);
+        constexpr std::array<float, 9U> kId{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId)
+            AppendF32(pop, v);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, link_zone);
+        AppendU32(pop, 0U);
+    };
+
+    AppendText(pop, "GOB:");
+    AppendU32(pop, 4U);
+    append_gob(9001U, "PROP_OPAQUE.VUM", 0.0F, 8.0F, 1.0F, 281U);
+    append_gob(9002U, "PROP_GLASS.VUM", 2.0F, 12.0F, 1.0F, 281U);
+    append_gob(9003U, "PROP_BEHIND.VUM", 0.0F, -90.0F, 1.0F, 281U);
+    append_gob(9004U, "PROP_HIDDEN.VUM", -2.0F, 10.0F, 1.0F, 999U);
+
+    // ACL: 2 entries; ACL[0] lists only zone 281 (note 281 > acl_count=2!).
+    AppendText(pop, "ACL:");
+    AppendU32(pop, 2U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 281U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 2U);
+    AppendU32(pop, 999U);
+
+    // INL: 2 boxes (param1 = zone_id, param2 = acl_index), followed by NPC: 0 (LocateSectionBody).
+    AppendText(pop, "INL:");
+    AppendU32(pop, 2U);
+    auto append_inl = [&](const std::uint32_t id, const std::uint32_t p1, const std::uint32_t p2,
+                          const float minx, const float miny, const float minz,
+                          const float maxx, const float maxy, const float maxz) {
+        AppendU32(pop, id);
+        AppendU32(pop, p1);
+        AppendU32(pop, p2);
+        AppendF32(pop, minx);
+        AppendF32(pop, miny);
+        AppendF32(pop, minz);
+        AppendF32(pop, maxx);
+        AppendF32(pop, maxy);
+        AppendF32(pop, maxz);
+    };
+    append_inl(2U, 281U, 0U, -50.0F, -50.0F, -10.0F, 50.0F, 50.0F, 20.0F);
+    append_inl(2U, 999U, 1U, 100.0F, 100.0F, -10.0F, 120.0F, 120.0F, 20.0F);
+    AppendText(pop, "NPC:");
+    AppendU32(pop, 0U);
+
+    // PLR: at (0, -10, 0) facing +Y, followed by SKY: 0 (LocateSectionBody).
+    AppendText(pop, "PLR:");
+    AppendU32(pop, 1U);
+    {
+        const std::size_t rec_start = pop.size();
+        AppendU32(pop, 12U);
+        AppendU32(pop, 7001U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 0U);
+        AppendText(pop, "PLAYER_START");
+        pop.push_back(std::byte{0U});
+        while (((pop.size() - rec_start) % 4U) != 0U)
+            pop.push_back(std::byte{0U});
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, -10.0F);
+        AppendF32(pop, 0.0F);
+        constexpr std::array<float, 9U> kId{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+        for (const float v : kId)
+            AppendF32(pop, v);
+    }
+    AppendText(pop, "SKY:");
+    AppendU32(pop, 0U);
+
+    AppendText(pop, "BUG:");
+    AppendU32(pop, 0U);
+    Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "DATA.POP", pop),
+        "OBJECTS.HOG e2e DATA.POP writes cleanly");
+
+    omega::runtime::LaunchOptions opts{};
+    opts.data_root = root;
+    opts.level_code = "MINSK";
+    auto started = omega::runtime::StartContent(opts);
+    auto config = omega::runtime::ParseConfigText("");
+    Check(started.has_value() && config.has_value(),
+        "OBJECTS.HOG e2e mounted level content starts cleanly");
+    if (!started || !config)
+        return;
+
+    auto created = Access::CreateNonSandbox(
+        std::move(*config), settings, std::move(*started));
+    Check(created.has_value(), "OBJECTS.HOG e2e non-sandbox app boots cleanly");
+    if (!created)
+        return;
+
+    auto app = std::move(*created);
+    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+        "OBJECTS.HOG e2e renders cleanly through DiagnosticPlay");
+
+    const auto gpu_meshes = Access::LevelObjectGpuMeshes(app);
+    const auto gpu_textures = Access::LevelObjectTextures(app);
+    Check(Access::LevelObjectsLoadedCount(app) == 4U &&
+              Access::LevelObjectsPlacedCount(app) == 4U &&
+              Access::LevelObjectsPvsCulledCount(app) == 1U &&
+              gpu_meshes.size() == 4U && gpu_textures.size() == 2U,
+        "OBJECTS.HOG e2e loads 4 meshes, places 4 GOBs, uploads 4 unique meshes/2 textures, and PVS-culls 1 hidden zone");
+
+    if (gpu_meshes.size() == 4U)
+    {
+        // Slot order matches GOB encounter order: 0=PROP_OPAQUE, 1=PROP_GLASS, 2=PROP_BEHIND, 3=PROP_HIDDEN.
+        const auto opaque_mesh = gpu_meshes[0][0].mesh;
+        const auto glass_mesh = gpu_meshes[1][0].mesh;
+        const auto behind_mesh = gpu_meshes[2][0].mesh;
+        const auto hidden_mesh = gpu_meshes[3][0].mesh;
+        const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+        std::optional<std::size_t> opaque_idx;
+        std::optional<std::size_t> glass_idx;
+        std::size_t behind_hits = 0U;
+        std::size_t hidden_hits = 0U;
+        for (std::size_t i = 0U; i < cmds.size(); ++i)
+        {
+            if (cmds[i].mesh == opaque_mesh)
+                opaque_idx = i;
+            if (cmds[i].mesh == glass_mesh)
+                glass_idx = i;
+            if (cmds[i].mesh == behind_mesh)
+                ++behind_hits;
+            if (cmds[i].mesh == hidden_mesh)
+                ++hidden_hits;
+        }
+        Check(opaque_idx.has_value() && glass_idx.has_value() &&
+                  behind_hits == 0U && hidden_hits == 0U,
+            "OBJECTS.HOG e2e renders visible opaque & glass props while world_bounds vs updated_clip and ACL PVS cull hidden/behind props");
+        if (opaque_idx && glass_idx)
+        {
+            Check(*opaque_idx < *glass_idx &&
+                      cmds[*opaque_idx].blend_mode ==
+                          omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+                      cmds[*glass_idx].blend_mode ==
+                          omega::runtime::RenderMeshBlendMode::AlphaBlend &&
+                      cmds[*glass_idx].color.alpha < 255U &&
+                      cmds[*opaque_idx].texture != cmds[*glass_idx].texture,
+                "OBJECTS.HOG e2e resolves per-submesh textures/fixed-alpha and orders AlphaBlend prop after OpaqueCutout");
+        }
+    }
+
+    const std::size_t tex_slots_before_release =
+        Access::HostGpuSnapshot(app).textures.resident_slots;
+    Access::ReleaseDiagnosticScene(app);
+    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+              Access::HostGpuSnapshot(app).textures.resident_slots + gpu_textures.size() <=
+                  tex_slots_before_release,
+        "OBJECTS.HOG e2e teardown releases all prop meshes and textures with zero leaks");
 }
 
 void TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(
@@ -19898,48 +20171,48 @@ void TestPopLevelObjectsAndAclPvs()
         "ACL PVS fails open on empty POP data");
 
     const std::array<PopAclPvsBox, 3U> inl_boxes{{
-        {.level_id = 2U, .zone_p2 = 0U,
+        {.level_id = 2U, .zone_id = 281U, .acl_index = 0U,
          .aabb_min = {-10.0F, -10.0F, -5.0F}, .aabb_max = {10.0F, 10.0F, 10.0F}},
-        {.level_id = 2U, .zone_p2 = 1U,
+        {.level_id = 2U, .zone_id = 282U, .acl_index = 1U,
          .aabb_min = {20.0F, -10.0F, -5.0F}, .aabb_max = {40.0F, 10.0F, 10.0F}},
-        {.level_id = 2U, .zone_p2 = 2U,
+        {.level_id = 5U, .zone_id = 10U, .acl_index = 2U,
          .aabb_min = {100.0F, -10.0F, -5.0F}, .aabb_max = {120.0F, 10.0F, 10.0F}},
     }};
-    // Zone 0 omits self (matches TORONTO1 p2=59) and lists zone 1 only.
+    // Entry 0 (for zone_id=281) omits self and lists (2, 282) only; note zone_id=281 > acl_count=3.
     const std::vector<std::vector<PopAclZoneRef>> acl_zones{
-        {{.level_id = 2U, .zone_p2 = 1U}},
-        {{.level_id = 2U, .zone_p2 = 0U}},
+        {{.level_id = 2U, .zone_id = 282U}},
+        {{.level_id = 2U, .zone_id = 281U}},
         {},
     };
 
     const PopAclPvsIndex pvs_index = BuildPopAclPvsIndex(inl_boxes, acl_zones);
     Check(pvs_index.complete && pvs_index.primary_level_id == 2U,
-        "ACL PVS builds complete index for primary level");
+        "ACL PVS builds complete index for primary level even when zone_id > acl_count");
     const PopPvsQueryResult inside = QueryVisibleZones(pvs_index, {0.0F, 0.0F, 0.0F});
     Check(!inside.fail_open && inside.inl_visible.size() == 3U &&
               inside.inl_visible[0] == 1U && inside.inl_visible[1] == 1U &&
               inside.inl_visible[2] == 0U,
-        "ACL PVS keeps self zone even when omitted and marks ACL-listed zone visible");
+        "ACL PVS keeps self zone even when omitted and resolves ACL[acl_index] -> INL.param1");
     Check(QueryVisibleZones(pvs_index, {999.0F, 0.0F, 0.0F}).fail_open,
         "ACL PVS fails open when camera lies outside every INL box");
 
-    const std::array<PopObjectLink, 1U> hidden_link{{{2U, 2U}}};
-    const std::array<PopObjectLink, 1U> visible_link{{{2U, 1U}}};
-    const std::array<PopObjectLink, 1U> foreign_link{{{5U, 2U}}};
-    Check(!IsGobPotentiallyVisible(inside, hidden_link),
-        "ACL PVS culls GOB linked solely to non-visible primary INL");
-    Check(IsGobPotentiallyVisible(inside, visible_link),
-        "ACL PVS keeps GOB linked to visible primary INL");
-    Check(IsGobPotentiallyVisible(inside, foreign_link),
-        "ACL PVS fails open for foreign-level GOB link");
-    Check(IsGobPotentiallyVisible(inside, {}),
+    const std::array<PopObjectLink, 1U> hidden_link{{{5U, 10U}}};
+    const std::array<PopObjectLink, 1U> visible_link{{{2U, 282U}}};
+    const std::array<PopObjectLink, 1U> foreign_link{{{99U, 2U}}};
+    Check(!IsGobPotentiallyVisible(pvs_index, inside, hidden_link),
+        "ACL PVS culls GOB linked solely to non-visible mapped INL (level_id, param1)");
+    Check(IsGobPotentiallyVisible(pvs_index, inside, visible_link),
+        "ACL PVS keeps GOB linked to visible (level_id, param1)");
+    Check(IsGobPotentiallyVisible(pvs_index, inside, foreign_link),
+        "ACL PVS fails open for unknown/foreign-level GOB link");
+    Check(IsGobPotentiallyVisible(pvs_index, inside, {}),
         "ACL PVS fails open for unlinked GOB");
 
-    // Out-of-range ACL zone_p2 forces fail-open index (matches incomplete mappings).
+    // Out-of-range INL acl_index (param2) forces fail-open index.
     std::array<PopAclPvsBox, 3U> bad_boxes = inl_boxes;
-    bad_boxes[2].zone_p2 = 99U;
+    bad_boxes[2].acl_index = 99U;
     Check(!BuildPopAclPvsIndex(bad_boxes, acl_zones).complete,
-        "ACL PVS marks index incomplete when any INL zone_p2 exceeds ACL count");
+        "ACL PVS marks index incomplete when any INL acl_index exceeds ACL count");
 
     omega::app::mounted_draw::BatchBounds bounds{};
     bounds.IncludeFinite({0.0F, 0.0F, 0.0F});
@@ -19958,9 +20231,9 @@ void TestPopLevelObjectsAndAclPvs()
          .position = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F},
          .basis_3x3 = id_basis},
         {.name = "CRATE_WEAPON_DARK.VUM", .position = {5.0F, 6.0F, 7.0F},
-         .basis_3x3 = id_basis, .links = {{2U, 1U}}},
+         .basis_3x3 = id_basis, .links = {{2U, 282U}}},
         {.name = "CRATE_WEAPON_DARK.VUM", .position = {5.0F, 6.0F, 7.0F},
-         .basis_3x3 = id_basis, .links = {{2U, 1U}}},
+         .basis_3x3 = id_basis, .links = {{2U, 282U}}},
     };
     const SelectedLevelObjectsPlan plan =
         SelectPlacedLevelObjects(gobs, bundle_meshes, bundle_tex, 8U, 16U);
@@ -19982,26 +20255,27 @@ void TestPopLevelObjectsAndAclPvs()
     Check(std::fabs(rot_b.minimum.x - 10.0F) < 1.0e-5F &&
               std::fabs(rot_b.maximum.y - 2.0F) < 1.0e-5F,
         "TransformBounds applies basis rotation and translation in row-major form");
-    const std::array<PopObjectLink, 2U> mixed_links{{{2U, 2U}, {2U, 1U}}};
-    Check(IsGobPotentiallyVisible(inside, mixed_links),
-        "ACL PVS keeps GOB when at least one linked primary INL is visible");
+    const std::array<PopObjectLink, 2U> mixed_links{{{5U, 10U}, {2U, 282U}}};
+    Check(IsGobPotentiallyVisible(pvs_index, inside, mixed_links),
+        "ACL PVS keeps GOB when at least one linked INL is visible");
 
-    // Overlapping boundary boxes: box 0 ACL lists zone 1, box 1 ACL lists zone 2.
+    // Overlapping boundary boxes: box 0 ACL lists zone 101, box 1 ACL lists zone 102.
     const std::array<PopAclPvsBox, 3U> boundary_boxes{{
-        {.level_id = 2U, .zone_p2 = 0U,
+        {.level_id = 2U, .zone_id = 100U, .acl_index = 0U,
          .aabb_min = {-10.0F, -10.0F, -5.0F}, .aabb_max = {10.0F, 10.0F, 10.0F}},
-        {.level_id = 2U, .zone_p2 = 1U,
+        {.level_id = 2U, .zone_id = 101U, .acl_index = 1U,
          .aabb_min = {0.0F, -10.0F, -5.0F}, .aabb_max = {20.0F, 10.0F, 10.0F}},
-        {.level_id = 2U, .zone_p2 = 2U,
+        {.level_id = 2U, .zone_id = 102U, .acl_index = 2U,
          .aabb_min = {30.0F, -10.0F, -5.0F}, .aabb_max = {40.0F, 10.0F, 10.0F}},
     }};
     const std::vector<std::vector<PopAclZoneRef>> boundary_acl{
-        {{.level_id = 2U, .zone_p2 = 1U}},
-        {{.level_id = 2U, .zone_p2 = 2U}},
+        {{.level_id = 2U, .zone_id = 101U}},
+        {{.level_id = 2U, .zone_id = 102U}},
         {},
     };
+    const PopAclPvsIndex boundary_index = BuildPopAclPvsIndex(boundary_boxes, boundary_acl);
     const PopPvsQueryResult on_boundary =
-        QueryVisibleZones(BuildPopAclPvsIndex(boundary_boxes, boundary_acl), {5.0F, 0.0F, 0.0F});
+        QueryVisibleZones(boundary_index, {5.0F, 0.0F, 0.0F});
     Check(!on_boundary.fail_open && on_boundary.inl_visible.size() == 3U &&
               on_boundary.inl_visible[0] == 1U && on_boundary.inl_visible[1] == 1U &&
               on_boundary.inl_visible[2] == 1U,
@@ -20038,6 +20312,7 @@ int main()
         TestNonSandboxMissionWorldCombatCheckpointAndIndexedAudio(settings, work_dir);
         TestNonSandboxCaptionStripClearedOnLevelSwitch(work_dir);
         TestNonSandboxPopAtmosphereAndWorldWiring(work_dir);
+        TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(settings, work_dir);
         TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(settings, work_dir);
         TestNonSandboxVumBlendSplitIsoSkmActorAndSpatialSndEmitters(settings, work_dir);
         TestNonSandboxSubtractiveFogVariantsAndClipSwitching(settings, work_dir);
