@@ -58,7 +58,7 @@ namespace
     if (has("RELOAD"))
         return !crouch && !pistol ? Role::Reload : Role::Count;
     if (has("WALK") || has("JOG") || has("RUN"))
-        return !crouch ? Role::Move : Role::Count;
+        return crouch ? Role::CrouchMove : Role::Move;
     if (has("AIM") || has("FIRING") || has("SHOOT") || has("HELD_AT_SHOULDER"))
     {
         if (crouch)
@@ -5957,8 +5957,10 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             std::vector<std::uint8_t> ska_selected(ska_refs.size(), std::uint8_t{0U});
             std::vector<std::uint8_t> ska_invalid(ska_refs.size(), std::uint8_t{0U});
             auto try_load_ska_index = [&](const std::size_t si,
-                                          const bool require_upright) -> bool {
-                if (bundle.clips.size() >= kMaxActorClips || si >= ska_refs.size() ||
+                                          const bool require_upright,
+                                          const bool crouch_stride = false) -> bool {
+                const auto limit = kMaxActorClips + (crouch_stride ? 1U : 0U);
+                if (bundle.clips.size() >= limit || si >= ska_refs.size() ||
                     ska_selected[si] != 0U || ska_invalid[si] != 0U)
                 {
                     return false;
@@ -6007,7 +6009,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             if (model_stem.empty() && clip_source == ActorClipSource::Gameplay)
             {
                 using Role = PlayerClipRole;
-                static_assert(PlayerClipSlots::count == kMaxActorClips);
+                static_assert(PlayerClipSlots::count == kMaxActorClips + 1U);
                 std::array<std::vector<std::size_t>, PlayerClipSlots::count> candidates;
                 for (std::size_t si = 0; si < ska_refs.size(); ++si)
                 {
@@ -6023,6 +6025,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                         switch (role)
                         {
                         case Role::Move: return stem.starts_with("WALK");
+                        case Role::CrouchMove: return stem.starts_with("CROUCHING_WALK");
                         case Role::RifleAim: return stem.contains("SHOULDER") && stem.contains("COMBAT");
                         case Role::CrouchAim: return stem.contains("RIFLE");
                         case Role::Reload: return stem.contains("RIFLE");
@@ -6031,7 +6034,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                         }
                     };
                     const bool upright = role != Role::Crouch && role != Role::CrouchAim &&
-                        role != Role::Downed;
+                        role != Role::Downed && role != Role::CrouchMove;
                     auto& slot = bundle.player_clips.indices[i];
                     for (const bool require_upright : {true, false})
                     {
@@ -6043,7 +6046,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                                 break;
                             for (const auto si : candidates[i])
                             {
-                                if (preferred(si) == first && try_load_ska_index(si, require_upright))
+                                if (preferred(si) == first &&
+                                    try_load_ska_index(si, require_upright, role == Role::CrouchMove))
                                 {
                                     slot = bundle.clips.size() - 1U;
                                     break;

@@ -508,7 +508,14 @@ namespace detail
         else
             return SelectActorClipIndex(clips, query);
         break;
-    case ActorLocomotionState::Crouch: role = Role::Crouch; break;
+    case ActorLocomotionState::Crouch:
+        if (query.moving)
+        {
+            if (const auto walk = valid(Role::CrouchMove))
+                return *walk;
+        }
+        role = Role::Crouch;
+        break;
     case ActorLocomotionState::Move: role = Role::Move; break;
     default: break;
     }
@@ -1000,5 +1007,115 @@ inline void EvaluateBlendedLocalMatrices(
         };
         out_local_matrices[j] = ComposeTrsMatrix4x4(blended);
     }
+}
+// The observed player rig has two independent hip-to-toe chains. Its
+// upper-body actions have exactly the complementary 13 tracks, including
+// the root. Never infer missing legs from the track count alone.
+inline constexpr std::array<std::size_t, 8> kPlayerLegJoints{1, 3, 4, 6, 7, 11, 12, 16};
+
+[[nodiscard]] inline bool HasPlayerTracks(
+    const asset::CookedAnimationClipIR& clip, const bool with_legs) noexcept
+{
+    if (clip.tracks.size() != (with_legs ? 21U : 13U) ||
+        !std::isfinite(clip.duration_seconds) || clip.duration_seconds <= 0.0F)
+        return false;
+    std::uint32_t mask = 0;
+    for (const auto& track : clip.tracks)
+    {
+        if (track.joint_index >= 21U || track.keyframes.empty())
+            return false;
+        mask |= 1U << track.joint_index;
+    }
+    std::uint32_t expected = (1U << 21U) - 1U;
+    if (!with_legs)
+        for (const auto j : kPlayerLegJoints)
+            expected &= ~(1U << j);
+    return mask == expected;
+}
+
+// Keep the stride running when only the upper action changes. When
+// returning to a full-body walk, resume that same point in the cycle.
+[[nodiscard]] inline bool StepPlayerLegPose(ActorPoseBlendState& legs,
+    ActorPoseBlendState& upper, std::span<const asset::CookedAnimationClipIR> clips,
+    const content::PlayerClipSlots& slots, const bool moving, const bool crouching,
+    const float dt) noexcept
+{
+    using Role = content::PlayerClipRole;
+    const auto active = upper.active_clip_index;
+    if (active >= clips.size() || !slots.Find(Role::Idle))
+    {
+        legs = {};
+        return false;
+    }
+    const auto partial = [&](std::size_t index) {
+        return index < clips.size() && (slots.Find(Role::RifleAim) == index ||
+            slots.Find(Role::CrouchAim) == index || slots.Find(Role::SidearmAim) == index ||
+            slots.Find(Role::Reload) == index) && HasPlayerTracks(clips[index], false);
+    };
+    const bool split = partial(active);
+    auto donor = split
+        ? slots.Find(crouching ? (moving ? Role::CrouchMove : Role::Crouch)
+                               : (moving ? Role::Move : Role::Idle))
+        : std::optional<std::size_t>{active};
+    const auto usable = [&]() {
+        return donor && *donor < clips.size() && HasPlayerTracks(clips[*donor], true);
+    };
+    if (split && moving && !usable())
+        donor = slots.Find(crouching ? Role::Crouch : Role::Idle);
+    if (!usable())
+    {
+        legs = {};
+        return false;
+    }
+    StepActorPoseBlend(legs, *donor, dt);
+    if (!split)
+        upper.active_time_seconds = legs.active_time_seconds;
+    return split || (upper.has_previous && partial(upper.previous_clip_index));
+}
+
+inline void ApplyPlayerLegPose(const asset::SkeletonIR& skeleton,
+    std::span<const asset::CookedAnimationClipIR> clips, const ActorPoseBlendState& legs,
+    std::span<asset::Matrix4x4IR> local) noexcept
+{
+    if (!legs.initialized || legs.active_clip_index >= clips.size() ||
+        (legs.has_previous && legs.previous_clip_index >= clips.size()) ||
+        skeleton.joints.size() != 21U || local.size() != 21U)
+        return;
+    // Check the entire hierarchy: no torso or socket may inherit from a
+    // replaced chain, even if every leg parent by itself looks correct.
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    if (skeleton.joints[0].parent_index)
+        return;
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        if (skeleton.joints[i + 1].parent_index != parents[i])
+            return;
+    std::array<asset::Matrix4x4IR, 21> lower{};
+    EvaluateBlendedLocalMatrices(skeleton,
+        legs.has_previous ? &clips[legs.previous_clip_index] : nullptr,
+        legs.previous_time_seconds, &clips[legs.active_clip_index],
+        legs.active_time_seconds, ComputeActorBlendAlpha(legs), lower);
+
+    // Express the walking hips in the action root's frame. Keep all upper
+    // transforms, including the weapon sockets and root translation, intact.
+    const auto& root = local[0].row_major;
+    const auto& walk = lower[0].row_major;
+    for (const auto hip : {1U, 3U})
+    {
+        const auto original = lower[hip].row_major;
+        for (std::size_t r = 0; r < 3; ++r)
+        {
+            for (std::size_t c = 0; c < 4; ++c)
+            {
+                float value = 0.0F;
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    for (std::size_t k = 0; k < 3; ++k)
+                        value += root[4 * axis + r] * walk[4 * axis + k] * original[4 * k + c];
+                lower[hip].row_major[4 * r + c] = value;
+            }
+        }
+    }
+    for (auto j : kPlayerLegJoints)
+        local[j] = lower[j];
 }
 } // namespace omega::gameplay

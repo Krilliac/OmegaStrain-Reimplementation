@@ -4400,7 +4400,8 @@ struct EvaluatedIsoActorBundleMesh
     const asset::CookedAnimationClipIR* const from_clip = nullptr,
     const float from_time_seconds = 0.0F,
     const float blend_alpha = 1.0F,
-    const std::optional<asset::Float3IR> fore_end = {}) noexcept
+    const std::optional<asset::Float3IR> fore_end = {},
+    const gameplay::ActorPoseBlendState* const legs = nullptr) noexcept
 {
     constexpr std::size_t kMaxActorVertices = 65536U;
     const asset::ModelIR& model = bundle.model;
@@ -4578,6 +4579,9 @@ struct EvaluatedIsoActorBundleMesh
                     anim_local[track.joint_index] = ComposeTrsMat4(trans, rot, scl);
                 }
             }
+
+            if (legs != nullptr)
+                gameplay::ApplyPlayerLegPose(*model.skeleton, bundle.clips, *legs, anim_local);
 
             for (std::size_t j = 0U; j < joint_count; ++j)
             {
@@ -5397,10 +5401,12 @@ struct HeldWeaponDrawBinding final
     const asset::CookedAnimationClipIR* const from_clip = nullptr,
     const float from_time_seconds = 0.0F,
     const float blend_alpha = 1.0F,
-    const std::optional<asset::Float3IR> fore_end = {}) noexcept
+    const std::optional<asset::Float3IR> fore_end = {},
+    const gameplay::ActorPoseBlendState* const legs = nullptr) noexcept
 {
     auto evaluated = EvaluateIsoSkinnedActorBundleMesh(
-        bundle, clip, time_seconds, target_height, from_clip, from_time_seconds, blend_alpha, fore_end);
+        bundle, clip, time_seconds, target_height, from_clip, from_time_seconds,
+        blend_alpha, fore_end, legs);
     if (!evaluated || evaluated->parts.empty())
         return false;
 
@@ -16940,19 +16946,24 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 active_slot_idx = 2U;
                             const content::WeaponMeshArchetype active_arch =
                                 rt.slot_weapon_archetypes[active_slot_idx];
+                            const auto query = gameplay::ActorClipQuery{
+                                .moving = player_moving,
+                                .crouching = player_crouching,
+                                .aiming_or_firing = player_aiming,
+                                .reloading = rt.player_reload_anim_remaining_seconds > 0.0F,
+                                .downed = !rt.session.health.alive,
+                                .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
+                                    static_cast<std::uint8_t>(active_arch)),
+                            };
                             const std::size_t target_clip_idx = gameplay::SelectPlayerClipIndex(
                                 rt.iso_actor_bundle->clips, rt.iso_actor_bundle->player_clips,
-                                gameplay::ActorClipQuery{
-                                    .moving = player_moving,
-                                    .crouching = player_crouching,
-                                    .aiming_or_firing = player_aiming,
-                                    .reloading = rt.player_reload_anim_remaining_seconds > 0.0F,
-                                    .downed = !rt.session.health.alive,
-                                    .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
-                                        static_cast<std::uint8_t>(active_arch)),
-                                });
+                                query);
                             gameplay::StepActorPoseBlend(
                                 rt.iso_actor_pose_blend, target_clip_idx, dt_seconds);
+                            const bool layer_legs = gameplay::StepPlayerLegPose(
+                                rt.leg_pose_blend, rt.iso_actor_pose_blend,
+                                rt.iso_actor_bundle->clips, rt.iso_actor_bundle->player_clips,
+                                query.moving, query.crouching, dt_seconds);
                             const std::size_t clip_count = rt.iso_actor_bundle->clips.size();
                             const std::size_t safe_active_idx =
                                 (rt.iso_actor_pose_blend.active_clip_index < clip_count)
@@ -16980,7 +16991,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     blend_alpha, active_slot_idx == 0U &&
                                         diagnostic_scene_presentation_->player_weapon_count > 0U
                                         ? diagnostic_scene_presentation_->player_weapons[0].fore_end
-                                        : std::nullopt))
+                                        : std::nullopt,
+                                    layer_legs ? &rt.leg_pose_blend : nullptr))
                             {
                                 rt.iso_actor_mesh_handle = rt.iso_actor_gpu.parts.front().mesh;
                             }
@@ -26923,19 +26935,24 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                                ? diagnostic_scene_presentation_->player_weapons[active_slot_idx]
                                      .archetype
                                : sandbox.sidecar_slot_weapon_archetypes[active_slot_idx]);
+                const auto query = gameplay::ActorClipQuery{
+                    .moving = sandbox.player_walk_blend > 0.25F,
+                    .crouching = sandbox.player_crouch_blend > 0.5F,
+                    .aiming_or_firing = sandbox.player_aim_blend > 0.5F,
+                    .reloading = sandbox.player_reload_anim_remaining_seconds > 0.0F,
+                    .downed = !sandbox.player_health.alive,
+                    .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
+                        static_cast<std::uint8_t>(player_arch)),
+                };
                 const std::size_t target_clip_idx = gameplay::SelectPlayerClipIndex(
                     sandbox.iso_actor_bundle->clips, sandbox.iso_actor_bundle->player_clips,
-                    gameplay::ActorClipQuery{
-                        .moving = sandbox.player_walk_blend > 0.25F,
-                        .crouching = sandbox.player_crouch_blend > 0.5F,
-                        .aiming_or_firing = sandbox.player_aim_blend > 0.5F,
-                        .reloading = sandbox.player_reload_anim_remaining_seconds > 0.0F,
-                        .downed = !sandbox.player_health.alive,
-                        .weapon_stance = gameplay::WeaponStanceFromArchetypeId(
-                            static_cast<std::uint8_t>(player_arch)),
-                    });
+                    query);
                 gameplay::StepActorPoseBlend(
                     sandbox.iso_player_pose_blend, target_clip_idx, blend_step_dt);
+                const bool layer_legs = gameplay::StepPlayerLegPose(
+                    sandbox.leg_pose_blend, sandbox.iso_player_pose_blend,
+                    sandbox.iso_actor_bundle->clips, sandbox.iso_actor_bundle->player_clips,
+                    query.moving, query.crouching, blend_step_dt);
                 const std::size_t clip_count = sandbox.iso_actor_bundle->clips.size();
                 const std::size_t safe_active_idx =
                     (sandbox.iso_player_pose_blend.active_clip_index < clip_count)
@@ -26964,7 +26981,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                         blend_alpha, active_slot_idx == 0U &&
                             diagnostic_scene_presentation_->player_weapon_count > 0U
                             ? diagnostic_scene_presentation_->player_weapons[0].fore_end
-                            : std::nullopt))
+                            : std::nullopt,
+                        layer_legs ? &sandbox.leg_pose_blend : nullptr))
                 {
                     ++sandbox.actor_skin_uploads;
                 }
@@ -28732,6 +28750,7 @@ std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
     sandbox.recoil_shot_sequence = 0U;
     sandbox.player_reload_anim_remaining_seconds = 0.0F;
     sandbox.iso_player_pose_blend = {};
+    sandbox.leg_pose_blend = {};
     muzzle_flash_remaining_seconds_ = 0.0F;
     for (std::size_t v = 0U; v < sandbox.npc_actor_variant_count; ++v)
     {
@@ -32687,6 +32706,8 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
                 rt.mp_remote_peer_pose_slots = std::move(old_peer_slots);
                 return false;
             }
+            rt.iso_actor_pose_blend = {};
+            rt.leg_pose_blend = {};
             for (auto& peer_slot : old_peer_slots)
                 ReleaseIsoActorGpu(host_.get(), peer_slot.actor_gpu);
             if (old_gpu.valid())
@@ -32737,6 +32758,10 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             sb.mp_remote_peer_pose_slots = {};
             sb.iso_player_gpu = std::move(*uploaded_gpu);
             sb.iso_player_gpu.player_variant = clamped;
+            const auto old_pose = sb.iso_player_pose_blend;
+            const auto old_legs = sb.leg_pose_blend;
+            sb.iso_player_pose_blend = {};
+            sb.leg_pose_blend = {};
             sb.iso_actor_bundle = std::move(*actor_bundle);
             sb.player_skin_dirty = true;
             if (!RefreshSandbox3DDrawList().has_value())
@@ -32746,6 +32771,8 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
                 ReleaseIsoActorGpu(host_.get(), sb.iso_player_gpu);
                 sb.iso_player_gpu = std::move(old_gpu);
                 sb.iso_actor_bundle = std::move(old_bundle);
+                sb.iso_player_pose_blend = old_pose;
+                sb.leg_pose_blend = old_legs;
                 sb.mp_remote_peer_pose_slots = std::move(old_peer_slots);
                 return false;
             }

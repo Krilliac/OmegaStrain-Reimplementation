@@ -4768,6 +4768,27 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
                       !preview->player_clips.Find(Role::Idle),
                 "named actors and ambiguous preview fallback bypass player reservations");
         }
+        actions.push_back({"CROUCHING_WALK_A.SKA", Bytes("malformed")});
+        auto invalid_joint = make_idle(0.1F);
+        WriteU32(invalid_joint, 32U, 0x2FFFFFU);
+        actions.push_back({"CROUCHING_WALK_B.SKA", std::move(invalid_joint)});
+        actions.push_back({"CROUCH_WALK_FORWARD.SKA", make_idle(0.1F)});
+        Check(WriteBytes(root / "GAMEDATA" / "COMMON" / "ACTIONS.HOG", MakeHog(actions)),
+            "optional crouch locomotion archive writes");
+        auto extended = omega::content::GameDataService::Open({.root = root});
+        Check(extended.has_value(), "extended locomotion catalog mounts");
+        if (extended)
+        {
+            const auto player = extended->LoadSkinnedActorBundle("MINSK");
+            const auto named = extended->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
+            const auto preview = extended->LoadSkinnedActorBundle("MINSK", {}, 0U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(player && player->clips.size() == 9U &&
+                      player->player_clips.Find(Role::CrouchMove) == 8U &&
+                      player->clips[8].clip_name == "CROUCH_WALK_FORWARD" &&
+                      named && named->clips.size() <= 8U && preview && preview->clips.size() <= 8U,
+                "only the player gets a validated ninth crouch stride after invalid candidates");
+        }
     }
 
     // Omit a required part which is still available under the same shared name.

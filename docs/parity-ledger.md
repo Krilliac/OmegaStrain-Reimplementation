@@ -270,6 +270,33 @@ rifle reload and forward walk. Releasing aim and stopping both selected
 the standing idle. The same 18 captures matched byte for byte after the
 review fixes. Frozen-camera inspection then exposed a support-hand offset.
 
+### Mounted lower-body animation
+
+An independent leg clock fills the missing eight leg tracks in the
+observed rifle, sidearm and reload poses. It requires a matching 21-joint
+hierarchy, a recognized 13-track action and a complete lower-body source.
+The hip transforms account for the different root rotations. The action
+retains its root and upper-body transforms. On release, the player resumes
+the full-body clip at the current stride time.
+
+The eight base roles above remain available. Only an anonymous gameplay
+player can reserve a ninth decoded clip for a crouched stride. It passes
+the same size, decoder and active-joint checks. Named actors and creation
+previews keep their prior limit. Missing walking sources fall back to
+stationary crouch or idle when available.
+
+Toronto side views showed fixed legs before the change despite continuous
+forward movement. The new sequence shows steps with the rifle raised,
+crouched aim, continued crouched walking after releasing aim, and stationary
+crouch after stopping. In four sampled frames of walking aim, the signed
+forward separation of the ankle joints changed from a constant 0.286
+to a range of -2.074 to 0.470 in model space. Crouched aim also exchanged
+the lead foot. In a second run the legs continued during pistol aim and
+reload in Training. The overlay left the 13 upper local transforms
+unchanged in the sampled poses. This changes visual pose selection only.
+Directional strafing, cadence relative to speed and foot placement on
+slopes remain open.
+
 ### Rifle support hand
 
 Three auxiliary viewpoints of the same submitted pose showed lateral
@@ -573,6 +600,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Walking aim | Upper-only clips left legs fixed. Review found a torso could inherit a replaced hip and a missing optional stride could discard the crouched stance. | Added a full parent check, stationary fallback, separate stride clock and regression cases for both review findings. The reviewer rechecked and passed. |
 | 2026-12-20 | Support arm | Review found abrupt correction loss between poses. A measurement build used an obsolete scratch header. The dependency gate caught a content-service include in the solver. | Blend both clip endpoints and test mixed elbow weights. Recompiled the measurement against the current header and verified eight pose samples. Use the runtime pose interface for skinning types. |
 | 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |
 | 2026-12-20 | Standing and aim clips | Stationary targeting looked sideways with the rifle lowered. The first matching combat clip was a backward jog. | Corrected player role reservations and checked 13 Toronto gameplay views, including aim release. |

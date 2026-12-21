@@ -10,7 +10,7 @@ namespace omega::content
 // clip vector, never into the source archive or a persistent save.
 enum class PlayerClipRole : std::size_t
 {
-    Idle, Move, Crouch, RifleAim, Downed, SidearmAim, Reload, CrouchAim, Count
+    Idle, Move, Crouch, RifleAim, Downed, SidearmAim, Reload, CrouchAim, CrouchMove, Count
 };
 
 struct PlayerClipSlots final

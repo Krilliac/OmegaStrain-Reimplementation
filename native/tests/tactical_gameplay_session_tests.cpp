@@ -590,6 +590,91 @@ void TestConfigureWeaponSpecsAndCadenceCooldown()
         "reloading resets fire_cooldown_seconds to 0.0");
 }
 
+void TestPlayerLegLayer()
+{
+    using namespace omega::gameplay;
+    using Role = omega::content::PlayerClipRole;
+    using namespace omega::asset;
+    SkeletonIR rig{};
+    rig.joints.resize(21);
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        rig.joints[i + 1].parent_index = parents[i];
+
+    std::array<CookedAnimationClipIR, 5> clips{};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        auto& clip = clips[i];
+        clip.joint_count = 21;
+        clip.duration_seconds = i == 1 ? 0.5F : 2.0F;
+        for (std::uint32_t j = 0; j < 21; ++j)
+        {
+            if (i == 2 && std::find(kPlayerLegJoints.begin(), kPlayerLegJoints.end(), j) !=
+                              kPlayerLegJoints.end())
+                continue;
+            const float end = (i == 1 || i == 4) && j == 4 ? 2.0F : 0.0F;
+            clip.tracks.push_back(CookedAnimationTrackIR{
+                .joint_index = j,
+                .keyframes = {CookedAnimationKeyframeIR{},
+                    CookedAnimationKeyframeIR{.time_seconds = clip.duration_seconds,
+                        .translation = {end, 0, 0}}}});
+        }
+    }
+    omega::content::PlayerClipSlots slots{};
+    slots.indices[static_cast<std::size_t>(Role::Idle)] = 0U;
+    slots.indices[static_cast<std::size_t>(Role::Move)] = 1U;
+    slots.indices[static_cast<std::size_t>(Role::RifleAim)] = 2U;
+    slots.indices[static_cast<std::size_t>(Role::Crouch)] = 3U;
+    slots.indices[static_cast<std::size_t>(Role::CrouchMove)] = 4U;
+    const ActorClipQuery low{.moving = true, .crouching = true};
+    Check(SelectPlayerClipIndex(clips, slots, low) == 4U &&
+              SelectPlayerClipIndex(clips, slots, {.crouching = true}) == 3U,
+        "moving crouch and stationary crouch have independent clips");
+    ActorPoseBlendState upper{}, legs{};
+    const auto step = [&](std::size_t index, bool move, bool crouch, float dt) {
+        StepActorPoseBlend(upper, index, dt);
+        return StepPlayerLegPose(legs, upper, clips, slots, move, crouch, dt);
+    };
+    Check(!step(1, true, false, 0.0F) && step(2, true, false, 0.25F) &&
+              legs.active_clip_index == 1 && legs.active_time_seconds == 0.25F,
+        "aim does not restart a walking phase");
+    std::array<Matrix4x4IR, 21> pose{};
+    pose.fill(kIdentityMatrix4x4IR);
+    pose[0].row_major[3] = 40.0F;
+    pose[20].row_major[11] = 3.0F;
+    const auto reference = pose;
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(std::fabs(pose[4].row_major[3] - 1.0F) < 0.001F &&
+              pose[0] == reference[0] && pose[20] == reference[20],
+        "stride samples the half-second clip without replacing the action root or wrist");
+    Check(step(2, true, true, 0.25F) && legs.active_clip_index == 4U,
+        "crouching while aimed changes the lower layer");
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(std::fabs(pose[4].row_major[3] - 0.25F) < 0.001F,
+        "crouch walk uses its own two-second period");
+    Check(step(4, true, true, 0.05F) && upper.active_time_seconds == legs.active_time_seconds,
+        "release reuses the ongoing crouch stride during the upper crossfade");
+    pose = reference;
+    rig.joints[7].parent_index = 0;
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(pose == reference, "an unrelated hierarchy bypasses leg composition");
+    rig.joints[7].parent_index = 4;
+    rig.joints[2].parent_index = 1;
+    ApplyPlayerLegPose(rig, clips, legs, pose);
+    Check(pose == reference, "a spine inheriting from a hip bypasses the layer");
+    rig.joints[2].parent_index = 0;
+    slots.indices[static_cast<std::size_t>(Role::CrouchMove)].reset();
+    Check(step(2, false, true, 0.2F) && legs.active_clip_index == 3U &&
+              step(2, true, true, 0.2F) && legs.active_clip_index == 3U &&
+              !legs.has_previous, "partial aimed crouch retains its legs without a moving donor");
+    Check(SelectPlayerClipIndex(clips, slots, low) == 3U,
+        "missing crouch walk retains the original crouch");
+    clips[2].tracks.back().joint_index = 7;
+    Check(!HasPlayerTracks(clips[2], false),
+        "unrelated thirteen-track clips cannot override legs");
+}
+
 void TestMountedPlayerClips()
 {
     using omega::content::PlayerClipRole;
@@ -1789,6 +1874,7 @@ int main()
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestConfigureWeaponSpecsAndCadenceCooldown();
+    TestPlayerLegLayer();
     TestMountedPlayerClips();
     TestActorPoseClipSelectionAndCrossfadeBlend();
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
