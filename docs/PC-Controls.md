@@ -21,6 +21,7 @@ overlays, and gameplay. These controls describe the current PC viewer.
 | Reload | R | Unbound |
 | Toggle cover | C | Unbound |
 | Throw projectile | G | Unbound |
+| Interact / Open door | U | Unbound |
 | Toggle mouse look | M | Unbound |
 | Primary weapon slot | 1 | Unbound |
 | Sidearm slot | 2 | Unbound |

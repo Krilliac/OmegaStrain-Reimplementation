@@ -1042,6 +1042,7 @@ private:
     static constexpr std::uint32_t kTogglePauseMenuAction = 54U;
     static constexpr std::uint32_t kSandboxSelectGadgetAction = 55U;
     static constexpr std::uint32_t kToggleUiThemeAction = 56U;
+    static constexpr std::uint32_t kTacticalInteractAction = 57U;
 
     // Test-only seams for exercising renderer-pool policy and generated playback. Production
     // Create always supplies the default pool configuration and accepts exactly one explicit path
@@ -1843,6 +1844,8 @@ private:
         MountedCameraGeometry camera_geometry{};
         std::vector<std::uint16_t> environment_texture_slots{};
         std::vector<mounted_draw::BatchBounds> environment_bounds{};
+        std::vector<std::uint32_t> environment_portal_ids{};
+        std::vector<pop_objects::FramedCellPortalSpec> framed_cell_portals{};
         struct PlacedLevelObjectGpuSubmesh final
         {
             runtime::RenderMeshHandle mesh{};

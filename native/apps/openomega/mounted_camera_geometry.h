@@ -68,6 +68,11 @@ public:
         std::size_t count = 0;
         for (const auto& batch : batches)
         {
+            if constexpr (requires { batch.portal_id; })
+            {
+                if (batch.portal_id != 0U)
+                    continue;
+            }
             if (batch.indices.size() % 3U != 0U || batch.indices.size() / 3U > kMaxFaces - count ||
                 batch.positions.size() != batch.uvs.size())
                 return {};
@@ -108,6 +113,11 @@ public:
             triangles.reserve(count);
             for (const auto& batch : batches)
             {
+                if constexpr (requires { batch.portal_id; })
+                {
+                    if (batch.portal_id != 0U)
+                        continue;
+                }
                 const auto slot = batch.texture_slot;
                 // Missing texture slots use the opaque neutral swatch.
                 const bool cutout = slot < resident && !result.masks_[slot].alpha.empty();

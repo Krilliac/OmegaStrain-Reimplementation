@@ -331,6 +331,7 @@ struct DestructibleDoorBarrier final
     float padlock_hp = kMissionDoorPadlockMaxHp;
     bool unlocked = false;
     bool opened = false;
+    bool is_interact_door = false;
     std::vector<std::uint32_t> blocked_triangle_indices{};
 
     [[nodiscard]] bool operator==(const DestructibleDoorBarrier&) const = default;
@@ -1300,6 +1301,10 @@ public:
         // 2b. Collect nearby INV: world pickups (bounded heal + reserve ammo).
         UpdatePickups(session, result);
 
+        // 2c. Open nearby interactable framed cell doors (I_Door).
+        if (input.interact_pressed && session.health.alive && !doors_.empty())
+            TryInteractNearestDoor(session, result);
+
         // 3. Player hitscan fire (BVH wall-occluded) + auditory alert propagation.
         if (result.player_result.fired)
         {
@@ -2224,6 +2229,161 @@ public:
         }
         return mask;
     }
+    void RegisterFramedCellPortals(
+        const std::span<const pop_objects::FramedCellPortalSpec> portals)
+    {
+        if (bvh_.empty() || portals.empty())
+            return;
+        const auto all_triangles = bvh_.triangles();
+        if (all_triangles.empty())
+            return;
+
+        bool added_any = false;
+        for (const pop_objects::FramedCellPortalSpec& spec : portals)
+        {
+            if (doors_.size() >= kMaxMissionDoors)
+                break;
+            if (spec.portal_id == 0U ||
+                !std::isfinite(spec.center[0]) || !std::isfinite(spec.center[1]) ||
+                !std::isfinite(spec.center[2]) || !std::isfinite(spec.axis_u[0]) ||
+                !std::isfinite(spec.axis_u[1]) || !std::isfinite(spec.normal_n[0]) ||
+                !std::isfinite(spec.normal_n[1]) || !std::isfinite(spec.half_span) ||
+                !std::isfinite(spec.sill_min_z) || !std::isfinite(spec.head_max_z) ||
+                spec.half_span < kMissionPlayerColliderRadius ||
+                spec.head_max_z <= spec.sill_min_z)
+            {
+                continue;
+            }
+            const float u_len = std::hypot(spec.axis_u[0], spec.axis_u[1]);
+            const float n_len = std::hypot(spec.normal_n[0], spec.normal_n[1]);
+            if (!(u_len > 0.5F) || !(n_len > 0.5F))
+                continue;
+
+            const asset::Float3IR center{spec.center[0], spec.center[1], spec.center[2]};
+            const asset::Float3IR axis_u{spec.axis_u[0] / u_len, spec.axis_u[1] / u_len, 0.0F};
+            const asset::Float3IR normal_n{
+                spec.normal_n[0] / n_len, spec.normal_n[1] / n_len, 0.0F};
+
+            const bool duplicate = std::any_of(doors_.begin(), doors_.end(),
+                [&](const DestructibleDoorBarrier& existing) noexcept {
+                    return existing.id == spec.portal_id ||
+                        (std::fabs(existing.center.x - center.x) < 0.5F &&
+                         std::fabs(existing.center.y - center.y) < 0.5F &&
+                         std::fabs(existing.center.z - center.z) < 1.0F);
+                });
+            if (duplicate)
+                continue;
+
+            // Require walkable floor on BOTH sides of the framed leaf so solid walls
+            // or decorative facade panels never become passable portals.
+            const float probe_z = spec.sill_min_z + 2.5F;
+            const auto floor_plus = bvh_.Raycast(
+                {center.x + normal_n.x * 2.5F, center.y + normal_n.y * 2.5F, probe_z},
+                {0.0F, 0.0F, -1.0F}, 6.0F);
+            const auto floor_minus = bvh_.Raycast(
+                {center.x - normal_n.x * 2.5F, center.y - normal_n.y * 2.5F, probe_z},
+                {0.0F, 0.0F, -1.0F}, 6.0F);
+            if (!floor_plus || !floor_minus ||
+                floor_plus->normal.z < kMissionSpawnWalkableNormalZ ||
+                floor_minus->normal.z < kMissionSpawnWalkableNormalZ)
+            {
+                continue;
+            }
+            const float z_plus = probe_z - floor_plus->distance;
+            const float z_minus = probe_z - floor_minus->distance;
+            if (std::fabs(z_plus - spec.sill_min_z) > 1.2F ||
+                std::fabs(z_minus - spec.sill_min_z) > 1.2F)
+            {
+                continue;
+            }
+
+            DestructibleDoorBarrier door{};
+            door.id = spec.portal_id;
+            door.pair_object_id_a = spec.portal_id;
+            door.pair_object_id_b = spec.portal_id;
+            door.center = center;
+            door.axis_u = axis_u;
+            door.normal_n = normal_n;
+            door.half_span = spec.half_span;
+            door.slab_half_thickness = 0.35F;
+            door.sill_min_z = spec.sill_min_z;
+            door.head_max_z = spec.head_max_z;
+            door.padlock_hp = kMissionDoorPadlockMaxHp;
+            door.is_interact_door = true;
+
+            const float query_r = door.half_span + door.slab_half_thickness + 0.5F;
+            std::vector<std::uint32_t> candidates;
+            bvh_.QueryAabb(
+                {door.center.x - query_r, door.center.y - query_r, door.sill_min_z - 0.25F},
+                {door.center.x + query_r, door.center.y + query_r, door.head_max_z + 0.25F},
+                candidates);
+            for (const std::uint32_t idx : candidates)
+            {
+                if (idx >= all_triangles.size())
+                    continue;
+                const gameplay::CollisionTriangle& tri = all_triangles[idx];
+                const asset::Float3IR centroid{
+                    .x = (tri.a.x + tri.b.x + tri.c.x) / 3.0F,
+                    .y = (tri.a.y + tri.b.y + tri.c.y) / 3.0F,
+                    .z = (tri.a.z + tri.b.z + tri.c.z) / 3.0F,
+                };
+                const float rx = centroid.x - door.center.x;
+                const float ry = centroid.y - door.center.y;
+                const float du = rx * door.axis_u.x + ry * door.axis_u.y;
+                const float dn = rx * door.normal_n.x + ry * door.normal_n.y;
+                const float du_a = (tri.a.x - door.center.x) * door.axis_u.x +
+                    (tri.a.y - door.center.y) * door.axis_u.y;
+                const float du_b = (tri.b.x - door.center.x) * door.axis_u.x +
+                    (tri.b.y - door.center.y) * door.axis_u.y;
+                const float du_c = (tri.c.x - door.center.x) * door.axis_u.x +
+                    (tri.c.y - door.center.y) * door.axis_u.y;
+                const float max_abs_du =
+                    std::max({std::fabs(du_a), std::fabs(du_b), std::fabs(du_c)});
+                if (std::fabs(du) > door.half_span || max_abs_du > door.half_span + 0.25F ||
+                    std::fabs(dn) > door.slab_half_thickness ||
+                    centroid.z < door.sill_min_z - 0.05F || centroid.z > door.head_max_z + 0.05F)
+                {
+                    continue;
+                }
+                const float ex1 = tri.b.x - tri.a.x;
+                const float ey1 = tri.b.y - tri.a.y;
+                const float ez1 = tri.b.z - tri.a.z;
+                const float ex2 = tri.c.x - tri.a.x;
+                const float ey2 = tri.c.y - tri.a.y;
+                const float ez2 = tri.c.z - tri.a.z;
+                const float nx = ey1 * ez2 - ez1 * ey2;
+                const float ny = ez1 * ex2 - ex1 * ez2;
+                const float nz = ex1 * ey2 - ey1 * ex2;
+                const float tri_n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (!(tri_n_len > 1.0e-5F))
+                    continue;
+                if (std::fabs(nz / tri_n_len) >= 0.85F)
+                {
+                    const float tri_z_min = std::min({tri.a.z, tri.b.z, tri.c.z});
+                    const float dn_a = (tri.a.x - door.center.x) * door.normal_n.x +
+                        (tri.a.y - door.center.y) * door.normal_n.y;
+                    const float dn_b = (tri.b.x - door.center.x) * door.normal_n.x +
+                        (tri.b.y - door.center.y) * door.normal_n.y;
+                    const float dn_c = (tri.c.x - door.center.x) * door.normal_n.x +
+                        (tri.c.y - door.center.y) * door.normal_n.y;
+                    const float dn_span =
+                        std::max({dn_a, dn_b, dn_c}) - std::min({dn_a, dn_b, dn_c});
+                    if (tri_z_min <= door.sill_min_z + 0.05F || dn_span > 0.50F)
+                        continue;
+                }
+                door.blocked_triangle_indices.push_back(idx);
+            }
+            if (door.blocked_triangle_indices.empty())
+                continue;
+            std::sort(
+                door.blocked_triangle_indices.begin(), door.blocked_triangle_indices.end());
+            doors_.push_back(std::move(door));
+            added_any = true;
+        }
+        if (added_any && exempt_triangle_flags_.size() != all_triangles.size())
+            exempt_triangle_flags_.assign(all_triangles.size(), std::uint8_t{0U});
+    }
+
     [[nodiscard]] bool IsDoorObjectOpened(const std::uint32_t object_id) const noexcept
     {
         if (object_id == 0U)
@@ -5815,7 +5975,7 @@ private:
         for (std::size_t i = 0U; i < doors_.size(); ++i)
         {
             const DestructibleDoorBarrier& door = doors_[i];
-            if (door.opened)
+            if (door.opened || door.is_interact_door)
                 continue;
             const float ox = origin.x - door.center.x;
             const float oy = origin.y - door.center.y;
@@ -5869,6 +6029,69 @@ private:
             }
         }
         return best;
+    }
+
+    void TryInteractNearestDoor(
+        const TacticalGameplaySession& session,
+        TacticalWorldStepResult& result) noexcept
+    {
+        if (doors_.empty() || !IsFiniteFloat3(session.character.position))
+            return;
+        std::optional<std::size_t> best_idx;
+        float best_score = std::numeric_limits<float>::max();
+        const asset::Float3IR pos = session.character.position;
+        for (std::size_t i = 0U; i < doors_.size(); ++i)
+        {
+            const DestructibleDoorBarrier& door = doors_[i];
+            if (!door.is_interact_door || door.opened ||
+                !IsPortalClearForPlayer(door) || door.blocked_triangle_indices.empty())
+            {
+                continue;
+            }
+            const float rx = pos.x - door.center.x;
+            const float ry = pos.y - door.center.y;
+            const float du = rx * door.axis_u.x + ry * door.axis_u.y;
+            const float dn = rx * door.normal_n.x + ry * door.normal_n.y;
+            const float dz = std::fabs(pos.z - door.center.z);
+            if (std::fabs(du) > door.half_span + 1.5F || std::fabs(dn) > 5.5F || dz > 6.0F)
+                continue;
+
+            const float clamped_du = door.half_span > 0.8F
+                ? std::clamp(du, -(door.half_span - 0.8F), door.half_span - 0.8F)
+                : 0.0F;
+            const float probe_z =
+                std::clamp(pos.z + 1.0F, door.sill_min_z + 1.0F, door.head_max_z - 0.5F);
+            const asset::Float3IR origin{pos.x, pos.y, probe_z};
+            const asset::Float3IR target{
+                door.center.x + door.axis_u.x * clamped_du,
+                door.center.y + door.axis_u.y * clamped_du,
+                probe_z,
+            };
+            const float dx = target.x - origin.x;
+            const float dy = target.y - origin.y;
+            const float dist = std::hypot(dx, dy);
+            if (dist > 0.1F)
+            {
+                const asset::Float3IR dir{dx / dist, dy / dist, 0.0F};
+                if (IsSegmentOccludedByNonDoorWall(origin, dir, dist, door))
+                    continue;
+            }
+            const float score = std::fabs(dn) + 0.25F * std::fabs(du);
+            if (score < best_score)
+            {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        if (!best_idx.has_value())
+            return;
+        DestructibleDoorBarrier& door = doors_[*best_idx];
+        door.padlock_hp = 0.0F;
+        door.unlocked = true;
+        door.opened = true;
+        RefreshDoorExemptions();
+        result.door_opened = true;
+        result.opened_door_id = door.id;
     }
 
     std::vector<DestructibleDoorBarrier> doors_{};

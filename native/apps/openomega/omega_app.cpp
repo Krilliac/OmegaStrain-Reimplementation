@@ -6938,6 +6938,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
         std::uint8_t opacity_alpha = 255U;
         bool spherical_reflection_uv = false;
         bool is_micro_detail_overlay = false;
+        std::uint32_t portal_id = 0U;
     };
 
     std::vector<SandboxSurface> environment_textures;
@@ -6951,6 +6952,7 @@ struct OmegaApp::LoadedLevelSandboxAssets
     bool mounted_audio_truncated = false;
     bool mounted_audio_read_failed = false;
     std::vector<BatchedVisualMesh> vum_render_batches;
+    std::vector<pop_objects::FramedCellPortalSpec> framed_cell_portals;
     bool vum_has_vertex_lighting = false;
     std::uint32_t vum_matched_texture_count = 0U;
     std::uint32_t requested_texture_count = 0U;
@@ -7413,6 +7415,56 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                     it_mb->meshes.push_back(&src_mesh);
                                 }
                             };
+                        struct FramedPortalMeshEntry final
+                        {
+                            std::uint32_t portal_id = 0U;
+                            std::size_t slot = 0U;
+                            runtime::RenderMeshBlendMode blend_mode =
+                                runtime::RenderMeshBlendMode::OpaqueCutout;
+                            bool fog_enabled = true;
+                            std::uint8_t opacity_alpha = 255U;
+                            const content::OwnedTexturedMeshGeometry* mesh = nullptr;
+                        };
+                        std::vector<pop_objects::FramedCellPortalSpec> detected_portals;
+                        std::unordered_map<std::size_t, std::uint32_t> portal_mesh_to_id;
+                        {
+                            std::vector<pop_objects::CellSubmeshSummary> portal_summaries;
+                            portal_summaries.reserve(collected_vum_meshes.size());
+                            for (std::size_t mi = 0U; mi < collected_vum_meshes.size(); ++mi)
+                            {
+                                const auto& m = collected_vum_meshes[mi];
+                                if (m.positions.empty() || m.indices.empty() ||
+                                    m.positions.size() != m.uvs.size() ||
+                                    (m.indices.size() % 3U) != 0U)
+                                {
+                                    continue;
+                                }
+                                const mounted_draw::BatchBounds bounds =
+                                    mounted_draw::MeasureBatch(m.positions);
+                                if (bounds.minimum.x > bounds.maximum.x ||
+                                    bounds.minimum.y > bounds.maximum.y ||
+                                    bounds.minimum.z > bounds.maximum.z)
+                                {
+                                    continue;
+                                }
+                                portal_summaries.push_back(pop_objects::CellSubmeshSummary{
+                                    .cell_index = mi < collected_source_cells.size()
+                                        ? static_cast<std::size_t>(collected_source_cells[mi])
+                                        : 0U,
+                                    .submesh_index = mi,
+                                    .bounds_min = {
+                                        bounds.minimum.x, bounds.minimum.y, bounds.minimum.z},
+                                    .bounds_max = {
+                                        bounds.maximum.x, bounds.maximum.y, bounds.maximum.z},
+                                    .material_name = m.material_name,
+                                });
+                            }
+                            detected_portals =
+                                pop_objects::DetectFramedCellPortals(portal_summaries);
+                            for (const pop_objects::FramedCellPortalSpec& p : detected_portals)
+                                portal_mesh_to_id.emplace(p.leaf_mesh_index, p.portal_id);
+                        }
+                        std::vector<FramedPortalMeshEntry> framed_portal_entries;
                         std::vector<std::uint8_t> published_source_cells(
                             manifest->terrain_cells.size(), std::uint8_t{0U});
                         for (std::size_t mesh_index = 0U;
@@ -7449,6 +7501,21 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 opacity_alpha = static_cast<std::uint8_t>(std::clamp(
                                     std::lround(static_cast<float>(clamped_fix) * 255.0F / 128.0F),
                                     0L, 254L));
+                            }
+
+                            if (const auto it_p = portal_mesh_to_id.find(mesh_index);
+                                it_p != portal_mesh_to_id.end())
+                            {
+                                framed_portal_entries.push_back(FramedPortalMeshEntry{
+                                    .portal_id = it_p->second,
+                                    .slot = slot,
+                                    .blend_mode = MapVumBlendHint(effective_hint),
+                                    .fog_enabled = mesh.gs_fog_enabled,
+                                    .opacity_alpha = opacity_alpha,
+                                    .mesh = &mesh,
+                                });
+                                published_source_cells[collected_source_cells[mesh_index]] = 1U;
+                                continue;
                             }
 
                             if (opacity_alpha < 255U)
@@ -7626,6 +7693,35 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                         }
                         const auto& buckets =
                             (scheme == BucketScheme::BlendAndFog) ? full_buckets : reduced_buckets;
+                        const bool split_framed_portals = !framed_portal_entries.empty() &&
+                            non_empty_buckets + framed_portal_entries.size() <=
+                                Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
+                        if (!split_framed_portals && !framed_portal_entries.empty())
+                        {
+                            // Mesh budget saturated: fold portal leaves back into static buckets
+                            // so nothing disappears visually when over the split cap.
+                            detected_portals.clear();
+                            for (const FramedPortalMeshEntry& pentry : framed_portal_entries)
+                            {
+                                const std::size_t p_idx = BlendModePassOrder(pentry.blend_mode);
+                                const std::size_t f_idx = pentry.fog_enabled ? 1U : 0U;
+                                std::size_t bucket_idx = 0U;
+                                if (scheme == BucketScheme::BlendAndFog)
+                                    bucket_idx = (p_idx * kFogFlagCount + f_idx) * stride + pentry.slot;
+                                else if (scheme == BucketScheme::BlendOnly)
+                                    bucket_idx = p_idx * stride + pentry.slot;
+                                else
+                                    bucket_idx = pentry.slot;
+                                auto& target_vec = (scheme == BucketScheme::BlendAndFog)
+                                    ? full_buckets[bucket_idx]
+                                    : reduced_buckets[bucket_idx];
+                                const bool was_empty = target_vec.empty();
+                                target_vec.push_back(pentry.mesh);
+                                if (was_empty)
+                                    ++non_empty_buckets;
+                            }
+                            framed_portal_entries.clear();
+                        }
 
                         constexpr std::size_t kMaxIndicesPerBatch = 250'000U;
                         constexpr runtime::RenderMeshPoolConfig kDefaultMeshPool{};
@@ -7641,21 +7737,22 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                                 std::numeric_limits<std::size_t>::max()));
 
                         std::size_t extra_split_budget =
-                            non_empty_buckets <=
+                            (non_empty_buckets + framed_portal_entries.size()) <=
                                     Sandbox3DState::kMaximumSandboxEnvironmentMeshes
                                 ? (Sandbox3DState::kMaximumSandboxEnvironmentMeshes -
-                                   non_empty_buckets)
+                                   non_empty_buckets - framed_portal_entries.size())
                                 : 0U;
 
                         std::vector<LoadedLevelSandboxAssets::BatchedVisualMesh> batches;
                         batches.reserve(std::min<std::size_t>(
                             Sandbox3DState::kMaximumSandboxEnvironmentMeshes,
-                            non_empty_buckets + reflection_buckets.size() +
+                            non_empty_buckets + framed_portal_entries.size() +
+                                reflection_buckets.size() +
                                 micro_detail_add_buckets.size() +
                                 micro_detail_sub_buckets.size()));
                         bool batching_ok =
-                            non_empty_buckets > 0U &&
-                            non_empty_buckets <=
+                            (non_empty_buckets + framed_portal_entries.size()) > 0U &&
+                            (non_empty_buckets + framed_portal_entries.size()) <=
                                 Sandbox3DState::kMaximumSandboxEnvironmentMeshes;
                         bool any_vertex_colors = false;
                         std::size_t total_batched_positions = 0U;
@@ -7685,6 +7782,8 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             accumulate_base_group(b_grp);
                         for (const FixedAlphaBucket& fab : fixed_alpha_buckets)
                             accumulate_base_group(fab.meshes);
+                        for (const FramedPortalMeshEntry& pentry : framed_portal_entries)
+                            accumulate_base_group(std::span<const content::OwnedTexturedMeshGeometry* const>{&pentry.mesh, 1U});
 
                         const auto append_mesh_group_to_batches =
                             [&](const std::span<const content::OwnedTexturedMeshGeometry* const>
@@ -7976,12 +8075,29 @@ OmegaApp::BuildLoadedLevelSandboxAssetsFromParts(
                             }
                         }
 
+                        for (const FramedPortalMeshEntry& pentry : framed_portal_entries)
+                        {
+                            if (!batching_ok)
+                                break;
+                            const auto tex_slot = pentry.slot == slot_count
+                                ? kUnmappedTexture
+                                : static_cast<std::uint16_t>(pentry.slot);
+                            const std::size_t before_count = batches.size();
+                            append_mesh_group_to_batches(
+                                std::span<const content::OwnedTexturedMeshGeometry* const>{
+                                    &pentry.mesh, 1U},
+                                tex_slot, pentry.blend_mode, pentry.fog_enabled,
+                                pentry.opacity_alpha, false);
+                            for (std::size_t bi = before_count; bi < batches.size(); ++bi)
+                                batches[bi].portal_id = pentry.portal_id;
+                        }
                         if (batching_ok && !batches.empty() &&
                             batches.size() <=
                                 Sandbox3DState::kMaximumSandboxEnvironmentMeshes)
                         {
                             result->environment_textures = std::move(matched_textures);
                             result->vum_render_batches = std::move(batches);
+                            result->framed_cell_portals = std::move(detected_portals);
                             result->vum_rendered_cell_count = static_cast<std::uint32_t>(
                                 std::count(published_source_cells.begin(),
                                     published_source_cells.end(), std::uint8_t{1U}));
@@ -8282,6 +8398,9 @@ OmegaApp::BuildTexturedLevelScenePresentation(
     presentation->environment_texture_slots.clear();
     presentation->environment_texture_slots.reserve(assets.vum_render_batches.size());
     presentation->environment_bounds.reserve(assets.vum_render_batches.size());
+    presentation->environment_portal_ids.clear();
+    presentation->environment_portal_ids.reserve(assets.vum_render_batches.size());
+    presentation->framed_cell_portals = assets.framed_cell_portals;
     for (const LoadedLevelSandboxAssets::BatchedVisualMesh& batch : assets.vum_render_batches)
     {
         const bool mapped = batch.texture_slot < uploaded_tex_count;
@@ -8329,6 +8448,7 @@ OmegaApp::BuildTexturedLevelScenePresentation(
         presentation->environment_bounds.push_back(mounted_draw::MeasureBatch(batch.positions));
         presentation->environment_texture_slots.push_back(
             mapped ? static_cast<std::uint16_t>(batch.texture_slot) : kUnmappedTexture);
+        presentation->environment_portal_ids.push_back(batch.portal_id);
     }
     if (textured_draws == 0U)
     {
@@ -16666,6 +16786,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             input_snapshot.WasPressed(kSandboxJumpAction),
                         .sprint_held = input_snapshot.IsHeld(kSandboxSprintAction),
                         .crouch_held = input_snapshot.IsHeld(kSandboxCrouchAction),
+                        .interact_pressed = (step == 0U) &&
+                            input_snapshot.WasPressed(kTacticalInteractAction),
                         .step_ms = step_ms,
                     };
                     const bool toggle_cover_pressed = (step == 0U) &&
@@ -21061,6 +21183,15 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     const bool have_bounds = under_pressure &&
         presentation.environment_bounds.size() == existing_commands.size();
     auto append_env_command = [&](const std::size_t cmd_i) {
+        if (cmd_i < presentation.environment_portal_ids.size() &&
+            presentation.environment_portal_ids[cmd_i] != 0U &&
+            presentation.tactical_runtime != nullptr &&
+            presentation.tactical_runtime->mission_world != nullptr &&
+            presentation.tactical_runtime->mission_world->IsDoorObjectOpened(
+                presentation.environment_portal_ids[cmd_i]))
+        {
+            return;
+        }
         if (have_bounds && !mounted_draw::Visible(presentation.environment_bounds[cmd_i], *updated_clip))
             return;
         runtime::RenderMeshDrawCommand command = existing_commands[cmd_i];
@@ -23284,6 +23415,8 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                 {
                     world->InitializeFromPop(*pop, spatial_meshes, fallback_spawn,
                         runtime_state->session);
+                    if (!presentation.framed_cell_portals.empty())
+                        world->RegisterFramedCellPortals(presentation.framed_cell_portals);
                     const float yaw = world->resolved_initial_yaw_radians();
                     if (std::isfinite(yaw) &&
                         (world->used_pop_player_spawn() || std::fabs(yaw) > 1.0e-5F))
@@ -25002,6 +25135,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_TAB),
                 .action = kSandboxToggleCameraAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_U),
+                .action = kTacticalInteractAction,
             },
         };
         for (const runtime::InputBinding& binding : kExtraBindings)

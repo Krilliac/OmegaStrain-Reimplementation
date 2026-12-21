@@ -20690,6 +20690,186 @@ void TestNonSandboxDestructibleMallDoor()
     }
 }
 
+void TestFramedCellPortalsAndInteractDoor()
+{
+    using namespace omega::app;
+
+    // 1. DetectFramedCellPortals positive + negative controls (pure bounds + Darktrim01 enclosure).
+    const std::array<pop_objects::CellSubmeshSummary, 7U> summaries{{
+        // Cell 0: valid framed double door (10.7m wide x 7.9m tall, enclosed by Darktrim01).
+        {.cell_index = 0U, .submesh_index = 0U,
+         .bounds_min = {-5.55F, -0.02F, 1.30F}, .bounds_max = {5.55F, 0.02F, 9.57F},
+         .material_name = "Darktrim01"},
+        {.cell_index = 0U, .submesh_index = 1U,
+         .bounds_min = {-5.35F, 0.00F, 1.50F}, .bounds_max = {5.35F, 0.00F, 9.36F},
+         .material_name = "DoorPanelMat"},
+        // Cell 0 negative: M_FloorTile partition enclosed by Darktrim01 must be ignored.
+        {.cell_index = 0U, .submesh_index = 2U,
+         .bounds_min = {19.95F, -5.10F, 1.25F}, .bounds_max = {20.08F, 5.10F, 7.95F},
+         .material_name = "Darktrim01"},
+        {.cell_index = 0U, .submesh_index = 3U,
+         .bounds_min = {20.00F, -4.90F, 1.40F}, .bounds_max = {20.00F, 4.90F, 7.80F},
+         .material_name = "M_FloorTile"},
+        // Cell 1 negative: unframed leaf (frame in wrong cell 2).
+        {.cell_index = 1U, .submesh_index = 4U,
+         .bounds_min = {-5.35F, 29.99F, 1.50F}, .bounds_max = {5.35F, 30.01F, 9.36F},
+         .material_name = "DoorPanelMat"},
+        {.cell_index = 2U, .submesh_index = 5U,
+         .bounds_min = {-5.55F, 29.98F, 1.30F}, .bounds_max = {5.55F, 30.02F, 9.57F},
+         .material_name = "Darktrim01"},
+        // Cell 1 negative: frame not wider than leaf -> rejected.
+        {.cell_index = 1U, .submesh_index = 6U,
+         .bounds_min = {-5.00F, 29.98F, 1.30F}, .bounds_max = {5.00F, 30.02F, 9.57F},
+         .material_name = "Darktrim01"},
+    }};
+    const auto detected = pop_objects::DetectFramedCellPortals(summaries);
+    Check(detected.size() == 1U && detected[0].leaf_mesh_index == 1U &&
+              (detected[0].portal_id & pop_objects::kFramedCellPortalIdFlag) != 0U &&
+              std::fabs(detected[0].half_span - 5.50F) < 0.05F,
+        "DetectFramedCellPortals admits only same-cell Darktrim01-framed non-FloorTile portals");
+
+    // 2. Build a synthetic COL room with:
+    //    - continuous walkable floor z=0.45 across y=[-16, +12], x=[-10, +10]
+    //    - solid divider wall at y=-6.0 (x in [-10, +10], z=[0.45, 9.5]) with NO south floor check?
+    //      Wait: put a blocking wall at y=-6.0 only on x=[3,10] or across y=-8.0 so wall-piercing fails,
+    //      and test a second framed portal candidate at y=+14.0 with NO floor beyond y=+14.0!
+    //    - portal wall at y=0.0: door leaf x=[-5.35, +5.35], z=[1.50, 9.36]; outer piers & lintel.
+    omega::asset::SpatialMeshIR mesh{};
+    mesh.vertices = {
+        // Floor [-10..10] x [-14..10] at z=0.45 (idx 0..3)
+        {-10.0F, -14.0F, 0.45F}, {10.0F, -14.0F, 0.45F},
+        {10.0F, 10.0F, 0.45F}, {-10.0F, 10.0F, 0.45F},
+        // Door leaf quad at y=0.0, x=[-5.35..5.35], z=[1.50..9.36] (idx 4..7)
+        {-5.35F, 0.0F, 1.50F}, {5.35F, 0.0F, 1.50F},
+        {5.35F, 0.0F, 9.36F}, {-5.35F, 0.0F, 9.36F},
+        // Solid unrelated wall at y=-9.0, x=[-10..10], z=[0.45..9.50] (idx 8..11)
+        {-10.0F, -9.0F, 0.45F}, {10.0F, -9.0F, 0.45F},
+        {10.0F, -9.0F, 9.50F}, {-10.0F, -9.0F, 9.50F},
+        // Exterior facade wall at y=14.0 (NO floor on +Y side!) (idx 12..15)
+        {-5.35F, 14.0F, 1.50F}, {5.35F, 14.0F, 1.50F},
+        {5.35F, 14.0F, 9.36F}, {-5.35F, 14.0F, 9.36F},
+    };
+    mesh.triangles = {
+        {{0U, 1U, 2U}}, {{0U, 2U, 3U}},
+        {{4U, 5U, 6U}}, {{4U, 6U, 7U}},
+        {{8U, 9U, 10U}}, {{8U, 10U, 11U}},
+        {{12U, 13U, 14U}}, {{12U, 14U, 15U}},
+    };
+
+    omega::retail::PopGameObjectsIR pop{};
+    const std::array<float, 9U> id_basis{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.player_spawns.push_back(omega::retail::PopPlayerSpawn{
+        .id = 1U, .name = "START", .position = {0.0F, -3.5F, 2.05F}, .basis_3x3 = id_basis,
+    });
+
+    TacticalGameplaySession session{};
+    TacticalMissionWorld world{};
+    world.InitializeFromPop(pop, std::span<const omega::asset::SpatialMeshIR>{&mesh, 1U},
+        {0.0F, -3.5F, 2.05F}, session);
+
+    const std::array<pop_objects::FramedCellPortalSpec, 2U> candidates{{
+        detected[0],
+        pop_objects::FramedCellPortalSpec{
+            .portal_id = pop_objects::kFramedCellPortalIdFlag | 99U,
+            .leaf_mesh_index = 99U,
+            .center = {0.0F, 14.0F, 5.43F},
+            .axis_u = {1.0F, 0.0F, 0.0F},
+            .normal_n = {0.0F, 1.0F, 0.0F},
+            .half_span = 5.50F,
+            .sill_min_z = 1.50F,
+            .head_max_z = 9.36F,
+        },
+    }};
+    world.RegisterFramedCellPortals(candidates);
+    Check(world.doors().size() == 1U && world.doors()[0].id == detected[0].portal_id &&
+              world.doors()[0].is_interact_door && world.opened_door_mask() == 0U,
+        "RegisterFramedCellPortals admits double-sided walkable portal and rejects single-sided facade");
+
+    // Gunfire must NOT open an interact-only steel door.
+    TacticalStepInput fire{};
+    fire.step_ms = 16U;
+    fire.fire_pressed = true;
+    const TacticalWorldStepResult fire_res =
+        world.StepWorld(session, fire, {0.0F, 1.0F, 0.0F}, false);
+    Check(!fire_res.door_opened && world.opened_door_mask() == 0U,
+        "Gunfire does not open I_Door framed cell portal");
+
+    // Wall-piercing interact from behind y=-9.0 wall must NOT open door at y=0.0.
+    {
+        TacticalGameplaySession behind_wall = session;
+        behind_wall.character.position = {0.0F, -11.5F, 2.05F};
+        behind_wall.character.velocity = {};
+        TacticalStepInput interact_blocked{};
+        interact_blocked.step_ms = 16U;
+        interact_blocked.interact_pressed = true;
+        const TacticalWorldStepResult blocked_res =
+            world.StepWorld(behind_wall, interact_blocked, {0.0F, 1.0F, 0.0F}, false);
+        Check(!blocked_res.door_opened && world.opened_door_mask() == 0U,
+            "Interact behind solid wall does not pierce to open framed cell portal");
+    }
+
+    // Locked door blocks walk-through before interaction.
+    TacticalStepInput walk{};
+    walk.step_ms = 32U;
+    walk.move_forward = 1.0F;
+    for (int i = 0; i < 12; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y < -0.5F,
+        "Locked framed cell portal physically blocks kMissionPlayerColliderRadius=1.6F passage");
+
+    // Out-of-reach interact (> 5.5m) must NOT open.
+    {
+        TacticalGameplaySession far_away = session;
+        far_away.character.position = {0.0F, -6.2F, 2.05F};
+        far_away.character.velocity = {};
+        TacticalStepInput interact_far{};
+        interact_far.step_ms = 16U;
+        interact_far.interact_pressed = true;
+        const TacticalWorldStepResult far_res =
+            world.StepWorld(far_away, interact_far, {0.0F, 1.0F, 0.0F}, false);
+        Check(!far_res.door_opened && world.opened_door_mask() == 0U,
+            "Out-of-reach interact does not open framed cell portal");
+    }
+
+    // In-reach interact opens the door, clears BVH, preserves floor, and allows passage.
+    session.character.position = {0.0F, -3.5F, 2.05F};
+    TacticalStepInput interact{};
+    interact.step_ms = 16U;
+    interact.interact_pressed = true;
+    const TacticalWorldStepResult open_res =
+        world.StepWorld(session, interact, {0.0F, 1.0F, 0.0F}, false);
+    Check(open_res.door_opened && open_res.opened_door_id == detected[0].portal_id &&
+              world.opened_door_mask() == 1U && world.IsDoorObjectOpened(detected[0].portal_id),
+        "In-reach interact opens framed cell portal and sets opened_door_mask");
+
+    const auto hit_open = world.collision_bvh().Raycast(
+        {0.0F, -3.5F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F);
+    const auto floor_hit = world.collision_bvh().Raycast(
+        {0.0F, 0.0F, 2.05F}, {0.0F, 0.0F, -1.0F}, 5.0F);
+    Check(!hit_open.has_value() && floor_hit.has_value() &&
+              std::fabs(floor_hit->distance - 1.60F) < 0.05F,
+        "Opened framed cell portal clears active collision_bvh() while preserving threshold floor");
+
+    for (int i = 0; i < 6; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y > 1.0F && session.character.position.y < 8.0F &&
+              session.character.grounded,
+        "Player with kMissionPlayerColliderRadius=1.6F walks cleanly through opened framed cell portal");
+
+    // Checkpoint round-trip re-locks and re-opens framed cell portal cleanly.
+    const TacticalWorldSnapshot open_snap = world.CaptureCheckpoint(session);
+    TacticalWorldSnapshot closed_snap = open_snap;
+    closed_snap.opened_door_mask = 0U;
+    Check(world.RestoreCheckpoint(session, closed_snap) && world.opened_door_mask() == 0U &&
+              world.collision_bvh().Raycast({0.0F, -3.5F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                  .has_value(),
+        "RestoreCheckpoint re-locks framed cell portal in active collision_bvh()");
+    Check(world.RestoreCheckpoint(session, open_snap) && world.opened_door_mask() == 1U &&
+              !world.collision_bvh().Raycast({0.0F, -3.5F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                   .has_value(),
+        "RestoreCheckpoint re-opens framed cell portal in active collision_bvh()");
+}
+
 int main()
 {
     TestLevelSceneFramingMath();
@@ -20739,6 +20919,7 @@ int main()
         TestMountedDrawBudget();
         TestPopLevelObjectsAndAclPvs();
         TestNonSandboxDestructibleMallDoor();
+        TestFramedCellPortalsAndInteractDoor();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);
