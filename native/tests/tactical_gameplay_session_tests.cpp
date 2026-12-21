@@ -556,6 +556,65 @@ void TestMountedPlayerShotSegments()
     }
 }
 
+void TestMountedSightConvergence()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    using omega::asset::SpatialMeshIR;
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 0.02F; };
+    const auto wall = [](TacticalMissionWorld& world, float x) {
+        SpatialMeshIR mesh{};
+        mesh.vertices = {{x, -20, -20}, {x, 20, -20}, {x, 20, 20}, {x, -20, 20}};
+        mesh.triangles.push_back({{0, 1, 2}});
+        mesh.triangles.push_back({{0, 2, 3}});
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1));
+    };
+    const auto fire = [](TacticalMissionWorld& world, Float3IR point, bool crouch = false) {
+        TacticalGameplaySession session;
+        session.Initialize({0, 0, kMissionPlayerColliderRadius});
+        TacticalStepInput input{.fire_pressed = true, .step_ms = 16U};
+        input.crouch_held = crouch;
+        return world.StepWorld(session, input, {1, 0, 0}, false, point);
+    };
+    for (bool crouch : {false, true})
+    {
+        TacticalMissionWorld world;
+        wall(world, 4.0F);
+        const auto shot = fire(world, {4, -1.15F, 4.3F}, crouch);
+        Check(shot.player_shot && near(shot.player_shot->end.x, 4.0F) &&
+                  near(shot.player_shot->end.y, -1.15F) && near(shot.player_shot->end.z, 4.3F),
+            "standing and crouching aim converge on the same visible wall point");
+    }
+    {
+        TacticalMissionWorld world;
+        wall(world, 2.0F);
+        world.AddPatrolNpc({20, 4, 2}, {20, 4, 2});
+        const auto shot = fire(world, {20, 4, 4});
+        Check(shot.player_shot && near(shot.player_shot->end.x, 2.0F) &&
+                  near(shot.player_shot->end.y, 0.4F) && !shot.hit_npc &&
+                  near(world.npcs()[0].health.hitpoints, 100.0F),
+            "a point visible to the camera cannot bypass the player's nearer cover");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 8, 2}, {20, 8, 2});
+        const auto shot = fire(world, {20, 8, 4});
+        Check(shot.hit_npc && shot.player_shot && shot.player_shot->end.x < 20.0F &&
+                  world.npcs()[0].health.hitpoints < 100.0F,
+            "the converged player ray still resolves the first NPC in front of the sight point");
+    }
+    for (const auto point : {Float3IR{-1, 3, 4},
+             Float3IR{0, 0, 4}, Float3IR{2, std::numeric_limits<float>::quiet_NaN(), 0}})
+    {
+        TacticalMissionWorld world;
+        const auto shot = fire(world, point);
+        Check(shot.player_shot && near(shot.player_shot->end.x, 25.4F) &&
+                  near(shot.player_shot->end.y, 0) &&
+                  near(shot.player_shot->end.z, shot.player_shot->start.z),
+            "behind, coincident and invalid sight points preserve the input direction");
+    }
+}
+
 void TestConfigureWeaponSpecsAndCadenceCooldown()
 {
     using omega::gameplay::InventoryItemSpec;
@@ -2156,6 +2215,7 @@ int main()
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestMountedPlayerShotSegments();
+    TestMountedSightConvergence();
     TestConfigureWeaponSpecsAndCadenceCooldown();
     TestPlayerLegLayer();
     TestMatchedPlayerStrafes();

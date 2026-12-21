@@ -1014,7 +1014,8 @@ public:
         TacticalGameplaySession& session,
         const TacticalStepInput& input,
         const std::array<float, 3>& aim_forward,
-        const bool toggle_cover_pressed)
+        const bool toggle_cover_pressed,
+        std::optional<asset::Float3IR> sight_point = std::nullopt)
     {
         bound_session_.ptr = &session;
         if (pending_weapon_specs_.has_value())
@@ -1095,7 +1096,7 @@ public:
         // 3. Player hitscan fire (BVH wall-occluded) + auditory alert propagation.
         if (result.player_result.fired)
         {
-            ResolvePlayerShot(session, aim_forward, result);
+            ResolvePlayerShot(session, aim_forward, sight_point, result);
         }
 
         // 4. Advance live NPC vision, awareness, pursuit/patrol, and movement.
@@ -3823,6 +3824,7 @@ private:
     void ResolvePlayerShot(
         const TacticalGameplaySession& session,
         const std::array<float, 3>& aim_forward,
+        std::optional<asset::Float3IR> sight_point,
         TacticalWorldStepResult& result) noexcept
     {
         asset::Float3IR aim_dir = NormalizeDirectionOrDefault(aim_forward);
@@ -3847,6 +3849,28 @@ private:
                 weapon_effective_range = std::clamp(
                     equipped->spec.effective_range, 0.1F, gameplay::kMaxEffectiveRange);
             }
+        }
+
+        const float player_feet_z = session.character.position.z - kMissionPlayerColliderRadius;
+        const float muzzle_height =
+            (session.crouching || in_cover_)
+                ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
+                : kMissionPlayerStandingMuzzleHeightAboveFeet;
+        const asset::Float3IR shot_origin{
+            .x = session.character.position.x,
+            .y = session.character.position.y,
+            .z = player_feet_z + muzzle_height,
+        };
+        if (sight_point)
+        {
+            // A camera collision behind the muzzle must never turn a shot
+            // backwards. Keep the input direction for invalid or near-zero rays.
+            const std::array<float, 3> delta{sight_point->x - shot_origin.x,
+                sight_point->y - shot_origin.y, sight_point->z - shot_origin.z};
+            const float ahead = delta[0] * aim_dir.x + delta[1] * aim_dir.y + delta[2] * aim_dir.z;
+            const float length = std::hypot(delta[0], delta[1], delta[2]);
+            if (std::isfinite(length) && std::isfinite(ahead) && ahead > 0.001F && length > 0.001F)
+                aim_dir = {delta[0] / length, delta[1] / length, delta[2] / length};
         }
 
         if (weapon_spread_radians > 0.0F)
@@ -3888,16 +3912,6 @@ private:
             }
         }
 
-        const float player_feet_z = session.character.position.z - kMissionPlayerColliderRadius;
-        const float muzzle_height =
-            (session.crouching || in_cover_)
-                ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
-                : kMissionPlayerStandingMuzzleHeightAboveFeet;
-        const asset::Float3IR shot_origin{
-            .x = session.character.position.x,
-            .y = session.character.position.y,
-            .z = player_feet_z + muzzle_height,
-        };
         const float npc_torso_offset =
             kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
 

@@ -16500,9 +16500,30 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         const std::size_t prev_required_objectives =
                             rt.mission_world->completed_objective_count();
+                        // Rebuild the pre-kick view with this tick's mouse/stick input.
+                        // The camera supplies a sight point only. Hits still originate
+                        // at the player, including when the shoulder can see past cover.
+                        std::optional<asset::Float3IR> sight_point;
+                        if (tactical_input.fire_pressed &&
+                            (input_snapshot.IsHeld(kSandboxAimAction) || debug_target_held_) &&
+                            !diagnostic_scene_presentation_->active_pop_camera_index &&
+                            !(rt.mp_session && rt.mp_session->IsRunning()))
+                        {
+                            if (const auto camera = MountedFollowCamera(*diagnostic_scene_presentation_))
+                            {
+                                const auto eye = ExtractCameraWorldPosition(*camera);
+                                const auto& m = camera->world_to_view.row_major;
+                                const asset::Float3IR view_dir{m[8], m[9], m[10]};
+                                const auto wall = rt.mission_world->collision_bvh().Raycast(
+                                    eye, view_dir, kMissionHitscanMaxRange);
+                                const float d = wall ? wall->distance : kMissionHitscanMaxRange;
+                                sight_point = asset::Float3IR{eye.x + view_dir.x * d,
+                                    eye.y + view_dir.y * d, eye.z + view_dir.z * d};
+                            }
+                        }
                         const TacticalWorldStepResult world_result =
                             rt.mission_world->StepWorld(rt.session, tactical_input,
-                                rt.aim_forward, toggle_cover_pressed);
+                                rt.aim_forward, toggle_cover_pressed, sight_point);
                         fired_this_step = world_result.player_result.fired;
                         hit_npc_this_step = world_result.hit_npc || world_result.player_hit_enemy;
                         defeated_npc_this_step =
@@ -20336,18 +20357,7 @@ std::expected<void, std::string> OmegaApp::RefreshDiagnosticActorDrawList(
         if (use_follow_camera &&
             !diagnostic_scene_presentation_->active_pop_camera_index.has_value())
         {
-            const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
-            const std::size_t active_wslot =
-                LoadoutSlotToWeaponArrayIndex(rt.session.loadout.active_slot);
-            const auto follow_camera = BuildNonSandboxThirdPersonFollowCamera(
-                rt.session.character.position, rt.aim_forward, rt.player_aiming,
-                diagnostic_scene_presentation_->level_scene_bounds,
-                kLevelSceneAspectRatio,
-                rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr,
-                &diagnostic_scene_presentation_->camera_geometry,
-                rt.aim_camera_blend, rt.slot_weapon_archetypes[active_wslot],
-                rt.camera_stance_height_offset, rt.cover_peek_shoulder_blend,
-                rt.recoil_kick_state);
+            const auto follow_camera = MountedFollowCamera(*diagnostic_scene_presentation_);
             if (follow_camera)
             {
                 auto applied = ApplyTexturedLevelSceneCamera(*follow_camera);
@@ -20668,6 +20678,21 @@ runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcep
         return kTactical3DClearColor;
     }
     return runtime::kDefaultRenderClearColor;
+}
+
+std::optional<asset::SceneCameraIR> OmegaApp::MountedFollowCamera(
+    const DiagnosticScenePresentation& scene) noexcept
+{
+    const auto* rt = scene.tactical_runtime.get();
+    if (!rt || !rt->mission_world ||
+        !(rt->mission_world->used_pop_player_spawn() || rt->iso_actor_mesh_handle.valid()))
+        return std::nullopt;
+    const auto slot = LoadoutSlotToWeaponArrayIndex(rt->session.loadout.active_slot);
+    return BuildNonSandboxThirdPersonFollowCamera(
+        rt->session.character.position, rt->aim_forward, rt->player_aiming,
+        scene.level_scene_bounds, kLevelSceneAspectRatio, &rt->mission_world->collision_bvh(),
+        &scene.camera_geometry, rt->aim_camera_blend, rt->slot_weapon_archetypes[slot],
+        rt->camera_stance_height_offset, rt->cover_peek_shoulder_blend, rt->recoil_kick_state);
 }
 
 std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
@@ -21564,18 +21589,7 @@ bool OmegaApp::CycleNonSandboxPopCameraPreset() noexcept
              diagnostic_scene_presentation_->tactical_runtime->iso_actor_mesh_handle.valid());
         if (use_follow_camera)
         {
-            const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
-            const std::size_t active_wslot =
-                LoadoutSlotToWeaponArrayIndex(rt.session.loadout.active_slot);
-            next_camera = BuildNonSandboxThirdPersonFollowCamera(
-                rt.session.character.position, rt.aim_forward, rt.player_aiming,
-                diagnostic_scene_presentation_->level_scene_bounds,
-                kLevelSceneAspectRatio,
-                rt.mission_world != nullptr ? &rt.mission_world->collision_bvh() : nullptr,
-                &diagnostic_scene_presentation_->camera_geometry,
-                rt.aim_camera_blend, rt.slot_weapon_archetypes[active_wslot],
-                rt.camera_stance_height_offset, rt.cover_peek_shoulder_blend,
-                rt.recoil_kick_state);
+            next_camera = MountedFollowCamera(*diagnostic_scene_presentation_);
         }
         if (!next_camera.has_value())
         {
@@ -23984,6 +23998,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 append_unique(*secondary);
         }
         constexpr std::array kExtraBindings{
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_V),
+                .action = kSandboxAimAction,
+            },
             runtime::InputBinding{
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_3),

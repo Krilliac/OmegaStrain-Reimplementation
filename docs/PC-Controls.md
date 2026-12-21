@@ -41,6 +41,12 @@ Press M to resume it. The left trigger aims without capturing the mouse
 and the right trigger fires. The vertical angle changes gunfire and
 flashlight direction. Throwables keep their existing arc.
 
+In mounted single-player follow view, hold V to aim without target lock.
+While aiming, the camera center selects a point on the level. Shots travel
+from the player toward that point, so nearby cover can still block them.
+Weapon spread and recoil still apply. Hip fire, preset camera views and
+live multiplayer retain their previous firing directions.
+
 In the sandbox, hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
 overrides sprint. Free camera uses E/Q for vertical movement. J/L turn the view

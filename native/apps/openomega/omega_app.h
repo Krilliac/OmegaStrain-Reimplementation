@@ -1275,6 +1275,8 @@ private:
     [[nodiscard]] runtime::RenderClearColorRgba8 CurrentRenderClearColor() const noexcept;
     [[nodiscard]] runtime::RenderSceneAtmosphere CurrentRenderAtmosphere() const noexcept;
     struct DiagnosticScenePresentation;
+    [[nodiscard]] static std::optional<asset::SceneCameraIR> MountedFollowCamera(
+        const DiagnosticScenePresentation& scene) noexcept;
     [[nodiscard]] bool CycleNonSandboxPopCameraPreset() noexcept;
     [[nodiscard]] std::expected<void, std::string> ApplyTexturedLevelSceneCamera(
         const asset::SceneCameraIR& updated_camera);
