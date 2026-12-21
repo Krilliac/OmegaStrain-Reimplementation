@@ -1441,6 +1441,16 @@ void QuerySandboxRayOccluders(
 constexpr float kSandboxFollowElevMin = 0.08F;
 constexpr float kSandboxFollowElevMax = 1.25F;
 constexpr float kSandboxMouseLookRadiansPerPixel = 0.0035F;
+constexpr float kMountedPitchLimit = 0.60F;
+
+[[nodiscard]] float MountedPitch(const std::array<float, 3>& forward) noexcept
+{
+    const float horizontal = std::hypot(forward[0], forward[1]);
+    if (!std::isfinite(horizontal) || !std::isfinite(forward[2]))
+        return 0.0F;
+    return std::clamp(std::atan2(forward[2], horizontal),
+        -kMountedPitchLimit, kMountedPitchLimit);
+}
 
 [[nodiscard]] std::pair<float, float> SandboxFollowPitchOffsetBounds(
     const float follow_distance, const float follow_height) noexcept
@@ -3376,9 +3386,7 @@ struct NonSandboxShoulderPivot final
     // Screen-right in mounted Z-up coordinates (+X right when facing +Y).
     const float rx = fy;
     const float ry = -fx;
-    const float pitch = std::isfinite(aim_forward[2U])
-        ? std::clamp(aim_forward[2U], -0.6F, 0.6F)
-        : 0.0F;
+    const float pitch = MountedPitch(aim_forward);
     const float feet_z = player_position.z - kMissionPlayerColliderRadius;
     const float safe_stance = std::isfinite(stance_height_offset)
         ? std::clamp(stance_height_offset, -0.75F, 0.25F)
@@ -3393,11 +3401,15 @@ struct NonSandboxShoulderPivot final
     const float blend = (std::isfinite(aim_blend) && aim_blend >= 0.0F)
         ? std::clamp(aim_blend, 0.0F, 1.0F)
         : (aiming ? 1.0F : 0.0F);
-    const float back_dist = 8.0F + (4.8F - 8.0F) * blend;
-    const float eye_height = (5.0F + (4.4F - 5.0F) * blend) + safe_stance;
+    // Orbit before collision and ceiling checks, using the same pitch as
+    // the shot direction while preserving the neutral shoulder framing.
+    const float arm = 8.0F + (4.8F - 8.0F) * blend;
+    const float back_dist = arm * std::cos(pitch);
+    const float eye_height = std::max(1.2F,
+        (5.0F + (4.4F - 5.0F) * blend) + safe_stance - arm * std::sin(pitch));
     constexpr float kTargetAhead = 14.0F;
     const float target_right = shoulder.clamped_right_offset * (0.82F + (0.95F - 0.82F) * blend);
-    const float base_target_height = (3.7F + pitch * 6.0F) + safe_stance * 0.7F;
+    const float base_target_height = 3.7F + safe_stance * 0.7F;
 
     asset::Float3IR eye{
         .x = shoulder.position.x - fx * back_dist,
@@ -3542,7 +3554,8 @@ struct NonSandboxShoulderPivot final
 
     const float eye_duck = std::max(0.0F, pre_duck_eye_z - eye.z);
     const float target_height =
-        std::max(2.6F, base_target_height - eye_duck * 0.45F);
+        std::max(2.6F, base_target_height - eye_duck * 0.45F) +
+        kTargetAhead * std::tan(pitch);
     asset::Float3IR target{
         .x = player_position.x + fx * kTargetAhead + rx * target_right,
         .y = player_position.y + fy * kTargetAhead + ry * target_right,
@@ -12598,6 +12611,11 @@ void OmegaApp::ReleaseDiagnosticScenePresentation(
     presentation->environment_draw_list = kEmptyMeshDrawList;
     presentation->staged_draw_list_scratch = kEmptyMeshDrawList;
     presentation->overlay_draw_list = {};
+    if (presentation->tactical_runtime && presentation->tactical_runtime->mouse_look_captured &&
+        host_ != nullptr && host_->RelativeMouseMode())
+    {
+        host_->SetRelativeMouseMode(false);
+    }
     if (presentation->sandbox)
     {
         if (presentation->sandbox->mouse_look_captured)
@@ -15319,6 +15337,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
             !movie_was_active && sandbox_3d_active() &&
             simulation_allowed && diagnostic_play_input_context &&
             front_end_state_.mode == FrontEndMode::DiagnosticPlay;
+        const bool tactical_play_active = diagnostic_play_input_context && simulation_allowed &&
+            textured_level_scene_active() && !events.window_focus_lost && !controls_modal;
+        auto* const tactical = diagnostic_scene_presentation_
+            ? diagnostic_scene_presentation_->tactical_runtime.get() : nullptr;
+        const bool mounted_mouse_input = tactical_play_active && tactical != nullptr &&
+            local_controls && controls_mode == ControlsInputMode::Gameplay &&
+            !tactical->mission_debrief_open && !tactical->level_details_open &&
+            !tactical->checkpoint_prompt_open && !events.quit_requested &&
+            !input_snapshot.WasPressed(kFrontEndCancelAction) &&
+            !input_snapshot.WasPressed(kSandboxCycleViewAction) &&
+            !diagnostic_scene_presentation_->active_pop_camera_index.has_value();
         if (!sandbox_play_active)
         {
             pending_sandbox_mouse_dx = 0.0F;
@@ -15335,7 +15364,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                 if (host_ != nullptr)
                     host_->SetRelativeMouseMode(false);
             }
-            else if (host_ != nullptr && host_->RelativeMouseMode())
+            else if (!mounted_mouse_input && host_ != nullptr && host_->RelativeMouseMode())
             {
                 host_->SetRelativeMouseMode(false);
             }
@@ -15347,8 +15376,38 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
         }
         Sandbox3DInput sandbox_frame_input{};
         bool fire_pressed = false;
-        const bool tactical_play_active = diagnostic_play_input_context && simulation_allowed &&
-            textured_level_scene_active() && !events.window_focus_lost && !controls_modal;
+        if (tactical != nullptr)
+        {
+            const bool toggle = mounted_mouse_input &&
+                input_snapshot.WasPressed(kSandboxMouseLookToggleAction);
+            const bool target_drag = mounted_mouse_input &&
+                input_snapshot.IsHeld(kDebugTargetAction);
+            const bool capture = mounted_mouse_input && (tactical->mouse_look_captured != toggle);
+            // Headless input tests have no window. On a real window never latch
+            // capture if SDL fails to establish relative mode.
+            tactical->mouse_look_captured = capture && host_ != nullptr &&
+                (host_->headless() || host_->RelativeMouseMode() || host_->SetRelativeMouseMode(true));
+            if (!tactical->mouse_look_captured && host_ != nullptr && host_->RelativeMouseMode())
+                host_->SetRelativeMouseMode(false);
+            if (toggle || (!tactical->mouse_look_captured &&
+                    (!target_drag || input_snapshot.WasPressed(kDebugTargetAction))))
+            {
+                // Discard cursor travel before the press or across a menu/focus boundary.
+                tactical->pending_mouse_dx = tactical->pending_mouse_dy = 0.0F;
+            }
+            else
+            {
+                tactical->pending_mouse_dx = std::clamp(tactical->pending_mouse_dx +
+                    SanitizeFiniteOrZero(events.mouse_delta_x), -500.0F, 500.0F);
+                tactical->pending_mouse_dy = std::clamp(tactical->pending_mouse_dy +
+                    SanitizeFiniteOrZero(events.mouse_delta_y), -500.0F, 500.0F);
+            }
+            if (plan.simulation_steps > 0U)
+            {
+                sandbox_frame_input.mouse_delta_x = std::exchange(tactical->pending_mouse_dx, 0.0F);
+                sandbox_frame_input.mouse_delta_y = std::exchange(tactical->pending_mouse_dy, 0.0F);
+            }
+        }
         if (sandbox_play_active || tactical_play_active)
         {
             constexpr float kSandboxLookRateRadiansPerStep = 0.045F;
@@ -16113,13 +16172,22 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 .count()));
                     // The mission world and collision-free session both consume world XY.
                     // Turn first, then project the same local controls as the follow camera.
-                    const float turn = SanitizeFiniteOrZero(sandbox_frame_input.yaw_delta);
-                    if (turn != 0.0F)
+                    // Held axes advance every fixed step. Accumulated pointer travel
+                    // belongs to the first step only, even during a catch-up frame.
+                    const float mouse_scale = step == 0U ? kSandboxMouseLookRadiansPerPixel : 0.0F;
+                    const float turn = SanitizeFiniteOrZero(sandbox_frame_input.yaw_delta) +
+                        sandbox_frame_input.mouse_delta_x * mouse_scale;
+                    const float tilt = SanitizeFiniteOrZero(sandbox_frame_input.pitch_delta) -
+                        sandbox_frame_input.mouse_delta_y * mouse_scale;
+                    if (turn != 0.0F || tilt != 0.0F)
                     {
                         const float yaw = std::atan2(SanitizeFiniteOrZero(rt.aim_forward[0U]),
                             SanitizeFiniteOrZero(rt.aim_forward[1U])) + turn;
-                        rt.aim_forward[0U] = std::sin(yaw);
-                        rt.aim_forward[1U] = std::cos(yaw);
+                        const float pitch = std::clamp(MountedPitch(rt.aim_forward) + tilt,
+                            -kMountedPitchLimit, kMountedPitchLimit);
+                        const float horizontal = std::cos(pitch);
+                        rt.aim_forward = {std::sin(yaw) * horizontal,
+                            std::cos(yaw) * horizontal, std::sin(pitch)};
                     }
                     const float forward = SanitizeFiniteOrZero(sandbox_frame_input.move_forward);
                     const float right = SanitizeFiniteOrZero(sandbox_frame_input.move_strafe);
@@ -16272,7 +16340,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             muzzle_flash_world_pos_ = asset::Float3IR{
                                 .x = rt.session.character.position.x + rt.aim_forward[0U] * 1.4F,
                                 .y = rt.session.character.position.y + rt.aim_forward[1U] * 1.4F,
-                                .z = rt.session.character.position.z + 2.2F,
+                                .z = rt.session.character.position.z + 2.2F + rt.aim_forward[2U] * 1.4F,
                             };
                             const asset::Float3IR tracer_end{
                                 .x = muzzle_flash_world_pos_.x + rt.aim_forward[0U] * 24.0F,
@@ -16462,7 +16530,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             input_snapshot.WasPressed(kSandboxThrowProjectileAction);
                         const NonSandboxThrowableStepResult throw_res =
                             rt.mission_world->StepThrowables(
-                                rt.session, dt_seconds, throw_pressed, rt.aim_forward);
+                                rt.session, dt_seconds, throw_pressed, {fx, fy, 0.0F});
                         if (throw_res.spawned)
                         {
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Throw, 0.72F);
@@ -16549,7 +16617,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         {rt.session.character.position.x,
                                          rt.session.character.position.y,
                                          rt.session.character.position.z},
-                                        {rt.aim_forward[0U], rt.aim_forward[1U]},
+                                        {fx, fy},
                                         {throw_res.last_bounce_pos->x,
                                          throw_res.last_bounce_pos->y,
                                          throw_res.last_bounce_pos->z},
@@ -16627,7 +16695,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             muzzle_flash_world_pos_ = asset::Float3IR{
                                 .x = rt.session.character.position.x + rt.aim_forward[0U] * 1.4F,
                                 .y = rt.session.character.position.y + rt.aim_forward[1U] * 1.4F,
-                                .z = rt.session.character.position.z + 2.2F,
+                                .z = rt.session.character.position.z + 2.2F + rt.aim_forward[2U] * 1.4F,
                             };
                             const asset::Float3IR tracer_end{
                                 .x = muzzle_flash_world_pos_.x + rt.aim_forward[0U] * 24.0F,
@@ -17131,8 +17199,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             .z = player_pos.z + 0.9F,
                         };
                         const std::array<float, 3U> listener_xyz{ear_pos.x, ear_pos.y, ear_pos.z};
-                        const std::array<float, 2U> listener_fwd_xy{
-                            rt.aim_forward[0U], rt.aim_forward[1U]};
+                        const std::array<float, 2U> listener_fwd_xy{fx, fy};
                         constexpr float kHearingRadius = 28.0F;
                         constexpr float kEmitterCooldownSeconds = 1.5F;
                         const bool has_bvh =
@@ -21254,7 +21321,7 @@ runtime::RenderSceneAtmosphere OmegaApp::ActiveRenderAtmosphere() const noexcept
             beam_pos = {
                 .x = rt.session.character.position.x + rt.aim_forward[0U] * 15.5F,
                 .y = rt.session.character.position.y + rt.aim_forward[1U] * 15.5F,
-                .z = rt.session.character.position.z + 2.2F,
+                .z = rt.session.character.position.z + 2.2F + rt.aim_forward[2U] * 15.5F,
             };
         }
         else if (diagnostic_scene_presentation_->sandbox.has_value())
@@ -23542,8 +23609,11 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
         };
 
         const runtime::InputBindingProfile profile = runtime::DefaultInputBindingProfile();
-        constexpr std::array<std::pair<runtime::LogicalInputAction, std::uint32_t>, 8U>
+        constexpr std::array<std::pair<runtime::LogicalInputAction, std::uint32_t>, 11U>
             kTacticalProfileActions{{
+                {runtime::LogicalInputAction::ToggleMouseLook, kSandboxMouseLookToggleAction},
+                {runtime::LogicalInputAction::SecondaryTarget, kDebugTargetAction},
+                {runtime::LogicalInputAction::PrimaryFire, kDebugFireAction},
                 {runtime::LogicalInputAction::Jump, kSandboxJumpAction},
                 {runtime::LogicalInputAction::Sprint, kSandboxSprintAction},
                 {runtime::LogicalInputAction::Crouch, kSandboxCrouchAction},
@@ -23617,6 +23687,16 @@ void OmegaApp::UpgradeInputBindingsForTexturedLevelScene() noexcept
                 .device = runtime::InputDevice::Keyboard,
                 .code = static_cast<std::uint16_t>(SDL_SCANCODE_F8),
                 .action = kSaveSlotsToggleAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_I),
+                .action = kSandboxPitchUpAction,
+            },
+            runtime::InputBinding{
+                .device = runtime::InputDevice::Keyboard,
+                .code = static_cast<std::uint16_t>(SDL_SCANCODE_K),
+                .action = kSandboxPitchDownAction,
             },
             runtime::InputBinding{
                 .device = runtime::InputDevice::Keyboard,

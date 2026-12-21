@@ -229,6 +229,26 @@ checked high contrast. Training and TORONTO1 each matched their own
 reloaded opening frame. This checks presentation only. The generated
 objective stages and tutorial behavior remain provisional.
 
+### Mounted look controls
+
+The Toronto baseline held vertical aim at zero across keyboard, stick and
+mouse motion. The native follow camera now orbits with the shot direction
+before checking collision. The neutral view keeps the original framing.
+I/K and vertical stick input advance on fixed steps. Target drag and M
+capture accumulate relative travel until a step runs and apply it once.
+The horizontal heading drives movement, spatial audio and arcing throws.
+The local pitch limit of 0.60 radians in either direction is an OpenOmega
+setting. Camera offset, automatic target selection and spread still affect
+where a shot lands. The save and network formats have not changed.
+
+Isolated mounted tests exercised both pitch limits in Training. Toronto
+looked above and below level on keyboard input, responded to the right
+stick and steered during target drag. A windowed SDL test toggled relative
+mode, aimed and fired via virtual controller triggers and opened Pause
+with mouse capture released. The displayed weapon pose remains a separate
+issue. The available animation set included a backward jog in the aim
+slot and an interaction in the standing slot.
+
 ### Native callsign entry
 
 Accepting Name previously left the editor unchanged. The native overlay
@@ -513,6 +533,8 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |
+| 2026-12-20 | Standing and aim clips | Stationary targeting looked sideways with the rifle lowered. The first matching combat clip was a backward jog. | Open. Verify pose selection against mounted standing, crouch and weapon-specific clips. |
 | 2026-12-20 | Mounted waypoint | The marker covered the agent at spawn and while walking. Its label crossed the radar after turning. An initial test command had a malformed filter. The dependency gate rejected a spatial mesh include, so the pose bounds now use a local pair of points. | Added pose clearance, lower-edge label placement and same-frame projection. Nine Release checks passed. Corrected the filter and reran all three affected suites with the turn and visibility assertions. |
 | 2026-12-20 | Training opening | Facing a wall, W moved backward relative to the view. The first short-arm trial hid the actor. Four hallway checks failed with a visual-only fixture and unbound turning. | Shared the actor visibility limit, added physical camera clearance to the fixture and wired J/L in mounted play. |
 | 2026-12-20 | New agent destination | Alphabetical start, title fallback after valid load, and a review finding that keyboard Next used a different order from mouse Next. | Added starting choice, guarded standalone simulation and one training exit rule. Rechecked both routes across process restarts. |

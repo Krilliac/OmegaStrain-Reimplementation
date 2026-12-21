@@ -1080,6 +1080,20 @@ struct OmegaAppTestAccess final
         return app.telemetry_and_panel_state_->enhanced_hud->pixels;
     }
 
+    [[nodiscard]] static bool MountedMouseCaptured(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app) &&
+            app.diagnostic_scene_presentation_->tactical_runtime->mouse_look_captured;
+    }
+
+    [[nodiscard]] static bool MountedTracerRises(const OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        const auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        return rt.tracer_count != 0U && rt.tracers[0].end.z > rt.tracers[0].start.z;
+    }
+
     [[nodiscard]] static bool SetNonSandboxAimForward(
         OmegaApp& app, const std::array<float, 3U>& aim_forward) noexcept
     {
@@ -17350,6 +17364,117 @@ void TestWave60CodexNonSandboxCameraGroundR3AndMouseUiParity(
                     Check(focus_pushed && focus_stepped &&
                               !Access::NonSandboxCheckpointPromptOpen(app),
                         "Wave 60 Track C window focus loss cancels open non-sandbox R3 prompt");
+
+                    const auto motion = [](float dx, float dy) {
+                        SDL_Event ev{};
+                        ev.type = SDL_EVENT_MOUSE_MOTION;
+                        ev.motion.xrel = dx;
+                        ev.motion.yrel = dy;
+                        return SDL_PushEvent(&ev);
+                    };
+                    const auto axis = [&](SDL_GamepadAxis control, Sint16 value) {
+                        SDL_Event ev{};
+                        ev.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+                        ev.gaxis.which = pad.id;
+                        ev.gaxis.axis = static_cast<Uint8>(control);
+                        ev.gaxis.value = value;
+                        return SDL_PushEvent(&ev);
+                    };
+                    const auto stick_y = [&](Sint16 value) {
+                        return axis(SDL_GAMEPAD_AXIS_RIGHTY, value);
+                    };
+                    const auto aim = [&]() { return Access::NonSandboxAimForward(app); };
+                    const auto pitch = [&]() {
+                        const auto dir = aim();
+                        return std::atan2(dir[2], std::hypot(dir[0], dir[1]));
+                    };
+                    const auto yaw = [&]() {
+                        const auto dir = aim();
+                        return std::atan2(dir[0], dir[1]);
+                    };
+                    const auto turn_delta = [&](float from) {
+                        return std::remainder(yaw() - from, 6.28318530718F);
+                    };
+                    const auto neutral = aim();
+                    const auto neutral_camera = Access::ActiveSceneCamera(app);
+                    Check(motion(23, -42) && step_ms(17) && aim() == neutral,
+                        "A free desktop cursor cannot steer mounted aim");
+                    Check(PushKey(SDL_SCANCODE_I, true) && step_ms(50) &&
+                              PushKey(SDL_SCANCODE_I, false) && step_ms(0) && pitch() > 0.08F,
+                        "I raises mounted aim");
+                    const auto up_camera = Access::ActiveSceneCamera(app);
+                    Check(neutral_camera && up_camera &&
+                              up_camera->world_to_view.row_major[10] >
+                                  neutral_camera->world_to_view.row_major[10],
+                        "The follow camera tilts upward with the shot direction");
+                    Check(PushKey(SDL_SCANCODE_F, true) && step_ms(17) &&
+                              PushKey(SDL_SCANCODE_F, false) && step_ms(0) &&
+                              Access::MountedTracerRises(app),
+                        "The mounted tracer follows upward aim");
+                    const float raised = pitch();
+                    Check(PushKey(SDL_SCANCODE_L, true) && step_ms(34) &&
+                              PushKey(SDL_SCANCODE_L, false) && step_ms(0) &&
+                              std::fabs(raised - pitch()) < 0.0001F,
+                        "Turning preserves vertical aim");
+                    Check(stick_y(32767) && step_ms(50) && step_ms(50) && stick_y(0) &&
+                              step_ms(0) && pitch() < -0.05F,
+                        "Right stick down tilts below level");
+                    const float lowered = pitch();
+                    Check(stick_y(-32767) && step_ms(34) && stick_y(0) && step_ms(0) &&
+                              pitch() > lowered + 0.05F,
+                        "Right stick up immediately reverses pitch");
+                    const float prior_yaw = yaw();
+                    const float prior_pitch = pitch();
+                    Check(PushKey(SDL_SCANCODE_T, true) && motion(150, 150) && step_ms(17) &&
+                              motion(12, -10) && step_ms(0) && motion(8, -20) && step_ms(50) &&
+                              std::fabs(turn_delta(prior_yaw) - 0.07F) < 0.001F &&
+                              std::fabs(pitch() - prior_pitch - 0.105F) < 0.001F,
+                        "Target drag drops engagement motion and consumes buffered travel once");
+                    const auto dragged = aim();
+                    Check(PushKey(SDL_SCANCODE_T, false) && motion(25, 25) && step_ms(34) &&
+                              aim() == dragged,
+                        "Releasing target stops drag without lingering motion");
+
+                    const auto toggle_mouse = [&]() {
+                        return PushKey(SDL_SCANCODE_M, true) && step_ms(0) &&
+                            PushKey(SDL_SCANCODE_M, false) && step_ms(0);
+                    };
+                    Check(toggle_mouse() && Access::MountedMouseCaptured(app) &&
+                              motion(0, -250) && step_ms(34) && std::fabs(pitch() - 0.60F) < 0.001F,
+                        "M enables relative look and large upward motion clamps safely");
+                    Check(PushKey(SDL_SCANCODE_K, true) && step_ms(17) &&
+                              PushKey(SDL_SCANCODE_K, false) && step_ms(0) && pitch() < 0.59F,
+                        "K reverses immediately after reaching the pitch limit");
+                    const auto limited = aim();
+                    Check(std::fabs(std::hypot(limited[0], limited[1], limited[2]) - 1.0F) < 0.0001F,
+                        "Pitched shot direction remains unit length");
+                    Check(motion(75, 60) && step_ms(0) && tap_pad(SDL_GAMEPAD_BUTTON_RIGHT_STICK) &&
+                              !Access::MountedMouseCaptured(app) &&
+                              tap_pad(SDL_GAMEPAD_BUTTON_EAST) && step_ms(34) && aim() == limited,
+                        "Checkpoint prompt cancels capture and drops pending mouse travel");
+                    Check(toggle_mouse() && Access::MountedMouseCaptured(app),
+                        "Relative look can be explicitly re-engaged");
+                    SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, true);
+                    const bool lost = SDL_PushEvent(&focus_lost) && step_ms(17);
+                    SDL_SetEventEnabled(SDL_EVENT_WINDOW_FOCUS_LOST, false);
+                    Check(lost && !Access::MountedMouseCaptured(app) &&
+                              motion(-100, 100) && step_ms(34) && aim() == limited,
+                        "Focus loss releases mounted mouse look and ignores subsequent free motion");
+
+                    Check(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0) &&
+                              axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0) && step_ms(50),
+                        "Release triggers after focus loss");
+                    const auto fired_before = app.NonSandboxTracersSpawned();
+                    Check(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767) && step_ms(50) &&
+                              Access::NonSandboxAimCameraBlend(app) > 0.15F &&
+                              !Access::MountedMouseCaptured(app),
+                        "Left trigger aims without taking the cursor");
+                    Check(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767) && step_ms(34) &&
+                              app.NonSandboxTracersSpawned() > fired_before,
+                        "Right trigger fires during mounted aim");
+                    Check(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0) &&
+                              axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0) && step_ms(17),
+                        "Mounted trigger controls release");
 
                     Access::ReleaseDiagnosticScene(app);
                     Check(!Access::HasCaptionStripTexture(app) &&

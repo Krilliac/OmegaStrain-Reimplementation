@@ -30,9 +30,16 @@ overlays, and gameplay. These controls describe the current PC viewer.
 | UI style toggle | Home | Unbound |
 
 In mounted tactical play, W/S move along the current heading and A/D
-strafe. Turn with J/L or the horizontal right stick. In the save panel,
-L loads the selected slot. Vertical stick look and the mouse-look
-controls below apply to the 3D sandbox.
+strafe. J/L turn left and right. I/K look up and down. The right stick
+controls both axes. Looking up or down keeps movement horizontal. In the
+save panel, L loads the selected slot.
+
+In offline follow view, hold the target action (right mouse by default)
+and move the mouse to aim. Press M to steer without holding target, then
+press M again to release. Opening a menu or losing focus releases capture.
+Press M to resume it. The left trigger aims without capturing the mouse
+and the right trigger fires. The vertical angle changes gunfire and
+flashlight direction. Throwables keep their existing arc.
 
 In the sandbox, hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
