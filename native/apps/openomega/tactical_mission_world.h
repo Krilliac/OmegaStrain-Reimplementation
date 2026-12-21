@@ -40,6 +40,8 @@ inline constexpr std::size_t kMaxMissionTriggers = 16U;
 inline constexpr std::size_t kMaxMissionPickups = 64U;
 inline constexpr std::size_t kMaxMissionCoverSegments = 64U;
 inline constexpr std::size_t kMaxPopCoverBoxes = 64U;
+inline constexpr std::size_t kMaxMissionDoors = 32U;
+inline constexpr float kMissionDoorPadlockMaxHp = 1.0F;
 inline constexpr std::size_t kMaxMissionCollisionTriangles = 262'144U;
 
 inline constexpr std::uint32_t kMissionInfiltrateObjectiveId = 1U;
@@ -310,6 +312,29 @@ struct MissionTriggerEntry final
     [[nodiscard]] bool operator==(const MissionTriggerEntry&) const = default;
 };
 
+struct DestructibleDoorBarrier final
+{
+    std::uint32_t id = 0U;
+    std::uint32_t pair_object_id_a = 0U;
+    std::uint32_t pair_object_id_b = 0U;
+    asset::Float3IR center{};
+    asset::Float3IR axis_u{.x = 1.0F, .y = 0.0F, .z = 0.0F};
+    asset::Float3IR normal_n{.x = 0.0F, .y = 1.0F, .z = 0.0F};
+    float half_span = 2.6F;
+    float slab_half_thickness = 1.25F;
+    float sill_min_z = 0.0F;
+    float head_max_z = 0.0F;
+    float padlock_min_z = 0.0F;
+    float padlock_max_z = 0.0F;
+    float padlock_half_width = 1.20F;
+    float padlock_hp = kMissionDoorPadlockMaxHp;
+    bool unlocked = false;
+    bool opened = false;
+    std::vector<std::uint32_t> blocked_triangle_indices{};
+
+    [[nodiscard]] bool operator==(const DestructibleDoorBarrier&) const = default;
+};
+
 struct TacticalWorldSnapshot final
 {
     gameplay::CharacterState character{};
@@ -343,6 +368,7 @@ struct TacticalWorldSnapshot final
     std::uint32_t shots_hit = 0U;
     std::uint32_t npcs_neutralized = 0U;
     float total_damage_taken = 0.0F;
+    std::uint32_t opened_door_mask = 0U;
 
     [[nodiscard]] bool operator==(const TacticalWorldSnapshot&) const = default;
 };
@@ -389,6 +415,8 @@ struct TacticalWorldStepResult final
     std::optional<std::size_t> firing_npc_index{};
     asset::Float3IR firing_npc_endpoint{};
     bool firing_npc_hit_player = false;
+    bool door_opened = false;
+    std::uint32_t opened_door_id = 0U;
 
     [[nodiscard]] bool operator==(const TacticalWorldStepResult&) const = default;
 };
@@ -460,6 +488,10 @@ public:
         active_pop_cover_box_index_.reset();
         nearby_triangle_indices_.clear();
         nearby_triangles_.clear();
+        doors_.clear();
+        exempt_triangle_flags_.clear();
+        active_bvh_ = {};
+        any_door_opened_ = false;
 
         std::vector<gameplay::CollisionTriangle> triangles;
         for (const asset::SpatialMeshIR& mesh : meshes)
@@ -763,6 +795,7 @@ public:
         throwable_splash_hits_ = 0U;
 
         BuildCollisionFromSpatialMeshes(spatial_meshes);
+        BuildDestructibleDoorsFromPop(pop);
 
         // 0b. INL: chest-high / prop-sized cover AABBs (bounded to kMaxPopCoverBoxes),
         // populated before PLR: spawn evaluation so spawns embedded in props are penalized.
@@ -1209,7 +1242,8 @@ public:
                 .jump_requested = input.jump_pressed && !session.crouching,
             };
             session.character = StepCharacterSubstepped(
-                pre_step_character, char_input, player_params, nearby_triangles_, dt, &bvh_);
+                pre_step_character, char_input, player_params, nearby_triangles_, dt,
+                &collision_bvh());
 
             // Leave lower storeys and normal drops alone. Only recover after
             // the entire collider has passed below all mounted geometry.
@@ -1546,8 +1580,9 @@ public:
 
         const float safe_dt = std::min(dt_seconds, 0.25F);
         std::array<gameplay::ProjectileEvent, 32U> proj_events{};
+        const gameplay::SpatialBvh& active = collision_bvh();
         const std::size_t event_count = projectiles_.StepProjectiles(
-            safe_dt, bvh_.empty() ? nullptr : &bvh_, proj_events);
+            safe_dt, active.empty() ? nullptr : &active, proj_events);
 
         auto propagate_noise = [&](const gameplay::StealthNoiseEvent& noise) noexcept {
             for (MissionNpcEntry& npc : npcs_)
@@ -1645,7 +1680,7 @@ public:
                             ev.position,
                             ev.splash_radius,
                             std::span<const asset::Float3IR>(npc_positions.data(), npc_count),
-                            bvh_.empty() ? nullptr : &bvh_,
+                            active.empty() ? nullptr : &active,
                             splash_hits);
 
                         for (std::size_t h = 0U; h < splash_count; ++h)
@@ -1755,6 +1790,7 @@ public:
             (std::isfinite(total_damage_taken_) && total_damage_taken_ > 0.0F)
                 ? total_damage_taken_
                 : 0.0F;
+        snapshot.opened_door_mask = opened_door_mask();
         return snapshot;
     }
 
@@ -1843,6 +1879,8 @@ public:
 
         if (snapshot.nav_linked_npc_count > snapshot.npcs.size())
             return false;
+        if (doors_.size() < 32U && (snapshot.opened_door_mask >> doors_.size()) != 0U)
+            return false;
         if (snapshot.has_mission_graph != mission_graph_.has_value())
             return false;
 
@@ -1908,6 +1946,14 @@ public:
             (snapshot.total_damage_taken > 0.0F) ? snapshot.total_damage_taken : 0.0F;
         if (restored_graph.has_value())
             mission_graph_ = std::move(*restored_graph);
+        for (std::size_t i = 0U; i < doors_.size(); ++i)
+        {
+            const bool is_open = ((snapshot.opened_door_mask >> i) & 1U) != 0U;
+            doors_[i].unlocked = is_open;
+            doors_[i].opened = is_open;
+            doors_[i].padlock_hp = is_open ? 0.0F : kMissionDoorPadlockMaxHp;
+        }
+        RefreshDoorExemptions();
         projectiles_.Clear();
 
         return true;
@@ -2161,7 +2207,57 @@ public:
         return bvh_.triangle_count();
     }
 
-    [[nodiscard]] const gameplay::SpatialBvh& collision_bvh() const noexcept { return bvh_; }
+    [[nodiscard]] const gameplay::SpatialBvh& collision_bvh() const noexcept
+    {
+        return (any_door_opened_ && !active_bvh_.empty()) ? active_bvh_ : bvh_;
+    }
+    [[nodiscard]] std::span<const DestructibleDoorBarrier> doors() const noexcept { return doors_; }
+    [[nodiscard]] std::uint32_t opened_door_mask() const noexcept
+    {
+        std::uint32_t mask = 0U;
+        const std::size_t n = std::min<std::size_t>(doors_.size(), 32U);
+        for (std::size_t i = 0U; i < n; ++i)
+        {
+            if (doors_[i].opened)
+                mask |= (std::uint32_t{1U} << static_cast<std::uint32_t>(i));
+        }
+        return mask;
+    }
+    [[nodiscard]] bool IsDoorObjectOpened(const std::uint32_t object_id) const noexcept
+    {
+        if (object_id == 0U)
+            return false;
+        for (const DestructibleDoorBarrier& door : doors_)
+        {
+            if (door.opened &&
+                (door.pair_object_id_a == object_id || door.pair_object_id_b == object_id))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] static bool IsPortalClearForPlayer(
+        const DestructibleDoorBarrier& door) noexcept
+    {
+        return (2.0F * door.half_span) >= (2.0F * kMissionPlayerColliderRadius);
+    }
+    [[nodiscard]] std::optional<gameplay::SpatialRaycastHit> RaycastActiveBvh(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& direction,
+        const float max_distance) const noexcept
+    {
+        if (bvh_.empty())
+            return std::nullopt;
+        if (any_door_opened_)
+        {
+            if (!active_bvh_.empty())
+                return active_bvh_.Raycast(origin, direction, max_distance);
+            return bvh_.RaycastFiltered(
+                origin, direction, max_distance, &FilterOpenDoorTriangle, this);
+        }
+        return bvh_.Raycast(origin, direction, max_distance);
+    }
 
     [[nodiscard]] bool in_cover() const noexcept { return in_cover_; }
 
@@ -2440,17 +2536,18 @@ private:
         const asset::Float3IR& origin,
         const float max_distance) const noexcept
     {
-        if (bvh_.empty() || !IsFiniteFloat3(origin) || !std::isfinite(max_distance) ||
+        const gameplay::SpatialBvh& active = collision_bvh();
+        if (active.empty() || !IsFiniteFloat3(origin) || !std::isfinite(max_distance) ||
             !(max_distance > 0.0F))
         {
             return std::nullopt;
         }
-        const auto hit = bvh_.RaycastFiltered(
+        const auto hit = active.RaycastFiltered(
             origin,
             {.x = 0.0F, .y = 0.0F, .z = -1.0F},
             max_distance,
             &AcceptWalkableZTriangleFilter,
-            &bvh_);
+            &active);
         if (!hit.has_value() || !(hit->normal.z > kMissionSpawnWalkableNormalZ))
             return std::nullopt;
         return hit;
@@ -2464,7 +2561,7 @@ private:
         if (bvh_.empty())
             return true;
         const float min_clearance = std::max(3.2F, 2.0F * kMissionPlayerColliderRadius);
-        const auto ceiling_hit = bvh_.Raycast(
+        const auto ceiling_hit = RaycastActiveBvh(
             {.x = x, .y = y, .z = floor_z + 0.25F},
             {.x = 0.0F, .y = 0.0F, .z = 1.0F},
             min_clearance);
@@ -3904,11 +4001,25 @@ private:
             .y = center.y + pad,
             .z = center.z + pad,
         };
+        if (any_door_opened_ && !active_bvh_.empty())
+        {
+            active_bvh_.QueryAabb(minimum, maximum, nearby_triangle_indices_);
+            const auto active_tris = active_bvh_.triangles();
+            nearby_triangles_.reserve(nearby_triangle_indices_.size());
+            for (const std::uint32_t idx : nearby_triangle_indices_)
+            {
+                if (idx < active_tris.size())
+                    nearby_triangles_.push_back(active_tris[idx]);
+            }
+            return;
+        }
         bvh_.QueryAabb(minimum, maximum, nearby_triangle_indices_);
         const auto all_triangles = bvh_.triangles();
         nearby_triangles_.reserve(nearby_triangle_indices_.size());
         for (const std::uint32_t idx : nearby_triangle_indices_)
         {
+            if (idx < exempt_triangle_flags_.size() && exempt_triangle_flags_[idx] != 0U)
+                continue;
             if (idx < all_triangles.size())
                 nearby_triangles_.push_back(all_triangles[idx]);
         }
@@ -4238,7 +4349,7 @@ private:
         if (!bvh_.empty())
         {
             if (const auto wall_hit =
-                    bvh_.Raycast(shot_origin, aim_dir, effective_max_range))
+                    RaycastActiveBvh(shot_origin, aim_dir, effective_max_range))
             {
                 effective_max_range = wall_hit->distance;
             }
@@ -4364,7 +4475,35 @@ private:
         const auto [wall_range, hit] =
             TracePlayerShot(shot_origin, aim_dir, weapon_effective_range, manual_aim);
         float visual_distance = std::clamp(wall_range, 0.0F, 25.4F);
-        if (hit.hit && hit.target < npcs_.size())
+        bool consumed_by_door = false;
+        if (!doors_.empty())
+        {
+            if (const auto door_hit =
+                    RaycastLockedDoorPadlock(shot_origin, aim_dir, weapon_effective_range))
+            {
+                DestructibleDoorBarrier& door = doors_[door_hit->first];
+                const float door_dist = door_hit->second;
+                const bool npc_closer = hit.hit && hit.target < npcs_.size() &&
+                    hit.distance + 1.0e-2F < door_dist;
+                if (!npc_closer && IsPortalClearForPlayer(door) &&
+                    !IsSegmentOccludedByNonDoorWall(shot_origin, aim_dir, door_dist, door))
+                {
+                    door.padlock_hp = gameplay::ApplyDamage(door.padlock_hp, weapon_damage);
+                    if (!(door.padlock_hp > 0.0F))
+                    {
+                        door.padlock_hp = 0.0F;
+                        door.unlocked = true;
+                        door.opened = true;
+                        RefreshDoorExemptions();
+                        result.door_opened = true;
+                        result.opened_door_id = door.id;
+                    }
+                    visual_distance = std::min(visual_distance, std::max(door_dist, 0.0F));
+                    consumed_by_door = true;
+                }
+            }
+        }
+        if (!consumed_by_door && hit.hit && hit.target < npcs_.size())
         {
             visual_distance = std::min(visual_distance, std::max(hit.distance, 0.0F));
             MissionNpcEntry& target = npcs_[hit.target];
@@ -4515,7 +4654,7 @@ private:
         if (!std::isfinite(dist) || dist <= 1.0e-3F)
             return false;
         const asset::Float3IR dir{.x = dx / dist, .y = dy / dist, .z = dz / dist};
-        const auto hit = bvh_.Raycast(from, dir, dist - 1.0e-3F);
+        const auto hit = RaycastActiveBvh(from, dir, dist - 1.0e-3F);
         if (hit && impact)
             *impact = {from.x + dir.x * hit->distance, from.y + dir.y * hit->distance,
                 from.z + dir.z * hit->distance};
@@ -5405,6 +5544,351 @@ private:
     TransientSessionBinding bound_session_{};
     std::optional<PendingWeaponSpecs> pending_weapon_specs_{};
     std::vector<std::uint32_t> nearby_triangle_indices_;
+    static bool FilterOpenDoorTriangle(
+        const void* const context,
+        const std::uint32_t triangle_index,
+        const float /*u*/,
+        const float /*v*/) noexcept
+    {
+        const auto* self = static_cast<const TacticalMissionWorld*>(context);
+        if (self == nullptr || triangle_index >= self->exempt_triangle_flags_.size())
+            return true;
+        return self->exempt_triangle_flags_[triangle_index] == 0U;
+    }
+
+    static bool IsGlassMallDoorGobName(const std::string_view name) noexcept
+    {
+        constexpr std::string_view kTarget = "glass_malldoor.vum";
+        if (name.size() != kTarget.size())
+            return false;
+        for (std::size_t i = 0U; i < kTarget.size(); ++i)
+        {
+            char ch = name[i];
+            if (ch >= 'A' && ch <= 'Z')
+                ch = static_cast<char>(ch - 'A' + 'a');
+            if (ch != kTarget[i])
+                return false;
+        }
+        return true;
+    }
+
+    struct NonDoorWallFilterContext final
+    {
+        const TacticalMissionWorld* world = nullptr;
+        const DestructibleDoorBarrier* target_door = nullptr;
+    };
+
+    static bool FilterNonDoorWallTriangle(
+        const void* const context,
+        const std::uint32_t triangle_index,
+        const float /*u*/,
+        const float /*v*/) noexcept
+    {
+        const auto* ctx = static_cast<const NonDoorWallFilterContext*>(context);
+        if (ctx == nullptr || ctx->world == nullptr)
+            return true;
+        if (triangle_index < ctx->world->exempt_triangle_flags_.size() &&
+            ctx->world->exempt_triangle_flags_[triangle_index] != 0U)
+        {
+            return false;
+        }
+        if (ctx->target_door != nullptr &&
+            std::binary_search(ctx->target_door->blocked_triangle_indices.begin(),
+                ctx->target_door->blocked_triangle_indices.end(), triangle_index))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool IsSegmentOccludedByNonDoorWall(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& dir,
+        const float door_dist,
+        const DestructibleDoorBarrier& target_door) const noexcept
+    {
+        if (bvh_.empty() || !(door_dist > 1.0e-3F))
+            return false;
+        const NonDoorWallFilterContext ctx{.world = this, .target_door = &target_door};
+        const auto wall = bvh_.RaycastFiltered(
+            origin, dir, door_dist - 1.0e-3F, &FilterNonDoorWallTriangle, &ctx);
+        return wall.has_value();
+    }
+
+    void RefreshDoorExemptions() noexcept
+    {
+        any_door_opened_ = false;
+        active_bvh_ = {};
+        if (exempt_triangle_flags_.empty())
+            return;
+        std::fill(exempt_triangle_flags_.begin(), exempt_triangle_flags_.end(), std::uint8_t{0U});
+        for (const DestructibleDoorBarrier& door : doors_)
+        {
+            if (!door.opened)
+                continue;
+            any_door_opened_ = true;
+            for (const std::uint32_t tri_idx : door.blocked_triangle_indices)
+            {
+                if (tri_idx < exempt_triangle_flags_.size())
+                    exempt_triangle_flags_[tri_idx] = std::uint8_t{1U};
+            }
+        }
+        if (!any_door_opened_ || bvh_.empty())
+            return;
+        try
+        {
+            const auto all_tris = bvh_.triangles();
+            std::vector<gameplay::CollisionTriangle> filtered;
+            filtered.reserve(all_tris.size());
+            for (std::size_t i = 0U; i < all_tris.size(); ++i)
+            {
+                if (i < exempt_triangle_flags_.size() && exempt_triangle_flags_[i] != 0U)
+                    continue;
+                filtered.push_back(all_tris[i]);
+            }
+            if (auto rebuilt = gameplay::BuildSpatialBvh(filtered))
+                active_bvh_ = std::move(*rebuilt);
+        }
+        catch (...)
+        {
+            // Fail-safe: RaycastActiveBvh and QueryNearbyTriangles fall back to exempt_triangle_flags_.
+            active_bvh_ = {};
+        }
+    }
+
+    template <typename PopType>
+    void BuildDestructibleDoorsFromPop(const PopType& pop)
+    {
+        doors_.clear();
+        exempt_triangle_flags_.clear();
+        active_bvh_ = {};
+        any_door_opened_ = false;
+        if constexpr (requires { pop.game_objects; pop.game_objects.front().object_id; })
+        {
+            if (bvh_.empty() || pop.game_objects.empty())
+                return;
+            struct LeafRef final
+            {
+                std::uint32_t object_id = 0U;
+                asset::Float3IR pos{};
+                bool used = false;
+            };
+            std::vector<LeafRef> leaves;
+            for (const auto& gob : pop.game_objects)
+            {
+                if (leaves.size() >= 2U * kMaxMissionDoors)
+                    break;
+                if (!IsGlassMallDoorGobName(gob.name) || !IsFiniteFloat3(gob.position))
+                    continue;
+                leaves.push_back(LeafRef{
+                    .object_id = gob.object_id,
+                    .pos = gob.position,
+                });
+            }
+            if (leaves.size() < 2U)
+                return;
+            const auto all_triangles = bvh_.triangles();
+            for (std::size_t i = 0U; i < leaves.size() && doors_.size() < kMaxMissionDoors; ++i)
+            {
+                if (leaves[i].used)
+                    continue;
+                std::optional<std::size_t> best_j;
+                float best_dist = 8.01F;
+                for (std::size_t j = i + 1U; j < leaves.size(); ++j)
+                {
+                    if (leaves[j].used)
+                        continue;
+                    const float dz = std::fabs(leaves[j].pos.z - leaves[i].pos.z);
+                    if (dz > 1.0F)
+                        continue;
+                    const float d = std::hypot(
+                        leaves[j].pos.x - leaves[i].pos.x, leaves[j].pos.y - leaves[i].pos.y);
+                    if (d >= 2.0F && d <= 8.0F && d < best_dist)
+                    {
+                        best_dist = d;
+                        best_j = j;
+                    }
+                }
+                if (!best_j)
+                    continue;
+                leaves[i].used = true;
+                leaves[*best_j].used = true;
+                const asset::Float3IR a = leaves[i].pos;
+                const asset::Float3IR b = leaves[*best_j].pos;
+                const float dx = b.x - a.x;
+                const float dy = b.y - a.y;
+                const float inv_len = 1.0F / best_dist;
+                DestructibleDoorBarrier door{};
+                door.id = std::min(leaves[i].object_id, leaves[*best_j].object_id);
+                door.pair_object_id_a = leaves[i].object_id;
+                door.pair_object_id_b = leaves[*best_j].object_id;
+                door.center = {
+                    .x = 0.5F * (a.x + b.x),
+                    .y = 0.5F * (a.y + b.y),
+                    .z = 0.5F * (a.z + b.z),
+                };
+                door.axis_u = {.x = dx * inv_len, .y = dy * inv_len, .z = 0.0F};
+                door.normal_n = {.x = -door.axis_u.y, .y = door.axis_u.x, .z = 0.0F};
+                door.half_span = std::clamp(best_dist - 0.15F, 0.5F * best_dist, 4.90F);
+                door.slab_half_thickness = 0.70F;
+                door.sill_min_z = door.center.z - 4.55F;
+                door.head_max_z = door.center.z + 4.55F;
+                door.padlock_min_z = door.center.z - 2.75F;
+                door.padlock_max_z = door.center.z - 0.20F;
+                door.padlock_half_width = 1.35F;
+                door.padlock_hp = kMissionDoorPadlockMaxHp;
+
+                const float query_r = door.half_span + door.slab_half_thickness + 0.5F;
+                std::vector<std::uint32_t> candidates;
+                bvh_.QueryAabb(
+                    {door.center.x - query_r, door.center.y - query_r, door.sill_min_z - 0.5F},
+                    {door.center.x + query_r, door.center.y + query_r, door.head_max_z + 0.5F},
+                    candidates);
+                for (const std::uint32_t idx : candidates)
+                {
+                    if (idx >= all_triangles.size())
+                        continue;
+                    const gameplay::CollisionTriangle& tri = all_triangles[idx];
+                    const asset::Float3IR centroid{
+                        .x = (tri.a.x + tri.b.x + tri.c.x) / 3.0F,
+                        .y = (tri.a.y + tri.b.y + tri.c.y) / 3.0F,
+                        .z = (tri.a.z + tri.b.z + tri.c.z) / 3.0F,
+                    };
+                    const float rx = centroid.x - door.center.x;
+                    const float ry = centroid.y - door.center.y;
+                    const float du = rx * door.axis_u.x + ry * door.axis_u.y;
+                    const float dn = rx * door.normal_n.x + ry * door.normal_n.y;
+                    const float du_a = (tri.a.x - door.center.x) * door.axis_u.x +
+                        (tri.a.y - door.center.y) * door.axis_u.y;
+                    const float du_b = (tri.b.x - door.center.x) * door.axis_u.x +
+                        (tri.b.y - door.center.y) * door.axis_u.y;
+                    const float du_c = (tri.c.x - door.center.x) * door.axis_u.x +
+                        (tri.c.y - door.center.y) * door.axis_u.y;
+                    const float max_abs_du =
+                        std::max({std::fabs(du_a), std::fabs(du_b), std::fabs(du_c)});
+                    if (std::fabs(du) > door.half_span || max_abs_du > door.half_span + 0.65F ||
+                        std::fabs(dn) > door.slab_half_thickness ||
+                        centroid.z < door.sill_min_z || centroid.z > door.head_max_z)
+                    {
+                        continue;
+                    }
+                    const float ex1 = tri.b.x - tri.a.x;
+                    const float ey1 = tri.b.y - tri.a.y;
+                    const float ez1 = tri.b.z - tri.a.z;
+                    const float ex2 = tri.c.x - tri.a.x;
+                    const float ey2 = tri.c.y - tri.a.y;
+                    const float ez2 = tri.c.z - tri.a.z;
+                    const float nx = ey1 * ez2 - ez1 * ey2;
+                    const float ny = ez1 * ex2 - ex1 * ez2;
+                    const float nz = ex1 * ey2 - ey1 * ex2;
+                    const float n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (!(n_len > 1.0e-5F))
+                        continue;
+                    const bool is_horizontal = std::fabs(nz / n_len) >= 0.85F;
+                    if (is_horizontal)
+                    {
+                        // Preserve walkable floor polygons below/around the threshold; exempt
+                        // thin elevated door-hardware caps (sill, push-bars, padlock handles)
+                        // inside the doorway slab above the floor.
+                        const float tri_z_min = std::min({tri.a.z, tri.b.z, tri.c.z});
+                        const float dn_a = (tri.a.x - door.center.x) * door.normal_n.x +
+                            (tri.a.y - door.center.y) * door.normal_n.y;
+                        const float dn_b = (tri.b.x - door.center.x) * door.normal_n.x +
+                            (tri.b.y - door.center.y) * door.normal_n.y;
+                        const float dn_c = (tri.c.x - door.center.x) * door.normal_n.x +
+                            (tri.c.y - door.center.y) * door.normal_n.y;
+                        const float dn_span =
+                            std::max({dn_a, dn_b, dn_c}) - std::min({dn_a, dn_b, dn_c});
+                        if (tri_z_min <= door.center.z - 4.48F || dn_span > 0.85F)
+                        {
+                            continue;
+                        }
+                    }
+                    door.blocked_triangle_indices.push_back(idx);
+                }
+                std::sort(door.blocked_triangle_indices.begin(),
+                    door.blocked_triangle_indices.end());
+                doors_.push_back(std::move(door));
+            }
+            if (!doors_.empty())
+                exempt_triangle_flags_.assign(all_triangles.size(), std::uint8_t{0U});
+        }
+    }
+
+    [[nodiscard]] std::optional<std::pair<std::size_t, float>> RaycastLockedDoorPadlock(
+        const asset::Float3IR& origin,
+        const asset::Float3IR& dir,
+        const float max_range) const noexcept
+    {
+        if (doors_.empty() || !IsFiniteFloat3(origin) || !IsFiniteFloat3(dir) ||
+            !(max_range > 0.0F) || !std::isfinite(max_range))
+        {
+            return std::nullopt;
+        }
+        std::optional<std::pair<std::size_t, float>> best;
+        for (std::size_t i = 0U; i < doors_.size(); ++i)
+        {
+            const DestructibleDoorBarrier& door = doors_[i];
+            if (door.opened)
+                continue;
+            const float ox = origin.x - door.center.x;
+            const float oy = origin.y - door.center.y;
+            const float local_o[3]{
+                ox * door.axis_u.x + oy * door.axis_u.y,
+                ox * door.normal_n.x + oy * door.normal_n.y,
+                origin.z,
+            };
+            const float local_d[3]{
+                dir.x * door.axis_u.x + dir.y * door.axis_u.y,
+                dir.x * door.normal_n.x + dir.y * door.normal_n.y,
+                dir.z,
+            };
+            const float bmin[3]{
+                -door.padlock_half_width, -door.slab_half_thickness, door.padlock_min_z};
+            const float bmax[3]{
+                door.padlock_half_width, door.slab_half_thickness, door.padlock_max_z};
+            float tmin = 0.0F;
+            float tmax = max_range;
+            bool hit = true;
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (std::fabs(local_d[axis]) < 1.0e-6F)
+                {
+                    if (local_o[axis] < bmin[axis] || local_o[axis] > bmax[axis])
+                    {
+                        hit = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    const float inv_d = 1.0F / local_d[axis];
+                    float t0 = (bmin[axis] - local_o[axis]) * inv_d;
+                    float t1 = (bmax[axis] - local_o[axis]) * inv_d;
+                    if (t0 > t1)
+                        std::swap(t0, t1);
+                    tmin = std::max(tmin, t0);
+                    tmax = std::min(tmax, t1);
+                    if (tmin > tmax)
+                    {
+                        hit = false;
+                        break;
+                    }
+                }
+            }
+            if (hit && tmin >= 0.0F && tmin <= max_range &&
+                (!best.has_value() || tmin < best->second))
+            {
+                best = std::make_pair(i, tmin);
+            }
+        }
+        return best;
+    }
+
+    std::vector<DestructibleDoorBarrier> doors_{};
+    std::vector<std::uint8_t> exempt_triangle_flags_{};
+    gameplay::SpatialBvh active_bvh_{};
+    bool any_door_opened_ = false;
     std::vector<gameplay::CollisionTriangle> nearby_triangles_;
 };
 } // namespace omega::app

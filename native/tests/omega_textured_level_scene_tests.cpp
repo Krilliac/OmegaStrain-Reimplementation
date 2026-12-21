@@ -490,6 +490,78 @@ struct OmegaAppTestAccess final
         return app.diagnostic_scene_presentation_->level_object_texture_handles;
     }
 
+    [[nodiscard]] static std::vector<pop_objects::PlacedLevelObjectInstance> LevelObjectInstances(
+        const OmegaApp& app)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr)
+            return {};
+        return app.diagnostic_scene_presentation_->level_object_instances;
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle MuzzleFlashMesh(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->muzzle_flash_mesh
+                   : runtime::RenderMeshHandle{};
+    }
+
+    [[nodiscard]] static runtime::RenderMeshHandle ContactShadowMesh(const OmegaApp& app) noexcept
+    {
+        return app.diagnostic_scene_presentation_ != nullptr
+                   ? app.diagnostic_scene_presentation_->contact_shadow_mesh
+                   : runtime::RenderMeshHandle{};
+    }
+
+    static void TriggerMuzzleFlashForTest(OmegaApp& app) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        app.muzzle_flash_remaining_seconds_ = 0.50F;
+        app.muzzle_flash_world_pos_ = rt.session.character.position;
+        rt.flash_shooter = OmegaApp::MountedShooter::Player;
+        app.next_run_elapsed_override_for_testing_ = std::chrono::milliseconds(34);
+    }
+
+    static bool FireSinglePlayerShotForTest(
+        OmegaApp& app, const std::array<float, 3>& aim_forward) noexcept
+    {
+        if (!HasNonSandboxTacticalRuntime(app))
+            return false;
+        auto& rt = *app.diagnostic_scene_presentation_->tactical_runtime;
+        if (rt.mission_world == nullptr)
+            return false;
+        TacticalStepInput fire{};
+        fire.step_ms = 16U;
+        fire.fire_pressed = true;
+        const TacticalWorldStepResult res =
+            rt.mission_world->StepWorld(rt.session, fire, aim_forward, false);
+        app.next_run_elapsed_override_for_testing_ = std::chrono::milliseconds(34);
+        return res.door_opened;
+    }
+
+    static bool PadVisibleLevelObjectsAheadOfHiddenForTest(
+        OmegaApp& app, const std::size_t copies)
+    {
+        if (app.diagnostic_scene_presentation_ == nullptr ||
+            app.diagnostic_scene_presentation_->level_object_instances.empty())
+        {
+            return false;
+        }
+        auto& instances = app.diagnostic_scene_presentation_->level_object_instances;
+        for (const auto& inst : instances)
+        {
+            if (!inst.is_interactive_door && inst.object_id == 9001U)
+            {
+                const pop_objects::PlacedLevelObjectInstance visible_sample = inst;
+                instances.insert(instances.begin(), copies, visible_sample);
+                app.next_run_elapsed_override_for_testing_ = std::chrono::milliseconds(34);
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] static asset::SceneCameraIR SceneCamera(const OmegaApp& app) noexcept
     {
         return app.diagnostic_scene_presentation_ != nullptr
@@ -5389,11 +5461,14 @@ void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
               WriteMountedLevel(root, "MINSK", 2U, true, false),
         "OBJECTS.HOG e2e base mounted level writes cleanly");
 
-    // Build synthetic OBJECTS.HOG with 4 props:
+    // Build synthetic OBJECTS.HOG with 7 props:
     //  1) PROP_OPAQUE.VUM (OpaqueCutout, PROP_A.TDX) -> in front of camera, visible zone 281
     //  2) PROP_GLASS.VUM (AlphaBlend gs_fixed_alpha=64, PROP_B.TDX) -> in front, visible zone 281
     //  3) PROP_BEHIND.VUM (OpaqueCutout, PROP_A.TDX) -> behind camera, visible zone 281 (frustum-culled)
     //  4) PROP_HIDDEN.VUM (OpaqueCutout, PROP_A.TDX) -> in front of camera, hidden zone 999 (PVS-culled)
+    //  5) PROP_ADD.VUM (Additive 0x68, PROP_A.TDX) -> in front of camera, visible zone 281
+    //  6) PROP_SUB.VUM (Subtractive 0x62, PROP_A.TDX) -> in front of camera, visible zone 281
+    //  7) GLASS_MALLDOOR.VUM (AlphaBlend, PROP_B.TDX) -> paired interactive door in zone 281
     const auto vum_opaque = MakeVumMaterialMatchedUsn1WithBlend(
         "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, false, 0U, true);
     auto vum_glass = MakeVumMaterialMatchedUsn1WithBlend(
@@ -5402,6 +5477,10 @@ void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
     // Find payload_a from header offset 92? In MakeVumMaterialMatchedUsn1WithBlend:
     // names_end = 112 + 24 = 136, materials_end = 136 + 184 = 320, metadata_end = 368, payload_a = 368.
     WriteU32(vum_glass, 368U + 0x24U, 64U);
+    const auto vum_add = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, true, 0x68U, false);
+    const auto vum_sub = MakeVumMaterialMatchedUsn1WithBlend(
+        "PROP_A.TDX", -1.0F, 1.0F, -1.0F, 1.0F, true, 0x62U, false);
 
     const auto tdx_a = MakeDirect24Tdx8x8(32U);
     const auto tdx_b = MakeDirect24Tdx8x8(160U);
@@ -5421,11 +5500,26 @@ void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
         {.name = "PROP_HIDDEN.VUM", .payload = vum_opaque},
         {.name = "PROP_A.TDX", .payload = tdx_a},
     }};
-    const std::array<HogMember, 4U> outer_members{{
+    const std::array<HogMember, 2U> add_members{{
+        {.name = "PROP_ADD.VUM", .payload = vum_add},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> sub_members{{
+        {.name = "PROP_SUB.VUM", .payload = vum_sub},
+        {.name = "PROP_A.TDX", .payload = tdx_a},
+    }};
+    const std::array<HogMember, 2U> door_members{{
+        {.name = "GLASS_MALLDOOR.VUM", .payload = vum_glass},
+        {.name = "PROP_B.TDX", .payload = tdx_b},
+    }};
+    const std::array<HogMember, 7U> outer_members{{
         {.name = "PROP_OPAQUE.HOG", .payload = MakeHog(opaque_members)},
         {.name = "PROP_GLASS.HOG", .payload = MakeHog(glass_members)},
         {.name = "PROP_BEHIND.HOG", .payload = MakeHog(behind_members)},
         {.name = "PROP_HIDDEN.HOG", .payload = MakeHog(hidden_members)},
+        {.name = "PROP_ADD.HOG", .payload = MakeHog(add_members)},
+        {.name = "PROP_SUB.HOG", .payload = MakeHog(sub_members)},
+        {.name = "GLASS_MALLDOOR.HOG", .payload = MakeHog(door_members)},
     }};
     const auto objects_hog = MakeHog(outer_members);
     Check(WriteFileBytes(root / "GAMEDATA" / "MINSK" / "OBJECTS.HOG", objects_hog),
@@ -5470,11 +5564,15 @@ void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
     };
 
     AppendText(pop, "GOB:");
-    AppendU32(pop, 4U);
+    AppendU32(pop, 8U);
     append_gob(9001U, "PROP_OPAQUE.VUM", 0.0F, 8.0F, 1.0F, 281U);
     append_gob(9002U, "PROP_GLASS.VUM", 2.0F, 12.0F, 1.0F, 281U);
     append_gob(9003U, "PROP_BEHIND.VUM", 0.0F, -90.0F, 1.0F, 281U);
     append_gob(9004U, "PROP_HIDDEN.VUM", -2.0F, 10.0F, 1.0F, 999U);
+    append_gob(9005U, "PROP_ADD.VUM", -1.0F, 14.0F, 1.0F, 281U);
+    append_gob(9006U, "PROP_SUB.VUM", 1.0F, 16.0F, 1.0F, 281U);
+    append_gob(9007U, "GLASS_MALLDOOR.VUM", -2.49F, 4.0F, 5.0F, 281U);
+    append_gob(9008U, "GLASS_MALLDOOR.VUM", 2.49F, 4.0F, 5.0F, 281U);
 
     // ACL: 2 entries; ACL[0] lists only zone 281 (note 281 > acl_count=2!).
     AppendText(pop, "ACL:");
@@ -5545,70 +5643,188 @@ void TestNonSandboxObjectsHogPlacementCullingAndBlendOrder(
     if (!started || !config)
         return;
 
-    auto created = Access::CreateNonSandbox(
-        std::move(*config), settings, std::move(*started));
-    Check(created.has_value(), "OBJECTS.HOG e2e non-sandbox app boots cleanly");
-    if (!created)
-        return;
-
-    auto app = std::move(*created);
-    Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
-        "OBJECTS.HOG e2e renders cleanly through DiagnosticPlay");
-
-    const auto gpu_meshes = Access::LevelObjectGpuMeshes(app);
-    const auto gpu_textures = Access::LevelObjectTextures(app);
-    Check(Access::LevelObjectsLoadedCount(app) == 4U &&
-              Access::LevelObjectsPlacedCount(app) == 4U &&
-              Access::LevelObjectsPvsCulledCount(app) == 1U &&
-              gpu_meshes.size() == 4U && gpu_textures.size() == 2U,
-        "OBJECTS.HOG e2e loads 4 meshes, places 4 GOBs, uploads 4 unique meshes/2 textures, and PVS-culls 1 hidden zone");
-
-    if (gpu_meshes.size() == 4U)
+    omega::runtime::RuntimeSettings obj_settings = settings;
+    obj_settings.graphics.enhanced_lighting = true;
+    obj_settings.graphics.actor_contact_shadows = true;
+    std::size_t startup_mesh_slots = 0U;
+    std::size_t startup_tex_slots = 0U;
     {
-        // Slot order matches GOB encounter order: 0=PROP_OPAQUE, 1=PROP_GLASS, 2=PROP_BEHIND, 3=PROP_HIDDEN.
-        const auto opaque_mesh = gpu_meshes[0][0].mesh;
-        const auto glass_mesh = gpu_meshes[1][0].mesh;
-        const auto behind_mesh = gpu_meshes[2][0].mesh;
-        const auto hidden_mesh = gpu_meshes[3][0].mesh;
-        const auto& cmds = Access::ActiveMeshDrawList(app).commands();
-        std::optional<std::size_t> opaque_idx;
-        std::optional<std::size_t> glass_idx;
-        std::size_t behind_hits = 0U;
-        std::size_t hidden_hits = 0U;
-        for (std::size_t i = 0U; i < cmds.size(); ++i)
+        auto created = Access::CreateNonSandbox(
+            std::move(*config), obj_settings, std::move(*started));
+        Check(created.has_value(), "OBJECTS.HOG e2e non-sandbox app boots cleanly");
+        if (!created)
+            return;
+
+        auto app = std::move(*created);
+        startup_mesh_slots = Access::HostMeshSnapshot(app).resident_slots;
+        startup_tex_slots = Access::HostGpuSnapshot(app).textures.resident_slots;
+        Check(app.Run(1, -1, omega::app::OmegaAppStartMode::ProjectDiagnosticPlay).has_value(),
+            "OBJECTS.HOG e2e renders cleanly through DiagnosticPlay");
+        Access::TriggerMuzzleFlashForTest(app);
+        Check(app.Run(1).has_value(),
+            "OBJECTS.HOG e2e renders frame with muzzle flash and contact shadow cleanly");
+
+        const auto gpu_meshes = Access::LevelObjectGpuMeshes(app);
+        const auto gpu_textures = Access::LevelObjectTextures(app);
+        const auto instances = Access::LevelObjectInstances(app);
+        Check(Access::LevelObjectsLoadedCount(app) == 7U &&
+                  Access::LevelObjectsPlacedCount(app) == 8U &&
+                  Access::LevelObjectsPvsCulledCount(app) == 1U &&
+                  gpu_meshes.size() == 7U && gpu_textures.size() == 2U &&
+                  instances.size() == 8U,
+            "OBJECTS.HOG e2e loads 7 meshes, places 8 GOBs (incl. paired MallDoor), uploads 7 unique meshes/2 textures, and PVS-culls 1 hidden zone");
+
+        if (gpu_meshes.size() == 7U && instances.size() == 8U)
         {
-            if (cmds[i].mesh == opaque_mesh)
-                opaque_idx = i;
-            if (cmds[i].mesh == glass_mesh)
-                glass_idx = i;
-            if (cmds[i].mesh == behind_mesh)
-                ++behind_hits;
-            if (cmds[i].mesh == hidden_mesh)
-                ++hidden_hits;
+            auto mesh_for_object_id = [&](const std::uint32_t oid)
+                -> omega::runtime::RenderMeshHandle {
+                for (const auto& inst : instances)
+                {
+                    if (inst.object_id == oid && inst.mesh_slot < gpu_meshes.size() &&
+                        !gpu_meshes[inst.mesh_slot].empty())
+                    {
+                        return gpu_meshes[inst.mesh_slot][0].mesh;
+                    }
+                }
+                return {};
+            };
+            auto find_mesh_idx = [&](const omega::runtime::RenderMeshHandle h)
+                -> std::optional<std::size_t> {
+                if (!h.valid())
+                    return std::nullopt;
+                const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+                for (std::size_t i = 0U; i < cmds.size(); ++i)
+                {
+                    if (cmds[i].mesh == h)
+                        return i;
+                }
+                return std::nullopt;
+            };
+            auto count_mesh_draws = [&](const omega::runtime::RenderMeshHandle h) -> std::size_t {
+                std::size_t count = 0U;
+                const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+                for (const auto& cmd : cmds)
+                {
+                    if (cmd.mesh == h)
+                        ++count;
+                }
+                return count;
+            };
+            const auto& cmds = Access::ActiveMeshDrawList(app).commands();
+            const auto opaque_mesh = mesh_for_object_id(9001U);
+            const auto glass_mesh = mesh_for_object_id(9002U);
+            const auto behind_mesh = mesh_for_object_id(9003U);
+            const auto hidden_mesh = mesh_for_object_id(9004U);
+            const auto add_mesh = mesh_for_object_id(9005U);
+            const auto sub_mesh = mesh_for_object_id(9006U);
+            const auto door_mesh = mesh_for_object_id(9007U);
+            std::optional<std::size_t> opaque_idx;
+            std::optional<std::size_t> glass_idx;
+            std::optional<std::size_t> add_idx;
+            std::optional<std::size_t> sub_idx;
+            std::size_t behind_hits = 0U;
+            std::size_t hidden_hits = 0U;
+            for (std::size_t i = 0U; i < cmds.size(); ++i)
+            {
+                if (cmds[i].mesh == opaque_mesh)
+                    opaque_idx = i;
+                if (cmds[i].mesh == glass_mesh)
+                    glass_idx = i;
+                if (cmds[i].mesh == behind_mesh)
+                    ++behind_hits;
+                if (cmds[i].mesh == hidden_mesh)
+                    ++hidden_hits;
+                if (cmds[i].mesh == add_mesh)
+                    add_idx = i;
+                if (cmds[i].mesh == sub_mesh)
+                    sub_idx = i;
+            }
+            Check(opaque_idx.has_value() && glass_idx.has_value() &&
+                      add_idx.has_value() && sub_idx.has_value() &&
+                      behind_hits == 0U && hidden_hits == 0U &&
+                      count_mesh_draws(door_mesh) == 2U,
+                "OBJECTS.HOG e2e renders opaque/glass/additive/subtractive/locked-door props while culling hidden/behind props");
+            if (opaque_idx && glass_idx && add_idx && sub_idx)
+            {
+                Check(*opaque_idx < *glass_idx && *glass_idx < *add_idx && *glass_idx < *sub_idx &&
+                          cmds[*opaque_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
+                          cmds[*glass_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::AlphaBlend &&
+                          cmds[*glass_idx].color.alpha < 255U &&
+                          cmds[*opaque_idx].texture != cmds[*glass_idx].texture &&
+                          cmds[*add_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::Additive &&
+                          cmds[*sub_idx].blend_mode ==
+                              omega::runtime::RenderMeshBlendMode::Subtractive,
+                    "OBJECTS.HOG e2e resolves per-submesh textures/fixed-alpha and defers Additive/Subtractive after AlphaBlend");
+                const auto flash_idx = find_mesh_idx(Access::MuzzleFlashMesh(app));
+                const auto shadow_idx = find_mesh_idx(Access::ContactShadowMesh(app));
+                Check(flash_idx.has_value() && shadow_idx.has_value() &&
+                          *glass_idx < *flash_idx && *glass_idx < *shadow_idx,
+                    "OBJECTS.HOG e2e orders AlphaBlend prop ahead of active muzzle flash and contact shadows");
+            }
+
+            // Shooting the paired MallDoor padlock suppresses both door leaf draws on the next frame
+            // without inflating PVS cull counts.
+            Check(Access::FireSinglePlayerShotForTest(app, {0.0F, 1.0F, 0.0F}) &&
+                      app.Run(1).has_value() &&
+                      count_mesh_draws(door_mesh) == 0U &&
+                      Access::LevelObjectsPvsCulledCount(app) == 1U,
+                "OBJECTS.HOG e2e suppresses opened MallDoor draws while preserving PVS cull count");
+
+            // Exhausting the per-frame draw budget with visible non-door props ahead of PROP_HIDDEN
+            // must actually saturate the draw budget and still count PROP_HIDDEN in PVS culls.
+            Check(Access::PadVisibleLevelObjectsAheadOfHiddenForTest(app, 768U) &&
+                      app.Run(1).has_value() &&
+                      count_mesh_draws(opaque_mesh) >= 700U &&
+                      Access::ActiveMeshDrawList(app).commands().size() >=
+                          omega::runtime::kMaximumRenderMeshDrawsPerFrame - 4U &&
+                      Access::LevelObjectsPvsCulledCount(app) == 1U,
+                "OBJECTS.HOG e2e exhausts draw budget and keeps level_objects_pvs_culled_count accurate");
         }
-        Check(opaque_idx.has_value() && glass_idx.has_value() &&
-                  behind_hits == 0U && hidden_hits == 0U,
-            "OBJECTS.HOG e2e renders visible opaque & glass props while world_bounds vs updated_clip and ACL PVS cull hidden/behind props");
-        if (opaque_idx && glass_idx)
-        {
-            Check(*opaque_idx < *glass_idx &&
-                      cmds[*opaque_idx].blend_mode ==
-                          omega::runtime::RenderMeshBlendMode::OpaqueCutout &&
-                      cmds[*glass_idx].blend_mode ==
-                          omega::runtime::RenderMeshBlendMode::AlphaBlend &&
-                      cmds[*glass_idx].color.alpha < 255U &&
-                      cmds[*opaque_idx].texture != cmds[*glass_idx].texture,
-                "OBJECTS.HOG e2e resolves per-submesh textures/fixed-alpha and orders AlphaBlend prop after OpaqueCutout");
-        }
+
+        const std::size_t tex_slots_before_release =
+            Access::HostGpuSnapshot(app).textures.resident_slots;
+        Access::ReleaseDiagnosticScene(app);
+        Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
+                  Access::HostGpuSnapshot(app).textures.resident_slots + gpu_textures.size() <=
+                      tex_slots_before_release,
+            "OBJECTS.HOG e2e teardown releases all prop meshes and textures with zero leaks");
     }
 
-    const std::size_t tex_slots_before_release =
-        Access::HostGpuSnapshot(app).textures.resident_slots;
-    Access::ReleaseDiagnosticScene(app);
-    Check(Access::HostMeshSnapshot(app).resident_slots == 0U &&
-              Access::HostGpuSnapshot(app).textures.resident_slots + gpu_textures.size() <=
-                  tex_slots_before_release,
-        "OBJECTS.HOG e2e teardown releases all prop meshes and textures with zero leaks");
+    // Tight mesh pool triggers mid-upload OBJECTS.HOG GPU rollback without leaking staged handles.
+    auto started_tight = omega::runtime::StartContent(opts);
+    auto config_tight = omega::runtime::ParseConfigText("");
+    Check(started_tight.has_value() && config_tight.has_value() && startup_mesh_slots >= 6U,
+        "OBJECTS.HOG tight-pool rollback setup resolves baseline mesh count");
+    if (started_tight && config_tight && startup_mesh_slots >= 6U)
+    {
+        omega::runtime::RenderMeshPoolConfig tight_pool{};
+        // Synthetic level uploads 2 terrain draws before OBJECTS.HOG; capacity=5 allows 3 of 7
+        // prop meshes to stage before slot exhaustion triggers LIFO rollback of staged meshes+textures.
+        tight_pool.slot_capacity = 5U;
+        auto created_tight = Access::CreateNonSandbox(
+            std::move(*config_tight), obj_settings, std::move(*started_tight),
+            false, omega::runtime::FrontEndPresentationMode::DeveloperDiagnostics,
+            {}, tight_pool);
+        Check(created_tight.has_value(),
+            "OBJECTS.HOG tight-pool app boots cleanly while failing mid-upload on props");
+        if (created_tight)
+        {
+            auto tight_app = std::move(*created_tight);
+            Check(tight_app.textured_level_scene_active() &&
+                      Access::LevelObjectsLoadedCount(tight_app) == 0U &&
+                      Access::LevelObjectGpuMeshes(tight_app).empty() &&
+                      Access::LevelObjectTextures(tight_app).empty() &&
+                      Access::HostGpuSnapshot(tight_app).textures.resident_slots + 2U <=
+                          startup_tex_slots,
+                "OBJECTS.HOG e2e mid-upload failure rolls back staged prop meshes, textures, and loaded count cleanly");
+            Access::ReleaseDiagnosticScene(tight_app);
+            Check(Access::HostMeshSnapshot(tight_app).resident_slots == 0U,
+                "OBJECTS.HOG e2e upload-failure rollback leaves zero resident mesh slots");
+        }
+    }
 }
 
 void TestNonSandboxPopPointLightsNearestFourAndCamPresetCycling(
@@ -20280,6 +20496,196 @@ void TestPopLevelObjectsAndAclPvs()
               on_boundary.inl_visible[0] == 1U && on_boundary.inl_visible[1] == 1U &&
               on_boundary.inl_visible[2] == 1U,
         "ACL PVS expands every unique active boundary zone even if listed by another active zone");
+
+    // Priority selection places interactive doors (tier 0), then active-zone props (tier 1)
+    // ahead of closer inactive-zone props (tier 2) inside tight cap.
+    const std::array<PopBundleMeshCandidate, 2U> prio_meshes{{
+        {.vum_name = "prop.vum", .local_bounds = bounds},
+        {.vum_name = "glass_malldoor.vum", .local_bounds = bounds},
+    }};
+    const std::vector<PopObjectCandidate> prio_gobs{
+        {.name = "prop.vum", .position = {1.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{5U, 10U}}, .object_id = 1U},
+        {.name = "prop.vum", .position = {30.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{2U, 282U}}, .object_id = 2U},
+        {.name = "prop.vum", .position = {3.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{2U, 282U}}, .object_id = 3U},
+        {.name = "GLASS_MallDoor.vum", .position = {500.0F, 0.0F, 0.0F}, .basis_3x3 = id_basis,
+         .links = {{5U, 10U}}, .object_id = 101U},
+    };
+    const asset::Float3IR prio_origin{0.0F, 0.0F, 0.0F};
+    const SelectedLevelObjectsPlan prio_plan = SelectPlacedLevelObjects(
+        prio_gobs, prio_meshes, {}, 8U, 3U, &prio_origin, &pvs_index);
+    Check(prio_plan.instances.size() == 3U &&
+              prio_plan.instances[0].is_interactive_door &&
+              prio_plan.instances[0].object_id == 101U &&
+              prio_plan.instances[1].object_id == 3U &&
+              prio_plan.instances[2].object_id == 2U,
+        "SelectPlacedLevelObjects prioritizes interactive doors and active-zone props over closer inactive-zone props");
+}
+
+void TestNonSandboxDestructibleMallDoor()
+{
+    using namespace omega;
+    using namespace omega::app;
+
+    asset::SpatialMeshIR mesh{};
+    mesh.vertices = {
+        // Walkable floor at z = 0.45 (wide in X and Y, preserved when door opens)
+        {-10.0F, -10.0F, 0.45F}, {10.0F, -10.0F, 0.45F},
+        {10.0F, 10.0F, 0.45F}, {-10.0F, 10.0F, 0.45F},
+        // Vertical door leaf slab blocking y = 0.0 across x in [-4.8, 4.8], z in [0.55, 5.50]
+        {-4.8F, 0.0F, 0.55F}, {4.8F, 0.0F, 0.55F},
+        {4.8F, 0.0F, 5.50F}, {-4.8F, 0.0F, 5.50F},
+        // Thin horizontal push-bar cap inside the doorway slab at z = 3.40 (must clear on open)
+        {-4.7F, -0.42F, 3.40F}, {4.7F, -0.42F, 3.40F},
+        {4.7F, -0.10F, 3.40F}, {-4.7F, -0.10F, 3.40F},
+        // Solid non-door wall strictly in front of a second locked door at y = -12.0 (wall-pierce test)
+        {-2.0F, -13.0F, 0.45F}, {2.0F, -13.0F, 0.45F},
+        {2.0F, -13.0F, 6.00F}, {-2.0F, -13.0F, 6.00F},
+    };
+    mesh.triangles = {
+        {{0U, 1U, 2U}}, {{0U, 2U, 3U}},
+        {{4U, 5U, 6U}}, {{4U, 6U, 7U}},
+        {{8U, 9U, 10U}}, {{8U, 10U, 11U}},
+        {{12U, 13U, 14U}}, {{12U, 14U, 15U}},
+    };
+    retail::PopGameObjectsIR pop{};
+    const std::array<float, 9U> id_basis{1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    pop.game_objects.push_back(retail::PopGameObject{
+        .kind = 1U, .level_id = 2U, .object_id = 101U, .name = "GLASS_MallDoor.vum",
+        .position = {-2.50F, 0.0F, 5.00F}, .basis_3x3 = id_basis,
+    });
+    pop.game_objects.push_back(retail::PopGameObject{
+        .kind = 1U, .level_id = 2U, .object_id = 102U, .name = "GLASS_MallDoor.vum",
+        .position = {2.50F, 0.0F, 5.00F}, .basis_3x3 = id_basis,
+    });
+    pop.player_spawns.push_back(retail::PopPlayerSpawn{
+        .id = 1U, .name = "START", .position = {0.0F, -4.0F, 2.05F}, .basis_3x3 = id_basis,
+    });
+
+    TacticalGameplaySession session{};
+    TacticalMissionWorld world{};
+    world.InitializeFromPop(pop, std::span<const asset::SpatialMeshIR>{&mesh, 1U},
+        {0.0F, -4.0F, 2.05F}, session);
+    Check(world.doors().size() == 1U &&
+              TacticalMissionWorld::IsPortalClearForPlayer(world.doors()[0]) &&
+              world.opened_door_mask() == 0U,
+        "Destructible MallDoor pairs leaves, validates collider clearance, and starts locked");
+
+    // Wall-piercing check: shooting from behind the solid non-door wall at y = -13.0 must NOT open
+    // the door at y = 0.0 even when aligned with its padlock.
+    {
+        TacticalGameplaySession behind_wall = session;
+        behind_wall.character.position = {0.0F, -14.5F, 2.05F};
+        TacticalStepInput blocked_fire{};
+        blocked_fire.step_ms = 16U;
+        blocked_fire.fire_pressed = true;
+        const TacticalWorldStepResult blocked_res =
+            world.StepWorld(behind_wall, blocked_fire, {0.0F, 1.0F, 0.0F}, false);
+        Check(!blocked_res.door_opened && world.opened_door_mask() == 0U,
+            "Solid non-door wall strictly blocks padlock shots (no wall-piercing)");
+    }
+
+    const auto hit_locked = world.collision_bvh().Raycast(
+        {0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F);
+    Check(hit_locked.has_value() && std::fabs(hit_locked->distance - 4.0F) < 0.05F,
+        "Locked MallDoor blocks collision_bvh().Raycast before padlock is destroyed");
+
+    // Walking forward into the locked door must stop short of y = 0.0.
+    TacticalStepInput walk{};
+    walk.step_ms = 32U;
+    walk.move_forward = 1.0F;
+    for (int i = 0; i < 20; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y < -0.5F,
+        "Locked MallDoor physically blocks kMissionPlayerColliderRadius=1.6F passage");
+
+    // No double-hit check: position player at y = -4.0 and place an unoccluded NPC just in front
+    // of the door glass (y = -0.05, x = 1.50) so its manual-aim sphere enters at distance ~3.51m
+    // (strictly behind padlock front face at 3.30m, unoccluded by the y=0 door slab). Only
+    // `consumed_by_door` prevents the padlock-breaking shot from also damaging this NPC.
+    session.character.position = {0.0F, -4.0F, 2.05F};
+    world.AddPatrolNpc({1.50F, -0.05F, 2.05F}, {1.50F, -0.05F, 2.05F}, 100.0F);
+    const std::size_t npc_behind_idx = world.npcs().size() - 1U;
+    const float npc_initial_hp = world.npcs()[npc_behind_idx].health.hitpoints;
+
+    TacticalStepInput fire{};
+    fire.step_ms = 16U;
+    fire.fire_pressed = true;
+    const TacticalWorldStepResult step = world.StepWorld(session, fire, {0.0F, 1.0F, 0.0F}, false,
+        asset::Float3IR{0.0F, 0.0F, 4.45F}, MissionSightMode::Manual);
+    Check(step.door_opened && step.opened_door_id == 101U &&
+              world.opened_door_mask() == 1U &&
+              world.IsDoorObjectOpened(101U) && world.IsDoorObjectOpened(102U) &&
+              !step.hit_npc &&
+              world.npcs()[npc_behind_idx].health.hitpoints == npc_initial_hp,
+        "Shooting MallDoor padlock unlocks both leaf IDs without double-hitting an unoccluded NPC behind the padlock plane");
+
+    // Opened door clears collision_bvh() itself (for projectiles, splash, camera, audio, LOS)
+    // while preserving the walkable floor below.
+    const auto hit_open = world.collision_bvh().Raycast(
+        {0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F);
+    const auto pushbar_hit = world.collision_bvh().Raycast(
+        {0.0F, -0.25F, 4.50F}, {0.0F, 0.0F, -1.0F}, 3.0F);
+    const auto floor_hit = world.collision_bvh().Raycast(
+        {0.0F, 0.0F, 2.05F}, {0.0F, 0.0F, -1.0F}, 5.0F);
+    Check(!hit_open.has_value() && !pushbar_hit.has_value() && floor_hit.has_value() &&
+              std::fabs(floor_hit->distance - 1.60F) < 0.05F,
+        "Opened MallDoor clears active collision_bvh() doorway & push-bar caps while preserving floor");
+
+    // Walking forward through the opened doorway from y = -4.0 carries the player past y = +1.0
+    // while staying inside the [-10, +10] test floor (6 * 0.032s * 40 m/s ~= 7.7m -> y ~= +3.7).
+    for (int i = 0; i < 6; ++i)
+        (void)world.StepWorld(session, walk, {0.0F, 1.0F, 0.0F}, false);
+    Check(session.character.position.y > 1.0F && session.character.position.y < 8.0F &&
+              session.character.grounded,
+        "Player with kMissionPlayerColliderRadius=1.6F walks cleanly through opened MallDoor");
+
+    const TacticalWorldSnapshot snap = world.CaptureCheckpoint(session);
+    const auto blob = Access::EncodeTacticalWorldSnapshotBlob(snap);
+    Check(blob.has_value() && blob->size() > 8U,
+        "Opened MallDoor snapshot serializes with door state trailer");
+    if (blob && blob->size() > 8U)
+    {
+        TacticalWorldSnapshot decoded = snap;
+        decoded.opened_door_mask = 0U;
+        Check(Access::ApplyTacticalWorldSnapshotBlob(*blob, decoded) &&
+                  decoded.opened_door_mask == 1U,
+            "Opened MallDoor snapshot trailer round-trips opened_door_mask");
+
+        const std::span<const std::byte> legacy_blob{blob->data(), blob->size() - 8U};
+        TacticalWorldSnapshot legacy_decoded = snap;
+        legacy_decoded.opened_door_mask = 1U;
+        Check(Access::ApplyTacticalWorldSnapshotBlob(legacy_blob, legacy_decoded) &&
+                  legacy_decoded.opened_door_mask == 0U,
+            "Legacy snapshot without door trailer resets stale opened_door_mask to closed");
+
+        // Malformed 8-byte trailer with wrong magic must fail closed.
+        std::vector<std::byte> bad_trailer = *blob;
+        bad_trailer[bad_trailer.size() - 8U] = std::byte{0x00U};
+        TacticalWorldSnapshot bad_decoded = snap;
+        Check(!Access::ApplyTacticalWorldSnapshotBlob(bad_trailer, bad_decoded),
+            "Malformed non-kDoorStateMagic 8-byte snapshot trailer fails closed");
+
+        // RestoreCheckpoint refreshes active_bvh_: closing restores blocking, opening clears it,
+        // and out-of-range high bits fail closed without mutating live door state.
+        Check(world.RestoreCheckpoint(session, legacy_decoded) &&
+                  world.opened_door_mask() == 0U &&
+                  world.collision_bvh().Raycast({0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                      .has_value(),
+            "RestoreCheckpoint with closed mask re-locks door and restores active collision_bvh()");
+        Check(world.RestoreCheckpoint(session, decoded) &&
+                  world.opened_door_mask() == 1U &&
+                  !world.collision_bvh().Raycast({0.0F, -4.0F, 3.50F}, {0.0F, 1.0F, 0.0F}, 10.0F)
+                       .has_value(),
+            "RestoreCheckpoint with opened mask re-opens door and refreshes active collision_bvh()");
+        TacticalWorldSnapshot invalid_mask_snap = decoded;
+        invalid_mask_snap.opened_door_mask = 2U;
+        Check(!world.RestoreCheckpoint(session, invalid_mask_snap) &&
+                  world.opened_door_mask() == 1U,
+            "RestoreCheckpoint rejects out-of-range opened_door_mask bits fail-closed");
+    }
 }
 
 int main()
@@ -20330,6 +20736,7 @@ int main()
         TestSupportHand();
         TestMountedDrawBudget();
         TestPopLevelObjectsAndAclPvs();
+        TestNonSandboxDestructibleMallDoor();
         TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(settings, work_dir);
         TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(settings, work_dir);
         TestWave33VanillaDiscVsCustomIpcaUiSwitch(settings, work_dir);

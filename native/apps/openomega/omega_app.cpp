@@ -5811,6 +5811,13 @@ struct HeldWeaponDrawBinding final
             }
         }
 
+        if (snap.opened_door_mask != 0U)
+        {
+            constexpr std::uint32_t kDoorStateMagic = 0x4F444F4FU;
+            push_u32(kDoorStateMagic);
+            push_u32(snap.opened_door_mask);
+        }
+
         if (out.size() > persistence::kMaxPcSaveCheckpointBlobBytes)
             return std::nullopt;
         return out;
@@ -6008,6 +6015,7 @@ struct HeldWeaponDrawBinding final
     decoded.shots_hit = 0U;
     decoded.npcs_neutralized = 0U;
     decoded.total_damage_taken = 0.0F;
+    decoded.opened_door_mask = 0U;
     if (cursor + 8U <= blob.size())
     {
         std::uint32_t saved_armor = kMaxMissionPlayerArmor;
@@ -6107,6 +6115,21 @@ struct HeldWeaponDrawBinding final
     }
     else if (destination && !destination->RestoreLegacyObjectives(decoded, saved_checkpoint_mask))
         return false;
+    if (blob.size() - cursor == 8U)
+    {
+        constexpr std::uint32_t kDoorStateMagic = 0x4F444F4FU;
+        std::size_t saved_cursor = cursor;
+        std::uint32_t magic{};
+        std::uint32_t door_mask{};
+        if (read_u32(magic) && read_u32(door_mask) && magic == kDoorStateMagic)
+        {
+            decoded.opened_door_mask = door_mask;
+        }
+        else
+        {
+            cursor = saved_cursor;
+        }
+    }
     if (cursor != blob.size())
         return false;
     snap = std::move(decoded);
@@ -16770,7 +16793,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 camera_eye = eye;
                                 const auto& m = camera->world_to_view.row_major;
                                 const asset::Float3IR view_dir{m[8], m[9], m[10]};
-                                const auto wall = rt.mission_world->collision_bvh().Raycast(
+                                const auto wall = rt.mission_world->RaycastActiveBvh(
                                     eye, view_dir, kMissionHitscanMaxRange);
                                 const float d = wall ? wall->distance : kMissionHitscanMaxRange;
                                 sight_point = asset::Float3IR{eye.x + view_dir.x * d,
@@ -16893,6 +16916,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             objective_banner_remaining_seconds_ = 3.5F;
                             PushAccessibilityCaption(runtime::SubtitlePriority::Action,
                                 "ITEM", "SUPPLY ACQUIRED");
+                        }
+                        if (world_result.door_opened)
+                        {
+                            enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Hit, 0.80F);
+                            PushAccessibilityCaption(runtime::SubtitlePriority::Action,
+                                "OBJ", "DOOR UNLOCKED");
+                            if (log_ != nullptr)
+                            {
+                                log_->Info("door",
+                                    "opened id=" + std::to_string(world_result.opened_door_id));
+                            }
                         }
                         bool stage_transition_advanced = false;
                         if (world_result.objective_advanced)
@@ -21737,6 +21771,9 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             presentation.pop_acl_pvs, ExtractCameraWorldPosition(updated_camera),
             presentation.pop_pvs_scratch);
         std::uint32_t culled_count = 0U;
+        const auto* active_world = presentation.tactical_runtime != nullptr
+            ? presentation.tactical_runtime->mission_world.get()
+            : nullptr;
         for (const pop_objects::PlacedLevelObjectInstance& inst :
              presentation.level_object_instances)
         {
@@ -21744,6 +21781,13 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     presentation.pop_acl_pvs, presentation.pop_pvs_scratch.result, inst.links))
             {
                 ++culled_count;
+                continue;
+            }
+            if (object_draws_emitted >= object_draw_budget)
+                continue;
+            if (inst.is_interactive_door && active_world != nullptr &&
+                active_world->IsDoorObjectOpened(inst.object_id))
+            {
                 continue;
             }
             if (inst.mesh_slot >= presentation.level_object_gpu_meshes.size())
@@ -21788,8 +21832,6 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 });
                 ++object_draws_emitted;
             }
-            if (object_draws_emitted >= object_draw_budget)
-                break;
         }
         presentation.level_objects_pvs_culled_count = culled_count;
     }
@@ -21798,6 +21840,9 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
 
     if (saw_post_alpha_level_object && object_draws_emitted < object_draw_budget)
     {
+        const auto* active_world = presentation.tactical_runtime != nullptr
+            ? presentation.tactical_runtime->mission_world.get()
+            : nullptr;
         for (const pop_objects::PlacedLevelObjectInstance& inst :
              presentation.level_object_instances)
         {
@@ -21805,6 +21850,11 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 break;
             if (!pop_objects::IsGobPotentiallyVisible(
                     presentation.pop_acl_pvs, presentation.pop_pvs_scratch.result, inst.links))
+            {
+                continue;
+            }
+            if (inst.is_interactive_door && active_world != nullptr &&
+                active_world->IsDoorObjectOpened(inst.object_id))
             {
                 continue;
             }
@@ -22859,6 +22909,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                     .position = gob.position,
                                     .basis_3x3 = gob.basis_3x3,
                                     .links = std::move(links),
+                                    .object_id = gob.object_id,
                                 });
                             }
                             std::vector<pop_objects::PopBundleMeshCandidate> mesh_candidates;
@@ -22895,9 +22946,19 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                                 tex_by_lower_name.emplace(pop_objects::LowerAscii(tdx_name), ti);
                             }
 
+                            asset::Float3IR priority_origin = fallback_spawn;
+                            for (const retail::PopPlayerSpawn& plr : pop->player_spawns)
+                            {
+                                if (pop_objects::IsFinite3(plr.position))
+                                {
+                                    priority_origin = plr.position;
+                                    break;
+                                }
+                            }
                             plan = pop_objects::SelectPlacedLevelObjects(
                                 gob_candidates, mesh_candidates, tex_names,
-                                kMaxLevelObjectUniqueMeshes, kMaxLevelObjectInstances);
+                                kMaxLevelObjectUniqueMeshes, kMaxLevelObjectInstances,
+                                &priority_origin, &presentation.pop_acl_pvs);
                         }
                         catch (const std::bad_alloc&)
                         {

@@ -95,6 +95,7 @@ struct PopObjectCandidate final
     asset::Float3IR position{};
     std::array<float, 9U> basis_3x3{};
     std::vector<PopObjectLink> links{};
+    std::uint32_t object_id = 0U;
 };
 
 struct PopBundleMeshCandidate final
@@ -121,6 +122,23 @@ struct PopBundleMeshCandidate final
             out.push_back(ch);
     }
     return out;
+}
+
+[[nodiscard]] inline bool IsInteractiveGlassMallDoorName(
+    const std::string_view name) noexcept
+{
+    constexpr std::string_view kTarget = "glass_malldoor.vum";
+    if (name.size() != kTarget.size())
+        return false;
+    for (std::size_t i = 0U; i < kTarget.size(); ++i)
+    {
+        char ch = name[i];
+        if (ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+        if (ch != kTarget[i])
+            return false;
+    }
+    return true;
 }
 
 [[nodiscard]] inline PopAclPvsIndex BuildPopAclPvsIndex(
@@ -203,9 +221,8 @@ inline void QueryVisibleZonesInto(
                 camera_pos.y >= box.aabb_min.y && camera_pos.y <= box.aabb_max.y &&
                 camera_pos.z >= box.aabb_min.z && camera_pos.z <= box.aabb_max.z)
             {
+                // index.complete guarantees every valid box has acl_index < index.acl_zones.size().
                 scratch.containing_boxes.push_back(i);
-                if (box.acl_index >= index.acl_zones.size())
-                    return;
                 scratch.active_acl_indices.push_back(box.acl_index);
             }
         }
@@ -224,6 +241,11 @@ inline void QueryVisibleZonesInto(
             scratch.active_acl_indices.end());
         for (const std::uint32_t acl_idx : scratch.active_acl_indices)
         {
+            if (acl_idx >= index.acl_zones.size())
+            {
+                scratch.result.fail_open = true;
+                return;
+            }
             for (const PopAclZoneRef& vis : index.acl_zones[acl_idx])
             {
                 if (const auto it =
@@ -277,6 +299,8 @@ struct PlacedLevelObjectInstance final
     asset::Matrix4x4IR local_to_world{};
     mounted_draw::BatchBounds world_bounds{};
     std::vector<PopObjectLink> links{};
+    std::uint32_t object_id = 0U;
+    bool is_interactive_door = false;
 };
 
 struct SelectedLevelObjectsPlan final
@@ -385,7 +409,9 @@ struct SelectedLevelObjectsPlan final
     const std::span<const PopBundleMeshCandidate> bundle_meshes,
     const std::span<const std::string_view> bundle_texture_names,
     const std::size_t max_unique_meshes,
-    const std::size_t max_instances)
+    const std::size_t max_instances,
+    const asset::Float3IR* const priority_origin = nullptr,
+    const PopAclPvsIndex* const pvs_index = nullptr)
 {
     SelectedLevelObjectsPlan plan{};
     if (gobs.empty() || bundle_meshes.empty() ||
@@ -427,8 +453,147 @@ struct SelectedLevelObjectsPlan final
         }
     };
 
+    const bool use_priority =
+        (priority_origin != nullptr && IsFinite3(*priority_origin)) || pvs_index != nullptr;
+    PopPvsQueryScratch pvs_scratch{};
+    bool has_pvs_at_origin = false;
+    if (priority_origin != nullptr && IsFinite3(*priority_origin) &&
+        pvs_index != nullptr && pvs_index->complete)
+    {
+        QueryVisibleZonesInto(*pvs_index, *priority_origin, pvs_scratch);
+        has_pvs_at_origin = !pvs_scratch.result.fail_open;
+    }
+
+    struct RankedCandidate final
+    {
+        std::size_t gob_index = 0U;
+        std::size_t bundle_idx = 0U;
+        std::uint8_t tier = 2U;
+        bool is_interactive_door = false;
+        double dist_sq = 0.0;
+        PlacementKey key{};
+    };
+
+    std::vector<RankedCandidate> ranked;
+    if (use_priority)
+    {
+        ranked.reserve(gobs.size());
+        for (std::size_t gi = 0U; gi < gobs.size(); ++gi)
+        {
+            const PopObjectCandidate& gob = gobs[gi];
+            if (gob.name.empty())
+                continue;
+            const std::string lower_name = LowerAscii(gob.name);
+            if (lower_name == "no_vum")
+                continue;
+            if (!IsFiniteTransform(gob.position, gob.basis_3x3))
+                continue;
+            const auto it_mesh = mesh_by_lower_name.find(lower_name);
+            if (it_mesh == mesh_by_lower_name.end())
+                continue;
+            const std::size_t bundle_idx = it_mesh->second;
+            const PopBundleMeshCandidate& mesh_entry = bundle_meshes[bundle_idx];
+            if (!IsFinite3(mesh_entry.local_bounds.minimum) ||
+                !IsFinite3(mesh_entry.local_bounds.maximum) ||
+                mesh_entry.local_bounds.minimum.x > mesh_entry.local_bounds.maximum.x ||
+                mesh_entry.local_bounds.minimum.y > mesh_entry.local_bounds.maximum.y ||
+                mesh_entry.local_bounds.minimum.z > mesh_entry.local_bounds.maximum.z)
+            {
+                continue;
+            }
+            const bool is_door = IsInteractiveGlassMallDoorName(gob.name);
+            std::uint8_t tier = 2U;
+            if (is_door)
+                tier = 0U;
+            else if (has_pvs_at_origin &&
+                     IsGobPotentiallyVisible(*pvs_index, pvs_scratch.result, gob.links))
+                tier = 1U;
+            double dist_sq = 0.0;
+            if (priority_origin != nullptr && IsFinite3(*priority_origin))
+            {
+                const double dx = static_cast<double>(gob.position.x) - priority_origin->x;
+                const double dy = static_cast<double>(gob.position.y) - priority_origin->y;
+                const double dz = static_cast<double>(gob.position.z) - priority_origin->z;
+                dist_sq = dx * dx + dy * dy + dz * dz;
+            }
+            ranked.push_back(RankedCandidate{
+                .gob_index = gi,
+                .bundle_idx = bundle_idx,
+                .tier = tier,
+                .is_interactive_door = is_door,
+                .dist_sq = dist_sq,
+                .key = PlacementKey{
+                    .bundle_idx = bundle_idx,
+                    .ix = static_cast<std::int64_t>(
+                        std::llround(static_cast<double>(gob.position.x) * 100.0)),
+                    .iy = static_cast<std::int64_t>(
+                        std::llround(static_cast<double>(gob.position.y) * 100.0)),
+                    .iz = static_cast<std::int64_t>(
+                        std::llround(static_cast<double>(gob.position.z) * 100.0)),
+                },
+            });
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+            [](const RankedCandidate& a, const RankedCandidate& b) noexcept {
+                if (a.tier != b.tier)
+                    return a.tier < b.tier;
+                if (a.dist_sq != b.dist_sq)
+                    return a.dist_sq < b.dist_sq;
+                return a.gob_index < b.gob_index;
+            });
+    }
+
     std::unordered_map<std::size_t, std::size_t> bundle_to_slot;
     std::unordered_set<PlacementKey, PlacementKeyHash> seen_placements;
+
+    auto admit_candidate = [&](const PopObjectCandidate& gob, const std::size_t bundle_idx,
+                               const PlacementKey& key, const bool is_door) {
+        if (plan.instances.size() >= max_instances)
+            return;
+        if (!seen_placements.insert(key).second)
+            return;
+        const PopBundleMeshCandidate& mesh_entry = bundle_meshes[bundle_idx];
+        std::size_t mesh_slot = 0U;
+        if (const auto it_slot = bundle_to_slot.find(bundle_idx); it_slot != bundle_to_slot.end())
+        {
+            mesh_slot = it_slot->second;
+        }
+        else
+        {
+            if (plan.bundle_mesh_indices.size() >= max_unique_meshes)
+                return;
+            mesh_slot = plan.bundle_mesh_indices.size();
+            bundle_to_slot.emplace(bundle_idx, mesh_slot);
+            plan.bundle_mesh_indices.push_back(bundle_idx);
+            plan.mesh_bundle_texture_indices.push_back(
+                FindBundleTextureForMesh(mesh_entry.material_names, tex_by_lower_name));
+        }
+
+        const asset::Matrix4x4IR local_to_world =
+            BuildGobLocalToWorld(gob.position, gob.basis_3x3);
+        const mounted_draw::BatchBounds world_bounds = TransformBounds(
+            mesh_entry.local_bounds.minimum, mesh_entry.local_bounds.maximum, local_to_world);
+        plan.instances.push_back(PlacedLevelObjectInstance{
+            .mesh_slot = mesh_slot,
+            .local_to_world = local_to_world,
+            .world_bounds = world_bounds,
+            .links = gob.links,
+            .object_id = gob.object_id,
+            .is_interactive_door = is_door,
+        });
+    };
+
+    if (use_priority)
+    {
+        for (const RankedCandidate& cand : ranked)
+        {
+            if (plan.instances.size() >= max_instances)
+                break;
+            admit_candidate(
+                gobs[cand.gob_index], cand.bundle_idx, cand.key, cand.is_interactive_door);
+        }
+        return plan;
+    }
 
     for (const PopObjectCandidate& gob : gobs)
     {
@@ -454,42 +619,13 @@ struct SelectedLevelObjectsPlan final
         {
             continue;
         }
-
         const PlacementKey key{
             .bundle_idx = bundle_idx,
             .ix = static_cast<std::int64_t>(std::llround(static_cast<double>(gob.position.x) * 100.0)),
             .iy = static_cast<std::int64_t>(std::llround(static_cast<double>(gob.position.y) * 100.0)),
             .iz = static_cast<std::int64_t>(std::llround(static_cast<double>(gob.position.z) * 100.0)),
         };
-        if (!seen_placements.insert(key).second)
-            continue;
-
-        std::size_t mesh_slot = 0U;
-        if (const auto it_slot = bundle_to_slot.find(bundle_idx); it_slot != bundle_to_slot.end())
-        {
-            mesh_slot = it_slot->second;
-        }
-        else
-        {
-            if (plan.bundle_mesh_indices.size() >= max_unique_meshes)
-                continue;
-            mesh_slot = plan.bundle_mesh_indices.size();
-            bundle_to_slot.emplace(bundle_idx, mesh_slot);
-            plan.bundle_mesh_indices.push_back(bundle_idx);
-            plan.mesh_bundle_texture_indices.push_back(
-                FindBundleTextureForMesh(mesh_entry.material_names, tex_by_lower_name));
-        }
-
-        const asset::Matrix4x4IR local_to_world =
-            BuildGobLocalToWorld(gob.position, gob.basis_3x3);
-        const mounted_draw::BatchBounds world_bounds = TransformBounds(
-            mesh_entry.local_bounds.minimum, mesh_entry.local_bounds.maximum, local_to_world);
-        plan.instances.push_back(PlacedLevelObjectInstance{
-            .mesh_slot = mesh_slot,
-            .local_to_world = local_to_world,
-            .world_bounds = world_bounds,
-            .links = gob.links,
-        });
+        admit_candidate(gob, bundle_idx, key, IsInteractiveGlassMallDoorName(gob.name));
     }
     return plan;
 }
