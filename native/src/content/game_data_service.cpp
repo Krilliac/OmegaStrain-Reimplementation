@@ -9490,4 +9490,391 @@ GameDataService::LoadLevelSoundBankCues(
             GameDataErrorCode::ReadFailed, "allocation failed while loading sound bank cues"));
     }
 }
+
+std::expected<LevelObjectsBundleIR, GameDataError> GameDataService::LoadLevelObjectsBundle(
+    const std::string_view level_code, const std::size_t max_nested_archives) const
+{
+    if (!impl_)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ForeignService, "game-data service has no mounted source"));
+    }
+    const auto normalized_level = NormalizeLevelCode(level_code);
+    if (!normalized_level)
+        return std::unexpected(normalized_level.error());
+    if (max_nested_archives == 0U)
+        return LevelObjectsBundleIR{};
+
+    const std::string objects_hog_path = "GAMEDATA/" + *normalized_level + "/OBJECTS.HOG";
+    if (!impl_->files.Contains(objects_hog_path))
+        return LevelObjectsBundleIR{};
+
+    const auto file_size = impl_->files.FileSize(objects_hog_path);
+    if (!file_size)
+    {
+        return std::unexpected(
+            Error(GameDataErrorCode::ReadFailed, "unable to inspect level OBJECTS.HOG size"));
+    }
+    if (*file_size > impl_->config.maximum_data_hog_bytes)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to open level OBJECTS.HOG",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                       "OBJECTS.HOG exceeds maximum_data_hog_bytes")));
+    }
+
+    const asset::DecodeLimits decode_limits = impl_->config.decode_limits;
+    if (sizeof(LevelObjectsBundleIR) > decode_limits.maximum_output_bytes)
+    {
+        return std::unexpected(DecodeFailure(
+            "unable to initialize OBJECTS.HOG bundle decode",
+            AssetError(asset::DecodeErrorCode::LimitExceeded,
+                       "OBJECTS.HOG bundle exceeds maximum_output_bytes")));
+    }
+
+    constexpr std::size_t kHardMaxNestedArchives = 256U;
+    constexpr std::size_t kMaxObjectMeshes = 512U;
+    constexpr std::size_t kMaxObjectTextures = 1024U;
+    constexpr std::uint64_t kMaxMemberReadBytes = 16ULL * 1024ULL * 1024ULL;
+    constexpr std::uint32_t kObjectsArchiveDepth = 2U;
+    const std::size_t nested_cap = std::min(max_nested_archives, kHardMaxNestedArchives);
+
+    std::uint64_t remaining_input_bytes = decode_limits.maximum_input_bytes;
+    std::uint64_t remaining_output_bytes =
+        decode_limits.maximum_output_bytes - sizeof(LevelObjectsBundleIR);
+    std::uint64_t remaining_items = decode_limits.maximum_items;
+
+    auto consume_budget = [&](const std::uint64_t input_cost, const std::uint64_t item_cost,
+                              const std::uint64_t output_cost,
+                              const std::string_view context) -> std::expected<void, GameDataError> {
+        if (input_cost > remaining_input_bytes)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load OBJECTS.HOG bundle",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                           std::string(context) + " exceeds shared maximum_input_bytes")));
+        }
+        if (item_cost > remaining_items)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load OBJECTS.HOG bundle",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                           std::string(context) + " exceeds shared maximum_items")));
+        }
+        if (output_cost > remaining_output_bytes)
+        {
+            return std::unexpected(DecodeFailure(
+                "unable to load OBJECTS.HOG bundle",
+                AssetError(asset::DecodeErrorCode::LimitExceeded,
+                           std::string(context) + " exceeds shared maximum_output_bytes")));
+        }
+        remaining_input_bytes -= input_cost;
+        remaining_items -= item_cost;
+        remaining_output_bytes -= output_cost;
+        return {};
+    };
+
+    auto make_child_limits = [&]() noexcept {
+        asset::DecodeLimits child = decode_limits;
+        child.maximum_input_bytes = remaining_input_bytes;
+        child.maximum_output_bytes = remaining_output_bytes;
+        child.maximum_items = remaining_items;
+        child.maximum_nesting_depth =
+            kObjectsArchiveDepth > decode_limits.maximum_nesting_depth
+                ? 0U
+                : decode_limits.maximum_nesting_depth - kObjectsArchiveDepth;
+        return child;
+    };
+
+    struct VfsReadContext
+    {
+        const vfs::VirtualFileSystem* files = nullptr;
+        std::string path;
+    };
+
+    auto read_exact_cb = [](void* ctx_ptr, const std::uint64_t off,
+                            const std::span<std::byte> out) -> std::expected<void, std::string> {
+        const auto& ctx = *static_cast<const VfsReadContext*>(ctx_ptr);
+        return ctx.files->ReadRange(ctx.path, off, out);
+    };
+
+    auto to_lower_ascii = [](const std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv)
+        {
+            if (ch >= 'A' && ch <= 'Z')
+                out.push_back(static_cast<char>(ch - 'A' + 'a'));
+            else
+                out.push_back(ch);
+        }
+        return out;
+    };
+
+    try
+    {
+        VfsReadContext ctx{.files = &impl_->files, .path = objects_hog_path};
+        const archive::HogReadSource read_src{
+            .size = *file_size,
+            .context = &ctx,
+            .read_exact = read_exact_cb,
+        };
+        auto outer_idx = archive::HogIndex::Open(read_src);
+        if (!outer_idx)
+        {
+            return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                                         "invalid level OBJECTS.HOG: " + outer_idx.error()));
+        }
+        if (auto dir_budget = consume_budget(0U, outer_idx->entries().size(), 0U,
+                                             "OBJECTS.HOG directory");
+            !dir_budget)
+        {
+            return std::unexpected(dir_budget.error());
+        }
+
+        LevelObjectsBundleIR result{};
+        std::set<std::string> seen_vums;
+        std::set<std::string> seen_tdxs;
+
+        for (const archive::HogEntry& outer_entry : outer_idx->entries())
+        {
+            if (result.nested_hog_count >= nested_cap)
+                break;
+            const std::string outer_lower = to_lower_ascii(outer_entry.name);
+            if (!outer_lower.ends_with(".hog"))
+                continue;
+            if (decode_limits.maximum_nesting_depth < kObjectsArchiveDepth)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to open nested OBJECTS.HOG archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                               "OBJECTS.HOG nesting depth exceeds maximum_nesting_depth")));
+            }
+            if (outer_entry.offset > *file_size ||
+                outer_entry.size > *file_size - outer_entry.offset)
+            {
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                                             "OBJECTS.HOG nested entry extends past archive EOF"));
+            }
+            if (outer_entry.size > impl_->config.maximum_nested_hog_bytes)
+            {
+                return std::unexpected(DecodeFailure(
+                    "unable to open nested OBJECTS.HOG archive",
+                    AssetError(asset::DecodeErrorCode::LimitExceeded,
+                               "nested OBJECTS.HOG entry exceeds maximum_nested_hog_bytes")));
+            }
+
+            auto nested_idx = archive::HogIndex::OpenRange(
+                read_src,
+                archive::HogFileRange{.offset = outer_entry.offset, .size = outer_entry.size},
+                impl_->config.maximum_nested_hog_bytes);
+            if (!nested_idx)
+            {
+                return std::unexpected(Error(GameDataErrorCode::MalformedArchive,
+                                             "invalid nested OBJECTS.HOG archive: " +
+                                                 nested_idx.error()));
+            }
+            if (auto nested_dir_budget = consume_budget(
+                    0U, nested_idx->entries().size(), 0U, "nested OBJECTS.HOG directory");
+                !nested_dir_budget)
+            {
+                return std::unexpected(nested_dir_budget.error());
+            }
+            ++result.nested_hog_count;
+
+            for (const archive::HogEntry& member : nested_idx->entries())
+            {
+                if (member.offset > outer_entry.size ||
+                    member.size > outer_entry.size - member.offset)
+                {
+                    return std::unexpected(
+                        Error(GameDataErrorCode::MalformedArchive,
+                              "nested OBJECTS.HOG member extends past container EOF"));
+                }
+                if (member.size == 0U)
+                    continue;
+
+                const std::string member_lower = to_lower_ascii(member.name);
+                const bool is_vum = member_lower.ends_with(".vum");
+                const bool is_tdx = !is_vum && member_lower.ends_with(".tdx");
+                if (!is_vum && !is_tdx)
+                    continue;
+                if (is_vum && (result.meshes.size() >= kMaxObjectMeshes ||
+                               seen_vums.contains(member_lower)))
+                {
+                    continue;
+                }
+                if (is_tdx && (result.textures.size() >= kMaxObjectTextures ||
+                               seen_tdxs.contains(member_lower)))
+                {
+                    continue;
+                }
+                if (member_lower.size() > decode_limits.maximum_string_bytes)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to load OBJECTS.HOG member",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded,
+                                   "OBJECTS.HOG member name exceeds maximum_string_bytes")));
+                }
+                if (member.size > kMaxMemberReadBytes || member.size > remaining_input_bytes)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to load OBJECTS.HOG member",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded,
+                                   "OBJECTS.HOG member exceeds shared input budget")));
+                }
+                if (member.size > decode_limits.maximum_scratch_bytes)
+                {
+                    return std::unexpected(DecodeFailure(
+                        "unable to load OBJECTS.HOG member",
+                        AssetError(asset::DecodeErrorCode::LimitExceeded,
+                                   "OBJECTS.HOG member exceeds maximum_scratch_bytes")));
+                }
+
+                std::vector<std::byte> buf(static_cast<std::size_t>(member.size));
+                if (!impl_->files.ReadRange(
+                        objects_hog_path, outer_entry.offset + member.offset, buf))
+                {
+                    if (is_vum)
+                        ++result.skipped_vum_count;
+                    else
+                        ++result.skipped_tdx_count;
+                    continue;
+                }
+
+                if (is_vum)
+                {
+                    const asset::DecodeLimits child_limits = make_child_limits();
+                    auto geom = retail::DecodeVumVisualGeometry(buf, child_limits);
+                    if (!geom)
+                    {
+                        if (geom.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                            geom.error().code == asset::DecodeErrorCode::Overflow)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to decode OBJECTS.HOG visual geometry", geom.error()));
+                        }
+                        ++result.skipped_vum_count;
+                        continue;
+                    }
+
+                    std::uint64_t geom_items = 0U;
+                    std::uint64_t geom_output = sizeof(LevelObjectMeshEntry) + member_lower.size();
+                    for (const auto& mesh : geom->meshes)
+                    {
+                        std::uint64_t pos_b = 0U;
+                        std::uint64_t uv_b = 0U;
+                        std::uint64_t col_b = 0U;
+                        std::uint64_t idx_b = 0U;
+                        if (!Add(geom_items, 1U, geom_items) ||
+                            !Add(geom_items, mesh.positions.size(), geom_items) ||
+                            !Add(geom_items, mesh.uvs.size(), geom_items) ||
+                            !Add(geom_items, mesh.colors.size(), geom_items) ||
+                            !Add(geom_items, mesh.triangle_indices.size(), geom_items) ||
+                            !Multiply(mesh.positions.size(), sizeof(asset::Float3IR), pos_b) ||
+                            !Multiply(mesh.uvs.size(), sizeof(std::array<float, 2>), uv_b) ||
+                            !Multiply(mesh.colors.size(), sizeof(asset::Float3IR), col_b) ||
+                            !Multiply(mesh.triangle_indices.size(), sizeof(std::uint32_t), idx_b) ||
+                            !Add(geom_output, sizeof(retail::VumVisualMeshIR), geom_output) ||
+                            !Add(geom_output, pos_b, geom_output) ||
+                            !Add(geom_output, uv_b, geom_output) ||
+                            !Add(geom_output, col_b, geom_output) ||
+                            !Add(geom_output, idx_b, geom_output))
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to account OBJECTS.HOG visual geometry",
+                                AssetError(asset::DecodeErrorCode::Overflow,
+                                           "OBJECTS.HOG mesh size overflows")));
+                        }
+                    }
+
+                    auto catalog = retail::DecodeVumMaterialCatalogMeasured(buf, child_limits);
+                    if (!catalog)
+                    {
+                        if (catalog.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                            catalog.error().code == asset::DecodeErrorCode::Overflow)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to decode OBJECTS.HOG material catalog",
+                                catalog.error()));
+                        }
+                        ++result.skipped_vum_count;
+                        continue;
+                    }
+
+                    std::uint64_t total_items = 0U;
+                    std::uint64_t total_output = 0U;
+                    if (!Add(geom_items, catalog->decoded_items, total_items) ||
+                        !Add(total_items, 1U, total_items) ||
+                        !Add(geom_output, catalog->logical_output_bytes, total_output))
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to account OBJECTS.HOG mesh entry",
+                            AssetError(asset::DecodeErrorCode::Overflow,
+                                       "OBJECTS.HOG mesh entry size overflows")));
+                    }
+                    if (auto charged = consume_budget(
+                            member.size, total_items, total_output, "OBJECTS.HOG .VUM entry");
+                        !charged)
+                    {
+                        return std::unexpected(charged.error());
+                    }
+
+                    seen_vums.insert(member_lower);
+                    result.meshes.push_back(LevelObjectMeshEntry{
+                        .vum_name = member_lower,
+                        .geometry = std::move(*geom),
+                        .material_catalog = std::move(catalog->catalog),
+                    });
+                }
+                else
+                {
+                    auto tex = retail::DecodeTdxTextureStorageMeasured(buf, make_child_limits());
+                    if (!tex)
+                    {
+                        if (tex.error().code == asset::DecodeErrorCode::LimitExceeded ||
+                            tex.error().code == asset::DecodeErrorCode::Overflow)
+                        {
+                            return std::unexpected(DecodeFailure(
+                                "unable to decode OBJECTS.HOG texture", tex.error()));
+                        }
+                        ++result.skipped_tdx_count;
+                        continue;
+                    }
+
+                    std::uint64_t total_items = 0U;
+                    std::uint64_t total_output = 0U;
+                    if (!Add(tex->decoded_items, 1U, total_items) ||
+                        !Add(tex->logical_output_bytes,
+                             sizeof(LevelObjectTextureEntry) + member_lower.size(),
+                             total_output))
+                    {
+                        return std::unexpected(DecodeFailure(
+                            "unable to account OBJECTS.HOG texture entry",
+                            AssetError(asset::DecodeErrorCode::Overflow,
+                                       "OBJECTS.HOG texture entry size overflows")));
+                    }
+                    if (auto charged = consume_budget(
+                            member.size, total_items, total_output, "OBJECTS.HOG .TDX entry");
+                        !charged)
+                    {
+                        return std::unexpected(charged.error());
+                    }
+
+                    seen_tdxs.insert(member_lower);
+                    result.textures.push_back(LevelObjectTextureEntry{
+                        .tdx_name = member_lower,
+                        .texture = std::move(tex->storage),
+                    });
+                }
+            }
+        }
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error(
+            GameDataErrorCode::ReadFailed, "allocation failed while loading OBJECTS.HOG bundle"));
+    }
+}
 } // namespace omega::content

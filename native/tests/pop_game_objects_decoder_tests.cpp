@@ -1100,6 +1100,182 @@ int main()
         }
     }
 
+    // GOB: zero-scan records (kinds 1..6, 0-pad before 0xFFFFFF00, kind=3 secondary_name with and
+    // without 0xFFFFFF00, animated keyframes, attached_links) and ACL: PVS entries + DecodeLimits.
+    {
+        auto append_aligned_cstr = [](std::vector<std::byte>& out, const std::string_view s) {
+            for (const char ch : s)
+                out.push_back(static_cast<std::byte>(ch));
+            out.push_back(std::byte{0});
+            while ((out.size() % 4U) != 0U)
+                out.push_back(std::byte{0});
+        };
+        auto append_identity_xform = [&](std::vector<std::byte>& out, const float px, const float py,
+                                         const float pz) {
+            AppendF32(out, px);
+            AppendF32(out, py);
+            AppendF32(out, pz);
+            const float basis[9] = {1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+            for (const float v : basis)
+                AppendF32(out, v);
+        };
+
+        std::vector<std::byte> pop;
+        AppendU32(pop, 70U);
+        AppendTag(pop, "TER:");
+        AppendU32(pop, 0U);
+
+        // GOB: 4 records covering kind=1 (with 0 pad), kind=2 (animated keyframes), kind=3
+        // (secondary_name directly before transform, anim_flags=0, attached_links), kind=5.
+        AppendTag(pop, "GOB:");
+        AppendU32(pop, 4U);
+
+        // Record 0: kind=1, extra 0 pad before 0xFFFFFF00, 1 link, 1 extra_link
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 1001U);
+        append_aligned_cstr(pop, "CAR_AMBULANCE.vum");
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0xFFFFFF00U);
+        append_identity_xform(pop, 10.0F, -20.0F, 2.5F);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 77U);
+        AppendU32(pop, 1U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 88U);
+
+        // Record 1: kind=2, anim_flags=1, 2 keyframes
+        AppendU32(pop, 2U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 1002U);
+        append_aligned_cstr(pop, "GLASS_Door.vum");
+        AppendU32(pop, 0xFFFFFF00U);
+        append_identity_xform(pop, -5.0F, 12.0F, 0.0F);
+        AppendU32(pop, 0U); // link_count
+        AppendU32(pop, 0U); // extra_count
+        AppendU32(pop, 1U); // anim_flags
+        AppendF32(pop, 5.0F);
+        AppendF32(pop, 1.0F);
+        AppendU32(pop, 2U); // keyframe_count
+        AppendF32(pop, 1.0F);
+        AppendF32(pop, 2.0F);
+        AppendF32(pop, 3.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 1.0F);
+        AppendF32(pop, 4.0F);
+        AppendF32(pop, 5.0F);
+        AppendF32(pop, 6.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 1.0F);
+        AppendF32(pop, 0.0F);
+        AppendF32(pop, 0.0F);
+
+        // Record 2: kind=3, secondary_name directly before transform (TOKYO pattern), anim_flags=0,
+        // 1 attached_link
+        AppendU32(pop, 3U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 1003U);
+        append_aligned_cstr(pop, "Elevator.vum");
+        append_aligned_cstr(pop, "ScriptElevator");
+        append_identity_xform(pop, 30.0F, 40.0F, 5.0F);
+        AppendU32(pop, 0U); // link_count
+        AppendU32(pop, 0U); // extra_count
+        AppendU32(pop, 0U); // anim_flags
+        AppendU32(pop, 1U); // attached_count
+        AppendU32(pop, 2U);
+        AppendU32(pop, 2001U);
+
+        // Record 3: kind=5, no_vum with secondary_name + 0xFFFFFF00
+        AppendU32(pop, 5U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 1004U);
+        append_aligned_cstr(pop, "no_vum");
+        append_aligned_cstr(pop, "TriggerScript");
+        AppendU32(pop, 0xFFFFFF00U);
+        append_identity_xform(pop, -1.0F, -2.0F, -3.0F);
+        AppendU32(pop, 0U);
+        AppendU32(pop, 0U);
+
+        AppendTag(pop, "SND:");
+        AppendU32(pop, 0U);
+
+        // ACL: 2 PVS entries (entry 0: 2 pairs; entry 1: 0 pairs)
+        AppendTag(pop, "ACL:");
+        AppendU32(pop, 2U);
+        AppendU32(pop, 4U); // 4 words = 2 pairs
+        AppendU32(pop, 2U);
+        AppendU32(pop, 10U);
+        AppendU32(pop, 2U);
+        AppendU32(pop, 25U);
+        AppendU32(pop, 0U); // 0 words = 0 pairs
+
+        AppendTag(pop, "INL:");
+        AppendU32(pop, 0U);
+
+        const auto decoded = DecodePopGameObjects(pop);
+        Check(decoded.has_value(), "POP with GOB: and ACL: decodes cleanly");
+        if (decoded)
+        {
+            Check(decoded->gob_section_count == 4U && decoded->game_objects.size() == 4U,
+                  "GOB: decoded all 4 records");
+            if (decoded->game_objects.size() == 4U)
+            {
+                const auto& g0 = decoded->game_objects[0];
+                Check(g0.kind == 1U && g0.object_id == 1001U &&
+                          g0.name == "CAR_AMBULANCE.vum" && g0.secondary_name.empty() &&
+                          g0.position == omega::asset::Float3IR{10.0F, -20.0F, 2.5F} &&
+                          g0.links.size() == 1U && g0.links[0].ref_id == 77U &&
+                          g0.extra_links.size() == 1U && g0.extra_links[0].ref_id == 88U,
+                      "GOB: kind=1 decodes 0-padded separator, transform, links, and extra_links");
+
+                const auto& g1 = decoded->game_objects[1];
+                Check(g1.kind == 2U && g1.anim_flags == 1U && g1.anim_param0 == 5.0F &&
+                          g1.keyframes.size() == 2U &&
+                          g1.keyframes[1].position == omega::asset::Float3IR{4.0F, 5.0F, 6.0F} &&
+                          g1.keyframes[1].quaternion[1] == 1.0F,
+                      "GOB: kind=2 decodes anim_flags and keyframes");
+
+                const auto& g2 = decoded->game_objects[2];
+                Check(g2.kind == 3U && g2.name == "Elevator.vum" &&
+                          g2.secondary_name == "ScriptElevator" &&
+                          g2.position == omega::asset::Float3IR{30.0F, 40.0F, 5.0F} &&
+                          g2.attached_links.size() == 1U && g2.attached_links[0].ref_id == 2001U,
+                      "GOB: kind=3 decodes secondary_name without 0xFFFFFF00 and attached_links");
+
+                const auto& g3 = decoded->game_objects[3];
+                Check(g3.kind == 5U && g3.name == "no_vum" &&
+                          g3.secondary_name == "TriggerScript" &&
+                          g3.position == omega::asset::Float3IR{-1.0F, -2.0F, -3.0F},
+                      "GOB: kind=5 decodes secondary_name with 0xFFFFFF00");
+            }
+
+            Check(decoded->acl_section_count == 2U && decoded->acl_entries.size() == 2U,
+                  "ACL: decoded both PVS entries");
+            if (decoded->acl_entries.size() == 2U)
+            {
+                Check(decoded->acl_entries[0].visible_zones.size() == 2U &&
+                          decoded->acl_entries[0].visible_zones[0].level_id == 2U &&
+                          decoded->acl_entries[0].visible_zones[0].zone_p2 == 10U &&
+                          decoded->acl_entries[0].visible_zones[1].zone_p2 == 25U &&
+                          decoded->acl_entries[1].visible_zones.empty(),
+                      "ACL: visible_zones pairs decoded accurately");
+            }
+        }
+
+        auto tight_str = omega::asset::DecodeLimits{};
+        tight_str.maximum_string_bytes = 5U;
+        CheckLimitExceeded(DecodePopGameObjects(pop, tight_str),
+                           "tight maximum_string_bytes rejects long GOB: name fail-closed");
+
+        auto tight_items = omega::asset::DecodeLimits{};
+        tight_items.maximum_items = 4U;
+        CheckLimitExceeded(DecodePopGameObjects(pop, tight_items),
+                           "tight maximum_items rejects GOB:/ACL: records fail-closed");
+    }
+
     if (failures != 0)
     {
         std::cerr << failures << " POP game-object decoder test(s) failed\n";

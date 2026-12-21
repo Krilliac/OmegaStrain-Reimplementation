@@ -4529,6 +4529,100 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             omega::content::GameDataErrorCode::InvalidLevelCode,
             "LoadLevelSoundBankCues rejects invalid level codes");
 
+        // 4. Nested OBJECTS.HOG loader slice
+        const auto obj_root =
+            std::filesystem::temp_directory_path() /
+            ("openomega-objects-bundle-test-" + std::to_string(nonce));
+        std::error_code obj_err;
+        std::filesystem::remove_all(obj_root, obj_err);
+        std::filesystem::create_directories(obj_root / "GAMEDATA" / "TORONTO1", obj_err);
+        std::filesystem::create_directories(obj_root / "GAMEDATA" / "EMPTY1", obj_err);
+        const auto valid_vum = MakeVumWithVisualGeometry("PROP.TDX", 2.0F, 6.0F, 3U);
+        const auto bad_vum = std::vector<std::byte>(16U, std::byte{0});
+        const auto prop_tdx = MakeDirect24Tdx(0x42U);
+        const auto nested_prop_hog = MakeHog({
+            {.name = "CAR_AMBULANCE.VUM", .payload = valid_vum},
+            {.name = "BAD_PROP.VUM", .payload = bad_vum},
+            {.name = "BAD_TEX.TDX", .payload = bad_vum},
+            {.name = "PROP.TDX", .payload = prop_tdx},
+        });
+        const auto nested_dup_hog = MakeHog({
+            {.name = "CAR_AMBULANCE.VUM", .payload = valid_vum},
+            {.name = "PROP.TDX", .payload = prop_tdx},
+            {.name = "DOOR_GLASS.VUM", .payload = valid_vum},
+        });
+        const auto objects_hog = MakeHog({
+            {.name = "CAR_AMBULANCE.HOG", .payload = nested_prop_hog},
+            {.name = "DOOR_GLASS.HOG", .payload = nested_dup_hog},
+        });
+        const auto minimal_pop = MakePop();
+        const bool obj_wrote =
+            !obj_err &&
+            WriteText(obj_root / "SYSTEM.CNF", "BOOT2 = cdrom0:\\SCUS_972.64;1\r\n") &&
+            WriteText(obj_root / "SCUS_972.64", "placeholder") &&
+            WriteBytes(obj_root / "GAMEDATA" / "TORONTO1" / "DATA.POP", minimal_pop) &&
+            WriteBytes(obj_root / "GAMEDATA" / "TORONTO1" / "OBJECTS.HOG", objects_hog) &&
+            WriteBytes(obj_root / "GAMEDATA" / "EMPTY1" / "DATA.POP", minimal_pop);
+        Check(obj_wrote, "synthetic OBJECTS.HOG test fixture created");
+        if (obj_wrote)
+        {
+            omega::content::GameDataServiceConfig obj_cfg{};
+            obj_cfg.root = obj_root;
+            auto obj_svc = omega::content::GameDataService::Open(std::move(obj_cfg));
+            Check(obj_svc.has_value(), "OBJECTS.HOG test service opens");
+            if (obj_svc)
+            {
+                const auto bundle = obj_svc->LoadLevelObjectsBundle("TORONTO1");
+                Check(bundle.has_value(), "LoadLevelObjectsBundle decodes nested OBJECTS.HOG");
+                if (bundle)
+                {
+                    Check(bundle->nested_hog_count == 2U && bundle->meshes.size() == 2U &&
+                              bundle->textures.size() == 1U && bundle->skipped_vum_count == 1U &&
+                              bundle->skipped_tdx_count == 1U &&
+                              bundle->meshes[0].vum_name == "car_ambulance.vum" &&
+                              bundle->meshes[1].vum_name == "door_glass.vum" &&
+                              bundle->textures[0].tdx_name == "prop.tdx",
+                        "LoadLevelObjectsBundle deduplicates nested .VUM/.TDX and counts malformed skips");
+                }
+                const auto capped = obj_svc->LoadLevelObjectsBundle("TORONTO1", 0U);
+                Check(capped.has_value() && capped->meshes.empty() && capped->textures.empty() &&
+                          capped->nested_hog_count == 0U,
+                    "LoadLevelObjectsBundle respects zero max_nested_archives");
+                const auto empty_bundle = obj_svc->LoadLevelObjectsBundle("EMPTY1");
+                Check(empty_bundle.has_value() && empty_bundle->meshes.empty() &&
+                          empty_bundle->textures.empty(),
+                    "LoadLevelObjectsBundle returns empty bundle cleanly when OBJECTS.HOG is absent");
+                CheckError(obj_svc->LoadLevelObjectsBundle("../TORONTO1"),
+                    omega::content::GameDataErrorCode::InvalidLevelCode,
+                    "LoadLevelObjectsBundle rejects invalid level codes");
+            }
+
+            // Shared DecodeLimits enforcement: nesting depth < 2, tight string/input/output/item limits.
+            auto check_obj_limit = [&](auto mutate_limits, const std::string_view label) {
+                omega::content::GameDataServiceConfig cfg{};
+                cfg.root = obj_root;
+                mutate_limits(cfg.decode_limits);
+                auto svc_lim = omega::content::GameDataService::Open(std::move(cfg));
+                Check(svc_lim.has_value(), "OBJECTS.HOG tight-limit service opens");
+                if (svc_lim)
+                {
+                    CheckDecodeError(svc_lim->LoadLevelObjectsBundle("TORONTO1"),
+                        omega::asset::DecodeErrorCode::LimitExceeded, label);
+                }
+            };
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_nesting_depth = 1U; },
+                "LoadLevelObjectsBundle rejects maximum_nesting_depth < 2 fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_string_bytes = 4U; },
+                "LoadLevelObjectsBundle enforces maximum_string_bytes on member names");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_input_bytes = 8U; },
+                "LoadLevelObjectsBundle enforces shared maximum_input_bytes fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_output_bytes = 128U; },
+                "LoadLevelObjectsBundle enforces shared maximum_output_bytes fail-closed");
+            check_obj_limit([](omega::asset::DecodeLimits& l) { l.maximum_items = 2U; },
+                "LoadLevelObjectsBundle enforces shared maximum_items fail-closed");
+        }
+        std::filesystem::remove_all(obj_root, obj_err);
+
         omega::content::GameDataService moved_svc = std::move(*svc);
         (void)moved_svc;
         CheckError(svc->LoadLevelWeaponCurves("MINSK"),
@@ -4537,6 +4631,9 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
         CheckError(svc->LoadLevelSoundBankCues("MINSK"),
             omega::content::GameDataErrorCode::ForeignService,
             "moved-from service LoadLevelSoundBankCues fails with ForeignService");
+        CheckError(svc->LoadLevelObjectsBundle("TORONTO1"),
+            omega::content::GameDataErrorCode::ForeignService,
+            "moved-from service LoadLevelObjectsBundle fails with ForeignService");
     }
 
     // Creation presets are loose manifests with archived rigs and parts.

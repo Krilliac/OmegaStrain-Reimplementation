@@ -7,9 +7,11 @@
 #include "omega/asset/level_ir.h"
 #include "omega/asset/level_material_catalogs_ir.h"
 #include "omega/asset/level_spatial_ir.h"
+#include "omega/asset/material_catalog_ir.h"
 #include "omega/asset/model_ir.h"
 #include "omega/asset/opening_movie_source.h"
 #include "omega/asset/source_locator.h"
+#include "omega/asset/texture_storage_ir.h"
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/model_member_source.h"
@@ -99,6 +101,37 @@ struct LevelVisualGeometryDiagnosticReport
     bool truncated_by_budget = false;
 
     [[nodiscard]] bool operator==(const LevelVisualGeometryDiagnosticReport&) const = default;
+};
+
+struct LevelObjectMeshEntry
+{
+    std::string vum_name;
+    retail::VumVisualGeometryIR geometry;
+    asset::MaterialCatalogIR material_catalog;
+
+    bool operator==(const LevelObjectMeshEntry&) const = default;
+};
+
+struct LevelObjectTextureEntry
+{
+    std::string tdx_name;
+    asset::TextureStorageIR texture;
+
+    bool operator==(const LevelObjectTextureEntry&) const = default;
+};
+
+// PROVISIONAL / EXPERIMENTAL: Bounded nested OBJECTS.HOG visual meshes and textures
+// decoded from GAMEDATA/<CODE>/OBJECTS.HOG -> nested .HOG -> (.VUM, .TDX). Returns an
+// empty bundle cleanly when OBJECTS.HOG is absent. Carries zero retail rendering parity claims.
+struct LevelObjectsBundleIR
+{
+    std::vector<LevelObjectMeshEntry> meshes;
+    std::vector<LevelObjectTextureEntry> textures;
+    std::uint32_t nested_hog_count = 0U;
+    std::uint32_t skipped_vum_count = 0U;
+    std::uint32_t skipped_tdx_count = 0U;
+
+    bool operator==(const LevelObjectsBundleIR&) const = default;
 };
 
 inline constexpr std::size_t kDefaultMaximumLevelAudioClips = 32U;
@@ -582,6 +615,14 @@ public:
     // signature). Returns an empty vector cleanly when no .BNK entries are present.
     [[nodiscard]] std::expected<std::vector<asset::MonoPcm16IR>, GameDataError>
     LoadLevelSoundBankCues(std::string_view level_code, std::size_t max_cues = 8U) const;
+
+    // [any worker thread after Open(); thread-safe]
+    // PROVISIONAL / EXPERIMENTAL: Bounded loader for GAMEDATA/<CODE>/OBJECTS.HOG -> nested .HOG
+    // archives, decoding static/prop .VUM meshes (visual geometry + material catalog) and .TDX
+    // textures under shared DecodeLimits. Returns empty bundle cleanly when OBJECTS.HOG is absent.
+    [[nodiscard]] std::expected<LevelObjectsBundleIR, GameDataError>
+    LoadLevelObjectsBundle(std::string_view level_code,
+                           std::size_t max_nested_archives = 128U) const;
 
 private:
     struct CueSearch;
