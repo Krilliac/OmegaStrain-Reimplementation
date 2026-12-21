@@ -9421,6 +9421,24 @@ void TestSupportHand()
               BlendWeight(true, false, 1.0F) == 0.0F &&
               BlendWeight(false, false, 0.5F) == 0.0F,
         "support follows aim entry, stance changes and aim release");
+    std::array<Point, 4> barrel{{
+        {2.0F, 0.1F, 0.2F}, {2.0F, 0.3F, -0.2F},
+        {1.95F, 0.2F, 0.1F}, {0.0F, -1.0F, -2.0F}}};
+    const auto rim = MeasureMuzzle(barrel, 2.0F);
+    std::swap(barrel[0], barrel[1]);
+    const auto swapped = MeasureMuzzle(barrel, 2.0F);
+    Check(rim && swapped && rim->center == swapped->center && rim->radius == swapped->radius &&
+              std::fabs(rim->center.y - 0.2F) < 0.001F && rim->center.z == 0.0F &&
+              rim->radius >= Length(Sub(barrel[0], rim->center)) &&
+              !MeasureMuzzle({}, 2.0F) && !MeasureMuzzle(barrel, 3.0F),
+        "the terminal section encloses both edges independently of rim vertex order");
+    const float flat = MuzzleForwardLimit(2, 0, 3, 4.5F, 0, 0, 0.05F);
+    const float leaning = MuzzleForwardLimit(2, 0, 3, 4.5F, 0, 0.1F, 0.05F);
+    Check(std::fabs(flat - 1.88F) < 0.001F && leaning < flat - 0.15F &&
+              std::fabs(leaning - MuzzleForwardLimit(2, 0, 4.5F, 3, 0, -0.1F, 0.05F)) < 0.001F &&
+              MuzzleForwardLimit(2, 0, 3, 4.5F, 0, -0.1F, 0.05F) <= flat &&
+              std::fabs(MuzzleForwardLimit(2, 0.5F, 3, 3, 0.75F, 0, 0.2F) - 2.125F) < 0.001F,
+        "the wall limit covers the animated height span and projects wide tips onto oblique walls");
     const Point pivot{0.05F, -0.1F, 1.1F}, tip{0.2F, 3, 2.2F};
     Check(!TurnRifle(pivot, tip, 4, 0, 1) && !TurnRifle(pivot, tip, 1, 0, 0) &&
               !TurnRifle(pivot, pivot, 1, 0, 1) && !TurnRifle(pivot, tip, NAN, 0, 1),

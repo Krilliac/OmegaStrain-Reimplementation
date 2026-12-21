@@ -973,6 +973,7 @@ public:
         bool wrist_local = false;
         std::optional<asset::Float3IR> fore_end;
         std::optional<asset::Float3IR> rifle_tip;
+        float rifle_tip_radius = 0.0F;
         [[nodiscard]] static bool UsesWristSpace(bool standalone_exact_rig,
             const asset::Float3IR& low, const asset::Float3IR& high) noexcept;
         content::WeaponMeshArchetype archetype = content::WeaponMeshArchetype::Unknown;

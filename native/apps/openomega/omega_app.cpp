@@ -17057,6 +17057,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     // lower edge of the weapon during a moving stance.
                                     clearance = {*rifle.rifle_tip, 0.0F, 0.0F,
                                         rt.iso_actor_gpu.rifle_turn, dt_seconds};
+                                    const float tip_height = rt.iso_actor_gpu.hand_grip_transform
+                                        ? TransformPointMat4(rt.iso_actor_gpu.GripFor(true), *rifle.rifle_tip).z
+                                        : height;
                                     float reach = 5.0F;
                                     for (const float side : {0.0F, 0.65F})
                                         for (const float dz : {0.0F, -0.5F})
@@ -17073,7 +17076,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                                 continue;
                                             reach = hit->distance;
                                             const float lateral = (n.x * fy - n.y * fx) / forward_dot;
-                                            const float limit = reach + lateral * side - 0.12F;
+                                            const float limit = support_hand::MuzzleForwardLimit(
+                                                reach, side, height + dz, tip_height, lateral,
+                                                n.z / forward_dot, rifle.rifle_tip_radius * units);
                                             clearance.forward_limit = std::max(0.05F, limit) / units;
                                             clearance.lateral = lateral;
                                         }
@@ -34268,19 +34273,20 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                             static_cast<void>(host_->ReleaseTexture(tex_handle));
                         continue;
                     }
+                    const bool long_gun = wrist_local && slot_ordinal == 0U && max_x >= 1.35F;
+                    const auto muzzle = long_gun
+                        ? support_hand::MeasureMuzzle(raw_pos, max_x) : std::nullopt;
                     presentation.player_weapons[presentation.player_weapon_count++] =
                         UploadedIsoWeaponGpu{
                             .mesh = *uploaded_mesh,
                             .texture = tex_handle,
                             .procedural = false,
                             .wrist_local = wrist_local,
-                            .fore_end = wrist_local && slot_ordinal == 0U && max_x >= 1.35F
+                            .fore_end = long_gun
                                 ? support_hand::ForeEnd(raw_pos, wm.model.mesh.triangle_indices)
                                 : std::nullopt,
-                            .rifle_tip = wrist_local && slot_ordinal == 0U && max_x >= 1.35F
-                                ? std::optional{*std::max_element(raw_pos.begin(), raw_pos.end(),
-                                      [](const auto& a, const auto& b) { return a.x < b.x; })}
-                                : std::nullopt,
+                            .rifle_tip = muzzle ? std::optional{muzzle->center} : std::nullopt,
+                            .rifle_tip_radius = muzzle ? muzzle->radius : 0.0F,
                             .archetype = wm.archetype,
                         };
                 }

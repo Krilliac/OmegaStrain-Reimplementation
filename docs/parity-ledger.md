@@ -356,6 +356,24 @@ the crouched muzzle stays 2.302 units above the foot plane at the curb.
 Fourteen matched views away from contact, including withdrawal and a
 stationary crouch, were byte-identical to the previous build.
 
+In the perpendicular approach the first crouch frame switched the wall
+probe to three units above the feet while the animated muzzle was still
+above 4.48. The collision triangle leaned inward. The old selected vertex
+cleared that plane, but another point on the rim crossed it. Compute a
+center and enclosing radius for the terminal section at upload. Project
+the clearance perpendicular to the wall and allow for its tilt from the
+probe height to the last displayed tip. A sudden change beyond that span
+can still require additional clearance.
+
+The head-on replay sampled ten muzzle vertices at twenty times. The
+minimum gap along the barrel on the first lowering frame went from
+-0.0128 to +0.3328 units. The corresponding forward gap to the wall
+plane went from -0.0040 to +0.0917. The ground check now starts two
+units above the feet to include the raised curb. This recovered all 66
+misses in the baseline and all 70 in the new run. A second camera gave
+identical trace data. A separate curb replay preserved the recorded shot
+and fourteen images away from contact.
+
 This is an inferred presentation adjustment. The barrel may turn away
 from the gameplay shot ray. A single local plane and a capped turn cannot
 guarantee clearance at corners, on steep surfaces or during every blend.
@@ -670,7 +688,8 @@ runs on every available level.
 | 2026-12-20 | Shoulder check | Review caught an incorrect parent for joint 13. The first build fixed the tracer but reproduced the full barrel overlap. | Shared the player hierarchy check and tested the accepted and rejected shoulder paths. Re-review passed. |
 | 2026-12-20 | Crouch near a curb | A second replay placed the lowered barrel by the knee and pavement. Ten barrel rays clear the collision mesh, but the tip is partly obscured in the diagonal view. | Replaced downward pitch with horizontal torso rotation. Verified tip heights relative to the feet and local ground. No general knee collision solver is implied. |
 | 2026-12-20 | Raised rifle trial | Pitching upward cleared the floor but put the stock through the agent’s head. | Rejected after checking gameplay and diagonal views. |
-| 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Open. The curb run passed. Check the first interpolated pose against the wall plane and inspect missed ground probes separately. |
+| 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Resolved on the recorded approach. Rim and tilt handling kept all sampled gaps nonnegative. Probing from above the curb yielded all 200 ground measurements. |
+| 2026-12-20 | Strafe height | Ten matched positions per direction over 1.63 cycles gave a mean head height of 3.959 to the right and 4.317 to the left. Head-to-root height was stable. | Open. The two directions currently use different gait speeds. Verify a matched gait with the mounted skeleton before changing defaults. |
 | 2026-12-20 | Obstruction turn continuity | Review found a direction flip around the centerline, then a snap when the retained turn ended. | Kept the last uploaded side and bounded the return rate. Added sign-crossing and exit tests. Re-review passed. |
 | 2026-12-20 | Close-quarters aim alignment | The rendered barrel turns aside while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |
 | 2026-12-20 | Walking aim | Upper-only clips left legs fixed. Review found a torso could inherit a replaced hip and a missing optional stride could discard the crouched stance. | Added a full parent check, stationary fallback, separate stride clock and regression cases for both review findings. The reviewer rechecked and passed. |

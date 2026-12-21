@@ -79,6 +79,56 @@ struct Bend
     }
 };
 
+struct Muzzle
+{
+    Point center{};
+    float radius = 0.0F;
+};
+
+// Center on the whole rim so vertex order cannot shift the aim point. The
+// radius encloses the terminal section even as the wrist rolls or yaws.
+[[nodiscard]] inline std::optional<Muzzle> MeasureMuzzle(
+    std::span<const Point> points, float forward_end) noexcept
+{
+    if (!std::isfinite(forward_end))
+        return {};
+    constexpr float band = 0.08F;
+    Point lo{}, hi{};
+    bool found = false;
+    for (const auto& p : points)
+    {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            return {};
+        if (p.x < forward_end - band)
+            continue;
+        if (!found)
+            lo = hi = p;
+        found = true;
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    if (!found || hi.x != forward_end)
+        return {};
+    const Point center{forward_end, (lo.y + hi.y) * 0.5F, (lo.z + hi.z) * 0.5F};
+    const float radius = Length(Sub(center, lo));
+    if (!std::isfinite(radius))
+        return {};
+    return Muzzle{center, radius};
+}
+
+// Plane expressed in player axes: forward + lateral*x + vertical*z.
+// Stance input changes before the animation settles. Protect the span
+// between the ray height and the last displayed tip, and maintain the
+// same perpendicular clearance on both square and oblique surfaces.
+[[nodiscard]] inline float MuzzleForwardLimit(float distance, float side,
+    float ray_height, float tip_height, float lateral, float vertical, float radius) noexcept
+{
+    constexpr float minimum_gap = 0.12F;
+    const float height_adjust = std::min(0.0F, (ray_height - tip_height) * vertical);
+    const float padding = std::max(minimum_gap, radius) * std::hypot(1.0F, lateral, vertical);
+    return distance + lateral * side + height_adjust - padding;
+}
+
 struct Clearance
 {
     Point tip{}; // Wrist space
