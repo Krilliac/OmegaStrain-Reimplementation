@@ -16687,6 +16687,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             gameplay::WeaponStanceFromArchetypeId(
                                 static_cast<std::uint8_t>(rt.slot_weapon_archetypes[slot_idx])));
                     };
+                    rt.locked_npc_index.reset();
                     if (rt.mission_world != nullptr)
                     {
                         const std::size_t prev_required_objectives =
@@ -16695,14 +16696,16 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         // The camera supplies a sight point only. Hits still originate
                         // at the player, including when the shoulder can see past cover.
                         std::optional<asset::Float3IR> sight_point;
-                        if (tactical_input.fire_pressed &&
-                            (input_snapshot.IsHeld(kSandboxAimAction) || debug_target_held_) &&
+                        std::optional<asset::Float3IR> camera_eye;
+                        if ((debug_target_held_ ||
+                                (tactical_input.fire_pressed && input_snapshot.IsHeld(kSandboxAimAction))) &&
                             !diagnostic_scene_presentation_->active_pop_camera_index &&
                             !(rt.mp_session && rt.mp_session->IsRunning()))
                         {
                             if (const auto camera = MountedFollowCamera(*diagnostic_scene_presentation_))
                             {
                                 const auto eye = ExtractCameraWorldPosition(*camera);
+                                camera_eye = eye;
                                 const auto& m = camera->world_to_view.row_major;
                                 const asset::Float3IR view_dir{m[8], m[9], m[10]};
                                 const auto wall = rt.mission_world->collision_bvh().Raycast(
@@ -16717,6 +16720,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 rt.aim_forward, toggle_cover_pressed, sight_point,
                                 debug_target_held_ ? MissionSightMode::TargetLock :
                                                      MissionSightMode::Manual);
+                        if (debug_target_held_)
+                            rt.locked_npc_index = rt.mission_world->SelectTargetLock(
+                                rt.session, rt.aim_forward, sight_point, camera_eye);
                         fired_this_step = world_result.player_result.fired;
                         hit_npc_this_step = world_result.hit_npc || world_result.player_hit_enemy;
                         defeated_npc_this_step =
@@ -17216,46 +17222,6 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     {
                         enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Crouch, 0.28F);
                         rt.prev_player_crouching = player_crouching;
-                    }
-                    if (debug_target_held_ && rt.mission_world != nullptr)
-                    {
-                        const auto& npcs = rt.mission_world->npcs();
-                        const bool existing_alive =
-                            rt.locked_npc_index.has_value() &&
-                            *rt.locked_npc_index < npcs.size() &&
-                            npcs[*rt.locked_npc_index].health.alive;
-                        if (!existing_alive)
-                        {
-                            rt.locked_npc_index.reset();
-                            const float px = rt.session.character.position.x;
-                            const float py = rt.session.character.position.y;
-                            const float ax = rt.aim_forward[0U];
-                            const float ay = rt.aim_forward[1U];
-                            float best_score = 1.0e9F;
-                            constexpr float kMaxLockDistSq = 45.0F * 45.0F;
-                            for (std::size_t ni = 0U; ni < npcs.size(); ++ni)
-                            {
-                                if (!npcs[ni].health.alive)
-                                    continue;
-                                const float dx = npcs[ni].character.position.x - px;
-                                const float dy = npcs[ni].character.position.y - py;
-                                const float dist_sq = dx * dx + dy * dy;
-                                if (!(dist_sq <= kMaxLockDistSq))
-                                    continue;
-                                const float fwd_dot = dx * ax + dy * ay;
-                                const float penalty = fwd_dot >= 0.0F ? 0.0F : 10000.0F;
-                                const float score = dist_sq + penalty;
-                                if (score < best_score)
-                                {
-                                    best_score = score;
-                                    rt.locked_npc_index = ni;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        rt.locked_npc_index.reset();
                     }
                     if (rt.iso_actor_bundle.has_value() && rt.iso_actor_gpu.valid() &&
                         host_ != nullptr)

@@ -512,6 +512,36 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Target indicators and cover
+
+In Training the nearest living guard was 44.55 units away and cover
+intersected the line to the guard after 1.67 units. The old indicator
+showed a lock through the wall. Turning away from another guard and
+pressing target again could select that guard behind the player.
+
+The mounted runtime now checks the first reachable guard along the
+assisted shot direction each step while target is held. The indicator
+uses the muzzle, camera convergence when available, weapon range and
+collision checks shared with firing. It also requires a guard within
+45 units in 3D and a clear follow-camera view of the torso when the
+camera supplies a sight point. The check runs after the world advances.
+It does not steer the shot or predict spread, recoil or guard movement.
+
+Three pairs of local Training replays matched on all recorded simulation
+fields except the lock index across 44 samples. Seven wall samples and
+ten turning samples changed selection. Eight pairs changed pixels, all
+within the lock display. The centered sequence of five shots, defeat,
+quickload and reacquisition matched pixel for pixel across 16 samples.
+Walking around the barrier exposed the recovered sixth guard at 21.88
+units. Five hits cleared the lock and moved the objective to the next
+guard. Seven guards remained in the isolated save.
+
+Release passed 17 selected tests and six isolated install checks including
+GPU smoke. After extra coverage for invalid aim, camera obstruction,
+weapon range and read-only selection, the three focused suites passed
+again. These checks cover native behavior only. Console targeting rules
+and full mission completion remain unverified.
+
 ### Keeping patrols on the level
 
 The first floor search starts three units above the authored NPC position.
@@ -1057,6 +1087,9 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Training window | At the opening opposite the sixth guard the muzzle flash appears without a visible weapon. | Open. The close-camera rule suppresses the avatar. Check local shot effects separately from incoming fire. |
+| 2026-12-21 | Distant pursuit | An uncovered Training guard held aim at about 79 units with clear sight and idle weapon timers beyond the 28-unit weapon range. | Open. Check the decision to hold position against the firing range before changing pursuit. |
 | 2026-12-20 | Guard tilt | The bottom cue switched abruptly. The first fade could leave two labels when the camera stopped. | A timed single marker fades through the fixed arrow. The held-camera replay settled at both anchors. |
 | 2026-12-20 | Training patrols | In a fresh native Training run two guards fell below the collision surface while remaining alive. After 1,800 steps guard 5 was at Z -693.63 and guard 6 at -544.45. Both were marked grounded despite negative vertical velocity. | Fixed on three measured levels. A buried-start regression failed before the repair and passed afterward. Verified Training save versions 1 through 3. |
 | 2026-12-20 | Guard waypoint | The distance label obscured the target during a pan. The first fix introduced a 269-pixel change at the left edge and the next placed the diamond over the reticle at steep pitch. | Separated the edge cue from the label and limited the gradual release to lateral movement. The original install folder was occupied, so verification used a fresh directory. |

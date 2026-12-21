@@ -50,6 +50,13 @@ head. Weapon spread and recoil still apply. Holding the target action
 keeps the broader hit area, even when V is held. Hip fire, preset camera
 views and live multiplayer also keep the broader hit area.
 
+Hold target to show red brackets and a health bar on the first guard
+in the assisted line of fire. The guard must be within 45 units and
+within weapon reach. In follow view, cover can block the muzzle or the
+camera's view of the guard. Turn away or release target to clear the
+brackets. They do not steer your aim or guarantee a hit. The orange
+objective diamond can still point to a guard behind cover.
+
 In the sandbox, hold target and move the mouse to look around, or use M to capture mouse look.
 Jump requires grounded follow mode. Sprint and crouch are held actions, and aim
 overrides sprint. Free camera uses E/Q for vertical movement. J/L turn the view

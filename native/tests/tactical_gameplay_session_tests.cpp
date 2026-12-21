@@ -591,6 +591,96 @@ void TestMountedPlayerShotSegments()
     }
 }
 
+void TestMountedTargetLockSelection()
+{
+    using namespace omega::app;
+    using omega::asset::Float3IR;
+    using omega::asset::SpatialMeshIR;
+    constexpr float z = kMissionPlayerStandingMuzzleHeightAboveFeet -
+        kMissionActorTorsoTargetHeightAboveFeet + kMissionPlayerColliderRadius;
+    TacticalGameplaySession session;
+    session.Initialize({0, 0, kMissionPlayerColliderRadius});
+    {
+        TacticalMissionWorld world;
+        SpatialMeshIR wall{};
+        wall.vertices = {{6, 1, 0}, {6, 5, 0}, {6, 5, 8}, {6, 1, 8}};
+        wall.triangles.push_back({{0, 1, 2}});
+        wall.triangles.push_back({{0, 2, 3}});
+        world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&wall, 1));
+        world.AddPatrolNpc({12, 4, z}, {12, 4, z});
+        world.AddPatrolNpc({24, 0, z}, {24, 0, z});
+        const auto selected = world.SelectTargetLock(session, {1, 0, 0});
+        Check(selected && *selected == 1U,
+            "a hidden broad candidate cannot mask a farther hittable guard");
+        Check(!world.SelectTargetLock(session, {1, 0, 0}, std::nullopt, Float3IR{0, 4, 4}) &&
+                  world.SelectTargetLock(session, {1, 0, 0}, std::nullopt, Float3IR{0, -4, 4}) == selected,
+            "the follow camera must also have a clear segment to the guard");
+        auto firing = session;
+        const auto shot = world.StepWorld(firing,
+            TacticalStepInput{.fire_pressed = true, .step_ms = 16U}, {1, 0, 0}, false);
+        Check(selected && *selected == 1U && shot.player_result.fired && shot.hit_npc &&
+                  world.npcs()[0].health.hitpoints == 100.0F &&
+                  world.npcs()[1].health.hitpoints < 100.0F && shot.player_shot &&
+                  std::fabs(shot.player_shot->end.y) < 1e-4F,
+            "the target indicator agrees with the real shot without steering its direction");
+        Check(!world.SelectTargetLock(session, {-1, 0, 0}),
+            "turning away clears a live guard outside the shot direction");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({20, 0, z}, {20, 0, z});
+        const auto initial = world.SelectTargetLock(session, {1, 0, 0});
+        Check(initial && *initial == 0U, "a nearby centered guard is acquired");
+        const auto before = world.CaptureCheckpoint(session);
+        const auto invalid = std::numeric_limits<float>::quiet_NaN();
+        Check(!world.SelectTargetLock(session, {}) &&
+                  !world.SelectTargetLock(session, {invalid, 0, 0}) &&
+                  !world.SelectTargetLock(session, {1, 0, 0}, std::nullopt, Float3IR{invalid, 0, 0}),
+            "invalid aim and camera positions do not produce target indicators");
+        auto short_range = session;
+        short_range.loadout.items[0].spec.effective_range = 10.0F;
+        Check(!world.SelectTargetLock(short_range, {1, 0, 0}),
+            "the weapon must reach the guard's hit region");
+        Check(!world.SelectTargetLock(session, {1, 0, 0}, Float3IR{20, 10, 4}) &&
+                  world.SelectTargetLock(session, {1, 0, 0}, Float3IR{-1, 10, 4}) == initial &&
+                  world.CaptureCheckpoint(session) == before,
+            "sight convergence matches shot direction and does not mutate the mission");
+        auto distant = session;
+        distant.character.position.x = -30.0F;
+        Check(!world.SelectTargetLock(distant, {1, 0, 0}),
+            "a live guard beyond forty-five units loses target lock");
+        Check(world.ApplyRemoteNpcDamage(0U, 100.0F, true) &&
+                  !world.SelectTargetLock(session, {1, 0, 0}),
+            "neutralized guards no longer receive target lock");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({30, 0, 41.6F}, {30, 0, 41.6F});
+        Check(!world.SelectTargetLock(session, {0.6F, 0, 0.8F}),
+            "target-lock range includes elevation rather than planar distance alone");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({12, 2, z}, {12, 2, z});
+        world.AddPatrolNpc({24, 0, z}, {24, 0, z});
+        const auto selected = world.SelectTargetLock(session, {1, 0, 0});
+        Check(selected && *selected == 0U,
+            "target lock reflects the first guard hittable by existing shot tolerance");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({12, 8, z}, {12, 8, z});
+        Check(!world.SelectTargetLock(session, {1, 0, 0}),
+            "an unobstructed side guard outside actual shot tolerance receives no lock");
+    }
+    {
+        TacticalMissionWorld world;
+        world.AddPatrolNpc({0, 20, z}, {0, 20, z});
+        Check(!world.SelectTargetLock(session, {1, 0, 0}),
+            "a guard ninety degrees beside the player is outside target lock");
+    }
+}
+
 void TestMountedSightConvergence()
 {
     using namespace omega::app;
@@ -2334,6 +2424,7 @@ int main()
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestMountedPlayerShotSegments();
+    TestMountedTargetLockSelection();
     TestMountedSightConvergence();
     TestConfigureWeaponSpecsAndCadenceCooldown();
     TestPlayerLegLayer();

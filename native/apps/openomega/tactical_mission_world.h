@@ -1848,6 +1848,44 @@ public:
 
     [[nodiscard]] std::span<const MissionNpcEntry> npcs() const noexcept { return npcs_; }
 
+    // The lock previews an unspread shot. It never steers the weapon, changes
+    // simulation state or keeps a stale index after the line of sight changes.
+    [[nodiscard]] std::optional<std::size_t> SelectTargetLock(
+        const TacticalGameplaySession& session, const std::array<float, 3>& aim_forward,
+        std::optional<asset::Float3IR> sight_point = std::nullopt,
+        std::optional<asset::Float3IR> camera_eye = std::nullopt) const noexcept
+    {
+        constexpr float lock_range = 45.0F;
+        if (!session.active || !session.health.alive || !IsFiniteArray3(aim_forward) ||
+            !IsFiniteFloat3(session.character.position) || npcs_.empty())
+            return std::nullopt;
+        const float length = std::hypot(aim_forward[0], aim_forward[1], aim_forward[2]);
+        if (!std::isfinite(length) || length <= 1.0e-4F)
+            return std::nullopt;
+
+        const auto muzzle = PlayerMuzzle(session);
+        const auto forward = NormalizeDirectionOrDefault(aim_forward);
+        const auto direction = SightDirection(muzzle, forward, sight_point).value_or(forward);
+        float range = lock_range;
+        if (const auto item = gameplay::GetEquippedItem(session.loadout, session.loadout.active_slot);
+            item && std::isfinite(item->spec.effective_range) && item->spec.effective_range > 0.0F)
+            range = std::clamp(item->spec.effective_range, 0.1F, lock_range);
+        const auto hit = TracePlayerShot(muzzle, direction, range, /*manual_aim=*/false).npc;
+        if (!hit.hit || hit.target >= npcs_.size())
+            return std::nullopt;
+        const auto& target = npcs_[hit.target];
+        if (target.distance_squared_to(session.character.position) > lock_range * lock_range)
+            return std::nullopt;
+        if (camera_eye)
+        {
+            auto torso = target.character.position;
+            torso.z += kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
+            if (!IsFiniteFloat3(*camera_eye) || IsSegmentOccludedByBvh(*camera_eye, torso))
+                return std::nullopt;
+        }
+        return hit.target;
+    }
+
     // Use the objective's 3D distance and break ties by spawn order. Preserve
     // that order among retained contacts so clustered markers keep their bearings.
     [[nodiscard]] std::size_t SelectRadarNpcs(
@@ -4056,6 +4094,104 @@ private:
             static_cast<float>(std::clamp(origin.z + entry * direction.z, low, high))};
     }
 
+    [[nodiscard]] asset::Float3IR PlayerMuzzle(
+        const TacticalGameplaySession& session) const noexcept
+    {
+        const float player_feet_z = session.character.position.z - kMissionPlayerColliderRadius;
+        const float muzzle_height =
+            (session.crouching || in_cover_)
+                ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
+                : kMissionPlayerStandingMuzzleHeightAboveFeet;
+        return {
+            .x = session.character.position.x,
+            .y = session.character.position.y,
+            .z = player_feet_z + muzzle_height,
+        };
+    }
+
+    [[nodiscard]] static std::optional<asset::Float3IR> SightDirection(
+        const asset::Float3IR& shot_origin, const asset::Float3IR& aim_dir,
+        std::optional<asset::Float3IR> sight_point) noexcept
+    {
+        if (sight_point)
+        {
+            // A camera collision behind the muzzle must never turn a shot
+            // backwards. Keep the input direction for invalid or near-zero rays.
+            const std::array<float, 3> delta{sight_point->x - shot_origin.x,
+                sight_point->y - shot_origin.y, sight_point->z - shot_origin.z};
+            const float ahead = delta[0] * aim_dir.x + delta[1] * aim_dir.y + delta[2] * aim_dir.z;
+            const float length = std::hypot(delta[0], delta[1], delta[2]);
+            if (std::isfinite(length) && std::isfinite(ahead) && ahead > 0.001F && length > 0.001F)
+            {
+                return asset::Float3IR{delta[0] / length, delta[1] / length, delta[2] / length};
+            }
+        }
+        return std::nullopt;
+    }
+
+    struct PlayerShotTrace
+    {
+        float wall_range;
+        gameplay::HitscanResult npc;
+    };
+
+    [[nodiscard]] PlayerShotTrace TracePlayerShot(const asset::Float3IR& shot_origin,
+        const asset::Float3IR& aim_dir, float max_range, bool manual_aim) const noexcept
+    {
+        const float npc_torso_offset =
+            kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
+
+        float effective_max_range = max_range;
+        if (!bvh_.empty())
+        {
+            if (const auto wall_hit =
+                    bvh_.Raycast(shot_origin, aim_dir, effective_max_range))
+            {
+                effective_max_range = wall_hit->distance;
+            }
+        }
+
+        if (npcs_.empty())
+            return {effective_max_range, {}};
+        std::array<asset::Float3IR, kMaxMissionNpcs> positions{};
+        std::array<bool, kMaxMissionNpcs> alive{};
+        const std::size_t count = std::min(npcs_.size(), kMaxMissionNpcs);
+        for (std::size_t i = 0U; i < count; ++i)
+        {
+            if (!npcs_[i].is_alive())
+                continue;
+            alive[i] = true;
+            if (manual_aim)
+                positions[i] = ManualAimSphereCentre(npcs_[i], shot_origin, aim_dir);
+            else
+            {
+                positions[i] = npcs_[i].character.position;
+                positions[i].z += npc_torso_offset;
+            }
+        }
+
+        const float hit_radius = manual_aim ? kMissionPlayerColliderRadius : kMissionNpcHitRadius;
+        // A hit volume can protrude through a thin wall. Check the
+        // selected centre and retry without it if the level hides it.
+        gameplay::HitscanResult hit{};
+        for (;;)
+        {
+            hit = gameplay::ResolveHitscan(
+                shot_origin,
+                aim_dir,
+                std::span<const asset::Float3IR>(positions.data(), count),
+                std::span<const bool>(alive.data(), count),
+                hit_radius,
+                effective_max_range,
+                {});
+            if (!hit.hit || hit.target >= count ||
+                !IsSegmentOccludedByBvh(shot_origin, positions[hit.target]))
+                break;
+            alive[hit.target] = false;
+        }
+        return {effective_max_range, hit};
+    }
+
     void ResolvePlayerShot(
         const TacticalGameplaySession& session,
         const std::array<float, 3>& aim_forward,
@@ -4087,31 +4223,11 @@ private:
             }
         }
 
-        const float player_feet_z = session.character.position.z - kMissionPlayerColliderRadius;
-        const float muzzle_height =
-            (session.crouching || in_cover_)
-                ? kMissionPlayerCrouchingMuzzleHeightAboveFeet
-                : kMissionPlayerStandingMuzzleHeightAboveFeet;
-        const asset::Float3IR shot_origin{
-            .x = session.character.position.x,
-            .y = session.character.position.y,
-            .z = player_feet_z + muzzle_height,
-        };
-        bool manual_aim = false;
-        if (sight_point)
-        {
-            // A camera collision behind the muzzle must never turn a shot
-            // backwards. Keep the input direction for invalid or near-zero rays.
-            const std::array<float, 3> delta{sight_point->x - shot_origin.x,
-                sight_point->y - shot_origin.y, sight_point->z - shot_origin.z};
-            const float ahead = delta[0] * aim_dir.x + delta[1] * aim_dir.y + delta[2] * aim_dir.z;
-            const float length = std::hypot(delta[0], delta[1], delta[2]);
-            if (std::isfinite(length) && std::isfinite(ahead) && ahead > 0.001F && length > 0.001F)
-            {
-                aim_dir = {delta[0] / length, delta[1] / length, delta[2] / length};
-                manual_aim = sight_mode == MissionSightMode::Manual;
-            }
-        }
+        const auto shot_origin = PlayerMuzzle(session);
+        const auto sight = SightDirection(shot_origin, aim_dir, sight_point);
+        if (sight)
+            aim_dir = *sight;
+        const bool manual_aim = sight && sight_mode == MissionSightMode::Manual;
 
         if (weapon_spread_radians > 0.0F)
         {
@@ -4152,120 +4268,71 @@ private:
             }
         }
 
-        const float npc_torso_offset =
-            kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
-
-        float effective_max_range = weapon_effective_range;
-        if (!bvh_.empty())
+        const auto [wall_range, hit] =
+            TracePlayerShot(shot_origin, aim_dir, weapon_effective_range, manual_aim);
+        float visual_distance = std::clamp(wall_range, 0.0F, 25.4F);
+        if (hit.hit && hit.target < npcs_.size())
         {
-            if (const auto wall_hit =
-                    bvh_.Raycast(shot_origin, aim_dir, effective_max_range))
+            visual_distance = std::min(visual_distance, std::max(hit.distance, 0.0F));
+            MissionNpcEntry& target = npcs_[hit.target];
+            if (!target.defeated && target.health.alive)
             {
-                effective_max_range = wall_hit->distance;
-            }
-        }
+                float applied_damage = weapon_damage;
+                if (target.in_cover && !target.peeking_from_cover &&
+                    target.cover_box_index >= 0 &&
+                    static_cast<std::size_t>(target.cover_box_index) < pop_cover_boxes_.size())
+                {
+                    const PopCoverBox& npc_box =
+                        pop_cover_boxes_[static_cast<std::size_t>(target.cover_box_index)];
+                    const asset::Float3IR impact{
+                        shot_origin.x + aim_dir.x * hit.distance,
+                        shot_origin.y + aim_dir.y * hit.distance,
+                        shot_origin.z + aim_dir.z * hit.distance};
+                    // Manual fire can clear low cover. Apply the same upper
+                    // cap fraction to the crouched body instead of the
+                    // much taller assisted sphere.
+                    const bool hits_cover_box = manual_aim
+                        ? IsSegmentBlockedByPopCoverBox(shot_origin, impact, npc_box,
+                              /*check_height=*/true)
+                        : IsSegmentBlockedByPopCoverBox(
+                              session.character.position, target.character.position, npc_box);
+                    const float npc_torso_offset =
+                        kMissionActorTorsoTargetHeightAboveFeet - kMissionPlayerColliderRadius;
+                    const float hit_radius = manual_aim ? kMissionPlayerColliderRadius : kMissionNpcHitRadius;
+                    const float top_centre = manual_aim
+                        ? target.upper_cap_centre_z()
+                        : target.character.position.z + npc_torso_offset;
+                    const bool is_exposed_head =
+                        !hits_cover_box && impact.z > top_centre + hit_radius * 0.65F;
+                    if (!is_exposed_head)
+                        applied_damage *= kMissionNpcCoverDamageScale;
+                }
 
-        float visual_distance = std::clamp(effective_max_range, 0.0F, 25.4F);
-
-        if (!npcs_.empty())
-        {
-            std::array<asset::Float3IR, kMaxMissionNpcs> positions{};
-            std::array<bool, kMaxMissionNpcs> alive{};
-            const std::size_t count = std::min(npcs_.size(), kMaxMissionNpcs);
-            for (std::size_t i = 0U; i < count; ++i)
-            {
-                if (!npcs_[i].is_alive())
-                    continue;
-                alive[i] = true;
-                if (manual_aim)
-                    positions[i] = ManualAimSphereCentre(npcs_[i], shot_origin, aim_dir);
+                const bool was_alive = target.health.alive;
+                target.health = gameplay::ApplyDamageToHealth(target.health, applied_damage);
+                result.hit_npc = true;
+                result.player_hit_enemy = true;
+                if (shots_hit_ < std::numeric_limits<std::uint32_t>::max())
+                    ++shots_hit_;
+                if (was_alive && !target.health.alive)
+                {
+                    target.defeated = true;
+                    ReleaseNpcCover(target);
+                    result.defeated_npc = true;
+                    result.player_eliminated_enemy = true;
+                    if (npcs_neutralized_ < std::numeric_limits<std::uint32_t>::max())
+                        ++npcs_neutralized_;
+                }
                 else
                 {
-                    positions[i] = npcs_[i].character.position;
-                    positions[i].z += npc_torso_offset;
-                }
-            }
-
-            const float hit_radius = manual_aim ? kMissionPlayerColliderRadius : kMissionNpcHitRadius;
-            // A hit volume can protrude through a thin wall. Check the
-            // selected centre and retry without it if the level hides it.
-            gameplay::HitscanResult hit{};
-            for (;;)
-            {
-                hit = gameplay::ResolveHitscan(
-                    shot_origin,
-                    aim_dir,
-                    std::span<const asset::Float3IR>(positions.data(), count),
-                    std::span<const bool>(alive.data(), count),
-                    hit_radius,
-                    effective_max_range,
-                    {});
-                if (!hit.hit || hit.target >= count ||
-                    !IsSegmentOccludedByBvh(shot_origin, positions[hit.target]))
-                    break;
-                alive[hit.target] = false;
-            }
-
-            if (hit.hit && hit.target < count)
-            {
-                visual_distance = std::min(visual_distance, std::max(hit.distance, 0.0F));
-                MissionNpcEntry& target = npcs_[hit.target];
-                if (!target.defeated && target.health.alive)
-                {
-                    float applied_damage = weapon_damage;
-                    if (target.in_cover && !target.peeking_from_cover &&
-                        target.cover_box_index >= 0 &&
-                        static_cast<std::size_t>(target.cover_box_index) < pop_cover_boxes_.size())
+                    if (target.in_cover && target.peeking_from_cover)
                     {
-                        const PopCoverBox& npc_box =
-                            pop_cover_boxes_[static_cast<std::size_t>(target.cover_box_index)];
-                        const asset::Float3IR impact{
-                            shot_origin.x + aim_dir.x * hit.distance,
-                            shot_origin.y + aim_dir.y * hit.distance,
-                            shot_origin.z + aim_dir.z * hit.distance};
-                        // Manual fire can clear low cover. Apply the same upper
-                        // cap fraction to the crouched body instead of the
-                        // much taller assisted sphere.
-                        const bool hits_cover_box = manual_aim
-                            ? IsSegmentBlockedByPopCoverBox(shot_origin, impact, npc_box,
-                                  /*check_height=*/true)
-                            : IsSegmentBlockedByPopCoverBox(
-                                  session.character.position, target.character.position, npc_box);
-                        const float top_centre = manual_aim
-                            ? target.upper_cap_centre_z()
-                            : target.character.position.z + npc_torso_offset;
-                        const bool is_exposed_head =
-                            !hits_cover_box && impact.z > top_centre + hit_radius * 0.65F;
-                        if (!is_exposed_head)
-                            applied_damage *= kMissionNpcCoverDamageScale;
+                        target.peeking_from_cover = false;
+                        target.cover_cycle_seconds = 0.0F;
+                        target.burst_shots_remaining = 0U;
+                        result.npc_suppressed = true;
                     }
-
-                    const bool was_alive = target.health.alive;
-                    target.health = gameplay::ApplyDamageToHealth(target.health, applied_damage);
-                    result.hit_npc = true;
-                    result.player_hit_enemy = true;
-                    if (shots_hit_ < std::numeric_limits<std::uint32_t>::max())
-                        ++shots_hit_;
-                    if (was_alive && !target.health.alive)
-                    {
-                        target.defeated = true;
-                        ReleaseNpcCover(target);
-                        result.defeated_npc = true;
-                        result.player_eliminated_enemy = true;
-                        if (npcs_neutralized_ < std::numeric_limits<std::uint32_t>::max())
-                            ++npcs_neutralized_;
-                    }
-                    else
-                    {
-                        if (target.in_cover && target.peeking_from_cover)
-                        {
-                            target.peeking_from_cover = false;
-                            target.cover_cycle_seconds = 0.0F;
-                            target.burst_shots_remaining = 0U;
-                            result.npc_suppressed = true;
-                        }
-                        AlertNpcToPosition(target, session.character.position, result);
-                    }
+                    AlertNpcToPosition(target, session.character.position, result);
                 }
             }
         }
