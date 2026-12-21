@@ -525,8 +525,32 @@ TORONTO1 with the same agent name. This checks PC slot continuity, not
 a campaign profile write. The slot does not confirm an owner.
 
 Standalone debriefs now identify the offline agent, omit campaign totals
-and give medal names separate lines. The 19 selected Release tests and
-six installation checks ran before the final disc-composer correction.
+and give medal names separate lines. A subsequent Release build included
+the final disc composer and both damage displays. All 19 selected tests
+and six installation checks passed, including the GPU smoke test. The
+install-tree run did not validate an archive checksum. All 18 mounted
+checkpoint replays matched and the UI check counted 17 of 17 screens.
+
+### Damage display and save continuity
+
+The damage counter adds armor and health lost, including points lost
+before a refill. Both debrief presentations show cumulative points.
+Enhanced and the fallback panel explain the units in place of a bar
+that implied the player had 100 minus damage points remaining.
+
+A completed Training save showed 88 PTS in Enhanced and VanillaDisc.
+Matched 1280 by 896 captures changed only in the damage card or line.
+Next Mission opened TORONTO1. A separate process loaded its offline
+quicksave and moved toward Breach. The stage remained active and the
+distance decreased from 124.72 to 118.52 world units.
+
+The Training completion confirms the debrief path. The extraction
+route still needs a collision check. In one stationary replay near
+the stairs the player stayed grounded but descended from 53.271 to
+50.899 over 1.744 seconds. The local collision query returned no
+triangles and a 70-unit downward ray found no floor. The session
+fallback retained vertical velocity while marking the player grounded.
+This run does not establish a supported walkway to extraction.
 
 ### Spacing between guards in the lower yard
 
@@ -1225,8 +1249,11 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Debrief damage | One Training slot showed 88 HP in Enhanced and 88% in VanillaDisc. The first local comparison used the wrong next-mission frame index. | Corrected both labels and checked the 128-point case. Regenerated the comparison with the captured frame and verified all seven views. |
+| 2026-12-21 | Release rebuild | Missing Ninja dependency records triggered recompilation. LNK1104 reported the content service object missing during the first library link. | Built the library serially after the object finished, then linked the remaining targets with two jobs. The dependency audit found 1,117 object records and zero foreign dependencies. The original record loss remains unexplained. |
+| 2026-12-21 | Training stairs | Empty local collision results coincided with a grounded agent descending at 1.36 units per second while idle. | Open. Verify floor coverage and the extraction route before changing the fallback for sparse collision data. |
 | 2026-12-21 | Offline debrief | The time was presented as a new campaign record and medals overlapped. Review found the Vanilla compositor still supplied a fallback time. | Corrected both presentations. The mounted slot was reopened in a separate process. |
-| 2026-12-21 | Extraction verification | The walk-only search stopped at the stairs. The old probe rejected a completed mission’s frozen timer. A redundant 626-step rebuild was stopped. MSVC initially treated an object as source. | Used normal jumps, checked the frozen timer on reload and passed the renderer object directly to the linker. Full relink of the last Vanilla change remains pending. |
+| 2026-12-21 | Extraction verification | The walk-only search stopped at the stairs. The old probe rejected a completed mission’s frozen timer. A redundant 626-step rebuild was stopped. MSVC initially treated an object as source. | Used normal jumps, checked the frozen timer on reload and passed the renderer object directly to the linker. The subsequent Release rebuild verified the final Vanilla change. |
 | 2026-12-21 | Yard overlap | Stationary overlap failed on a floor and in the empty diagnostic scene. The first correction moved a middle guard into a previously clear neighbour. | Resolved. A final swept contact check fixed the three-guard regression. Wall, ledge, long-step, separate-deck, defeated-guard and checkpoint tests also passed. |
 | 2026-12-21 | Shoulder occlusion | The player can obscure the projected guard in the narrow yard. Lock brackets appear over the player’s shoulder. | Open. Compare the guard projection with the visible local player mesh while preserving the aiming direction. |
 | 2026-12-21 | Shared guard model | The idle two-guard probe did not trigger moving aim. The second guard remained about 80 units away. | Resolved with one alerting shot. Two same-model guards used distinct walking and stationary aim slots on consecutive frames. |

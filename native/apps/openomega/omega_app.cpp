@@ -36187,9 +36187,9 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
                     std::array<char, 64U> line_npc{};
                     std::snprintf(line_npc.data(), line_npc.size(), "HOSTILES NEUTRALIZED: %u / %u",
                         summary.npcs_neutralized, summary.total_npcs);
-                    std::array<char, 64U> line_dmg{};
-                    std::snprintf(line_dmg.data(), line_dmg.size(), "DAMAGE TAKEN: %u%%",
-                        summary.damage_taken);
+                    ipca_ui::StackText line_dmg;
+                    line_dmg.Append("DAMAGE TAKEN: ");
+                    pc_debrief_detail::AppendDamagePoints(line_dmg, summary.damage_taken);
                     std::array<char, 64U> line_rank{};
                     std::snprintf(line_rank.data(), line_rank.size(), "RATING: %c (%u / 100)",
                         rating.rank_letter, rating.score);
@@ -36197,7 +36197,7 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
                         line_loc,
                         line_acc.data(),
                         line_npc.data(),
-                        line_dmg.data(),
+                        line_dmg.View(),
                         line_rank.data(),
                     };
                     const std::string_view missed_txt =

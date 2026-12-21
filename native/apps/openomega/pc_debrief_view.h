@@ -266,6 +266,13 @@ struct DebriefRating
     return DebriefRating{'C', total_score, accuracy_pct, "MISSION LOGGED"};
 }
 
+// Cumulative armor and health lost, including damage before a refill.
+inline void AppendDamagePoints(ipca_ui::StackText& out, const std::uint32_t points) noexcept
+{
+    out.AppendU32(points);
+    out.Append(" PTS");
+}
+
 inline void AppendDurationMs(ipca_ui::StackText& out, const std::uint32_t ms) noexcept
 {
     const std::uint32_t total_sec = ms / 1000U;
@@ -725,17 +732,8 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
             draw_bar_row(204.0F, "HOSTILES NEUTRALIZED", npc_val.View(), npc_frac, ps2_white, ps2_ice);
 
             StackText dmg_val;
-            dmg_val.AppendU32(data.damage_taken);
-            dmg_val.Append(" HP");
+            AppendDamagePoints(dmg_val, data.damage_taken);
             const bool untouched = data.damage_taken == 0U;
-            const float integrity_frac =
-                1.0F - static_cast<float>(std::min(data.damage_taken, 100U)) / 100.0F;
-            const Rgba8 dmg_col = untouched
-                ? ps2_green
-                : (data.damage_taken <= 40U ? ps2_armor : ps2_life);
-            draw_bar_row(238.0F, "DAMAGE TAKEN", dmg_val.View(), integrity_frac,
-                untouched ? ps2_green : ps2_white, dmg_col);
-
             const auto draw_kv_row = [&](const float ry, const std::string_view label,
                                          const std::string_view val, const Rgba8 val_col) noexcept {
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, label, kLx + 4.0F, ry, 8.5F,
@@ -744,6 +742,11 @@ inline void DrawPs2VanillaDebrief(const ipca_ui::Rgba8Surface s,
                 DrawVanillaBitmapTextRgba8(s, data.vanilla_font, val, kLr - vw, ry, 8.6F,
                     val_col, true, {0U, 0U, 0U, 0U}, 166.0F);
             };
+
+            draw_kv_row(238.0F, "DAMAGE TAKEN", dmg_val.View(),
+                untouched ? ps2_green : (data.damage_taken <= 40U ? ps2_armor : ps2_life));
+            DrawVanillaBitmapTextRgba8(s, data.vanilla_font, "ARMOR + HEALTH", kLx + 4.0F,
+                252.0F, 7.5F, ps2_muted, true, {0U, 0U, 0U, 0U}, kLr - kLx);
 
             StackText best_str;
             if (!data.offline_callsign.empty())
@@ -1330,16 +1333,12 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
             accent, 0.15F, false, {0U, 0U, 0U, 0U}, 166.0F);
 
         StackText dmg_val;
-        dmg_val.AppendU32(data.damage_taken);
-        dmg_val.Append(" HP");
+        pc_debrief_detail::AppendDamagePoints(dmg_val, data.damage_taken);
         DrawIpcaTextRgba8(s, dmg_val.View(), cx + 12.0F, cy + 27.0F, 16.0F,
             untouched ? p.green_ok : ui_ink, 0.12F, true, {0U, 0U, 0U, 0U}, 166.0F);
 
-        // Integrity remaining gauge (full green when 0 damage taken).
-        const float integrity_frac =
-            1.0F - static_cast<float>(std::min(data.damage_taken, 100U)) / 100.0F;
-        DrawAngledParallelogramBarAa(s, cx + 12.0F, cy + 54.0F, 156.0F, 9.0F, 6.0F, integrity_frac,
-            accent, bar_track, WithAlpha(accent, 195U));
+        DrawIpcaTextRgba8(s, "ARMOR + HEALTH", cx + 12.0F, cy + 54.0F, 8.5F,
+            ui_accent, 0.12F, false, {0U, 0U, 0U, 0U}, 166.0F);
 
         const std::string_view dmg_note = untouched
             ? "UNTOUCHED // GHOST"

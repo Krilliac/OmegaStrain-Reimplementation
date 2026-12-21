@@ -879,6 +879,11 @@ void TestVanillaFntRendererStylesAndPage4UiStyle() {
   debrief.damage_taken = 0U;
   debrief.has_next_mission = true;
 
+  {
+    omega::app::ipca_ui::StackText damage;
+    omega::app::pc_debrief_detail::AppendDamagePoints(damage, 128U);
+    Check(damage.View() == "128 PTS", "Debrief reports cumulative damage above 100 in points");
+  }
   const auto deb_custom = render_debrief(debrief);
   PcDebriefSummary deb_van_unmounted = debrief;
   deb_van_unmounted.vanilla_style = true;
