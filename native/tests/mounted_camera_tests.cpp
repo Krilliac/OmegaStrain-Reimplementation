@@ -280,6 +280,42 @@ void VisualFollowArm()
         "a narrow post across only the focus point leaves the camera in place");
 }
 
+void OppositeShoulderClearance()
+{
+    using omega::app::TryOppositeShoulder;
+    using omega::gameplay::BuildSpatialBvh;
+    using omega::gameplay::CollisionTriangle;
+    constexpr Float3IR body{0, 0, 0}, shoulder{-0.92F, -0.69F, 2.6F};
+    constexpr Float3IR head{0, 0, 3.5F}, eye{-1.4F, -0.05F, 3.1F};
+    constexpr Float3IR side{1, 0, 0};
+    const CollisionTriangle wall{{-1.8F, -20, -10}, {-1.8F, 20, -10}, {-1.8F, 0, 20}};
+    const CollisionTriangle rear{{-10, 2, -10}, {10, 2, -10}, {0, 2, 20}};
+    const auto corner = BuildSpatialBvh(std::array{wall});
+    const auto closed = BuildSpatialBvh(std::array{wall, rear});
+    Check(corner && closed, "build side and rear camera obstructions");
+    if (!corner || !closed)
+        return;
+    const auto candidate = [&](const auto& geometry, Float3IR normal,
+                               const MountedCameraGeometry* visual = nullptr) {
+        return TryOppositeShoulder(geometry, visual, body, shoulder, head, eye,
+            normal, 0.6F, -0.8F, 0.5F);
+    };
+    const auto open = candidate(*corner, side);
+    Check(open && open->x > -1.25F && open->z > shoulder.z &&
+            std::fabs(-0.6F * open->x + 0.8F * open->y - 3.6F) < 0.001F &&
+            candidate(*corner, side) == open,
+        "downward view stays behind the player with side-wall clearance");
+    Check(!candidate(*closed, side) && !candidate(*corner, {0, 0, -1}) &&
+            !candidate(*corner, {0.6F, -0.8F, 0}),
+        "rear obstruction, ceiling and head-on clamp preserve the close view");
+    const std::array<std::uint8_t, 4> pixel{255, 255, 255, 255};
+    const std::array<Surface, 1> surfaces{{{{1U, 1U, pixel}}}};
+    const Batch face{{rear.a, rear.b, rear.c}, {{0, 0}, {0, 0}, {0, 0}}, {0, 1, 2}};
+    const auto visual = MountedCameraGeometry::Build(std::array{face}, surfaces, 1U);
+    Check(!visual.empty() && !candidate(*corner, side, &visual),
+        "render-only obstacles also veto an opposite shoulder");
+}
+
 void GeometryOwnsSources()
 {
     MountedCameraGeometry geometry;
@@ -342,6 +378,7 @@ int main()
     GeometryCoverageAndDistance();
     GeometryInvalidInputsAndBounds();
     VisualFollowArm();
+    OppositeShoulderClearance();
     GeometryOwnsSources();
     VisualRange();
     if (failures != 0)

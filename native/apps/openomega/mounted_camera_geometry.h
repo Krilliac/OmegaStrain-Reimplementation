@@ -212,4 +212,47 @@ public:
         return candidate;
     }
 };
+
+// When a side wall forces the right shoulder view inside the actor, try
+// a compact view from the open side. The original eye remains the fallback.
+[[nodiscard]] inline std::optional<asset::Float3IR> TryOppositeShoulder(
+    const gameplay::SpatialBvh& collision, const MountedCameraGeometry* visual,
+    const asset::Float3IR body, const asset::Float3IR shoulder, const asset::Float3IR head,
+    const asset::Float3IR current_eye, const asset::Float3IR wall_normal,
+    const float forward_x, const float forward_y, const float rise_per_unit) noexcept
+{
+    using Point = asset::Float3IR;
+    const float side_dot = forward_y * wall_normal.x - forward_x * wall_normal.y;
+    if (collision.empty() || !(side_dot < -0.5F) || std::fabs(wall_normal.z) > 0.2F ||
+        !std::isfinite(rise_per_unit))
+        return std::nullopt;
+
+    // Retain a true rearward component even when crossing the shoulder.
+    // Never use the lateral offset to satisfy the close-camera cutoff.
+    constexpr float back = 3.6F;
+    constexpr float left = 1.85F;
+    const Point candidate{
+        body.x - forward_x * back - forward_y * left,
+        body.y - forward_y * back + forward_x * left,
+        shoulder.z + rise_per_unit * back};
+    const auto blocked = [&](Point from, Point to) noexcept {
+        const Point delta{to.x - from.x, to.y - from.y, to.z - from.z};
+        const float length = std::hypot(delta.x, delta.y, delta.z);
+        return !std::isfinite(length) || collision.Raycast(from, delta, length) ||
+            (visual && visual->Distance(from, to));
+    };
+    // Test both physical and render-only obstacles, including the segment
+    // across the corner and clearance around the eye at the near plane.
+    if (blocked(shoulder, candidate) || blocked(current_eye, candidate) ||
+        blocked(body, candidate) || blocked(head, candidate))
+        return std::nullopt;
+    constexpr float margin = 0.55F;
+    for (const Point offset : {Point{margin, 0, 0}, Point{-margin, 0, 0},
+             Point{0, margin, 0}, Point{0, -margin, 0}, Point{0, 0, margin}, Point{0, 0, -margin}})
+    {
+        if (blocked(candidate, {candidate.x + offset.x, candidate.y + offset.y, candidate.z + offset.z}))
+            return std::nullopt;
+    }
+    return candidate;
+}
 } // namespace omega::app

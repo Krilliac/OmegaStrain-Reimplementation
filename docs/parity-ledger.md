@@ -788,6 +788,28 @@ weapon range and read-only selection, the three focused suites passed
 again. These checks cover native behavior only. Console targeting rules
 and full mission completion remain unverified.
 
+### Stairway camera clearance
+
+At a lower mall landing a side wall reduced the shoulder-to-eye arm
+to 1.11 units. The player was correctly suppressed at that distance
+but stayed hidden through most of a turn. Free look now tries a compact
+view 3.6 units behind and 1.85 units to the left of the player when
+a side wall would otherwise hide the actor. The alternate view must
+clear both physics and visual geometry. Aiming, the pre-shot sight
+calculation, cover peeking and spawn evaluation retain their old paths.
+
+At the same ten input samples on the landing, projected player visibility
+rose from one to nine. The fully blocked and open control angles were
+unchanged. This is a hard switch and can still be noticeable near the
+cutoff. No claim of matching original camera timing is made.
+
+The dark opening beside the mall storefront is separate. Disabling alpha
+cutout, disabling foreground fading and submitting all environment batches
+did not cover the sampled region. With the sky removed, the clear color
+was visible. Correcting the diagnostic's horizontal projection for the
+mounted view confirmed rays through that region missed both geometry
+indices. The cause is unresolved.
+
 ### Short patrols and lower floors
 
 In Carthage, five guards on eight-unit routes each reversed direction
@@ -1361,6 +1383,8 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Stairway view | The player vanished against a diagonal side wall. Free RAM below 2 GB stopped the first final build attempt. | Verified a clear opposite shoulder and retained suppression at the blocked angle. Resumed serially after memory recovered. |
+| 2026-12-21 | Storefront | A dark gap persisted in the lower mall. Initial sample rays used the wrong horizontal orientation. | Open. Corrected the diagnostic and checked the full batch list, clipping, sky and alpha controls. |
 | 2026-12-21 | Patrol turns | Guards reversed on every step. A diagnostic reused a local variable name and the first test observer was in sight range. | Renamed the local and moved the observer out of range. Ten failing assertions passed after the movement correction. Confirmed the result in the mounted mall. |
 | 2026-12-21 | Patrol verification | The lower route search used a height limit that excluded the mall. The first install folder already existed. | Expanded the diagnostic range, replayed both flights on foot and ran the six installation checks in a fresh folder. |
 | 2026-12-21 | Guard range | A guard upstairs appeared only 6 m away. The first build treated the numeric roster ID as optional. | Corrected the ID check. Rebuilt the app and verified projected range, high contrast and unchanged controls. |

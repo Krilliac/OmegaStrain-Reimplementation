@@ -1277,7 +1277,7 @@ private:
     [[nodiscard]] runtime::RenderSceneAtmosphere CurrentRenderAtmosphere() const noexcept;
     struct DiagnosticScenePresentation;
     [[nodiscard]] static std::optional<asset::SceneCameraIR> MountedFollowCamera(
-        const DiagnosticScenePresentation& scene) noexcept;
+        const DiagnosticScenePresentation& scene, bool for_sight = false) noexcept;
     [[nodiscard]] bool CycleNonSandboxPopCameraPreset() noexcept;
     [[nodiscard]] std::expected<void, std::string> ApplyTexturedLevelSceneCamera(
         const asset::SceneCameraIR& updated_camera);

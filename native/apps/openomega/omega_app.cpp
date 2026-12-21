@@ -3364,7 +3364,8 @@ struct NonSandboxShoulderPivot final
         content::WeaponMeshArchetype::Unknown,
     const float stance_height_offset = 0.0F,
     const float cover_peek_shoulder_blend = 0.0F,
-    const gameplay::RecoilKickState recoil_kick = {}) noexcept
+    const gameplay::RecoilKickState recoil_kick = {},
+    const bool allow_opposite_shoulder = false) noexcept
 {
     if (!std::isfinite(player_position.x) || !std::isfinite(player_position.y) ||
         !std::isfinite(player_position.z) || !std::isfinite(aspect_ratio) ||
@@ -3418,6 +3419,7 @@ struct NonSandboxShoulderPivot final
         .y = shoulder.position.y - fy * back_dist,
         .z = feet_z + eye_height,
     };
+    asset::Float3IR arm_normal{};
     if (collision_bvh != nullptr && !collision_bvh->empty())
     {
         const asset::Float3IR arm_ray{
@@ -3432,6 +3434,7 @@ struct NonSandboxShoulderPivot final
             if (const auto hit = collision_bvh->Raycast(shoulder.position, arm_ray, arm_dist);
                 hit.has_value() && std::isfinite(hit->distance) && hit->distance < arm_dist)
             {
+                arm_normal = hit->normal;
                 const float wall_cap = std::max(0.55F, hit->distance - 0.30F);
                 const float clamped_dist = std::min(
                     arm_dist, std::min(wall_cap, std::max(2.0F, hit->distance - 0.85F)));
@@ -3555,6 +3558,16 @@ struct NonSandboxShoulderPivot final
     }
 
     const float eye_duck = std::max(0.0F, pre_duck_eye_z - eye.z);
+    // Keep aiming, peeking and the ordinary right-shoulder camera unchanged.
+    if (allow_opposite_shoulder && !aiming && blend < 0.01F && safe_peek < 0.01F && collision_bvh &&
+        std::hypot(eye.x - shoulder.position.x, eye.y - shoulder.position.y) <
+            MinimumVisibleFollowArm(shoulder.clamped_right_offset))
+    {
+        const float slope = (feet_z + eye_height - shoulder.position.z) / back_dist;
+        if (const auto alternate = TryOppositeShoulder(*collision_bvh, camera_geometry,
+                player_position, shoulder.position, head_pos, eye, arm_normal, fx, fy, slope))
+            eye = *alternate;
+    }
     const float target_height =
         std::max(2.6F, base_target_height - eye_duck * 0.45F) +
         kTargetAhead * std::tan(pitch);
@@ -16702,7 +16715,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             !diagnostic_scene_presentation_->active_pop_camera_index &&
                             !(rt.mp_session && rt.mp_session->IsRunning()))
                         {
-                            if (const auto camera = MountedFollowCamera(*diagnostic_scene_presentation_))
+                            // The previous tick may still be in free look when aim starts.
+                            if (const auto camera = MountedFollowCamera(
+                                    *diagnostic_scene_presentation_, /*for_sight=*/true))
                             {
                                 const auto eye = ExtractCameraWorldPosition(*camera);
                                 camera_eye = eye;
@@ -20822,7 +20837,7 @@ runtime::RenderClearColorRgba8 OmegaApp::CurrentRenderClearColor() const noexcep
 }
 
 std::optional<asset::SceneCameraIR> OmegaApp::MountedFollowCamera(
-    const DiagnosticScenePresentation& scene) noexcept
+    const DiagnosticScenePresentation& scene, const bool for_sight) noexcept
 {
     const auto* rt = scene.tactical_runtime.get();
     if (!rt || !rt->mission_world ||
@@ -20833,7 +20848,8 @@ std::optional<asset::SceneCameraIR> OmegaApp::MountedFollowCamera(
         rt->session.character.position, rt->aim_forward, rt->player_aiming,
         scene.level_scene_bounds, kLevelSceneAspectRatio, &rt->mission_world->collision_bvh(),
         &scene.camera_geometry, rt->aim_camera_blend, rt->slot_weapon_archetypes[slot],
-        rt->camera_stance_height_offset, rt->cover_peek_shoulder_blend, rt->recoil_kick_state);
+        rt->camera_stance_height_offset, rt->cover_peek_shoulder_blend, rt->recoil_kick_state,
+        /*allow_opposite_shoulder=*/!for_sight);
 }
 
 std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
