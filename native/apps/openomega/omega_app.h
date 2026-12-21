@@ -941,6 +941,12 @@ public:
         runtime::RenderMeshBlendMode blend_mode = runtime::RenderMeshBlendMode::OpaqueCutout;
     };
 
+    struct ActorUpperBounds final
+    {
+        asset::Float3IR minimum{};
+        asset::Float3IR maximum{};
+    };
+
     struct UploadedIsoActorGpu final
     {
         std::vector<UploadedIsoActorPart> parts{};
@@ -949,6 +955,7 @@ public:
         std::optional<asset::Matrix4x4IR> hand_grip_transform{};
         // Menu edits can change the selected variant before replacing live geometry.
         std::optional<std::uint32_t> player_variant;
+        ActorUpperBounds upper_body_bounds{};
         bool active_clip_is_crouch = false;
         float hand_unit_scale = 1.0F;
 
@@ -1797,6 +1804,8 @@ private:
         bool textured_level_scene = false;
         std::vector<runtime::RenderTextureHandle> level_texture_handles{};
         LevelSceneBounds level_scene_bounds{};
+        // Present only when the current draw list includes the local player.
+        std::optional<asset::Matrix4x4IR> local_player_clip;
         simulation::Position3 level_scene_last_locomotion{};
         std::uint32_t textured_draw_count = 0U;
         std::uint32_t level_mip_texture_count = 0U;

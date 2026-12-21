@@ -723,6 +723,52 @@ void TestEnhancedTacticalHudSubRectsAndStates()
               PixelAtU8(proj_bottom_frame, kW, 604U, 332U) == PixelAtU8(idle_frame, kW, 604U, 332U),
         "bottom-right off-screen objective clamps to y=304 without overlapping lower HUD rings");
 
+    // The bottom center limit is for the diamond, not its distance label.
+    // Keep every radar contact and weapon pixel intact, including in high contrast.
+    for (const bool hc : {false, true})
+    {
+        auto lower = data;
+        lower.in_cover = true;
+        lower.high_contrast = hc;
+        lower.objective_distance_meters = 9999U;
+        std::vector<std::uint8_t> fixed(kBytes);
+        RasterizeEnhancedHudPanelRgba8(fixed, kW, kH, lower, TestGlyph);
+        lower.has_projected_objective = true;
+        lower.projected_objective_clamped = true;
+        lower.projected_objective_y = 304.0F;
+        for (const auto x : {74U, 91U, 120U, 576U, 604U})
+        {
+            lower.projected_objective_x = static_cast<float>(x);
+            std::vector<std::uint8_t> frame(kBytes);
+            RasterizeEnhancedHudPanelRgba8(frame, kW, kH, lower, TestGlyph);
+            const auto center = PixelAtU8(frame, kW, x, 304U);
+            Check(center[0] > 200U && center[3] > 200U &&
+                      PixelAtU8(frame, kW, x, 286U)[3] > 150U,
+                "Lower diamond stays on its bearing with the distance above");
+            constexpr std::size_t start = 316U * kW * 4U;
+            Check(std::equal(frame.begin() + start, frame.end(), fixed.begin() + start),
+                "Lower waypoint leaves radar, cover badge and weapon cluster unchanged");
+        }
+    }
+
+    using enhanced_tactical_hud_detail::WaypointYAbovePlayer;
+    const auto over_head = [](const float x, const float y) {
+        return WaypointYAbovePlayer(x, y, 184.0F, 151.0F, 254.0F, 249.0F);
+    };
+    Check(over_head(245.0F, 209.0F) == 120.0F &&
+              over_head(245.0F, 126.0F) == 120.0F,
+        "An overlapping head clears both the diamond and a label-only collision");
+    Check(over_head(245.0F, 106.0F) == 106.0F &&
+              over_head(312.0F, 209.0F) == 209.0F &&
+              over_head(245.0F, 304.0F) == 304.0F,
+        "Unobstructed projections keep their original height");
+    Check(over_head(286.0F, 209.0F) > over_head(280.0F, 209.0F) &&
+              over_head(286.0F, 209.0F) < over_head(296.0F, 209.0F),
+        "Panning past the shoulder gradually releases the vertical offset");
+    Check(WaypointYAbovePlayer(245, 100, 180, 70, 260, 145) == 62.0F &&
+              WaypointYAbovePlayer(245, 100, 0, 0, 0, 0) == 100.0F,
+        "Displacement respects the banner and skips empty bounds");
+
     // Non-finite projected coordinates fail soft without mutating idle clear zones.
     EnhancedTacticalHudData proj_nan = data;
     proj_nan.has_projected_objective = true;

@@ -4119,6 +4119,7 @@ struct EvaluatedIsoActorBundleMesh
     std::vector<EvaluatedIsoActorPartMesh> parts;
     std::uint32_t total_triangles = 0U;
     asset::Float3IR sample_vertex{};
+    OmegaApp::ActorUpperBounds upper_body_bounds{};
     std::optional<asset::Matrix4x4IR> hand_grip_transform{};
     float hand_unit_scale = 1.0F;
 };
@@ -4722,6 +4723,11 @@ struct EvaluatedIsoActorBundleMesh
                 ? bind_max_extent
                 : anim_max_extent;
         const float norm_scale = (max_extent > 1.0e-4F) ? (target_height / max_extent) : 1.0F;
+        // Keep the head and shoulder band of this pose, including crouches.
+        // Accumulate it in the existing normalization pass without storing vertices.
+        const float shoulder_z = 0.76F * extent_z * norm_scale;
+        OmegaApp::ActorUpperBounds upper{};
+        bool have_upper = false;
         for (asset::Float3IR& p : skinned_positions)
         {
             p.x = (p.x - cx) * norm_scale;
@@ -4729,6 +4735,20 @@ struct EvaluatedIsoActorBundleMesh
             p.z = (p.z - min_z) * norm_scale;
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
                 return std::nullopt;
+            if (p.z >= shoulder_z)
+            {
+                if (!have_upper)
+                {
+                    upper = {p, p};
+                    have_upper = true;
+                }
+                upper.minimum.x = std::min(upper.minimum.x, p.x);
+                upper.minimum.y = std::min(upper.minimum.y, p.y);
+                upper.minimum.z = std::min(upper.minimum.z, p.z);
+                upper.maximum.x = std::max(upper.maximum.x, p.x);
+                upper.maximum.y = std::max(upper.maximum.y, p.y);
+                upper.maximum.z = std::max(upper.maximum.z, p.z);
+            }
         }
 
         // Normalize the right-hand grip transform into the same post-skinning actor space
@@ -4864,6 +4884,7 @@ struct EvaluatedIsoActorBundleMesh
         }
 
         EvaluatedIsoActorBundleMesh result{};
+        result.upper_body_bounds = upper;
         result.sample_vertex = skinned_positions[std::min(
             kSandboxSkinnedSampleVertexIndex, skinned_positions.size() - 1U)];
         result.hand_grip_transform = normalized_hand_grip;
@@ -5069,6 +5090,7 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
         gpu.hand_unit_scale = evaluated->hand_unit_scale;
+        gpu.upper_body_bounds = evaluated->upper_body_bounds;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         if (out_sample != nullptr)
@@ -5367,6 +5389,7 @@ struct HeldWeaponDrawBinding final
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
         gpu.hand_unit_scale = evaluated->hand_unit_scale;
+        gpu.upper_body_bounds = evaluated->upper_body_bounds;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         committed = true;
@@ -5760,6 +5783,40 @@ struct HeldWeaponDrawBinding final
     out_y = std::min<std::uint32_t>(
         static_cast<std::uint32_t>(sy + 0.5F), kEnhancedHudHeight - 1U);
     return true;
+}
+
+// Use the actual submitted actor transform, including the mounted Z-up bridge.
+[[nodiscard]] float ClearPlayerFromWaypoint(const asset::Matrix4x4IR& clip,
+    const OmegaApp::ActorUpperBounds& upper, const float x, const float y) noexcept
+{
+    const auto& m = clip.row_major;
+    float left = static_cast<float>(kEnhancedHudWidth);
+    float right = 0.0F;
+    float top = static_cast<float>(kEnhancedHudHeight);
+    float bottom = 0.0F;
+    for (const float px : {upper.minimum.x, upper.maximum.x})
+    {
+        for (const float py : {upper.minimum.y, upper.maximum.y})
+        {
+            for (const float pz : {upper.minimum.z, upper.maximum.z})
+            {
+                const float w = m[12] * px + m[13] * py + m[14] * pz + m[15];
+                if (!std::isfinite(w) || w <= 1.0e-4F)
+                    return y;
+                const float sx = (1.0F + (m[0] * px + m[1] * py + m[2] * pz + m[3]) / w)
+                    * (0.5F * kEnhancedHudWidth);
+                const float sy = (1.0F - (m[4] * px + m[5] * py + m[6] * pz + m[7]) / w)
+                    * (0.5F * kEnhancedHudHeight);
+                if (!std::isfinite(sx) || !std::isfinite(sy))
+                    return y;
+                left = std::min(left, sx);
+                right = std::max(right, sx);
+                top = std::min(top, sy);
+                bottom = std::max(bottom, sy);
+            }
+        }
+    }
+    return enhanced_tactical_hud_detail::WaypointYAbovePlayer(x, y, left, top, right, bottom);
 }
 
 [[nodiscard]] bool ProjectWorldPointToHud640x448Clamped(
@@ -17063,7 +17120,6 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         }
                     }
                     RefreshNonSandboxHudStrip(*diagnostic_scene_presentation_);
-                    RefreshEnhancedTacticalHud();
 
                     // Spatialized stereo-panned .POP SND: proximity ambient emitters with BVH occlusion.
                     if (!rt.ambient_emitters.empty() && rt.audio_attached && rt.audio_stream)
@@ -17859,7 +17915,9 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     .capture_error = std::nullopt,
                 };
             }
-            if (checkpoint_restored_this_frame)
+            // Project once against the frame being drawn, after the final simulation
+            // step and follow-camera update, including turns and checkpoint restores.
+            if (checkpoint_restored_this_frame || textured_level_scene_active())
                 RefreshEnhancedTacticalHud();
         }
         if (!movie_is_active)
@@ -20449,6 +20507,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             append_env_command(cmd_i);
     }
 
+    std::optional<asset::Matrix4x4IR> local_player_clip;
     const auto actor_begin = mesh_commands.size();
     // Append live multi-part/multi-texture ISO player + up to 16 NPC actor draw
     // commands after environment draws while keeping environment_command_count exact.
@@ -20538,6 +20597,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     runtime::RenderMeshColorRgba8{
                         .red = 255U, .green = 255U, .blue = 255U, .alpha = 255U},
                     kSandboxPlayerMeshColor, player_feet, player_yaw);
+                if (mesh_commands.size() > actor_begin)
+                    local_player_clip = *player_clip;
                 if (presentation.player_weapon_count > 0U &&
                     rt.iso_actor_gpu.hand_grip_transform.has_value() &&
                     mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
@@ -21049,6 +21110,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         return std::unexpected(std::move(updated_draw_list.error()));
     }
     presentation.camera = effective_camera;
+    presentation.local_player_clip = local_player_clip;
     presentation.draw_list = presentation.staged_draw_list_scratch;
     return {};
 }
@@ -39108,6 +39170,14 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                             data.projected_objective_clamped))
                     {
                         data.has_projected_objective = true;
+                        const auto& player_clip = diagnostic_scene_presentation_->local_player_clip;
+                        // Resolve before hashing. Edge arrows retain their original bearing.
+                        if (!data.projected_objective_clamped && !data.vanilla_style && player_clip)
+                        {
+                            data.projected_objective_y = ClearPlayerFromWaypoint(*player_clip,
+                                rt.iso_actor_gpu.upper_body_bounds, data.projected_objective_x,
+                                data.projected_objective_y);
+                        }
                     }
                 }
 

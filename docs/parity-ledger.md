@@ -210,6 +210,25 @@ Normalize diagonal input before rotation. In mounted play J/L turn and
 the save panel retains L for Load. The hallway regression uses a raised
 collision surface for the camera and a visual wall for the sightline.
 
+### Mounted objective marker
+
+In the custom and high-contrast HUD, project the upper 24% of the current
+skinned pose through the local player's submitted transform. If the marker
+would cover the head or shoulders, raise it before hashing the HUD. This
+preserves the horizontal bearing but makes height approximate during the
+overlap. Edge arrows retain the clamped projection. At the bottom move the
+distance above the diamond to clear the radar and weapon panel. Refresh the
+HUD after the follow camera for the final simulation step. The vanilla
+layout still omits the floating marker.
+
+Isolated Training runs checked standing, walking, turning, crouching and
+a controller replay after loading. Standard-color captures at four points
+matched pixel for pixel across 100%, 125%, 150% and 200% UI scale. The
+full-screen HUD uses fixed 640 by 448 coordinates. A separate 200% run
+checked high contrast. Training and TORONTO1 each matched their own
+reloaded opening frame. This checks presentation only. The generated
+objective stages and tutorial behavior remain provisional.
+
 ### Native callsign entry
 
 Accepting Name previously left the editor unchanged. The native overlay
@@ -494,6 +513,7 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Mounted waypoint | The marker covered the agent at spawn and while walking. Its label crossed the radar after turning. An initial test command had a malformed filter. The dependency gate rejected a spatial mesh include, so the pose bounds now use a local pair of points. | Added pose clearance, lower-edge label placement and same-frame projection. Nine Release checks passed. Corrected the filter and reran all three affected suites with the turn and visibility assertions. |
 | 2026-12-20 | Training opening | Facing a wall, W moved backward relative to the view. The first short-arm trial hid the actor. Four hallway checks failed with a visual-only fixture and unbound turning. | Shared the actor visibility limit, added physical camera clearance to the fixture and wired J/L in mounted play. |
 | 2026-12-20 | New agent destination | Alphabetical start, title fallback after valid load, and a review finding that keyboard Next used a different order from mouse Next. | Added starting choice, guarded standalone simulation and one training exit rule. Rechecked both routes across process restarts. |
 | 2026-12-20 | Agent name | Name had no action. First overlay kept inactive footer prompts visible. The temporary restart harness used an invalid database key limit. The dependency gate caught SDL importing the editor. Moved only input events into the SDL interface. | Added modal entry, replaced hints while open and verified clicks. Retested the restart with the supported campaign key limit. Seven Release tests passed. |

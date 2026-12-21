@@ -112,6 +112,20 @@ struct EnhancedTacticalHudData
 
 namespace enhanced_tactical_hud_detail
 {
+// Leave space for the 24-pixel lower extent of the distance label and
+// a small gap above the silhouette. Ease the displacement out at the sides
+// so panning across a shoulder does not snap the marker up a full head.
+[[nodiscard]] inline float WaypointYAbovePlayer(const float x, const float y,
+    const float left, const float top, const float right, const float bottom) noexcept
+{
+    if (right <= left || bottom <= top || bottom <= 0.0F || top >= kEnhancedHudHeight)
+        return y;
+    const float clearance = std::max({left - x, x - right, y - bottom});
+    const float weight = std::clamp((42.0F - clearance) / 20.0F, 0.0F, 1.0F);
+    const float raised = std::max(62.0F, top - 31.0F);
+    return y - weight * std::max(0.0F, y - raised);
+}
+
 [[nodiscard]] constexpr EnhancedHudWeaponSilhouette ResolveWeaponSilhouette(
     const EnhancedHudWeaponSilhouette requested, const std::uint32_t slot) noexcept
 {
@@ -1337,7 +1351,8 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 p.cyan_bright, amber_glow, 1.4F);
         }
 
-        // Compact distance pill underneath the diamond.
+        // Preserve the projected bearing at the lower edge. Place the label
+        // above the diamond there to clear the radar, cover badge and weapon arc.
         StackText dist_txt;
         dist_txt.AppendU32(data.objective_distance_meters);
         dist_txt.AppendChar('M');
@@ -1346,7 +1361,7 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         const float pill_h = 12.5F;
         const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
             std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
-        const float pill_y = oy + 11.5F;
+        const float pill_y = oy >= 288.0F ? oy - 11.5F - pill_h : oy + 11.5F;
         FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
             data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U},
             WithAlpha(amber_core, 210U), 1.0F);

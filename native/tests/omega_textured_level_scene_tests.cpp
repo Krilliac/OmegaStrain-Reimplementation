@@ -996,6 +996,12 @@ struct OmegaAppTestAccess final
         return app.telemetry_and_panel_state_->enhanced_hud->last_state_hash;
     }
 
+    [[nodiscard]] static bool HasLocalPlayerProjection(const OmegaApp& app) noexcept
+    {
+        return HasNonSandboxTacticalRuntime(app) &&
+            app.diagnostic_scene_presentation_->local_player_clip.has_value();
+    }
+
     static void RefreshEnhancedHudDirect(OmegaApp& app) noexcept
     {
         app.RefreshEnhancedTacticalHud();
@@ -9940,6 +9946,27 @@ void TestWave31SmoothActorNormalsVumGlassReflectionsCoverHudAndPill(
             "Wave 31 collecting INV: pickup enqueues audio cue, pulses objective banner, and publishes SUPPLY ACQUIRED caption");
     }
 
+    // A second HUD refresh against the submitted camera must not move the
+    // marker. Projecting before the final simulation step leaves it one turn behind.
+    {
+        const ScopedWindowFocusLossDisabled focus_guard;
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        const auto before = Access::EnhancedHudStateHash(app);
+        const auto initial = Access::NonSandboxAimForward(app);
+        Access::SetNextRunElapsedOverride(app, w31_settings.frame.simulation_step * 2);
+        Check(PushKey(SDL_SCANCODE_L, true) && app.Run(1).has_value(),
+            "Two-step mounted turn completes");
+        const auto rendered = Access::EnhancedHudStateHash(app);
+        const auto turned = Access::NonSandboxAimForward(app);
+        Access::RefreshEnhancedHudDirect(app);
+        Check(before && rendered && *rendered != *before && initial != turned &&
+                  Access::EnhancedHudStateHash(app) == rendered,
+            "The rendered HUD already uses the final turned camera");
+        Access::SetNextRunElapsedOverride(app, w31_settings.frame.simulation_step);
+        Check(PushKey(SDL_SCANCODE_L, false) && app.Run(1).has_value(),
+            "Mounted turn releases");
+    }
+
     // Verify CreateAgent modular "BODY X/12  //  HEAD Y/12" pill 0-leak teardown!
     Check(Access::ExerciseCreateAgentTurntable(app),
         "Wave 31 CreateAgent turntable renders translucent BODY/HEAD pill at {348,56,264,20} and releases with 0 GPU leaks");
@@ -10573,6 +10600,8 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         Check(clamped_eye.y > -3.55F && clamped_eye.y < -1.20F &&
                   clamped_eye.x > 0.90F && clamped_eye.x < 1.35F,
             "Wave 32 Track A BVH right-shoulder (+1.15m) spring-arm pulls follow camera in front of y=-3.6F rear wall");
+        Check(!Access::HasLocalPlayerProjection(app),
+            "Suppressed actors leave no stale waypoint exclusion");
         Check(count_local_player_draws() == 0U,
             "Wave 32 Track A suppresses local player body/weapon draws when rear wall clamps camera closer than 3.4m");
 
@@ -10581,6 +10610,8 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         Check(Access::SetNonSandboxAimForward(app, {-1.0F, 0.0F, 0.0F}),
             "Wave 32 Track A rotates player aim toward -X");
         const auto open_eye = Access::CurrentRenderAtmosphere(app).camera_world_position;
+        Check(Access::HasLocalPlayerProjection(app),
+            "The restored player publishes its current projection for waypoint layout");
         Check(open_eye.x > 6.5F && count_local_player_draws() > 0U,
             "Wave 32 Track A follow camera extends to full unclamped 8.0m distance and restores local player draw when unobstructed");
 
