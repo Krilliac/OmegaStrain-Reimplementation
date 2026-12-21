@@ -42,6 +42,7 @@ inline constexpr std::size_t kMaxMissionPickups = 64U;
 inline constexpr std::size_t kMaxMissionCoverSegments = 64U;
 inline constexpr std::size_t kMaxPopCoverBoxes = 64U;
 inline constexpr std::size_t kMaxMissionDoors = 32U;
+inline constexpr std::size_t kMaxMissionLadders = 64U;
 inline constexpr float kMissionDoorPadlockMaxHp = 1.0F;
 inline constexpr std::size_t kMaxMissionCollisionTriangles = 262'144U;
 
@@ -90,6 +91,9 @@ static_assert(kMissionActorHeight * kMissionNpcCoverHeightScale >=
 inline constexpr float kMissionNpcMoveSpeed = 24.0F;
 inline constexpr float kMissionNpcArriveRadius = 4.0F;
 inline constexpr float kMissionActorGravity = 30.0F;
+inline constexpr float kMissionLadderClimbSpeed = 18.0F;
+inline constexpr float kMissionLadderGrabReachPad = 1.2F;
+inline constexpr float kMissionMantleMaxHeight = kMissionActorHeight + 0.1F;
 inline constexpr float kMissionCoverSnapMaxDistance = 14.0F;
 inline constexpr float kMissionCoverBreakDistance = 20.0F;
 inline constexpr float kMissionShotNoiseRadius =
@@ -337,6 +341,21 @@ struct DestructibleDoorBarrier final
     [[nodiscard]] bool operator==(const DestructibleDoorBarrier&) const = default;
 };
 
+struct LadderVolume final
+{
+    float min_x = 0.0F;
+    float max_x = 0.0F;
+    float min_y = 0.0F;
+    float max_y = 0.0F;
+    float base_z = 0.0F;
+    float top_z = 0.0F;
+    float center_x = 0.0F;
+    float center_y = 0.0F;
+    std::uint32_t rung_count = 0U;
+
+    [[nodiscard]] bool operator==(const LadderVolume&) const = default;
+};
+
 struct TacticalWorldSnapshot final
 {
     gameplay::CharacterState character{};
@@ -485,6 +504,7 @@ public:
         supported_player_spawn_.reset();
         patrol_recovery_ = {};
         cover_segments_.clear();
+        ladders_.clear();
         in_cover_ = false;
         active_cover_segment_index_.reset();
         active_pop_cover_box_index_.reset();
@@ -532,6 +552,7 @@ public:
         {
             bvh_ = std::move(*built);
             ExtractCoverSegmentsFromTriangles(bvh_.triangles());
+            ExtractLadderVolumesFromTriangles(bvh_.triangles());
         }
     }
 
@@ -1243,9 +1264,23 @@ public:
                 .move = {.x = right, .y = fwd, .z = 0.0F},
                 .jump_requested = input.jump_pressed && !session.crouching,
             };
-            session.character = StepCharacterSubstepped(
-                pre_step_character, char_input, player_params, nearby_triangles_, dt,
-                &collision_bvh());
+            bool stepped_on_ladder = false;
+            if (!ladders_.empty() && !session.crouching)
+            {
+                stepped_on_ladder = TryStepOnLadder(
+                    pre_step_character, right, fwd, input.jump_pressed, dt, session.character);
+            }
+            if (!stepped_on_ladder)
+            {
+                session.character = StepCharacterSubstepped(
+                    pre_step_character, char_input, player_params, nearby_triangles_, dt,
+                    &collision_bvh());
+                if (input.jump_pressed && !session.crouching && magnitude > 0.1F)
+                {
+                    TryMantleReachableLedge(
+                        pre_step_character, right / magnitude, fwd / magnitude, session.character);
+                }
+            }
 
             // Leave lower storeys and normal drops alone. Only recover after
             // the entire collider has passed below all mounted geometry.
@@ -2040,6 +2075,11 @@ public:
     [[nodiscard]] std::span<const gameplay::CoverSegment> cover_segments() const noexcept
     {
         return cover_segments_;
+    }
+
+    [[nodiscard]] std::span<const LadderVolume> ladders() const noexcept
+    {
+        return ladders_;
     }
 
     [[nodiscard]] std::span<const PopCoverBox> pop_cover_boxes() const noexcept
@@ -4008,6 +4048,563 @@ private:
         };
     }
 
+    void ExtractLadderVolumesFromTriangles(
+        const std::span<const gameplay::CollisionTriangle> triangles)
+    {
+        struct RungCandidate final
+        {
+            float cx = 0.0F;
+            float cy = 0.0F;
+            float cz = 0.0F;
+            float min_x = 0.0F;
+            float max_x = 0.0F;
+            float min_y = 0.0F;
+            float max_y = 0.0F;
+        };
+        struct RungCluster final
+        {
+            double sum_x = 0.0;
+            double sum_y = 0.0;
+            float cx = 0.0F;
+            float cy = 0.0F;
+            std::vector<RungCandidate> items;
+        };
+
+        std::vector<RungCandidate> candidates;
+        for (const gameplay::CollisionTriangle& tri : triangles)
+        {
+            if (!IsFiniteFloat3(tri.a) || !IsFiniteFloat3(tri.b) || !IsFiniteFloat3(tri.c))
+                continue;
+            const float abx = tri.b.x - tri.a.x;
+            const float aby = tri.b.y - tri.a.y;
+            const float abz = tri.b.z - tri.a.z;
+            const float acx = tri.c.x - tri.a.x;
+            const float acy = tri.c.y - tri.a.y;
+            const float acz = tri.c.z - tri.a.z;
+            const float nx = aby * acz - abz * acy;
+            const float ny = abz * acx - abx * acz;
+            const float nz = abx * acy - aby * acx;
+            const float n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (!std::isfinite(n_len) || n_len <= 1.0e-4F)
+                continue;
+            if (std::fabs(nz) / n_len < 0.90F)
+                continue;
+            const float min_z = std::min(tri.a.z, std::min(tri.b.z, tri.c.z));
+            const float max_z = std::max(tri.a.z, std::max(tri.b.z, tri.c.z));
+            if (max_z - min_z > 0.25F)
+                continue;
+            const float min_x = std::min(tri.a.x, std::min(tri.b.x, tri.c.x));
+            const float max_x = std::max(tri.a.x, std::max(tri.b.x, tri.c.x));
+            const float min_y = std::min(tri.a.y, std::min(tri.b.y, tri.c.y));
+            const float max_y = std::max(tri.a.y, std::max(tri.b.y, tri.c.y));
+            const float dx = max_x - min_x;
+            const float dy = max_y - min_y;
+            const float minor_ext = std::min(dx, dy);
+            const float major_ext = std::max(dx, dy);
+            if (minor_ext > 1.2F || major_ext < 0.5F || major_ext > 6.0F)
+                continue;
+            const float e0 = std::hypot(tri.b.x - tri.a.x, tri.b.y - tri.a.y);
+            const float e1 = std::hypot(tri.c.x - tri.b.x, tri.c.y - tri.b.y);
+            const float e2 = std::hypot(tri.a.x - tri.c.x, tri.a.y - tri.c.y);
+            const float longest = std::max(e0, std::max(e1, e2));
+            if (!(longest > 1.0e-4F) || (n_len / longest) > 1.2F)
+                continue;
+            constexpr float kThird = 1.0F / 3.0F;
+            const float cx = tri.a.x * kThird + tri.b.x * kThird + tri.c.x * kThird;
+            const float cy = tri.a.y * kThird + tri.b.y * kThird + tri.c.y * kThird;
+            const float cz = tri.a.z * kThird + tri.b.z * kThird + tri.c.z * kThird;
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz))
+                continue;
+            candidates.push_back(RungCandidate{
+                .cx = cx,
+                .cy = cy,
+                .cz = cz,
+                .min_x = min_x,
+                .max_x = max_x,
+                .min_y = min_y,
+                .max_y = max_y,
+            });
+        }
+
+        std::vector<RungCluster> clusters;
+        for (const RungCandidate& c : candidates)
+        {
+            std::size_t best_idx = clusters.size();
+            float best_dist_sq = 1.0F;
+            for (std::size_t i = 0U; i < clusters.size(); ++i)
+            {
+                const float adx = c.cx - clusters[i].cx;
+                if (std::fabs(adx) > 1.0F)
+                    continue;
+                const float ady = c.cy - clusters[i].cy;
+                if (std::fabs(ady) > 1.0F)
+                    continue;
+                const float d_sq = adx * adx + ady * ady;
+                if (d_sq <= best_dist_sq)
+                {
+                    best_dist_sq = d_sq;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == clusters.size())
+            {
+                clusters.push_back(RungCluster{
+                    .sum_x = static_cast<double>(c.cx),
+                    .sum_y = static_cast<double>(c.cy),
+                    .cx = c.cx,
+                    .cy = c.cy,
+                    .items = {c},
+                });
+            }
+            else
+            {
+                RungCluster& cl = clusters[best_idx];
+                cl.items.push_back(c);
+                cl.sum_x += static_cast<double>(c.cx);
+                cl.sum_y += static_cast<double>(c.cy);
+                const double inv_n = 1.0 / static_cast<double>(cl.items.size());
+                cl.cx = static_cast<float>(cl.sum_x * inv_n);
+                cl.cy = static_cast<float>(cl.sum_y * inv_n);
+            }
+        }
+
+        std::vector<LadderVolume> detected;
+        std::vector<float> z_vals;
+        std::vector<float> uniq_z;
+        for (const RungCluster& cl : clusters)
+        {
+            if (cl.items.size() < 4U)
+                continue;
+            z_vals.clear();
+            z_vals.reserve(cl.items.size());
+            float min_x = cl.items[0].min_x;
+            float max_x = cl.items[0].max_x;
+            float min_y = cl.items[0].min_y;
+            float max_y = cl.items[0].max_y;
+            float min_cx = cl.items[0].cx;
+            float max_cx = cl.items[0].cx;
+            float min_cy = cl.items[0].cy;
+            float max_cy = cl.items[0].cy;
+            for (const RungCandidate& item : cl.items)
+            {
+                z_vals.push_back(item.cz);
+                min_x = std::min(min_x, item.min_x);
+                max_x = std::max(max_x, item.max_x);
+                min_y = std::min(min_y, item.min_y);
+                max_y = std::max(max_y, item.max_y);
+                min_cx = std::min(min_cx, item.cx);
+                max_cx = std::max(max_cx, item.cx);
+                min_cy = std::min(min_cy, item.cy);
+                max_cy = std::max(max_cy, item.cy);
+            }
+            if ((max_x - min_x > 1.5F && max_y - min_y > 1.5F) ||
+                std::hypot(max_cx - min_cx, max_cy - min_cy) > 1.0F)
+            {
+                continue;
+            }
+            std::sort(z_vals.begin(), z_vals.end());
+            uniq_z.clear();
+            for (const float z : z_vals)
+            {
+                if (uniq_z.empty() || z - uniq_z.back() > 0.25F)
+                    uniq_z.push_back(z);
+            }
+            if (uniq_z.size() < 4U)
+                continue;
+            std::size_t best_start = 0U;
+            std::size_t best_len = 1U;
+            std::size_t cur_start = 0U;
+            std::size_t cur_len = 1U;
+            for (std::size_t i = 1U; i < uniq_z.size(); ++i)
+            {
+                const float pitch = uniq_z[i] - uniq_z[i - 1U];
+                if (pitch >= 0.35F && pitch <= 1.80F)
+                {
+                    ++cur_len;
+                }
+                else
+                {
+                    if (cur_len > best_len)
+                    {
+                        best_start = cur_start;
+                        best_len = cur_len;
+                    }
+                    cur_start = i;
+                    cur_len = 1U;
+                }
+            }
+            if (cur_len > best_len)
+            {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+            const float base_z = uniq_z[best_start];
+            const float top_z = uniq_z[best_start + best_len - 1U];
+            if (best_len < 4U || (top_z - base_z) < 2.5F)
+                continue;
+            detected.push_back(LadderVolume{
+                .min_x = min_x,
+                .max_x = max_x,
+                .min_y = min_y,
+                .max_y = max_y,
+                .base_z = base_z,
+                .top_z = top_z,
+                .center_x = 0.5F * min_x + 0.5F * max_x,
+                .center_y = 0.5F * min_y + 0.5F * max_y,
+                .rung_count = static_cast<std::uint32_t>(best_len),
+            });
+        }
+        std::sort(detected.begin(), detected.end(),
+            [](const LadderVolume& a, const LadderVolume& b) noexcept {
+                if (a.rung_count != b.rung_count)
+                    return a.rung_count > b.rung_count;
+                return (a.top_z - a.base_z) > (b.top_z - b.base_z);
+            });
+        if (detected.size() > kMaxMissionLadders)
+            detected.resize(kMaxMissionLadders);
+        ladders_ = std::move(detected);
+    }
+
+    [[nodiscard]] bool IsHorizontalSegmentBlockedByClosedDoor(
+        const float x0,
+        const float y0,
+        const float x1,
+        const float y1,
+        const float z) const noexcept
+    {
+        for (const DestructibleDoorBarrier& door : doors_)
+        {
+            if (door.opened || door.blocked_triangle_indices.empty())
+                continue;
+            if (z < door.sill_min_z - 0.2F || z > door.head_max_z + 0.2F)
+                continue;
+            const float r0x = x0 - door.center.x;
+            const float r0y = y0 - door.center.y;
+            const float r1x = x1 - door.center.x;
+            const float r1y = y1 - door.center.y;
+            const float u0 = r0x * door.axis_u.x + r0y * door.axis_u.y;
+            const float n0 = r0x * door.normal_n.x + r0y * door.normal_n.y;
+            const float u1 = r1x * door.axis_u.x + r1y * door.axis_u.y;
+            const float n1 = r1x * door.normal_n.x + r1y * door.normal_n.y;
+            const float dn = n1 - n0;
+            const float pad_n = door.slab_half_thickness + 0.25F;
+            float tmin = 0.0F;
+            float tmax = 1.0F;
+            if (std::fabs(dn) < 1.0e-5F)
+            {
+                if (std::fabs(n0) > pad_n)
+                    continue;
+            }
+            else
+            {
+                float ta = (-pad_n - n0) / dn;
+                float tb = (pad_n - n0) / dn;
+                if (ta > tb)
+                    std::swap(ta, tb);
+                tmin = std::max(tmin, ta);
+                tmax = std::min(tmax, tb);
+                if (tmin > tmax)
+                    continue;
+            }
+            const float du = u1 - u0;
+            const float pad_u = door.half_span + 0.25F;
+            if (std::fabs(du) < 1.0e-5F)
+            {
+                if (std::fabs(u0) > pad_u)
+                    continue;
+            }
+            else
+            {
+                float ta = (-pad_u - u0) / du;
+                float tb = (pad_u - u0) / du;
+                if (ta > tb)
+                    std::swap(ta, tb);
+                tmin = std::max(tmin, ta);
+                tmax = std::min(tmax, tb);
+                if (tmin > tmax)
+                    continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool TryStepOnLadder(
+        const gameplay::CharacterState& pre_step,
+        const float move_x,
+        const float move_y,
+        const bool jump_pressed,
+        const float dt,
+        gameplay::CharacterState& out_character) const noexcept
+    {
+        if (!std::isfinite(dt) || !(dt > 0.0F) || !IsFiniteFloat3(pre_step.position))
+            return false;
+        const float move_len = std::hypot(move_x, move_y);
+        const float feet_z = pre_step.position.z - kMissionPlayerColliderRadius;
+        const float reach = kMissionPlayerColliderRadius + kMissionLadderGrabReachPad;
+        const LadderVolume* best = nullptr;
+        float best_dist = std::numeric_limits<float>::max();
+        for (const LadderVolume& lad : ladders_)
+        {
+            if (feet_z < lad.base_z - 2.2F || feet_z > lad.top_z + 0.25F)
+                continue;
+            if (feet_z >= lad.top_z - 0.35F && pre_step.grounded)
+                continue;
+            const float cx = std::clamp(pre_step.position.x, lad.min_x, lad.max_x);
+            const float cy = std::clamp(pre_step.position.y, lad.min_y, lad.max_y);
+            const float gx = cx - pre_step.position.x;
+            const float gy = cy - pre_step.position.y;
+            const float dist = std::hypot(gx, gy);
+            if (dist <= reach && dist < best_dist)
+            {
+                if (IsHorizontalSegmentBlockedByClosedDoor(
+                        pre_step.position.x, pre_step.position.y, cx, cy, pre_step.position.z))
+                {
+                    continue;
+                }
+                if (dist > 0.40F)
+                {
+                    const asset::Float3IR dir{.x = gx / dist, .y = gy / dist, .z = 0.0F};
+                    if (RaycastActiveBvh(pre_step.position, dir, dist - 0.35F).has_value())
+                        continue;
+                }
+                best_dist = dist;
+                best = &lad;
+            }
+        }
+        if (best == nullptr)
+            return false;
+        const float to_x = best->center_x - pre_step.position.x;
+        const float to_y = best->center_y - pre_step.position.y;
+        const float to_len = std::hypot(to_x, to_y);
+        const float dot_toward =
+            (move_len > 0.1F && to_len > 1.0e-4F)
+                ? ((move_x * to_x + move_y * to_y) / (move_len * to_len))
+                : 0.0F;
+        const bool pulling_away = (move_len > 0.1F && dot_toward < -0.50F);
+        const bool climbing_up =
+            (jump_pressed && !pulling_away) || (move_len > 0.1F && dot_toward > 0.30F);
+        const bool climbing_down = !climbing_up && pulling_away && !pre_step.grounded;
+        if (!climbing_up && !climbing_down)
+            return false;
+        if (climbing_down)
+        {
+            const float next_z = pre_step.position.z - kMissionLadderClimbSpeed * dt;
+            if (!std::isfinite(next_z))
+                return false;
+            const float drop_dist = pre_step.position.z - next_z;
+            if (drop_dist > 0.0F)
+            {
+                const asset::Float3IR down_origin{
+                    .x = pre_step.position.x,
+                    .y = pre_step.position.y,
+                    .z = pre_step.position.z - 0.05F,
+                };
+                if (const auto hit = RaycastActiveBvh(
+                        down_origin,
+                        {.x = 0.0F, .y = 0.0F, .z = -1.0F},
+                        drop_dist + kMissionPlayerColliderRadius))
+                {
+                    const float surf_z = down_origin.z - hit->distance;
+                    if (std::isfinite(surf_z))
+                    {
+                        out_character = pre_step;
+                        out_character.position.z = surf_z + kMissionPlayerColliderRadius;
+                        out_character.velocity = {};
+                        out_character.grounded = hit->normal.z > kMissionSpawnWalkableNormalZ;
+                        return true;
+                    }
+                }
+            }
+            const float next_feet = next_z - kMissionPlayerColliderRadius;
+            if (next_feet <= best->base_z)
+            {
+                const float clamped_z = best->base_z + kMissionPlayerColliderRadius;
+                const auto floor = RaycastWalkableZFloorDown(
+                    {.x = pre_step.position.x, .y = pre_step.position.y, .z = clamped_z + 0.25F},
+                    kMissionPlayerColliderRadius + 0.6F);
+                out_character = pre_step;
+                out_character.position.z = clamped_z;
+                out_character.velocity = {};
+                out_character.grounded = floor.has_value();
+                return true;
+            }
+            out_character = pre_step;
+            out_character.position.z = next_z;
+            out_character.velocity = {.x = 0.0F, .y = 0.0F, .z = -kMissionLadderClimbSpeed};
+            out_character.grounded = false;
+            return true;
+        }
+        const float next_z = pre_step.position.z + kMissionLadderClimbSpeed * dt;
+        if (!std::isfinite(next_z))
+            return false;
+        const float rise_dist = next_z - pre_step.position.z;
+        if (rise_dist > 0.0F)
+        {
+            const asset::Float3IR up_origin{
+                .x = pre_step.position.x,
+                .y = pre_step.position.y,
+                .z = pre_step.position.z + 0.05F,
+            };
+            if (RaycastActiveBvh(
+                    up_origin,
+                    {.x = 0.0F, .y = 0.0F, .z = 1.0F},
+                    rise_dist + kMissionPlayerColliderRadius)
+                    .has_value())
+            {
+                return false;
+            }
+        }
+        const float next_feet = next_z - kMissionPlayerColliderRadius;
+        if (next_feet >= best->top_z - 0.45F)
+        {
+            static constexpr std::array<std::pair<float, float>, 4U> kCardinals{{
+                {1.0F, 0.0F},
+                {-1.0F, 0.0F},
+                {0.0F, 1.0F},
+                {0.0F, -1.0F},
+            }};
+            std::array<std::size_t, 4U> order{0U, 1U, 2U, 3U};
+            if (move_len > 0.1F)
+            {
+                std::sort(order.begin(), order.end(), [&](const std::size_t a, const std::size_t b) {
+                    const float da =
+                        kCardinals[a].first * move_x + kCardinals[a].second * move_y;
+                    const float db =
+                        kCardinals[b].first * move_x + kCardinals[b].second * move_y;
+                    return da > db;
+                });
+            }
+            for (const std::size_t idx : order)
+            {
+                const float dx = kCardinals[idx].first;
+                const float dy = kCardinals[idx].second;
+                for (const float offset : {2.0F, 3.0F, 4.0F})
+                {
+                    const float tx = best->center_x + dx * offset;
+                    const float ty = best->center_y + dy * offset;
+                    const asset::Float3IR probe{.x = tx, .y = ty, .z = best->top_z + 1.8F};
+                    const auto floor_hit = RaycastWalkableZFloorDown(probe, 3.8F);
+                    if (!floor_hit.has_value())
+                        continue;
+                    const float floor_z = probe.z - floor_hit->distance;
+                    if (!std::isfinite(floor_z) || std::fabs(floor_z - best->top_z) > 1.2F)
+                        continue;
+                    const float clear_z = floor_z + 1.5F;
+                    if (IsHorizontalSegmentBlockedByClosedDoor(
+                            pre_step.position.x, pre_step.position.y, tx, ty, clear_z))
+                    {
+                        continue;
+                    }
+                    const float sx = tx - pre_step.position.x;
+                    const float sy = ty - pre_step.position.y;
+                    const float s_len = std::hypot(sx, sy);
+                    if (s_len > 0.1F &&
+                        RaycastActiveBvh(
+                            {.x = pre_step.position.x, .y = pre_step.position.y, .z = clear_z},
+                            {.x = sx / s_len, .y = sy / s_len, .z = 0.0F},
+                            s_len)
+                            .has_value())
+                    {
+                        continue;
+                    }
+                    if (!HasClearFloorHeadroom(tx, ty, floor_z))
+                        continue;
+                    out_character = pre_step;
+                    out_character.position = {
+                        .x = tx, .y = ty, .z = floor_z + kMissionPlayerColliderRadius};
+                    out_character.velocity = {};
+                    out_character.grounded = true;
+                    return true;
+                }
+            }
+            const float top_center_z = best->top_z + kMissionPlayerColliderRadius;
+            const auto fallback_floor = RaycastWalkableZFloorDown(
+                {.x = pre_step.position.x, .y = pre_step.position.y, .z = top_center_z + 0.25F},
+                kMissionPlayerColliderRadius + 0.6F);
+            out_character = pre_step;
+            out_character.position.z = top_center_z;
+            out_character.velocity = {};
+            out_character.grounded = fallback_floor.has_value();
+            return true;
+        }
+        out_character = pre_step;
+        out_character.position.z = next_z;
+        out_character.velocity = {.x = 0.0F, .y = 0.0F, .z = kMissionLadderClimbSpeed};
+        out_character.grounded = false;
+        return true;
+    }
+
+    void TryMantleReachableLedge(
+        const gameplay::CharacterState& pre_step,
+        const float dir_x,
+        const float dir_y,
+        gameplay::CharacterState& out_character) const noexcept
+    {
+        if (bvh_.empty() || !IsFiniteFloat3(pre_step.position))
+            return;
+        const float dir_len = std::hypot(dir_x, dir_y);
+        if (!std::isfinite(dir_len) || dir_len <= 1.0e-4F)
+            return;
+        const float ux = dir_x / dir_len;
+        const float uy = dir_y / dir_len;
+        const float feet_z = pre_step.position.z - kMissionPlayerColliderRadius;
+        const float max_probe = kMissionPlayerColliderRadius + 1.8F;
+        std::optional<gameplay::SpatialRaycastHit> wall_hit;
+        for (const float dz : {1.5F, 2.8F})
+        {
+            const auto hit = RaycastActiveBvh(
+                {.x = pre_step.position.x, .y = pre_step.position.y, .z = feet_z + dz},
+                {.x = ux, .y = uy, .z = 0.0F},
+                max_probe);
+            if (hit.has_value() && std::fabs(hit->normal.z) < 0.55F &&
+                (!wall_hit.has_value() || hit->distance < wall_hit->distance))
+            {
+                wall_hit = hit;
+            }
+        }
+        if (!wall_hit.has_value())
+            return;
+        const float tx = pre_step.position.x + ux * (wall_hit->distance + 1.2F);
+        const float ty = pre_step.position.y + uy * (wall_hit->distance + 1.2F);
+        if (IsHorizontalSegmentBlockedByClosedDoor(
+                pre_step.position.x, pre_step.position.y, tx, ty, feet_z + 1.5F))
+        {
+            return;
+        }
+        const float probe_top = feet_z + kMissionMantleMaxHeight + 0.6F;
+        const asset::Float3IR down_origin{.x = tx, .y = ty, .z = probe_top};
+        const auto floor_hit = RaycastWalkableZFloorDown(down_origin, kMissionMantleMaxHeight + 0.1F);
+        if (!floor_hit.has_value() || !(floor_hit->normal.z >= 0.70F))
+            return;
+        const float floor_z = probe_top - floor_hit->distance;
+        const float gain = floor_z - feet_z;
+        if (!std::isfinite(gain) || gain < 1.0F || gain > kMissionMantleMaxHeight)
+            return;
+        if (const auto ceil_hit = RaycastActiveBvh(
+                {.x = pre_step.position.x, .y = pre_step.position.y, .z = feet_z + 1.8F},
+                {.x = 0.0F, .y = 0.0F, .z = 1.0F},
+                gain + 1.4F))
+        {
+            if (ceil_hit->distance >= 0.0F)
+                return;
+        }
+        if (IsHorizontalSegmentBlockedByClosedDoor(
+                pre_step.position.x, pre_step.position.y, tx, ty, floor_z + 1.5F))
+        {
+            return;
+        }
+        const auto top_wall = RaycastActiveBvh(
+            {.x = pre_step.position.x, .y = pre_step.position.y, .z = floor_z + 1.5F},
+            {.x = ux, .y = uy, .z = 0.0F},
+            wall_hit->distance + 1.2F);
+        if (top_wall.has_value() || !HasClearFloorHeadroom(tx, ty, floor_z))
+            return;
+        out_character.position = {.x = tx, .y = ty, .z = floor_z + kMissionPlayerColliderRadius};
+        out_character.velocity = {};
+        out_character.grounded = true;
+    }
+
     void ExtractCoverSegmentsFromTriangles(
         const std::span<const gameplay::CollisionTriangle> triangles)
     {
@@ -5649,6 +6246,7 @@ private:
 
     gameplay::SpatialBvh bvh_{};
     std::vector<gameplay::CoverSegment> cover_segments_;
+    std::vector<LadderVolume> ladders_;
     std::vector<PopCoverBox> pop_cover_boxes_;
     std::vector<MissionNpcEntry> npcs_;
     struct PatrolRecovery
@@ -6061,9 +6659,13 @@ private:
                 : 0.0F;
             const float probe_lo = door.sill_min_z + 1.0F;
             const float probe_hi = door.head_max_z - 0.5F;
-            const float probe_z = probe_lo <= probe_hi
-                ? std::clamp(pos.z + 1.0F, probe_lo, probe_hi)
-                : (0.5F * (door.sill_min_z + door.head_max_z));
+            const float mid_z = 0.5F * door.sill_min_z + 0.5F * door.head_max_z;
+            const float probe_z =
+                (std::isfinite(probe_lo) && std::isfinite(probe_hi) && probe_lo <= probe_hi)
+                    ? std::clamp(pos.z + 1.0F, probe_lo, probe_hi)
+                    : mid_z;
+            if (!std::isfinite(probe_z))
+                continue;
             const asset::Float3IR origin{pos.x, pos.y, probe_z};
             const asset::Float3IR target{
                 door.center.x + door.axis_u.x * clamped_du,

@@ -482,15 +482,18 @@ void PortalBatchesExcluded()
     };
     const std::array<std::uint8_t, 4> solid{0U, 0U, 0U, 255U};
     const std::array<Surface, 1> surfaces{{{{1U, 1U, solid}}}};
+    const auto portal = Face(3.0F);
+    const auto wall = Face(7.0F);
     const std::vector<PortalBatch> batches{
-        {Face(3.0F).positions, Face(3.0F).uvs, Face(3.0F).indices, 0U, 0x80000001U},
-        {Face(7.0F).positions, Face(7.0F).uvs, Face(7.0F).indices, 0U, 0U},
+        {portal.positions, portal.uvs, portal.indices, 0U, 0x80000001U},
+        {portal.positions, portal.uvs, {0U, 1U}, 0U, 77U},
+        {wall.positions, wall.uvs, wall.indices, 0U, 0U},
     };
     const auto geometry = MountedCameraGeometry::Build(batches, surfaces, 1U);
-    Check(!geometry.empty(), "static batch builds when portal batch is skipped");
+    Check(!geometry.empty(), "static batch builds when portal and malformed portal batches are skipped");
     CheckDistance(geometry, 7.0F, "non-zero portal_id batch is excluded from camera geometry");
     const std::vector<PortalBatch> portal_only{
-        {Face(3.0F).positions, Face(3.0F).uvs, Face(3.0F).indices, 0U, 42U},
+        {portal.positions, portal.uvs, portal.indices, 0U, 42U},
     };
     Check(MountedCameraGeometry::Build(portal_only, surfaces, 1U).empty(),
         "portal-only batch set yields empty camera geometry");

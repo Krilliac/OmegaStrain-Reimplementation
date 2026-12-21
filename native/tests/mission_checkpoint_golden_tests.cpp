@@ -4567,6 +4567,220 @@ void TestWave65StairRampGroundingAndAiSuppressionCoverTransitions()
               cover_world.npcs()[0U].cover_box_index == -1,
         "Wave 65 flanking cover NPC sets transient npc_flanked_out_of_cover");
 }
+
+void AppendBoxTop(
+    SpatialMeshIR& mesh,
+    const float x0,
+    const float x1,
+    const float y0,
+    const float y1,
+    const float z)
+{
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.push_back(Float3IR{.x = x0, .y = y0, .z = z});
+    mesh.vertices.push_back(Float3IR{.x = x1, .y = y0, .z = z});
+    mesh.vertices.push_back(Float3IR{.x = x1, .y = y1, .z = z});
+    mesh.vertices.push_back(Float3IR{.x = x0, .y = y1, .z = z});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 1U, base + 2U}});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 2U, base + 3U}});
+}
+
+void AppendVerticalWallX(
+    SpatialMeshIR& mesh,
+    const float x,
+    const float y0,
+    const float y1,
+    const float z0,
+    const float z1)
+{
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y0, .z = z0});
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y1, .z = z0});
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y1, .z = z1});
+    mesh.vertices.push_back(Float3IR{.x = x, .y = y0, .z = z1});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 1U, base + 2U}});
+    mesh.triangles.push_back(SpatialTriangleIR{.vertex_indices = {base, base + 2U, base + 3U}});
+}
+
+void TestLadderRungStackLedgeMantleAndShortPortalInteract()
+{
+    SpatialMeshIR mesh = MakeArenaSpatialMesh(false, false);
+
+    // 1. Climbable 11-rung vertical ladder at x=[10.0, 10.5], y=[-1.0, 1.0], z=1.0..11.0
+    //    leading to an upper walkable deck at x=[10.5, 20.0], y=[-3.0, 3.0], z=11.0.
+    for (int i = 0; i < 11; ++i)
+        AppendBoxTop(mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(mesh, 10.5F, 20.0F, -3.0F, 3.0F, 11.0F);
+
+    // 2. Non-ladder 3-rung stack (must be rejected: < 4 rungs).
+    for (int i = 0; i < 3; ++i)
+        AppendBoxTop(mesh, 30.0F, 30.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+
+    // 3. Sloped 5-step staircase (must be rejected: horizontal drift > 1.0).
+    for (int i = 0; i < 5; ++i)
+    {
+        const float x0 = 40.0F + static_cast<float>(i) * 1.2F;
+        AppendBoxTop(mesh, x0, x0 + 0.8F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    }
+
+    // 4. Vaultable dumpster-height box (z=4.2) and too-tall wall (z=8.5).
+    AppendVerticalWallX(mesh, -10.0F, -3.0F, 3.0F, 0.0F, 4.2F);
+    AppendBoxTop(mesh, -15.0F, -10.0F, -3.0F, 3.0F, 4.2F);
+    AppendVerticalWallX(mesh, -30.0F, -3.0F, 3.0F, 0.0F, 8.5F);
+    AppendBoxTop(mesh, -35.0F, -30.0F, -3.0F, 3.0F, 8.5F);
+
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&mesh, 1U));
+    Check(world.ladders().size() == 1U,
+        "only the 11-rung vertical stack is detected as a ladder (3-rung and stairs rejected)");
+    if (world.ladders().size() == 1U)
+    {
+        const auto& lad = world.ladders()[0U];
+        Check(lad.rung_count == 11U && std::fabs(lad.base_z - 1.0F) < 0.05F &&
+                  std::fabs(lad.top_z - 11.0F) < 0.05F,
+            "detected ladder matches exact rung count and vertical span");
+    }
+
+    // Live climb up to upper deck.
+    TacticalGameplaySession session;
+    session.Initialize({8.3F, 0.0F, kMissionPlayerColliderRadius});
+    session.character.grounded = true;
+    for (int i = 0; i < 20; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session,
+            TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+            {1.0F, 0.0F, 0.0F},
+            false));
+        if (session.character.grounded && session.character.position.x > 10.5F)
+            break;
+    }
+    Check(session.character.grounded && session.character.position.x > 10.5F &&
+              std::fabs((session.character.position.z - kMissionPlayerColliderRadius) - 11.0F) < 0.5F,
+        "player climbs 11-rung ladder and steps cleanly onto the upper deck");
+
+    // Controlled descent back down when airborne adjacent to ladder pushing away.
+    // Assert exact constant ladder velocity and step size (distinguishing from free-fall gravity).
+    session.character.position = {.x = 8.3F, .y = 0.0F, .z = 6.0F + kMissionPlayerColliderRadius};
+    session.character.grounded = false;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(std::fabs(session.character.velocity.z + omega::app::kMissionLadderClimbSpeed) < 1.0e-3F &&
+              std::fabs(session.character.position.z -
+                        (6.0F + kMissionPlayerColliderRadius - 0.9F)) < 0.05F &&
+              !session.character.grounded,
+        "pulling away mid-ladder performs exact constant-speed controlled descent");
+    for (int i = 0; i < 8; ++i)
+    {
+        static_cast<void>(world.StepWorld(
+            session,
+            TacticalStepInput{.move_right = -1.0F, .step_ms = 50U},
+            {1.0F, 0.0F, 0.0F},
+            false));
+        if (session.character.velocity.z == 0.0F)
+            break;
+    }
+    Check(std::fabs(session.character.position.z - (1.0F + kMissionPlayerColliderRadius)) < 0.05F &&
+              !session.character.grounded,
+        "unsupported ladder base stops cleanly without fabricating grounded=true");
+
+    // Ceiling above ladder blocks vertical climb-up.
+    SpatialMeshIR blocked_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(blocked_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(blocked_mesh, 7.0F, 10.0F, -2.0F, 2.0F, 4.0F);
+    TacticalMissionWorld blocked_world;
+    blocked_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&blocked_mesh, 1U));
+    TacticalGameplaySession blocked_session;
+    blocked_session.Initialize({8.3F, 0.0F, kMissionPlayerColliderRadius});
+    blocked_session.character.grounded = true;
+    static_cast<void>(blocked_world.StepWorld(
+        blocked_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(blocked_session.character.velocity.z <= 0.0F &&
+              std::fabs(blocked_session.character.position.z - kMissionPlayerColliderRadius) < 0.05F,
+        "ceiling slab above climber blocks ladder climb-up");
+
+    // Wall between ladder and deck blocks horizontal top dismount.
+    SpatialMeshIR walled_mesh = MakeArenaSpatialMesh(false, false);
+    for (int i = 0; i < 6; ++i)
+        AppendBoxTop(walled_mesh, 10.0F, 10.5F, -1.0F, 1.0F, 1.0F + static_cast<float>(i));
+    AppendBoxTop(walled_mesh, 10.5F, 18.0F, -3.0F, 3.0F, 6.0F);
+    AppendVerticalWallX(walled_mesh, 10.6F, -3.0F, 3.0F, 6.0F, 10.0F);
+    TacticalMissionWorld walled_world;
+    walled_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&walled_mesh, 1U));
+    TacticalGameplaySession walled_session;
+    walled_session.Initialize({8.3F, 0.0F, 5.6F + kMissionPlayerColliderRadius});
+    walled_session.character.grounded = false;
+    static_cast<void>(walled_world.StepWorld(
+        walled_session,
+        TacticalStepInput{.move_right = 1.0F, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false));
+    Check(walled_session.character.position.x < 10.5F && !walled_session.character.grounded,
+        "wall between ladder top and deck blocks top dismount and avoids floating grounded");
+
+    // Mantle onto 4.2-unit ledge succeeds on jump + forward.
+    session.character.position = {.x = -7.8F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    session.character.grounded = true;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .jump_pressed = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F},
+        false));
+    Check(session.character.grounded && session.character.position.x < -10.0F &&
+              std::fabs((session.character.position.z - kMissionPlayerColliderRadius) - 4.2F) < 0.25F,
+        "jump+forward mantles onto reachable 4.2-unit ledge");
+
+    // Mantle onto 8.5-unit tall wall is rejected.
+    session.character.position = {.x = -27.8F, .y = 0.0F, .z = kMissionPlayerColliderRadius};
+    session.character.grounded = true;
+    session.character.velocity = {};
+    static_cast<void>(world.StepWorld(
+        session,
+        TacticalStepInput{.move_right = -1.0F, .jump_pressed = true, .step_ms = 50U},
+        {-1.0F, 0.0F, 0.0F},
+        false));
+    Check(session.character.position.x > -30.0F &&
+              (session.character.position.z - kMissionPlayerColliderRadius) < 4.0F,
+        "jump+forward rejects mantling an out-of-reach 8.5-unit wall");
+
+    // Short framed portal (head_max_z - sill_min_z < 1.5F) + overflow-safe midpoint.
+    SpatialMeshIR door_mesh = MakeArenaSpatialMesh(false, false);
+    AppendVerticalWallX(door_mesh, 5.0F, -2.0F, 2.0F, 0.0F, 1.0F);
+    TacticalMissionWorld door_world;
+    door_world.BuildCollisionFromSpatialMeshes(std::span<const SpatialMeshIR>(&door_mesh, 1U));
+    const std::array<omega::app::pop_objects::FramedCellPortalSpec, 1U> portals{{
+        omega::app::pop_objects::FramedCellPortalSpec{
+            .portal_id = 0x80000001U,
+            .leaf_mesh_index = 0U,
+            .center = {5.0F, 0.0F, 0.5F},
+            .axis_u = {0.0F, 1.0F, 0.0F},
+            .normal_n = {1.0F, 0.0F, 0.0F},
+            .half_span = 2.0F,
+            .sill_min_z = 0.0F,
+            .head_max_z = 1.0F,
+        },
+    }};
+    door_world.RegisterFramedCellPortals(portals);
+    TacticalGameplaySession door_session;
+    door_session.Initialize({2.0F, 0.0F, kMissionPlayerColliderRadius});
+    door_session.character.grounded = true;
+    const TacticalWorldStepResult door_res = door_world.StepWorld(
+        door_session,
+        TacticalStepInput{.interact_pressed = true, .step_ms = 50U},
+        {1.0F, 0.0F, 0.0F},
+        false);
+    Check(door_res.door_opened && door_res.opened_door_id == 0x80000001U,
+        "short framed portal opens safely via overflow-safe midpoint probe without clamp assert");
+}
 } // namespace
 
 int main()
@@ -4600,6 +4814,7 @@ int main()
     TestShortGuardPatrolAndSparseFalls();
     TestPlayerFallAcrossSparseCollision();
     TestWave65StairRampGroundingAndAiSuppressionCoverTransitions();
+    TestLadderRungStackLedgeMantleAndShortPortalInteract();
 
     if (g_failures != 0)
     {
