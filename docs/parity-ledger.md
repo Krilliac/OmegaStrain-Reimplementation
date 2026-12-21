@@ -512,6 +512,24 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Nearest guards on crowded radar
+
+A MINSK walk had 24 living guards and 16 radar slots. The original list
+showed a guard 371.5 units away while missing the nearest guard at 71.9.
+That guard was still absent when it passed 9.1 units from the player.
+
+Mounted play reserves space for co-op peers and selects the nearest living
+guards in three dimensions, matching the objective distance calculation
+used for target selection. Earlier spawns win ties. Retained guards draw
+in their previous order, preserving the first bearing of each group.
+Uncollected pickups fill remaining slots.
+
+The enhanced display insets each numbered badge after grouping. The orange
+objective diamond tries two positions farther inward on the same bearing
+if the usual location conflicts with a marker. The directional wedge stays
+fixed. If all three positions are busy the diamond keeps its normal radius.
+The classic display keeps its existing marker layout.
+
 ### Shots at close cover
 
 A six-unit hit sphere could reach through a wall. In the opposite case,
@@ -938,6 +956,8 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Unlocked aimed fire | In Training a shot aimed at the crate beside the guard took 23 HP. The projected tracer line passed 3.82 units from the torso centre. | Open. Seven sight angles reproduced five hits and two misses. The first scratch measurement build had a duplicate local name, corrected before capture. |
+| 2026-12-20 | Crowded radar | Spawn order excluded the nearest guard. The objective diamond also obscured a numbered badge on the MINSK corner. | Fixed selection and added alternate diamond positions. A completely crowded bearing can still overlap. |
 | 2026-12-20 | Near-wall shot | With a wall at x=4 a target at x=9 took 22 damage while one at x=3 took none. Without the wall both took 22. | Fixed. Six controlled shots, the two-guard case and three Release test suites passed. |
 | 2026-12-20 | NPC checkpoint continuity | Three guards diverged between F7 and a restart from the same Training checkpoint. | Fixed in mounted v3. Nine NPCs matched at all three replay times. |
 | 2026-12-20 | Mounted checkpoint progress | Loading a standalone slot discarded the objective mask. Saving away from the first trigger exposed a Stage 2 to Stage 1 regression. | Fixed for current and legacy mounted graphs. Verified an old save, a new save and a cross-level load. |

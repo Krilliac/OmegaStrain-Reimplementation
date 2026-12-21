@@ -39873,15 +39873,19 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                         }
                     }
                 }
+                // The HUD preview supplies an ally when there is no live peer.
+                if (active_coop_blips == 0U && (rt.hud_dynamic_preview_seeded ||
+                        rt.hud_gadget_preview_seeded || rt.hud_captions_preview_seeded))
+                    active_coop_blips = 1U;
                 const std::size_t world_blip_cap =
                     data.radar_blips.size() -
                     std::min<std::size_t>(active_coop_blips, data.radar_blips.size());
-                for (const MissionNpcEntry& n : rt.mission_world->npcs())
+                std::array<std::size_t, std::tuple_size_v<decltype(data.radar_blips)>> contacts{};
+                const auto selected = rt.mission_world->SelectRadarNpcs(
+                    rt.session.character.position, std::span{contacts}.first(world_blip_cap));
+                for (const auto index : std::span{contacts}.first(selected))
                 {
-                    if (data.radar_blip_count >= world_blip_cap)
-                        break;
-                    if (!n.health.alive)
-                        continue;
+                    const auto& n = rt.mission_world->npcs()[index];
                     const float dx = n.character.position.x - px;
                     const float dy = n.character.position.y - py;
                     if (!std::isfinite(dx) || !std::isfinite(dy))

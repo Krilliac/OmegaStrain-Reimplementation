@@ -186,6 +186,14 @@ struct MissionNpcEntry final
 
     [[nodiscard]] bool is_alive() const noexcept { return !defeated && health.alive; }
 
+    [[nodiscard]] double distance_squared_to(const asset::Float3IR& origin) const noexcept
+    {
+        const double dx = static_cast<double>(character.position.x) - origin.x;
+        const double dy = static_cast<double>(character.position.y) - origin.y;
+        const double dz = static_cast<double>(character.position.z) - origin.z;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
     [[nodiscard]] float horizontal_speed() const noexcept
     {
         if (!std::isfinite(character.velocity.x) || !std::isfinite(character.velocity.y))
@@ -1800,6 +1808,33 @@ public:
     }
 
     [[nodiscard]] std::span<const MissionNpcEntry> npcs() const noexcept { return npcs_; }
+
+    // Use the objective's 3D distance and break ties by spawn order. Preserve
+    // that order among retained contacts so clustered markers keep their bearings.
+    [[nodiscard]] std::size_t SelectRadarNpcs(
+        const asset::Float3IR& player, std::span<std::size_t> indices) const noexcept
+    {
+        if (indices.empty())
+            return 0U;
+        std::array<std::pair<double, std::size_t>, kMaxMissionNpcs> candidates{};
+        std::size_t count = 0U;
+        for (std::size_t i = 0U; i < npcs_.size(); ++i)
+        {
+            if (!npcs_[i].is_alive())
+                continue;
+            const double distance = npcs_[i].distance_squared_to(player);
+            if (std::isfinite(distance))
+                candidates[count++] = {distance, i};
+        }
+        const auto kept = std::min(count, indices.size());
+        if (kept < count)
+            std::partial_sort(candidates.begin(), candidates.begin() + kept, candidates.begin() + count);
+        for (std::size_t i = 0U; i < kept; ++i)
+            indices[i] = candidates[i].second;
+        if (kept < count)
+            std::sort(indices.begin(), indices.begin() + kept);
+        return kept;
+    }
 
     [[nodiscard]] std::span<const MissionTriggerEntry> triggers() const noexcept
     {
@@ -4156,10 +4191,7 @@ private:
         {
             if (npc.defeated || !npc.health.alive || !IsFiniteFloat3(npc.character.position))
                 continue;
-            const double dx = static_cast<double>(npc.character.position.x) - ref_pos.x;
-            const double dy = static_cast<double>(npc.character.position.y) - ref_pos.y;
-            const double dz = static_cast<double>(npc.character.position.z) - ref_pos.z;
-            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double d2 = npc.distance_squared_to(ref_pos);
             if (std::isfinite(d2) && (!best.has_value() || d2 < best_dist_sq))
             {
                 best_dist_sq = d2;

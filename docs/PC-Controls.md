@@ -974,10 +974,12 @@ Rank** (`R1`–`R8`), and earned clean-room **Agency Medals** (`0/6`–`6/6`):
   or unavailable upload metadata produces `null` for the loaded pair. These
   fields identify the selection used for upload. Automatic fallback can show
   different clothing or reuse a model for several selections.
-- **Enhanced radar** — A number at the rim counts distant enemies with nearby
-  bearings. Its color reflects the highest alert level in that group. In-range
-  contacts, teammates and pickups keep their individual markers. The classic
-  radar keeps separate markers.
+- **Radar** — In mounted missions the 16 slots go to co-op teammates first,
+  then the nearest living enemies, then pickups. Distance includes elevation.
+  On the enhanced radar, a number at the rim counts distant enemies with
+  nearby bearings. Its color shows the highest alert level in that group.
+  The objective diamond can move inward to leave a contact visible. Follow
+  the outer arrow for direction. The classic radar keeps separate markers.
 - **Focus changes** — Losing window focus clears held controls. Later key
   or mouse events in that same event batch cannot restore a held action.
   Fresh presses work on the next input pump.

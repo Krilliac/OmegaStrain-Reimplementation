@@ -89,6 +89,41 @@ struct TempDir
     }
 };
 
+void TestMountedRadarNearestSelection()
+{
+    TacticalMissionWorld world;
+    std::array<std::size_t, 16U> contacts{};
+    Check(world.SelectRadarNpcs({}, contacts) == 0U, "empty world has no radar contacts");
+    for (int i = 24; i > 0; --i)
+    {
+        const std::array<float, 3> point{static_cast<float>(i), 0, 0};
+        world.AddPatrolNpc(point, point);
+    }
+    const auto count = world.SelectRadarNpcs({}, contacts);
+    bool nearest = count == contacts.size();
+    for (std::size_t i = 0; i < contacts.size(); ++i)
+        nearest = nearest && contacts[i] == i + 8U;
+    Check(nearest && world.npcs().front().character.position.x == 24.0F,
+        "nearest 16 of 24 include late spawns and retain original draw order");
+    Check(world.SelectRadarNpcs({}, {}) == 0U, "fully reserved radar admits no NPCs");
+    Check(world.ApplyRemoteNpcDamage(23U, 100.0F, true) &&
+              world.SelectRadarNpcs({}, std::span{contacts}.first(13U)) == 13U &&
+              contacts[0] == 10U && contacts[12] == 22U && contacts[13] == 21U,
+        "a defeated guard drops out and reserved co-op slots stay untouched");
+
+    TacticalMissionWorld tied;
+    tied.AddPatrolNpc({10, 20, 130}, {});
+    tied.AddPatrolNpc({15, 20, 30}, {});
+    tied.AddPatrolNpc({13, 20, 34}, {});
+    const omega::asset::Float3IR player{10, 20, 30};
+    Check(tied.SelectRadarNpcs(player, std::span{contacts}.first(1U)) == 1U &&
+              contacts[0] == 1U,
+        "height counts toward distance and the first of two equidistant guards wins");
+    Check(tied.SelectRadarNpcs(player, contacts) == 3U && contacts[0] == 0U &&
+              contacts[1] == 1U && contacts[2] == 2U,
+        "without overflow the original order stays intact");
+}
+
 void TestInitializeAndInactiveGuard()
 {
     TacticalGameplaySession session;
@@ -2230,6 +2265,7 @@ void TestWave64JumpLandCuesAndLandingGain()
 
 int main()
 {
+    TestMountedRadarNearestSelection();
     TestInitializeAndInactiveGuard();
     TestWeaponSwitchingFireDryFireAndReload();
     TestGadgetConsumptionHealingAndDeathGuard();

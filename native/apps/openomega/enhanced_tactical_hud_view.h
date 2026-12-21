@@ -873,6 +873,17 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         }
 
         const auto active = std::span{markers}.first(marker_count);
+        // Finish clustering before insetting badges. Text and the objective
+        // clearance check must use the same centres.
+        const auto badge_radius = [](const Marker& m) { return m.count < 10U ? 5.6F : 7.2F; };
+        for (auto& m : active)
+        {
+            if (m.count < 2U)
+                continue;
+            const float inset = (kRadius - badge_radius(m) - 3.0F) / max_blip_radius;
+            m.x = kCx + (m.x - kCx) * inset;
+            m.y = kCy + (m.y - kCy) * inset;
+        }
         for (const auto& blip : active)
         {
             if (blip.kind == 4U)
@@ -901,12 +912,8 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 label.AppendU32(count);
                 constexpr float kHeight = 6.8F;
                 const float w = MeasureIpcaTextWidth(label.View(), kHeight, 0.0F);
-                const float radius = count < 10U ? 5.6F : 7.2F;
-                const float inset = (kRadius - radius - 3.0F) / max_blip_radius;
-                const float cx = kCx + (bx - kCx) * inset;
-                const float cy = kCy + (by - kCy) * inset;
-                DrawFilledCircleAa(s, cx, cy, radius, blip_col);
-                DrawIpcaTextRgba8(s, label.View(), cx - w * 0.5F, cy - kHeight * 0.5F,
+                DrawFilledCircleAa(s, bx, by, badge_radius(blip), blip_col);
+                DrawIpcaTextRgba8(s, label.View(), bx - w * 0.5F, by - kHeight * 0.5F,
                     kHeight, Rgba8{3U, 9U, 18U, 255U}, 0.0F, false);
             }
         }
@@ -987,8 +994,6 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             const float dir_y = -std::cos(b);
             const float perp_x = -dir_y;
             const float perp_y = dir_x;
-            const float ox = kCx + dir_x * (kRadius - 1.5F);
-            const float oy = kCy + dir_y * (kRadius - 1.5F);
 
             // Directional rim wedge.
             const float tip_x = kCx + dir_x * (kRadius + 4.5F);
@@ -1000,15 +1005,32 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
                 base_x - perp_x * 4.5F, base_y - perp_y * 4.5F,
                 p.cyan_bright);
 
-            // Orange/gold objective diamond (◆) nested inside the rim.
-            const float dx = kCx + dir_x * (kRadius - 8.5F);
-            const float dy = kCy + dir_y * (kRadius - 8.5F);
+            // Keep the wedge fixed. Slide the diamond inward on its true
+            // bearing when the usual rim position would hide a contact.
+            float distance = kRadius - 8.5F;
+            for (const float candidate : {kRadius - 8.5F, 29.0F, 18.0F})
+            {
+                const float x = kCx + dir_x * candidate;
+                const float y = kCy + dir_y * candidate;
+                const bool busy = std::any_of(active.begin(), active.end(), [&](const Marker& m) {
+                    const float radius = m.count > 1U ? badge_radius(m) :
+                        (m.kind == 4U ? 5.5F : 3.8F);
+                    const float gap = radius + 4.8F;
+                    const float u = m.x - x, v = m.y - y;
+                    return u * u + v * v < gap * gap;
+                });
+                if (!busy)
+                {
+                    distance = candidate;
+                    break;
+                }
+            }
+            const float dx = kCx + dir_x * distance;
+            const float dy = kCy + dir_y * distance;
             const Rgba8 diamond_col =
                 data.high_contrast ? Rgba8{255U, 255U, 0U, 255U} : Rgba8{255U, 152U, 36U, 255U};
             DrawFilledTriangleAa(s, dx, dy - 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
             DrawFilledTriangleAa(s, dx, dy + 3.8F, dx - 3.4F, dy, dx + 3.4F, dy, diamond_col);
-            (void)ox;
-            (void)oy;
         }
 
         // Subtle CVR pill on upper-right radar rim ONLY when in_cover is true.

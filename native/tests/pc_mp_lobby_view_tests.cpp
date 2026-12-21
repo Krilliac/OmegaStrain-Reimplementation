@@ -472,6 +472,19 @@ void TestEnhancedRadarCrowding()
     const auto single = render();
     data.radar_blip_count = 2U;
     const auto pair = render();
+    data.has_objective_target = true;
+    data.objective_bearing_radians = 1.57079633F;
+    const auto shared = render();
+    bool count_visible = true;
+    for (std::uint32_t y = 370U; y <= 377U; ++y)
+        for (std::uint32_t x = 114U; x <= 120U; ++x)
+            count_visible = count_visible && PixelAtU8(shared, kEnhancedHudWidth, x, y) ==
+                PixelAtU8(pair, kEnhancedHudWidth, x, y);
+    const auto orange = PixelAtU8(shared, kEnhancedHudWidth, 103U, 374U);
+    Check(count_visible && orange[0] > 240U && orange[1] >= 140U && orange[2] < 60U,
+        "a same-bearing objective moves inward without covering the radar count");
+    data.has_objective_target = false;
+    data.objective_bearing_radians = 0.0F;
     data.radar_blips[1U].forward_meters = 4.0F;
     Check(render() == pair, "nearby out-of-range contacts share one stable count");
     data.radar_blips[1U].forward_meters = 22.0F;
