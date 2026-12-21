@@ -537,6 +537,8 @@ struct ActorPoseBlendState final
     float blend_duration_seconds = kDefaultActorPoseBlendSeconds;
     bool has_previous = false;
     bool initialized = false;
+    bool active_mirrored = false;
+    bool previous_mirrored = false;
 
     [[nodiscard]] friend constexpr bool operator==(
         const ActorPoseBlendState&, const ActorPoseBlendState&) noexcept = default;
@@ -557,12 +559,13 @@ struct ActorPoseBlendState final
 }
 
 // [any thread; reentrant] Advances active/previous clip clocks and initiates a
-// smooth crossfade whenever `target_clip_index` changes.
+// smooth crossfade whenever the clip or its reflection changes.
 inline void StepActorPoseBlend(
     ActorPoseBlendState& state,
     const std::size_t target_clip_index,
     const float dt_seconds,
-    const float blend_duration_seconds = kDefaultActorPoseBlendSeconds) noexcept
+    const float blend_duration_seconds = kDefaultActorPoseBlendSeconds,
+    const bool mirrored = false) noexcept
 {
     const float safe_dt =
         (std::isfinite(dt_seconds) && dt_seconds > 0.0F) ? dt_seconds : 0.0F;
@@ -576,6 +579,8 @@ inline void StepActorPoseBlend(
         state.active_clip_index = target_clip_index;
         state.active_time_seconds = 0.0F;
         state.previous_clip_index = target_clip_index;
+        state.active_mirrored = mirrored;
+        state.previous_mirrored = mirrored;
         state.previous_time_seconds = 0.0F;
         state.blend_elapsed_seconds = safe_duration;
         state.blend_duration_seconds = safe_duration;
@@ -584,9 +589,11 @@ inline void StepActorPoseBlend(
         return;
     }
 
-    if (target_clip_index != state.active_clip_index)
+    if (target_clip_index != state.active_clip_index || state.active_mirrored != mirrored)
     {
         state.previous_clip_index = state.active_clip_index;
+        state.previous_mirrored = state.active_mirrored;
+        state.active_mirrored = mirrored;
         state.previous_time_seconds = state.active_time_seconds;
         state.active_clip_index = target_clip_index;
         state.active_time_seconds = 0.0F;
@@ -906,7 +913,8 @@ inline void EvaluateBlendedLocalMatrices(
     const asset::CookedAnimationClipIR* const to_clip,
     const float to_time_seconds,
     const float blend_alpha_raw,
-    const std::span<asset::Matrix4x4IR> out_local_matrices) noexcept
+    const std::span<asset::Matrix4x4IR> out_local_matrices,
+    const bool mirror_from_legs = false, const bool mirror_to_legs = false) noexcept
 {
     const std::size_t joint_count = std::min<std::size_t>({
         skeleton.joints.size(),
@@ -954,11 +962,31 @@ inline void EvaluateBlendedLocalMatrices(
         use_to ? detail::WrapClipTimeSeconds(to_time_seconds, to_clip->duration_seconds)
                : 0.0F;
 
+    // Only the verified player leg layer requests reflection. Sample
+    // the opposite limb with its own bind fallback before blending so
+    // the outgoing and incoming poses can use different orientations.
+    constexpr std::array<std::size_t, 21> opposite{
+        0, 3, 2, 1, 6, 5, 4, 11, 8, 9, 10, 7, 16, 13, 14, 15, 12, 17, 18, 19, 20};
     for (std::size_t j = 0U; j < joint_count; ++j)
     {
+        const auto partner = joint_count == opposite.size() ? opposite[j] : j;
         const asset::Matrix4x4IR& bind_local = skeleton.joints[j].local_bind_transform;
-        const std::int32_t fi = from_track_by_joint[j];
-        const std::int32_t ti = to_track_by_joint[j];
+        const std::int32_t fi = from_track_by_joint[mirror_from_legs ? partner : j];
+        const std::int32_t ti = to_track_by_joint[mirror_to_legs ? partner : j];
+        const auto sample = [&](const asset::CookedAnimationTrackIR& track,
+                                float time, bool reflect) noexcept {
+            auto pose = SampleTrackJointTrs(track,
+                skeleton.joints[track.joint_index].local_bind_transform, time);
+            if (reflect && joint_count == opposite.size() && (j == 0U || partner != j))
+            {
+                // Conjugating the rotation by an X reflection negates
+                // the Y and Z quaternion components, preserving scale.
+                pose.translation[0] = -pose.translation[0];
+                pose.rotation_xyzw[1] = -pose.rotation_xyzw[1];
+                pose.rotation_xyzw[2] = -pose.rotation_xyzw[2];
+            }
+            return pose;
+        };
         if (fi < 0 && ti < 0)
         {
             out_local_matrices[j] = bind_local;
@@ -966,28 +994,28 @@ inline void EvaluateBlendedLocalMatrices(
         }
         if (fi >= 0 && ti < 0 && blend_alpha <= 0.0F)
         {
-            const JointTrsPose trs = SampleTrackJointTrs(
-                from_clip->tracks[static_cast<std::size_t>(fi)], bind_local, from_sample_t);
+            const JointTrsPose trs = sample(
+                from_clip->tracks[static_cast<std::size_t>(fi)], from_sample_t, mirror_from_legs);
             out_local_matrices[j] = ComposeTrsMatrix4x4(trs);
             continue;
         }
         if (ti >= 0 && fi < 0 && blend_alpha >= 1.0F)
         {
-            const JointTrsPose trs = SampleTrackJointTrs(
-                to_clip->tracks[static_cast<std::size_t>(ti)], bind_local, to_sample_t);
+            const JointTrsPose trs = sample(
+                to_clip->tracks[static_cast<std::size_t>(ti)], to_sample_t, mirror_to_legs);
             out_local_matrices[j] = ComposeTrsMatrix4x4(trs);
             continue;
         }
 
         const JointTrsPose from_trs =
-            (fi >= 0) ? SampleTrackJointTrs(
+            (fi >= 0) ? sample(
                             from_clip->tracks[static_cast<std::size_t>(fi)],
-                            bind_local, from_sample_t)
+                            from_sample_t, mirror_from_legs)
                       : DecomposeBindTransformTrs(bind_local);
         const JointTrsPose to_trs =
-            (ti >= 0) ? SampleTrackJointTrs(
+            (ti >= 0) ? sample(
                             to_clip->tracks[static_cast<std::size_t>(ti)],
-                            bind_local, to_sample_t)
+                            to_sample_t, mirror_to_legs)
                       : DecomposeBindTransformTrs(bind_local);
 
         const JointTrsPose blended{
@@ -1098,21 +1126,33 @@ struct PlayerTravel
         ? slots.Find(crouching ? (moving ? Role::CrouchMove : Role::Crouch)
                                : (moving ? Role::Move : Role::Idle))
         : std::optional<std::size_t>{active};
-    const auto usable = [&]() {
-        return donor && *donor < clips.size() && HasPlayerTracks(clips[*donor], true);
+    const auto usable = [&](std::optional<std::size_t> index) {
+        return index && *index < clips.size() && HasPlayerTracks(clips[*index], true);
     };
     const bool stride = moving && travel.speed > 0.0F && std::isfinite(travel.speed) &&
         (split || slots.Find(Role::Move) == active || slots.Find(Role::CrouchMove) == active);
+    bool mirrored = false;
+    const auto slow = slots.Find(Role::Left);
+    const auto fast = slots.Find(Role::Right);
     if (stride)
     {
-        const auto fallback = donor;
-        donor = slots.Find(StrideRole(travel, crouching, slots, legs.active_clip_index));
-        if (!usable())
-            donor = fallback;
+        const auto role = StrideRole(travel, crouching, slots, legs.active_clip_index);
+        // The mounted upright pair consists of a walking left strafe and
+        // a running right strafe. Match gait by speed, then choose the side.
+        if ((role == Role::Left || role == Role::Right) &&
+            slow != fast && usable(slow) && usable(fast))
+        {
+            const bool running = travel.speed >=
+                (legs.initialized && fast == legs.active_clip_index ? 8.0F : 10.0F);
+            donor = running ? fast : slow;
+            mirrored = running ? role == Role::Left : role == Role::Right;
+        }
+        else if (const auto requested = slots.Find(role); usable(requested))
+            donor = requested;
     }
-    if (split && moving && !usable())
+    if (split && moving && !usable(donor))
         donor = slots.Find(crouching ? Role::Crouch : Role::Idle);
-    if (!usable())
+    if (!usable(donor))
     {
         legs = {};
         return false;
@@ -1121,7 +1161,7 @@ struct PlayerTravel
     const auto was = legs.active_clip_index;
     const auto time = legs.active_time_seconds;
     const bool initialized = legs.initialized;
-    StepActorPoseBlend(legs, *donor, dt);
+    StepActorPoseBlend(legs, *donor, dt, kDefaultActorPoseBlendSeconds, mirrored);
     if (stride && initialized && std::isfinite(dt) && dt > 0.0F &&
         slots.Find(Role::Idle) != *donor && slots.Find(Role::Crouch) != *donor)
     {
@@ -1132,7 +1172,7 @@ struct PlayerTravel
         const float period = clips[*donor].duration_seconds;
         float phase = 0.0F;
         if (was < clips.size() && (slots.Find(Role::Move) == was ||
-                slots.Find(Role::CrouchMove) == was ||
+                slots.Find(Role::CrouchMove) == was || slow == was || fast == was ||
                 (slots.stride_begin && was >= *slots.stride_begin)))
         {
             const float old_period = clips[was].duration_seconds;
@@ -1174,7 +1214,8 @@ inline void ApplyPlayerLegPose(const asset::SkeletonIR& skeleton,
     EvaluateBlendedLocalMatrices(skeleton,
         legs.has_previous ? &clips[legs.previous_clip_index] : nullptr,
         legs.previous_time_seconds, &clips[legs.active_clip_index],
-        legs.active_time_seconds, ComputeActorBlendAlpha(legs), lower);
+        legs.active_time_seconds, ComputeActorBlendAlpha(legs), lower,
+        legs.previous_mirrored, legs.active_mirrored);
 
     // Express the walking hips in the action root's frame. Keep all upper
     // transforms, including the weapon sockets and root translation, intact.

@@ -326,6 +326,29 @@ units to zero at the recorded precision. The height range stayed at
 trace. This covers steady rifle aim. Extreme poses can fall back to the
 bounds center.
 
+### Matching lateral gaits
+
+The mounted upright pair provides a walking left strafe and a running
+right strafe. Using those clips by direction alone changed the player's
+height when reversing direction at the same speed. Select the walking
+clip in either direction at low speed, enter the running clip at 10
+units per second and leave it below 8. These thresholds are inferred.
+Keep the authored crouched clips and the previous fallback for incomplete
+pairs. The runtime samples the opposite leg and reflects X for the missing
+direction. A direction change blends both orientations independently,
+including when the index stays the same. This does not modify clip data.
+
+In Toronto, ten matched positions per direction covered 1.626 cycles of
+walking aim. The absolute difference between mean head heights fell from
+0.35808 to 0.00493 game units. All 28 sample times and positions matched
+the earlier replay. Standing, stopping and settled leftward views were
+byte-identical. A second replay covered 26 samples of reversals, speed
+changes, crouch and release. In a separate pose evaluation, both player
+presets at two speeds retained all 13 upper transforms and reflected
+ankle positions within 0.000001 model units at 121 times per direction.
+The previous 20-sample wall contact trace also matched byte for byte.
+This does not prove exact retail cadence or foot placement on slopes.
+
 ### Close-range rifle and shot effects
 
 During the Toronto replay the original pose put ten sampled points near
@@ -689,7 +712,7 @@ runs on every available level.
 | 2026-12-20 | Crouch near a curb | A second replay placed the lowered barrel by the knee and pavement. Ten barrel rays clear the collision mesh, but the tip is partly obscured in the diagonal view. | Replaced downward pitch with horizontal torso rotation. Verified tip heights relative to the feet and local ground. No general knee collision solver is implied. |
 | 2026-12-20 | Raised rifle trial | Pitching upward cleared the floor but put the stock through the agent’s head. | Rejected after checking gameplay and diagonal views. |
 | 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Resolved on the recorded approach. Rim and tilt handling kept all sampled gaps nonnegative. Probing from above the curb yielded all 200 ground measurements. |
-| 2026-12-20 | Strafe height | Ten matched positions per direction over 1.63 cycles gave a mean head height of 3.959 to the right and 4.317 to the left. Head-to-root height was stable. | Open. The two directions currently use different gait speeds. Verify a matched gait with the mounted skeleton before changing defaults. |
+| 2026-12-20 | Strafe height | Ten matched positions per direction over 1.63 cycles gave a mean head height of 3.959 to the right and 4.317 to the left. Head-to-root height was stable. | Resolved for the sampled walk. Matched the gait by speed and checked reflection, reversal, crouch and fallback on the mounted and synthetic rigs. |
 | 2026-12-20 | Obstruction turn continuity | Review found a direction flip around the centerline, then a snap when the retained turn ended. | Kept the last uploaded side and bounded the return rate. Added sign-crossing and exit tests. Re-review passed. |
 | 2026-12-20 | Close-quarters aim alignment | The rendered barrel turns aside while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |
 | 2026-12-20 | Walking aim | Upper-only clips left legs fixed. Review found a torso could inherit a replaced hip and a missing optional stride could discard the crouched stance. | Added a full parent check, stationary fallback, separate stride clock and regression cases for both review findings. The reviewer rechecked and passed. |

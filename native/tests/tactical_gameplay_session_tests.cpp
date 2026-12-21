@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace
 {
@@ -813,6 +814,147 @@ void TestPlayerLegLayer()
     clips[2].tracks.back().joint_index = 7;
     Check(!HasPlayerTracks(clips[2], false),
         "unrelated thirteen-track clips cannot override legs");
+}
+
+void TestMatchedPlayerStrafes()
+{
+    using namespace omega::gameplay;
+    using namespace omega::asset;
+    using Role = omega::content::PlayerClipRole;
+    SkeletonIR rig{};
+    rig.joints.resize(21);
+    constexpr std::array<std::uint32_t, 20> parents{
+        0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 18};
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        rig.joints[i + 1].parent_index = parents[i];
+    std::array<CookedAnimationClipIR, 9> clips{};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        auto& clip = clips[i];
+        clip.joint_count = 21;
+        clip.duration_seconds = i == 6 ? 0.5F : 2.0F;
+        for (std::uint32_t j = 0; j < 21; ++j)
+        {
+            const bool leg = std::find(kPlayerLegJoints.begin(), kPlayerLegJoints.end(), j) !=
+                kPlayerLegJoints.end();
+            if (i == 2 && leg)
+                continue;
+            CookedAnimationKeyframeIR key{};
+            if (leg)
+                key.translation = {static_cast<float>(j), 0, -0.1F * static_cast<float>(j)};
+            if (j == 6)
+                key.rotation_xyzw = {0, 0, 0.6F, 0.8F};
+            clip.tracks.push_back({.joint_index = j, .keyframes = {key}});
+        }
+    }
+    omega::content::PlayerClipSlots slots{};
+    for (const auto& [role, index] : std::array<std::pair<Role, std::size_t>, 9>{{
+             {Role::Idle, 0}, {Role::Move, 1}, {Role::RifleAim, 2}, {Role::Crouch, 3},
+             {Role::CrouchMove, 4}, {Role::Left, 5}, {Role::Right, 6},
+             {Role::CrouchLeft, 7}, {Role::CrouchRight, 8}}})
+        slots.indices[static_cast<std::size_t>(role)] = index;
+    slots.stride_begin = 5;
+    ActorPoseBlendState upper{}, lower{};
+    StepActorPoseBlend(upper, 2, 0);
+    const auto step = [&](float right, bool crouch = false, float dt = 0.04F) {
+        return StepPlayerLegPose(lower, upper, clips, slots, right != 0, crouch, dt,
+            {0, right, std::fabs(right)});
+    };
+    Check(step(-6) && lower.active_clip_index == 5 && !lower.active_mirrored,
+        "walking left selects the walking donor without reflection");
+    static_cast<void>(step(-6));
+    const float old_phase = lower.active_time_seconds / clips[5].duration_seconds;
+    Check(step(6) && lower.active_clip_index == 5 && lower.active_mirrored &&
+              lower.has_previous && lower.previous_clip_index == 5 && !lower.previous_mirrored &&
+              std::fabs(lower.active_time_seconds / clips[5].duration_seconds -
+                  (old_phase + 0.04F * 6.0F / 3.2F)) < 0.001F,
+        "changing walking direction blends reflected endpoints of the same donor and preserves phase");
+    static_cast<void>(step(6));
+    Check(lower.active_mirrored && lower.has_previous && !lower.previous_mirrored,
+        "holding the direction advances the existing reflection blend");
+    static_cast<void>(step(6, false, 0.3F));
+    Check(!lower.has_previous && lower.active_mirrored,
+        "the reflection blend completes while the direction remains held");
+    Check(step(10) && lower.active_clip_index == 6 && !lower.active_mirrored &&
+              lower.previous_mirrored,
+        "running right changes to the original fast donor");
+    Check(step(8) && lower.active_clip_index == 6 && step(-8) &&
+              lower.active_clip_index == 6 && lower.active_mirrored && !lower.previous_mirrored,
+        "the running band retains its donor at eight and reflects it when direction changes");
+    Check(step(-7.9F) && lower.active_clip_index == 5 && !lower.active_mirrored,
+        "dropping below the running band restores the walking donor");
+    Check(step(6, true) && lower.active_clip_index == 8 && !lower.active_mirrored,
+        "crouched right motion retains its independent authored donor");
+    Check(step(0) && lower.active_clip_index == 0 && !lower.active_mirrored,
+        "stopping clears the active reflection and returns to idle");
+
+    const auto isolated = [&](float right) {
+        ActorPoseBlendState action{}, legs{};
+        StepActorPoseBlend(action, 2, 0);
+        static_cast<void>(StepPlayerLegPose(legs, action, clips, slots, true, false, 0,
+            {0, right, std::fabs(right)}));
+        return legs;
+    };
+    slots.indices[static_cast<std::size_t>(Role::Left)].reset();
+    auto fallback = isolated(6);
+    Check(fallback.active_clip_index == 6 && !fallback.active_mirrored,
+        "missing walking counterpart retains the available right donor");
+    slots.indices[static_cast<std::size_t>(Role::Left)] = 5;
+    slots.indices[static_cast<std::size_t>(Role::Right)].reset();
+    fallback = isolated(-15);
+    Check(fallback.active_clip_index == 5 && !fallback.active_mirrored,
+        "missing running counterpart retains the available left donor");
+    slots.indices[static_cast<std::size_t>(Role::Right)] = 6;
+    const auto track = clips[5].tracks.back();
+    clips[5].tracks.pop_back();
+    fallback = isolated(6);
+    Check(fallback.active_clip_index == 6 && !fallback.active_mirrored,
+        "malformed walking counterpart cannot replace a valid right donor");
+    clips[5].tracks.push_back(track);
+
+    // The two legs have deliberately distinct local X translations. The
+    // mirrored left knee must sample the original right knee and reflect X.
+    ActorPoseBlendState sampled{};
+    StepActorPoseBlend(sampled, 5, 0);
+    sampled.active_mirrored = true;
+    std::array<Matrix4x4IR, 21> pose{};
+    pose.fill(kIdentityMatrix4x4IR);
+    pose[20].row_major[3] = 70;
+    const auto base = pose;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(std::fabs(pose[4].row_major[3] + 6) < 0.001F &&
+              std::fabs(pose[6].row_major[3] + 4) < 0.001F &&
+              std::fabs(pose[4].row_major[1] - 0.96F) < 0.001F &&
+              std::fabs(pose[4].row_major[4] + 0.96F) < 0.001F,
+        "reflection swaps knee tracks and reflects translations and quaternion rotations");
+    for (const auto j : {0U, 2U, 5U, 8U, 9U, 10U, 13U, 14U, 15U, 17U, 18U, 19U, 20U})
+        Check(pose[j] == base[j], "a reflected leg pose preserves every upper transform");
+    // A missing translation belongs to the source limb, whose bind
+    // offset can differ from the destination on an asymmetric skeleton.
+    rig.joints[4].local_bind_transform.row_major[3] = -1.5F;
+    rig.joints[6].local_bind_transform.row_major[3] = 2.5F;
+    auto& knee = clips[5].tracks[6].keyframes.front().translation;
+    const auto authored = knee;
+    knee = {};
+    pose = base;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(std::fabs(pose[4].row_major[3] + 2.5F) < 0.001F,
+        "a reflected missing key translation uses the opposite knee bind offset");
+    knee = authored;
+    sampled.previous_clip_index = 5;
+    sampled.previous_mirrored = false;
+    sampled.has_previous = true;
+    sampled.blend_duration_seconds = 0.2F;
+    sampled.blend_elapsed_seconds = 0.1F;
+    pose = base;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(std::fabs(pose[4].row_major[3] + 1) < 0.001F &&
+              std::fabs(pose[6].row_major[3] - 1) < 0.001F && pose[20] == base[20],
+        "the same clip blends each reflected endpoint before leg composition");
+    rig.joints[13].parent_index = 9;
+    pose = base;
+    ApplyPlayerLegPose(rig, clips, sampled, pose);
+    Check(pose == base, "reflection rejects a different skeleton hierarchy");
 }
 
 void TestMountedPlayerClips()
@@ -2016,6 +2158,7 @@ int main()
     TestMountedPlayerShotSegments();
     TestConfigureWeaponSpecsAndCadenceCooldown();
     TestPlayerLegLayer();
+    TestMatchedPlayerStrafes();
     TestMountedPlayerClips();
     TestActorPoseClipSelectionAndCrossfadeBlend();
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
