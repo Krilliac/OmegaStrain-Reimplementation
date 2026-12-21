@@ -1980,6 +1980,8 @@ private:
                 asset::Float3IR end{};
                 float remaining_seconds = 0.0F;
                 bool hit_target = false;
+                // Follows this beam through compaction until the first rendered pose.
+                bool pending_rifle_muzzle = false;
             };
             static constexpr std::size_t kMaxNonSandboxTracers = 8U;
             std::array<NonSandboxTracerBeam, kMaxNonSandboxTracers> tracers{};

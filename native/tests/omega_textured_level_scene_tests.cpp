@@ -1397,6 +1397,90 @@ struct OmegaAppTestAccess final
             : 0U;
     }
 
+    // Last frame in the two-weapon fixture, before scene teardown.
+    [[nodiscard]] static bool MountedShotUsesFiringPose(OmegaApp& app)
+    {
+        auto& scene = *app.diagnostic_scene_presentation_;
+        auto& rt = *scene.tactical_runtime;
+        if (!rt.mission_world || scene.player_weapon_count < 2U ||
+            !SetNonSandboxAimForward(app, {-1, 0, 0}))
+            return false;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Primary;
+        rt.iso_actor_gpu.hand_grip_transform = asset::kIdentityMatrix4x4IR;
+        auto& rifle = scene.player_weapons[0];
+        rifle.wrist_local = false;
+        rifle.rifle_tip = asset::Float3IR{0.25F, 2, 3};
+        const auto p = rt.session.character.position;
+        const float z = p.z - kMissionPlayerColliderRadius + 3.0F;
+        const asset::Float3IR start{p.x - 1, p.y, z};
+        const asset::Float3IR tip{p.x - 2, p.y + 0.25F, z};
+        const asset::Float3IR end{p.x - 9, p.y, z};
+        const asset::Float3IR npc{p.x + 3, p.y + 2, z};
+        const auto near = [](auto a, auto b) {
+            return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 0.0001F;
+        };
+        const auto fire = [&](asset::Float3IR hit) {
+            rt.tracer_count = 0;
+            app.muzzle_flash_remaining_seconds_ = 0.1F;
+            app.muzzle_flash_world_pos_ = start;
+            app.SpawnNonSandboxTracer(rt, start, hit, true);
+            rt.tracers[0].pending_rifle_muzzle = true;
+            app.SpawnNonSandboxTracer(rt, npc, start, false);
+            return app.ApplyTexturedLevelSceneCamera(scene.camera).has_value();
+        };
+        if (!fire(end) || rt.tracers[0].pending_rifle_muzzle ||
+            !near(rt.tracers[0].start, tip) || rt.tracers[0].end != end ||
+            rt.tracers[1].start != npc || !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+        const auto lights = app.ActiveRenderAtmosphere();
+        bool lit = false;
+        for (std::size_t i = 0; i < lights.point_light_count; ++i)
+            lit |= near(lights.point_lights[i].position, tip);
+        if (!lit)
+            return false;
+
+        // Compare actual cube face centers, flash center and posed weapon
+        // tip in homogeneous clip coordinates, including depth and w.
+        const auto draws = scene.draw_list.commands();
+        const auto find = [&](auto mesh) {
+            return std::find_if(draws.begin(), draws.end(),
+                [mesh](const auto& command) { return command.mesh == mesh; });
+        };
+        const auto weapon = find(rifle.mesh);
+        const auto flash = find(scene.muzzle_flash_mesh);
+        const auto beam = find(rt.tracer_mesh_handle);
+        if (weapon == draws.end() || flash == draws.end() || beam == draws.end())
+            return false;
+        const auto& w = weapon->object_to_clip.row_major;
+        const auto& b = beam->object_to_clip.row_major;
+        const auto& f = flash->object_to_clip.row_major;
+        for (std::size_t r = 0; r < 16; r += 4)
+        {
+            const float muzzle = w[r] * 0.25F + w[r + 1] * 2 + w[r + 2] * 3 + w[r + 3];
+            if (std::fabs(muzzle - f[r + 3]) > 0.0001F ||
+                std::fabs(muzzle - (b[r + 3] - 0.5F * b[r])) > 0.0001F)
+                return false;
+        }
+        // A replay after switching slots must not move a shot in flight.
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Sidearm;
+        if (!app.ApplyTexturedLevelSceneCamera(scene.camera) ||
+            !near(rt.tracers[0].start, tip) || !near(app.muzzle_flash_world_pos_, tip))
+            return false;
+        if (!fire(end) || rt.tracers[0].start != start || rt.tracers[0].pending_rifle_muzzle)
+            return false;
+        rt.session.loadout.active_slot = gameplay::LoadoutSlot::Primary;
+        const asset::Float3IR close{p.x - 1.25F, p.y, z};
+        if (!fire(close) || rt.tracers[0].start != start || rt.tracers[0].end != close)
+            return false;
+        // With -X aim, local X points along world Y. Put the tip on
+        // the far side of this level's y=-3.6 rear wall.
+        rifle.rifle_tip = asset::Float3IR{-5, 2, 3};
+        if (!fire(end) || rt.tracers[0].start != start || app.muzzle_flash_world_pos_ != start)
+            return false;
+        rifle.rifle_tip.reset();
+        return fire(end) && rt.tracers[0].start == start && app.muzzle_flash_world_pos_ == start;
+    }
+
     [[nodiscard]] static bool CrowdedFramePreservesShot(OmegaApp& app)
     {
         auto& scene = *app.diagnostic_scene_presentation_;
@@ -11220,6 +11304,8 @@ void TestWave32SpringArmMicroDetailWeaponSwapNpcStaggerPauseDossierAndCoopPeer(
         ext_host.Stop(ext_host.current_time_ms());
     }
 
+    Check(Access::MountedShotUsesFiringPose(app),
+        "Mounted shot uses the rifle pose once and preserves NPC, slot-switch and close-hit origins");
     Access::ReleaseDiagnosticScene(app);
     Check(Access::HostMeshSnapshot(app).resident_slots == 0U,
         "Wave 32 teardown stops co-op runner and releases all GPU meshes with zero leaks");

@@ -450,6 +450,30 @@ matched byte for byte against the previous build, including 24 gameplay
 frames. All eight shots submitted a tracer and a flash. These samples
 measure command counts and image equality, not frame times.
 
+### Mounted rifle fire
+
+The simulation still chooses the shot endpoint. The player rifle now
+uses the posed weapon's tip for the flash, point light and start of
+the tracer. A pending beam follows its shot through compaction. Once a
+camera update succeeds the origin stays fixed. Missing geometry, a
+slot change, a hit behind the barrel or intervening cover retains the
+original shot segment. NPC beams do not acquire the player's origin.
+
+The mounted unit cube now spans the segment exactly. Its previous scale
+assumed the sandbox projectile's 0.45 half-extent and extended the beam
+by 5.56 percent of the shot length at each end. The mounted beam width
+of 0.04 units and flash scale of 0.39 are presentation choices based on
+local captures. Original effect dimensions remain unverified.
+
+At 1280 by 896 the two Toronto shots and the clear Training shot had
+flash offsets of about 105 to 115 pixels before the change. The flash,
+point light and tracer start now project within 0.001 pixels of the
+rifle tip on those shots. In the second Training shot the direct path
+from the tip encountered cover after 0.145 of 0.617 units. The original
+origin remained in use. All four endpoints matched the simulation
+within 0.001 projected pixels, with identical hit coordinates across
+builds. All 20 non-firing images matched byte for byte.
+
 ### Standing aim visibility
 
 In Training the agent's right sleeve covered the aiming point at the
@@ -785,7 +809,10 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
-| 2026-12-20 | Mounted muzzle placement | In two rotation samples the flash origin projected about 105 and 115 pixels from the uploaded rifle tip at 1280 by 896. | Open. Check the presentation origin separately from hit resolution. |
+| 2026-12-20 | Mounted shot verification | The local capture check expected both Training shots to change. Only the first differed. | Resolved. A second instrumented replay measured an intervening collision for the other shot and verified the fallback origin, light and beam endpoints. |
+| 2026-12-20 | Mounted tracer extent | A unit cube stretched as a smaller projectile overshot each end by 5.56 percent. | Resolved. Measured both cube face centers and retained the sandbox transform. |
+| 2026-12-20 | Shot build preflight | Low free memory stopped compilation before it started. | Resolved after RAM recovered. Rebuilt serially with the normal preflight. |
+| 2026-12-20 | Mounted muzzle placement | In two rotation samples the flash origin projected about 105 and 115 pixels from the uploaded rifle tip at 1280 by 896. | Resolved for the sampled clear rifle shots. A separate Training replay verified fallback across cover. |
 | 2026-12-20 | Camera rotation check | The local budget check expected at least one submitted NPC in each view. The right-facing shot submitted zero. | Investigated separately. Replaying every missing body, weapon and shadow changed zero pixels, including against an empty sky. The positive control changed over 130,000 pixels. |
 | 2026-12-20 | Toronto mesh capacity | Six samples reached the 768-command limit with 654 environment commands. Only nine of eleven parts of the ninth NPC were submitted. Two shots had active tracer and flash state but neither mesh appeared in the list. | Resolved on the recorded Toronto and Training routes. All NPCs submitted complete and both shots retained their effects. |
 | 2026-12-20 | Light scene draw order | Unconditional environment culling broke 18 scene checks, including small scenes without a visible batch. | Restricted culling to capacity pressure. Original checks and a new saturated-shot test passed. |

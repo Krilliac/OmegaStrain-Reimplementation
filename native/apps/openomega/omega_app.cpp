@@ -855,10 +855,11 @@ constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
     return MakeSandboxTranslationScale(pad_position, xy_scale, xy_scale, 1.0F);
 }
 
-// Orients and stretches the unit-centered sandbox projectile box ([-0.45, 0.45]^3)
-// into a thin tracer beam spanning from `start` to `end` in world space.
-[[nodiscard]] std::optional<asset::Matrix4x4IR> MakeSandboxTracerTransform(
-    const asset::Float3IR& start, const asset::Float3IR& end) noexcept
+// The sandbox reuses its projectile box. Mounted levels upload a unit cube.
+enum class TracerMesh { SandboxProjectile, MountedCube };
+
+[[nodiscard]] std::optional<asset::Matrix4x4IR> MakeTracerTransform(
+    const asset::Float3IR& start, const asset::Float3IR& end, TracerMesh mesh) noexcept
 {
     if (!std::isfinite(start.x) || !std::isfinite(start.y) || !std::isfinite(start.z) ||
         !std::isfinite(end.x) || !std::isfinite(end.y) || !std::isfinite(end.z))
@@ -896,9 +897,9 @@ constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
     const double wy = uz * vx - ux * vz;
     const double wz = ux * vy - uy * vx;
 
-    // Projectile box half-extent is 0.45F -> scale_u = (len * 0.5) / 0.45 = len / 0.90.
-    const double scale_u = len / 0.90;
-    constexpr double kScalePerp = 0.075 / 0.45;
+    const bool mounted = mesh == TracerMesh::MountedCube;
+    const double scale_u = mounted ? len : len / 0.90;
+    const double scale_perp = mounted ? 0.04 : 0.075 / 0.45;
     const float mx = static_cast<float>(
         0.5 * (static_cast<double>(start.x) + static_cast<double>(end.x)));
     const float my = static_cast<float>(
@@ -908,12 +909,12 @@ constexpr float kSandboxFreeFlyPitchLimit = 1.55F;
 
     const asset::Matrix4x4IR xform{
         .row_major = {
-            static_cast<float>(ux * scale_u), static_cast<float>(vx * kScalePerp),
-            static_cast<float>(wx * kScalePerp), mx,
-            static_cast<float>(uy * scale_u), static_cast<float>(vy * kScalePerp),
-            static_cast<float>(wy * kScalePerp), my,
-            static_cast<float>(uz * scale_u), static_cast<float>(vz * kScalePerp),
-            static_cast<float>(wz * kScalePerp), mz,
+            static_cast<float>(ux * scale_u), static_cast<float>(vx * scale_perp),
+            static_cast<float>(wx * scale_perp), mx,
+            static_cast<float>(uy * scale_u), static_cast<float>(vy * scale_perp),
+            static_cast<float>(wy * scale_perp), my,
+            static_cast<float>(uz * scale_u), static_cast<float>(vz * scale_perp),
+            static_cast<float>(wz * scale_perp), mz,
             0.0F, 0.0F, 0.0F, 1.0F,
         },
     };
@@ -4168,6 +4169,25 @@ struct EvaluatedIsoActorBundleMesh
         .z = m.row_major[8U] * p.x + m.row_major[9U] * p.y + m.row_major[10U] * p.z +
              m.row_major[11U],
     };
+}
+
+// A close hit can lie behind the animated muzzle. Keep the original
+// visual segment if moving its origin would reverse it or cross cover.
+[[nodiscard]] bool CanAnchorRifleShot(const gameplay::SpatialBvh& walls,
+    asset::Float3IR start, asset::Float3IR end, asset::Float3IR tip) noexcept
+{
+    const asset::Float3IR to_tip{tip.x - start.x, tip.y - start.y, tip.z - start.z};
+    const asset::Float3IR to_hit{end.x - tip.x, end.y - tip.y, end.z - tip.z};
+    const float forward = to_hit.x * (end.x - start.x) +
+        to_hit.y * (end.y - start.y) + to_hit.z * (end.z - start.z);
+    const float reach = std::hypot(to_tip.x, to_tip.y, to_tip.z);
+    const float remaining = std::hypot(to_hit.x, to_hit.y, to_hit.z);
+    if (!std::isfinite(forward) || forward <= 0.0F || !std::isfinite(reach) ||
+        !std::isfinite(remaining) || remaining <= 0.001F)
+        return false;
+    // Permit the impact surface itself at the far end of the segment.
+    return !walls.Raycast(start, to_tip, reach) &&
+        !walls.Raycast(tip, to_hit, remaining - 0.001F);
 }
 
 [[nodiscard]] asset::Float3IR TransformVectorMat4(
@@ -16501,7 +16521,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 const auto& shot = *world_result.player_shot;
                                 muzzle_flash_remaining_seconds_ = 0.12F;
                                 muzzle_flash_world_pos_ = shot.start;
+                                // A newer local shot supersedes any unseen pose. NPC fire
+                                // can append another beam before the next camera update.
+                                for (std::size_t i = 0; i < rt.tracer_count; ++i)
+                                    rt.tracers[i].pending_rifle_muzzle = false;
                                 SpawnNonSandboxTracer(rt, shot.start, shot.end, hit_npc_this_step);
+                                rt.tracers[rt.tracer_count - 1U].pending_rifle_muzzle =
+                                    rt.session.loadout.active_slot == gameplay::LoadoutSlot::Primary;
                             }
                         }
                         else if (world_result.player_result.dry_fire)
@@ -16911,6 +16937,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         std::size_t write_t = 0U;
                         for (std::size_t ti = 0U; ti < rt.tracer_count; ++ti)
                         {
+                            if (muzzle_flash_remaining_seconds_ <= 0.0F)
+                                rt.tracers[ti].pending_rifle_muzzle = false;
                             rt.tracers[ti].remaining_seconds -= dt_seconds;
                             if (rt.tracers[ti].remaining_seconds > 0.0F)
                                 rt.tracers[write_t++] = rt.tracers[ti];
@@ -20726,7 +20754,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     // Preserve the complete source list and existing ordering on light
     // scenes. Use a conservative upper bound so firing a single shot does
     // not cause the renderer to switch policies from one frame to the next.
-    const auto* tactical = presentation.tactical_runtime.get();
+    auto* const tactical = presentation.tactical_runtime.get();
     const bool under_pressure = [&]() {
         if (!tactical || !tactical->mission_world)
             return false;
@@ -20809,6 +20837,14 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     }
 
     std::optional<asset::Matrix4x4IR> local_player_clip;
+    // Stage the new origin until the complete draw list validates. A refresh,
+    // camera turn or slot change must never drag an earlier shot along.
+    DiagnosticScenePresentation::NonSandboxTacticalRuntime::NonSandboxTracerBeam* pending = nullptr;
+    if (tactical)
+        for (std::size_t i = 0; i < tactical->tracer_count; ++i)
+            if (tactical->tracers[i].pending_rifle_muzzle)
+                pending = &tactical->tracers[i];
+    auto flash_origin = muzzle_flash_world_pos_;
     // Preserve the pass order while keeping room for live gameplay effects.
     const std::size_t flash_slots = graphics_settings_.enhanced_lighting &&
         muzzle_flash_remaining_seconds_ > 0.0F ? 1U : 0U;
@@ -20934,6 +20970,14 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         if (const auto weapon_clip = runtime::ComposeObjectToClip(
                                 oriented_camera, weapon_world))
                         {
+                            if (pending && rt.mission_world && held.weapon->rifle_tip &&
+                                rt.session.loadout.active_slot == gameplay::LoadoutSlot::Primary)
+                            {
+                                const auto tip = TransformPointMat4(weapon_world, *held.weapon->rifle_tip);
+                                if (CanAnchorRifleShot(rt.mission_world->collision_bvh(),
+                                        pending->start, pending->end, tip))
+                                    flash_origin = tip;
+                            }
                             mesh_commands.push_back(runtime::RenderMeshDrawCommand{
                                 .mesh = held.weapon->mesh,
                                 .object_to_clip = *weapon_clip,
@@ -21354,7 +21398,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             if (mesh_commands.size() >= mounted_draw::Limit(flash_slots))
                 break;
             const auto& beam = rt.tracers[ti];
-            if (const auto beam_xform = MakeSandboxTracerTransform(beam.start, beam.end))
+            if (const auto beam_xform = MakeTracerTransform(
+                    &beam == pending ? flash_origin : beam.start, beam.end, TracerMesh::MountedCube))
             {
                 if (const auto tracer_clip =
                         runtime::ComposeObjectToClip(oriented_camera, *beam_xform))
@@ -21383,7 +21428,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     {
         if (const auto flash_clip = runtime::ComposeObjectToClip(
                 oriented_camera,
-                MakeSandboxTranslationScale(muzzle_flash_world_pos_, 0.65F, 0.65F, 0.65F)))
+                MakeSandboxTranslationScale(flash_origin, 0.39F, 0.39F, 0.39F)))
         {
             mesh_commands.push_back(runtime::RenderMeshDrawCommand{
                 .mesh = presentation.muzzle_flash_mesh,
@@ -21475,6 +21520,12 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     if (!updated_draw_list)
     {
         return std::unexpected(std::move(updated_draw_list.error()));
+    }
+    if (pending)
+    {
+        pending->start = flash_origin;
+        pending->pending_rifle_muzzle = false;
+        muzzle_flash_world_pos_ = flash_origin;
     }
     presentation.camera = effective_camera;
     presentation.local_player_clip = local_player_clip;
@@ -28263,7 +28314,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
             const Sandbox3DState::SandboxTracerBeam& beam = sandbox.tracers[t];
             if (!(beam.remaining_seconds > 0.0F))
                 continue;
-            const auto beam_xform = MakeSandboxTracerTransform(beam.start, beam.end);
+            const auto beam_xform = MakeTracerTransform(
+                beam.start, beam.end, TracerMesh::SandboxProjectile);
             if (!beam_xform)
                 continue;
             const auto tracer_clip =
