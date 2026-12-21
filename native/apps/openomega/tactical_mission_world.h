@@ -386,6 +386,8 @@ struct TacticalWorldStepResult final
     std::optional<asset::Float3IR> firing_npc_muzzle_pos{};
     // Same first firing guard as the simulation muzzle, for this step only.
     std::optional<std::size_t> firing_npc_index{};
+    asset::Float3IR firing_npc_endpoint{};
+    bool firing_npc_hit_player = false;
 
     [[nodiscard]] bool operator==(const TacticalWorldStepResult&) const = default;
 };
@@ -4486,7 +4488,8 @@ private:
 
     [[nodiscard]] bool IsSegmentOccludedByBvh(
         const asset::Float3IR& from,
-        const asset::Float3IR& to) const noexcept
+        const asset::Float3IR& to,
+        asset::Float3IR* const impact = nullptr) const noexcept
     {
         if (bvh_.empty())
             return false;
@@ -4498,6 +4501,9 @@ private:
             return false;
         const asset::Float3IR dir{.x = dx / dist, .y = dy / dist, .z = dz / dist};
         const auto hit = bvh_.Raycast(from, dir, dist - 1.0e-3F);
+        if (hit && impact)
+            *impact = {from.x + dir.x * hit->distance, from.y + dir.y * hit->distance,
+                from.z + dir.z * hit->distance};
         return hit.has_value();
     }
 
@@ -5121,16 +5127,22 @@ private:
             if (shot_fired)
             {
                 result.npc_fired = true;
-                if (!result.firing_npc_muzzle_pos.has_value() &&
-                    IsFiniteFloat3(npc.character.position))
+                // Vision can clear a barrier while the weapon is still behind it.
+                const asset::Float3IR muzzle{npc.character.position.x, npc.character.position.y,
+                    npc.character.position.z + kMissionNpcMuzzleHeightOffset};
+                if (!IsFiniteFloat3(muzzle))
+                    continue;
+                auto endpoint = player_los_target;
+                const bool blocked = IsSegmentOccludedByBvh(muzzle, player_los_target, &endpoint);
+                const bool first_shot = !result.firing_npc_index.has_value();
+                if (first_shot)
                 {
                     result.firing_npc_index = npc_idx;
-                    result.firing_npc_muzzle_pos = asset::Float3IR{
-                        .x = npc.character.position.x,
-                        .y = npc.character.position.y,
-                        .z = npc.character.position.z + kMissionNpcMuzzleHeightOffset,
-                    };
+                    result.firing_npc_muzzle_pos = muzzle;
+                    result.firing_npc_endpoint = endpoint;
                 }
+                if (blocked)
+                    continue;
                 const bool cover_blocked = IsFireBlockedByActiveCover(
                     npc.character.position,
                     session.character.position,
@@ -5153,6 +5165,8 @@ private:
                     {
                         ApplyNpcDamageToPlayer(session, applied_damage);
                         result.player_hit = true;
+                        if (first_shot)
+                            result.firing_npc_hit_player = true;
                     }
                 }
             }

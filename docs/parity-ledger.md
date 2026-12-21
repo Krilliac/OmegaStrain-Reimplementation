@@ -574,6 +574,24 @@ mask 23, 100 health, 20 armor and 5/110 ammunition. The player could
 move again. The subsequent west passage run reached the native trigger
 on supported ground.
 
+### Mounted mission labels and guard fire
+
+The first three campaign codes resolve directly in the mounted front-end
+localization table. The first code names a mission in Carthage. The
+pause screen, mission rows, briefing labels and debrief now prefer
+printable mounted titles when available. Existing identifiers are still
+used for selection and save records. Standalone views keep fallback
+labels. Long names use the actual space before the status tag and can
+replace the redundant sector and code text in the debrief.
+
+An isolated first campaign run reached the second stage with 24 live
+guards and reloaded the slot. A clear shot from a nearby guard took
+eight armor points. The obstruction check used a separate synthetic
+fixture. A low wall allowed vision over the top while intercepting the
+muzzle ray. The ray now stops the tracer at the wall and blocks damage
+without requiring an explicit cover action. A second guard can still
+hit without changing the first guard’s displayed shot.
+
 ### Training extraction on landing
 
 Replaying the saved fall with lateral input exposed a second defect.
@@ -1298,6 +1316,9 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Campaign labels | Internal codes appeared as names. Several long names clipped during the first display pass. | Looked up titles in the mounted table. Checked the revised pause, list and debrief captures. |
+| 2026-12-21 | Guard fire | The first fixture used the wrong position type. The corrected fixture reproduced armor damage through a low wall. | Tested blocked and clear shots, including two shooters on the same step. |
+| 2026-12-21 | Campaign route | A Training-only height cutoff rejected the first campaign start in the local route probe. | Revised the diagnostic relative to the current start and replayed the approach through movement inputs. |
 | 2026-12-21 | Training extraction | An unsupported fall completed the mission. The initial check missed a snap over a lower floor. Walk-only search stopped at a barrier. | Rechecked controller contact after moved cover snaps and required grounded extraction. Replayed both the failed shortcut and the lower passage with jumps. |
 | 2026-12-21 | Mounted fall | Seven checkpoint checks and four flat-session checks failed on the old controller. Initial review found false jump contact and possible tunneling on extreme falls. The first recovery faced a wall. | Validated contact and bounded fall speed. Rechecked saved falls at -125 and -1000. Used the refined spawn and camera direction. Verified a fresh reload and movement. |
 | 2026-12-21 | Training survey | The opaque-only visual sample contained zero faces. | Rechecked all material types against the collision grid and confirmed the gap. No surfaces were added. |

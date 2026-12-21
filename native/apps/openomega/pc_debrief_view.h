@@ -1052,8 +1052,17 @@ inline void RasterizePcDebriefRgba8(std::span<std::uint8_t> rgba8_out,
         {
             subtitle.Append("CLASSIFIED OPERATION");
         }
-        DrawIpcaTextRgba8(s, subtitle.View(), 42.0F, 50.5F, 9.0F, p.cyan_bright, 0.15F, false,
-            {0U, 0U, 0U, 0U}, 362.0F);
+        // Keep the mission name intact beside the tabs. Drop the redundant
+        // sector prefix and internal code before reducing the text height.
+        auto label = subtitle.View();
+        constexpr float label_width = 362.0F;
+        if (!data.location_label.empty() && MeasureIpcaTextWidth(label, 9.0F, 0.15F) > label_width)
+            label = data.location_label;
+        const float measured = MeasureIpcaTextWidth(label, 9.0F, 0.15F);
+        const float label_height = measured > label_width
+            ? std::max(6.0F, 9.0F * label_width / measured) : 9.0F;
+        DrawIpcaTextRgba8(s, label, 42.0F, 50.5F + (9.0F - label_height) * 0.5F,
+            label_height, p.cyan_bright, 0.15F, false, {0U, 0U, 0U, 0U}, label_width);
 
         // Interactive 01 COMPLETED / 02 FAILED tab pills inside header right band.
         const auto draw_tab_pill = [&](const float tx, const float tw, const std::string_view lbl,

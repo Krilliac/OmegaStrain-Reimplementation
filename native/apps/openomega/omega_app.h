@@ -2546,6 +2546,7 @@ private:
     // live BriefingRoomSession scene roster to mounted GameDataService level
     // codes (keeping DefaultProjectBriefingScenes intact when empty) and
     // selection sync to the active level code.
+    [[nodiscard]] std::string_view MountedMissionTitle(std::string_view code) const noexcept;
     void SyncBriefingRoomToMountedLevels(
         std::span<const std::string> level_codes,
         std::string_view active_level_code) noexcept;

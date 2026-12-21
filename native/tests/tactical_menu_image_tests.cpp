@@ -178,6 +178,17 @@ void TestPcPauseMenuMissionDossier() {
         "pause menu with dossier.available==false preserves full-width Main "
         "layout and translucent navy glass");
 
+  PcPauseMenuViewData named = base;
+  named.active_title = "Westport, District 4: Transfer Station";
+  std::vector<std::uint8_t> named_frame(kBytes);
+  RasterizePcPauseMenuRgba8(named_frame, kW, kH, named, TestBitmapGlyph);
+  Check(pc_pause_menu_detail::MissionLocationLabel(named.active_level_code,
+            named.active_title) == named.active_title &&
+            named.active_level_code == base.active_level_code && named_frame != no_dossier &&
+            std::equal(named_frame.begin() + 70U * kW * 4U, named_frame.end(),
+                       no_dossier.begin() + 70U * kW * 4U),
+        "mounted title changes only the pause header and preserves the level identifier");
+
   PcPauseMenuViewData with_dossier = base;
   with_dossier.dossier.available = true;
   with_dossier.dossier.stage_index = 2U;

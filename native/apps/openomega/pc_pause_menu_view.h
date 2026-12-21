@@ -41,6 +41,7 @@ struct PcPauseMissionEntry
     std::string code;
     bool completed = false;
     std::uint32_t best_time_ms = 0U;
+    std::string_view title{};
 };
 
 struct PcPauseMissionDossier
@@ -125,6 +126,7 @@ struct PcPauseMenuViewData
     VanillaBitmapFontView vanilla_font{};
     std::span<const std::uint8_t> disc_composed_rgba8{};
     PcPauseMenuHitResult hover{};
+    std::string_view active_title{};
 };
 
 struct PcPauseMenuHitLayout
@@ -197,10 +199,12 @@ inline constexpr std::size_t kVisibleMissionRows = 10U;
     }
 }
 
-// Clean-room geographic sector labels keyed by standard level codes.
+// Mounted names are borrowed for this frame. Keep standalone sector labels as a fallback.
 [[nodiscard]] constexpr std::string_view MissionLocationLabel(
-    const std::string_view code) noexcept
+    const std::string_view code, const std::string_view mounted_title = {}) noexcept
 {
+    if (!mounted_title.empty())
+        return mounted_title;
     if (code == "TORONTO1") return "TORONTO SECTOR 1";
     if (code == "TORONTO2") return "TORONTO SECTOR 2";
     if (code == "TORONTO3") return "TORONTO SECTOR 3";
@@ -470,7 +474,7 @@ inline void DrawPs2VanillaPauseTabbedDossier(const ipca_ui::Rgba8Surface s,
         const std::string_view code = data.active_level_code.empty()
             ? std::string_view{"MISSION"}
             : std::string_view{data.active_level_code};
-        const std::string_view loc = MissionLocationLabel(code);
+        const std::string_view loc = MissionLocationLabel(code, data.active_title);
         StackText op_line;
         op_line.Append(code);
         if (!loc.empty())
@@ -906,7 +910,7 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
         StackText top_left;
         if (!data.active_level_code.empty())
         {
-            const std::string_view loc = MissionLocationLabel(data.active_level_code);
+            const std::string_view loc = MissionLocationLabel(data.active_level_code, data.active_title);
             top_left.Append(loc.empty() ? std::string_view{data.active_level_code} : loc);
         }
         else
@@ -1491,7 +1495,7 @@ inline void DrawPs2VanillaPauseMenu(const ipca_ui::Rgba8Surface s,
             line.Append(". ");
             const std::string_view code_sv =
                 entry.code.empty() ? std::string_view{"LEVEL"} : std::string_view{entry.code};
-            const std::string_view loc_sv = MissionLocationLabel(code_sv);
+            const std::string_view loc_sv = MissionLocationLabel(code_sv, entry.title);
             line.Append(loc_sv.empty() ? code_sv : loc_sv);
 
             StackText tag;
@@ -1586,7 +1590,8 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
     const bool vanilla_mode = false,
     const VanillaBitmapFontView& vanilla_font = {},
     const std::string_view active_level_code = {},
-    const PcPauseMenuHitResult hover = {}) noexcept
+    const PcPauseMenuHitResult hover = {},
+    const std::string_view active_title = {}) noexcept
 {
     (void)vanilla_mode;
     (void)vanilla_font;
@@ -1668,7 +1673,7 @@ inline void DrawPauseMissionDossier(const ipca_ui::Rgba8Surface s,
             const std::string_view code = active_level_code.empty()
                 ? std::string_view{"MISSION"}
                 : active_level_code;
-            const std::string_view loc = MissionLocationLabel(code);
+            const std::string_view loc = MissionLocationLabel(code, active_title);
             DrawIpcaTextFitted(s, "01 // MISSION BRIEFING", ix, dy + 32.0F, 7.2F, eyebrow_col,
                 iw - 82.0F, 0.14F, false, {0U, 0U, 0U, 0U}, 5.6F);
             const float cw = std::min(78.0F, MeasureIpcaTextWidth(code, 7.4F, 0.12F));
@@ -2794,16 +2799,27 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
     if (data.mode == PcPauseMenuMode::Main)
     {
         StackText title;
-        title.Append("PAUSED - ");
-        title.Append(data.active_level_code.empty()
-                         ? std::string_view{"MISSION"}
-                         : std::string_view{data.active_level_code});
+        title.Append("PAUSED");
         StackText subtitle;
-        subtitle.Append("IPCA AGENCY TERMINAL");
+        if (!data.active_title.empty())
+        {
+            subtitle.Append(data.active_title);
+        }
+        else
+        {
+            title.Append(" - ");
+            title.Append(data.active_level_code.empty()
+                             ? std::string_view{"MISSION"}
+                             : std::string_view{data.active_level_code});
+            subtitle.Append("IPCA AGENCY TERMINAL");
+        }
         if (!data.graphics_preset_label.empty())
         {
-            subtitle.Append("  //  ");
-            subtitle.Append(data.graphics_preset_label);
+            StackText decorated = subtitle;
+            decorated.Append("  //  ");
+            decorated.Append(data.graphics_preset_label);
+            if (MeasureIpcaTextWidth(decorated.View(), 9.5F, 0.18F) <= fw - 60.0F)
+                subtitle = decorated;
         }
         if (fw > 28.0F && fh > 66.0F)
         {
@@ -2862,7 +2878,7 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
         {
             pc_pause_menu_detail::DrawPauseMissionDossier(
                 s, 292.0F, 74.0F, 324.0F, 314.0F, data.dossier, data.high_contrast,
-                false, {}, data.active_level_code, data.hover);
+                false, {}, data.active_level_code, data.hover, data.active_title);
         }
 
         if (height >= 428U)
@@ -2899,9 +2915,9 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
     ms_title.Append(")");
     StackText ms_sub;
     ms_sub.Append("ACTIVE: ");
-    ms_sub.Append(data.active_level_code.empty()
-                      ? std::string_view{"NONE"}
-                      : std::string_view{data.active_level_code});
+    ms_sub.Append(!data.active_title.empty() ? data.active_title
+        : (data.active_level_code.empty() ? std::string_view{"NONE"}
+                                         : std::string_view{data.active_level_code}));
     if (!data.graphics_preset_label.empty())
     {
         ms_sub.Append("  //  ");
@@ -2963,7 +2979,7 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             line.Append(". ");
             const std::string_view code_sv =
                 entry.code.empty() ? std::string_view{"LEVEL"} : std::string_view{entry.code};
-            const std::string_view loc_sv = pc_pause_menu_detail::MissionLocationLabel(code_sv);
+            const std::string_view loc_sv = pc_pause_menu_detail::MissionLocationLabel(code_sv, entry.title);
             line.Append(loc_sv.empty() ? code_sv : loc_sv);
 
             StackText tag;
@@ -2997,10 +3013,11 @@ inline void RasterizePcPauseMenuRgba8(std::span<std::uint8_t> rgba8_out,
             const Rgba8 tag_col = is_selected
                 ? p.gold
                 : (is_active ? p.amber_warn : (entry.completed ? p.green_ok : p.muted));
-            DrawIpcaTextRgba8(s, line.View(), 38.0F, row_y + 8.5F, 11.0F, main_col, 0.14F, true,
-                is_selected ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U},
-                std::max(40.0F, row_w - 170.0F));
-            DrawIpcaTextRgba8(s, tag.View(), std::max(38.0F, 24.0F + row_w - 14.0F - tag_w),
+            const float tag_x = std::max(38.0F, 24.0F + row_w - 14.0F - tag_w);
+            pc_pause_menu_detail::DrawIpcaTextFitted(s, line.View(), 38.0F, row_y + 8.5F,
+                11.0F, main_col, std::max(40.0F, tag_x - 48.0F), 0.14F, true,
+                is_selected ? WithAlpha(p.electric_blue, 95U) : Rgba8{0U, 0U, 0U, 0U});
+            DrawIpcaTextRgba8(s, tag.View(), tag_x,
                 row_y + 9.2F, 9.5F, tag_col, 0.12F, false);
         }
 

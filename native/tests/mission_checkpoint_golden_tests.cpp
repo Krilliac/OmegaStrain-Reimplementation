@@ -907,6 +907,50 @@ void TestNpcAwarenessProgressionAndObjectiveTarget()
         "completed mission clears active_objective_target to nullopt");
 }
 
+void TestNpcMuzzleBlockedBelowSightline()
+{
+    auto barrier = MakeArenaSpatialMesh(true, false);
+    for (std::size_t i = 4; i < barrier.vertices.size(); ++i)
+    {
+        barrier.vertices[i].x = 5.0F;
+        barrier.vertices[i].z = std::min(5.0F, barrier.vertices[i].z);
+    }
+    TacticalMissionWorld world;
+    world.BuildCollisionFromSpatialMeshes(std::span{&barrier, 1U});
+    const std::array<float, 3> guard{0, 0, kMissionPlayerColliderRadius};
+    world.AddPatrolNpc(guard, guard, 100.0F);
+    TacticalGameplaySession session;
+    session.Initialize({18, 0, kMissionPlayerColliderRadius});
+    TacticalWorldStepResult shot{};
+    for (int i = 0; i < 30 && !shot.npc_fired; ++i)
+        shot = world.StepWorld(session, {.step_ms = 50U}, {-1, 0, 0}, false);
+    Check(shot.npc_fired && shot.firing_npc_index == 0U && !world.in_cover(),
+        "guard sees over the barrier and fires without an explicit cover action");
+    Check(!shot.player_hit && world.player_armor() == 100U &&
+              session.health.hitpoints == 100.0F,
+        "a barrier between the muzzle and player blocks damage even with clear vision");
+    Check(!shot.firing_npc_hit_player && std::fabs(shot.firing_npc_endpoint.x - 5.0F) < 0.001F &&
+              shot.firing_npc_endpoint.z > 0.0F && shot.firing_npc_endpoint.z < 5.0F,
+        "the displayed shot terminates at the barrier");
+
+    // One beam is drawn per step. A second guard on the player's side of
+    // the barrier can hit without changing the first guard's beam.
+    TacticalMissionWorld pair;
+    pair.BuildCollisionFromSpatialMeshes(std::span{&barrier, 1U});
+    pair.AddPatrolNpc(guard, guard, 100.0F);
+    const std::array<float, 3> exposed{10, 0, kMissionPlayerColliderRadius};
+    pair.AddPatrolNpc(exposed, exposed, 100.0F);
+    session.Initialize({18, 0, kMissionPlayerColliderRadius});
+    TacticalWorldStepResult volley{};
+    for (int i = 0; i < 30 && !volley.npc_fired; ++i)
+        volley = pair.StepWorld(session, {.step_ms = 50U}, {-1, 0, 0}, false);
+    Check(volley.npc_fired && volley.player_hit && pair.player_armor() == 92U &&
+              !volley.firing_npc_hit_player && volley.firing_npc_index == 0U &&
+              volley.firing_npc_muzzle_pos == shot.firing_npc_muzzle_pos &&
+              volley.firing_npc_endpoint == shot.firing_npc_endpoint,
+        "the second guard's hit does not replace the first guard's blocked tracer");
+}
+
 void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
 {
     const std::array<SpatialMeshIR, 1U> floor_meshes{MakeArenaSpatialMesh(false, false)};
@@ -935,6 +979,8 @@ void TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism()
         }
     }
     Check(shot_frame >= 0 && first_shot_result.npc_fired && first_shot_result.player_hit &&
+              first_shot_result.firing_npc_hit_player &&
+              first_shot_result.firing_npc_endpoint.x == combat_session.character.position.x &&
               combat_world.player_armor() == 92U && combat_world.player_armor_percent() == 92U &&
               combat_session.health.hitpoints == 100.0F && combat_world.danger_level() >= 0.99F &&
               combat_world.npcs()[0].weapon.cooldown_seconds > 0.0F &&
@@ -4453,6 +4499,7 @@ int main()
     TestGoldenCheckpointCaptureDivergeRestoreAndBitExactReplay();
     TestPopDrivenWorldAndCheckpointReplay();
     TestNpcAwarenessProgressionAndObjectiveTarget();
+    TestNpcMuzzleBlockedBelowSightline();
     TestNpcReturnFireCoverMitigationDefeatAndWeaponCheckpointDeterminism();
     TestPopCoverVolumesHitMarkersAndGroundSteps();
     TestPlayerArmorAbsorptionPickupRefillDangerMeterAndCheckpoint();

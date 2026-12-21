@@ -16771,38 +16771,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         if (world_result.npc_fired)
                         {
                             enqueue_ns_cue_kind(gameplay::CombatAudioCueKind::Fire, 0.55F);
-                            const asset::Float3IR player_target{
-                                .x = rt.session.character.position.x,
-                                .y = rt.session.character.position.y,
-                                .z = rt.session.character.position.z + 2.2F,
-                            };
-                            asset::Float3IR npc_origin = player_target;
-                            if (world_result.firing_npc_muzzle_pos.has_value() &&
-                                std::isfinite(world_result.firing_npc_muzzle_pos->x) &&
-                                std::isfinite(world_result.firing_npc_muzzle_pos->y) &&
-                                std::isfinite(world_result.firing_npc_muzzle_pos->z))
-                            {
-                                npc_origin = *world_result.firing_npc_muzzle_pos;
-                            }
-                            else
-                            {
-                                for (const MissionNpcEntry& n : rt.mission_world->npcs())
-                                {
-                                    if (n.health.alive &&
-                                        (n.ai.state == gameplay::NpcState::Alerted ||
-                                         n.ai.state == gameplay::NpcState::Chasing))
-                                    {
-                                        npc_origin = asset::Float3IR{
-                                            .x = n.character.position.x,
-                                            .y = n.character.position.y,
-                                            .z = n.character.position.z + 2.2F,
-                                        };
-                                        break;
-                                    }
-                                }
-                            }
-                            SpawnNonSandboxTracer(rt, npc_origin, player_target,
-                                world_result.player_hit, MountedShooter::Npc, world_result.firing_npc_index);
+                            // One beam per step. Keep the first guard's impact and
+                            // hit status together even if a second guard hit the player.
+                            if (world_result.firing_npc_muzzle_pos)
+                                SpawnNonSandboxTracer(rt, *world_result.firing_npc_muzzle_pos,
+                                    world_result.firing_npc_endpoint, world_result.firing_npc_hit_player,
+                                    MountedShooter::Npc, world_result.firing_npc_index);
                         }
                         if (world_result.player_hit)
                         {
@@ -29974,6 +29948,22 @@ static_assert(kMountedDiagnosticSlotBase + content::kRetailLevelCount <=
 }
 } // namespace
 
+std::string_view OmegaApp::MountedMissionTitle(const std::string_view code) const noexcept
+{
+    // Level codes double as keys in the mounted localization table. Only
+    // borrow labels the PC bitmap renderer and briefing list can display.
+    if (!retail_front_end_bundle_ || code.empty())
+        return {};
+    const auto* entry = retail_front_end_bundle_->strings().Find(code);
+    if (!entry || entry->value.empty() || entry->value.size() > 64U ||
+        entry->value.find_first_not_of(' ') == std::string::npos)
+        return {};
+    for (const unsigned char ch : entry->value)
+        if (ch < 0x20U || ch > 0x7EU)
+            return {};
+    return entry->value;
+}
+
 void OmegaApp::SyncBriefingRoomToMountedLevels(
     const std::span<const std::string> level_codes,
     const std::string_view active_level_code) noexcept
@@ -29988,6 +29978,8 @@ void OmegaApp::SyncBriefingRoomToMountedLevels(
             return;
         for (auto& scene : mounted_scenes)
         {
+            if (const auto title = MountedMissionTitle(scene.scene_id); !title.empty())
+                scene.display_label.assign(title);
             if (const auto slot = MountedDiagnosticSlot(scene.scene_id))
                 scene.mission_slot = *slot;
         }
@@ -35949,7 +35941,8 @@ bool OmegaApp::RefreshPcDebriefPanel() noexcept
         PcDebriefSummary summary{};
         summary.level_code = rt.active_level_code;
         summary.location_label =
-            std::string(pc_pause_menu_detail::MissionLocationLabel(rt.active_level_code));
+            std::string(pc_pause_menu_detail::MissionLocationLabel(
+                rt.active_level_code, MountedMissionTitle(rt.active_level_code)));
         summary.elapsed_ms = rt.session.mission_elapsed_ms;
         // Standalone PC agents own a slot, not a campaign leaderboard.
         // Do not borrow a diagnostic owner's rank, records or campaign totals.
@@ -36699,7 +36692,7 @@ VanillaCommandCenterViewData OmegaApp::BuildVanillaCommandCenterViewData(
         out_code_storage = "SECTOR 01";
 
     const std::string_view mapped_loc =
-        pc_pause_menu_detail::MissionLocationLabel(out_code_storage);
+        pc_pause_menu_detail::MissionLocationLabel(out_code_storage, MountedMissionTitle(out_code_storage));
     if (!mapped_loc.empty())
     {
         out_label_storage.assign(mapped_loc);
@@ -38316,6 +38309,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             active_code = diagnostic_scene_presentation_->sandbox->active_level_code;
         }
 
+        const auto active_title = MountedMissionTitle(active_code);
         std::vector<PcPauseMissionEntry> view_missions;
         view_missions.reserve(panel.missions.size());
         for (const auto& row : panel.missions)
@@ -38324,6 +38318,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                 .code = row.code,
                 .completed = row.completed,
                 .best_time_ms = row.best_time_ms,
+                .title = MountedMissionTitle(row.code),
             });
         }
 
@@ -38830,6 +38825,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             mix_pause(dossier.coop_peer_downed[pi] ? 1U : 0U);
         }
         mix_pause_str(active_code);
+        mix_pause_str(active_title);
         mix_pause_str(dossier.stage_label);
         mix_pause_str(pause_rank_str);
         mix_pause_str(pause_progress_str);
@@ -38845,6 +38841,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
         for (const PcPauseMissionEntry& m : view_missions)
         {
             mix_pause_str(m.code);
+            mix_pause_str(m.title);
             mix_pause(m.completed ? 1U : 0U);
             mix_pause(m.best_time_ms);
         }
@@ -38987,7 +38984,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                                 ? std::string("MISSION BRIEFING")
                                 : (active_code + " - " +
                                       std::string(
-                                          pc_pause_menu_detail::MissionLocationLabel(active_code)));
+                                          pc_pause_menu_detail::MissionLocationLabel(active_code, active_title)));
                             if (!dossier.stage_label.empty())
                             {
                                 std::snprintf(fmt_buf.data(), fmt_buf.size(), "STAGE %u/%u: %s",
@@ -39156,7 +39153,9 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
                         for (std::size_t mi = 0U; mi < view_missions.size() && mi < 10U; ++mi)
                         {
                             std::string row = (mi == panel.selected_mission_index) ? "> " : "  ";
-                            row += view_missions[mi].code;
+                            row += view_missions[mi].title.empty()
+                                ? std::string_view{view_missions[mi].code}
+                                : view_missions[mi].title;
                             if (AsciiEqualIgnoreCase(view_missions[mi].code, active_code))
                                 row += "  [ACTIVE]";
                             else if (view_missions[mi].completed)
@@ -39261,6 +39260,7 @@ bool OmegaApp::RefreshPcPauseMenuPanel() noexcept
             .vanilla_font = vanilla_pause_style ? GetVanillaUiFontView() : VanillaBitmapFontView{},
             .disc_composed_rgba8 = disc_pause_pixels,
             .hover = panel.hover,
+            .active_title = active_title,
         };
         RasterizePcPauseMenuRgba8(
             std::span<std::uint8_t>{panel.pixels},
