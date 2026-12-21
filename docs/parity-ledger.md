@@ -402,6 +402,28 @@ from the gameplay shot ray. A single local plane and a capped turn cannot
 guarantee clearance at corners, on steep surfaces or during every blend.
 NPCs, remote peers and sandbox shots retain their own presentation paths.
 
+### Standing aim visibility
+
+In Training the agent's right sleeve covered the aiming point at the
+side wall. At 1.648 seconds in the replay, hiding the 15 body parts
+changed all thirteen pixels within two pixels of the center at 1280
+by 896. The same test kept the weapon and environment visible and
+removed the HUD on both measurement passes.
+
+After the torso turns, swivel the upper arm and forearm around the
+shoulder-to-wrist axis toward gravity. Limit that motion to 0.58 radians
+and blend it with standing rifle aim. Only the mounted local player
+with the validated arm hierarchy and supported primary weapon opts in.
+The wrist keeps its original transform, including the weapon orientation.
+
+The closest body pixel in the failing frame moved from zero to 34 pixels
+away. All 16 Training and 16 Toronto samples kept the center clear. The
+paired camera and wrist transforms matched and the images without the
+body were pixel-identical. The muzzle and ground trace also matched
+across the twenty wall-contact samples. The hand still comes within
+four pixels of the center at the far wall. This check covers the center
+of the reticle, and does not certify visibility across its entire width.
+
 ### Rifle support hand
 
 Three auxiliary viewpoints of the same submitted pose showed lateral
@@ -712,6 +734,9 @@ runs on every available level.
 | 2026-12-20 | Crouch near a curb | A second replay placed the lowered barrel by the knee and pavement. Ten barrel rays clear the collision mesh, but the tip is partly obscured in the diagonal view. | Replaced downward pitch with horizontal torso rotation. Verified tip heights relative to the feet and local ground. No general knee collision solver is implied. |
 | 2026-12-20 | Raised rifle trial | Pitching upward cleared the floor but put the stock through the agent’s head. | Rejected after checking gameplay and diagonal views. |
 | 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Resolved on the recorded approach. Rim and tilt handling kept all sampled gaps nonnegative. Probing from above the curb yielded all 200 ground measurements. |
+| 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
+| 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
+| 2026-12-20 | Toronto mesh capacity | Six samples reached the 768-command limit with 654 environment commands. Only nine of eleven parts of the ninth NPC were submitted. Two shots had active tracer and flash state but neither mesh appeared in the list. | Open. Verify actor admission, effect capacity and safe handling of excess off-screen actors. |
 | 2026-12-20 | Strafe height | Ten matched positions per direction over 1.63 cycles gave a mean head height of 3.959 to the right and 4.317 to the left. Head-to-root height was stable. | Resolved for the sampled walk. Matched the gait by speed and checked reflection, reversal, crouch and fallback on the mounted and synthetic rigs. |
 | 2026-12-20 | Obstruction turn continuity | Review found a direction flip around the centerline, then a snap when the retained turn ended. | Kept the last uploaded side and bounded the return rate. Added sign-crossing and exit tests. Re-review passed. |
 | 2026-12-20 | Close-quarters aim alignment | The rendered barrel turns aside while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |

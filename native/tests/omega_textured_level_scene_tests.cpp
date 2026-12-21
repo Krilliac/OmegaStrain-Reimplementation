@@ -9486,6 +9486,59 @@ void TestSupportHand()
         }
         Check(prior == 0.0F, "the side lock fully releases after backing away");
     }
+    // Rotate the elbow around the fixed shoulder-to-wrist axis. Each
+    // horizontal example needs more than the cap to point toward gravity.
+    for (const auto& arm : std::array<std::array<Point, 3>, 3>{{
+             {{{1, 2, 3}, {2, 3, 3}, {1, 4, 3}}},
+             {{{-2, 1, 4}, {-1, 0, 4}, {0, 1, 4}}},
+             {{{1, 2, 3}, {2, 3, 2.6F}, {1, 4, 3}}},
+         }})
+    {
+        const auto s = arm[0], e = arm[1], w = arm[2];
+        const auto full = TuckElbow(s, e, w, 1.0F);
+        const auto partial = TuckElbow(s, e, w, 0.5F);
+        Check(full && partial, "a bent horizontal or lowered arm can tuck toward gravity");
+        if (!full || !partial)
+            continue;
+        const auto rotate = [&](const Bend& bend, Point point) {
+            return Add(s, bend.Rotate(Sub(point, s)));
+        };
+        const auto tucked = rotate(*full, e), halfway = rotate(*partial, e);
+        const auto axis = Scale(Sub(w, s), 1.0F / Length(Sub(w, s)));
+        const auto along = Scale(axis, Dot(Sub(e, s), axis));
+        const auto radial = Sub(Sub(e, s), along);
+        const auto turned_radial = Sub(Sub(tucked, s), along);
+        const auto half_radial = Sub(Sub(halfway, s), along);
+        const auto angle = [&](Point p) {
+            return std::acos(std::clamp(Dot(radial, p) / (Length(radial) * Length(p)),
+                -1.0F, 1.0F));
+        };
+        Check(tucked.z < halfway.z && halfway.z < e.z &&
+                  std::fabs(angle(turned_radial) - 0.58F) < 0.001F &&
+                  std::fabs(angle(half_radial) - 0.29F) < 0.001F,
+            "elbow tucking follows gravity with the full angular cap and half-weight blend");
+        Check(Length(Sub(rotate(*full, w), w)) < 0.0001F &&
+                  rotate(*full, s) == s &&
+                  std::fabs(Length(Sub(tucked, s)) - Length(Sub(e, s))) < 0.0001F &&
+                  std::fabs(Length(Sub(w, tucked)) - Length(Sub(w, e))) < 0.0001F,
+            "tucking preserves both arm lengths and keeps the shoulder and weapon wrist fixed");
+    }
+    const Point tuck_shoulder{0, 0, 0}, tuck_elbow{1, 1, 0}, tuck_wrist{0, 2, 0};
+    Check(!TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, 0) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, -0.1F) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, NAN) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_wrist, INFINITY) &&
+              !TuckElbow(tuck_shoulder, tuck_elbow, tuck_shoulder, 1) &&
+              !TuckElbow(tuck_shoulder, {0, 1, 0}, tuck_wrist, 1) &&
+              !TuckElbow(tuck_shoulder, {1, 0, 1}, {0, 0, 2}, 1),
+        "zero weight, invalid weights, collapsed, straight and vertical arm axes bypass tucking");
+    for (const auto bad : {NAN, INFINITY, -INFINITY})
+    {
+        Check(!TuckElbow({bad, 0, 0}, tuck_elbow, tuck_wrist, 1) &&
+                  !TuckElbow(tuck_shoulder, {1, bad, 0}, tuck_wrist, 1) &&
+                  !TuckElbow(tuck_shoulder, tuck_elbow, {0, 2, bad}, 1),
+            "nonfinite shoulder, elbow and wrist inputs cannot produce a tuck");
+    }
     const std::array<Point, 4> sleeve{{
         {0.8F, 0.20F, -0.18F}, {1.4F, 0.20F, -0.18F},
         {0.8F, 0.40F, 0.02F}, {1.4F, 0.40F, 0.02F},

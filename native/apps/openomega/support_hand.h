@@ -79,6 +79,31 @@ struct Bend
     }
 };
 
+// Swivel the right elbow toward gravity around the shoulder-to-wrist
+// line. This leaves both endpoints fixed and preserves the forearm length.
+[[nodiscard]] inline std::optional<Bend> TuckElbow(
+    Point shoulder, Point elbow, Point wrist, float weight) noexcept
+{
+    const Point reach = Sub(wrist, shoulder);
+    const float length = Length(reach);
+    if (!(length > 0.001F && std::isfinite(length) && weight > 0.0F && weight <= 1.0F))
+        return {};
+    const Point axis = Scale(reach, 1.0F / length);
+    const Point upper = Sub(elbow, shoulder);
+    const Point radial = Sub(upper, Scale(axis, Dot(upper, axis)));
+    const Point tangent = Cross(axis, radial);
+    // A straight arm or vertical axis has no useful downward rotation.
+    const float amplitude = std::hypot(radial.z, tangent.z);
+    if (!(amplitude > 0.001F && std::isfinite(amplitude)))
+        return {};
+    constexpr float max_angle = 0.58F;
+    const float angle = weight * std::clamp(
+        std::atan2(-tangent.z, -radial.z), -max_angle, max_angle);
+    if (std::fabs(angle) < 1.0e-5F)
+        return {};
+    return Bend{Scale(axis, std::sin(angle)), 1.0F / (1.0F + std::cos(angle))};
+}
+
 struct Muzzle
 {
     Point center{};
@@ -136,6 +161,7 @@ struct Clearance
     float lateral = 0.0F; // Local wall plane: y + lateral*x <= forward_limit
     float previous_turn = 0.0F;
     float elapsed_seconds = 0.0F;
+    bool tuck_elbow = false;
 };
 
 // Turn the torso toward the open side of a wall. Unlike pitching the arms

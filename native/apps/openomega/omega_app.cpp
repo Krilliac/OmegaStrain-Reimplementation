@@ -4640,13 +4640,14 @@ struct EvaluatedIsoActorBundleMesh
                 raw_hand_grip = anim_global[best_grip];
                 // Only the known paired arm topology and a verified player rifle
                 // pose may use the geometry-derived support point.
+                const auto matches = [&](const asset::CookedAnimationClipIR* pose,
+                                         content::PlayerClipRole role) {
+                    const auto id = bundle.player_clips.Find(role);
+                    return id && *id < bundle.clips.size() && pose == &bundle.clips[*id];
+                };
                 const auto rifle_pose = [&](const asset::CookedAnimationClipIR* pose) {
-                    const auto matches = [&](content::PlayerClipRole role) {
-                        const auto id = bundle.player_clips.Find(role);
-                        return id && *id < bundle.clips.size() && pose == &bundle.clips[*id];
-                    };
-                    return matches(content::PlayerClipRole::RifleAim) ||
-                        matches(content::PlayerClipRole::CrouchAim);
+                    return matches(pose, content::PlayerClipRole::RifleAim) ||
+                        matches(pose, content::PlayerClipRole::CrouchAim);
                 };
                 const float weight = support_hand::BlendWeight(
                     use_crossfade && rifle_pose(from_clip), rifle_pose(clip),
@@ -4659,9 +4660,21 @@ struct EvaluatedIsoActorBundleMesh
                     weight > 0.0F)
                 {
                     using namespace support_hand;
-                    if ((clearance.forward_limit > 0.0F || clearance.previous_turn != 0.0F) &&
-                        player_origin &&
-                        gameplay::HasPlayerHierarchy(*model.skeleton))
+                    const auto rotate_joint = [&](std::size_t j, Point pivot, const Bend& bend) {
+                        auto& m = anim_global[j].row_major;
+                        for (std::size_t col = 0; col < 4; ++col)
+                        {
+                            const Point v{m[col], m[col + 4], m[col + 8]};
+                            const auto rotated = col == 3
+                                ? Add(pivot, bend.Rotate(Sub(v, pivot))) : bend.Rotate(v);
+                            m[col] = rotated.x;
+                            m[col + 4] = rotated.y;
+                            m[col + 8] = rotated.z;
+                        }
+                        skin_palette[j] = MultiplyMat4(anim_global[j], inv_bind_global[j]);
+                    };
+                    const bool player_rig = player_origin && gameplay::HasPlayerHierarchy(*model.skeleton);
+                    if (player_rig && (clearance.forward_limit > 0.0F || clearance.previous_turn != 0.0F))
                     {
                         const Point pivot = ExtractTranslationOrZero(anim_global[2]);
                         const auto bend = TurnRifle(pivot,
@@ -4677,20 +4690,24 @@ struct EvaluatedIsoActorBundleMesh
                             // The validated spine subtree excludes both hips and the root.
                             for (const auto j : {2U, 5U, 8U, 9U, 10U, 13U, 14U, 15U,
                                      17U, 18U, 19U, 20U})
-                            {
-                                auto& m = anim_global[j].row_major;
-                                for (std::size_t col = 0; col < 4; ++col)
-                                {
-                                    const Point v{m[col], m[col + 4], m[col + 8]};
-                                    const auto rotated = col == 3
-                                        ? Add(pivot, bend->Rotate(Sub(v, pivot))) : bend->Rotate(v);
-                                    m[col] = rotated.x;
-                                    m[col + 4] = rotated.y;
-                                    m[col + 8] = rotated.z;
-                                }
-                                skin_palette[j] = MultiplyMat4(anim_global[j], inv_bind_global[j]);
-                            }
+                                rotate_joint(j, pivot, *bend);
                             raw_hand_grip = anim_global[best_grip];
+                        }
+                    }
+                    if (player_rig && clearance.tuck_elbow)
+                    {
+                        // Apply after the wall turn. Joint 20 retains its complete
+                        // world transform, including the weapon socket orientation.
+                        const auto role = content::PlayerClipRole::RifleAim;
+                        const float tuck_weight = BlendWeight(
+                            use_crossfade && matches(from_clip, role), matches(clip, role),
+                            use_crossfade ? blend_alpha : 1.0F);
+                        const auto shoulder = ExtractTranslationOrZero(anim_global[15]);
+                        if (const auto tuck = TuckElbow(shoulder, ExtractTranslationOrZero(anim_global[18]),
+                                ExtractTranslationOrZero(anim_global[20]), tuck_weight))
+                        {
+                            rotate_joint(15, shoulder, *tuck);
+                            rotate_joint(18, shoulder, *tuck);
                         }
                     }
                     Point palm{};
@@ -17056,7 +17073,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                     // Probe the center and the right shoulder, including the
                                     // lower edge of the weapon during a moving stance.
                                     clearance = {*rifle.rifle_tip, 0.0F, 0.0F,
-                                        rt.iso_actor_gpu.rifle_turn, dt_seconds};
+                                        rt.iso_actor_gpu.rifle_turn, dt_seconds, true};
                                     const float tip_height = rt.iso_actor_gpu.hand_grip_transform
                                         ? TransformPointMat4(rt.iso_actor_gpu.GripFor(true), *rifle.rifle_tip).z
                                         : height;
