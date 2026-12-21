@@ -3365,7 +3365,10 @@ struct NonSandboxShoulderPivot final
     const float stance_height_offset = 0.0F,
     const float cover_peek_shoulder_blend = 0.0F,
     const gameplay::RecoilKickState recoil_kick = {},
-    const bool allow_opposite_shoulder = false) noexcept
+    const bool allow_opposite_shoulder = false,
+    const float opposite_shoulder_blend = 0.0F,
+    const float opposite_shoulder_step = 1.0F,
+    float* const out_opposite_shoulder_blend = nullptr) noexcept
 {
     if (!std::isfinite(player_position.x) || !std::isfinite(player_position.y) ||
         !std::isfinite(player_position.z) || !std::isfinite(aspect_ratio) ||
@@ -3559,15 +3562,19 @@ struct NonSandboxShoulderPivot final
 
     const float eye_duck = std::max(0.0F, pre_duck_eye_z - eye.z);
     // Keep aiming, peeking and the ordinary right-shoulder camera unchanged.
-    if (allow_opposite_shoulder && !aiming && blend < 0.01F && safe_peek < 0.01F && collision_bvh &&
-        std::hypot(eye.x - shoulder.position.x, eye.y - shoulder.position.y) <
-            MinimumVisibleFollowArm(shoulder.clamped_right_offset))
+    float next_opposite_blend = 0.0F;
+    if (allow_opposite_shoulder && !aiming && blend < 0.01F && safe_peek < 0.01F && collision_bvh)
     {
+        const float min_visible_arm = MinimumVisibleFollowArm(shoulder.clamped_right_offset);
         const float slope = (feet_z + eye_height - shoulder.position.z) / back_dist;
-        if (const auto alternate = TryOppositeShoulder(*collision_bvh, camera_geometry,
-                player_position, shoulder.position, head_pos, eye, arm_normal, fx, fy, slope))
-            eye = *alternate;
+        const auto resolved = ResolveSmoothedOppositeShoulder(*collision_bvh, camera_geometry,
+            player_position, shoulder.position, head_pos, eye, arm_normal, fx, fy, slope,
+            min_visible_arm, opposite_shoulder_blend, opposite_shoulder_step);
+        eye = resolved.eye;
+        next_opposite_blend = resolved.blend;
     }
+    if (out_opposite_shoulder_blend != nullptr)
+        *out_opposite_shoulder_blend = next_opposite_blend;
     const float target_height =
         std::max(2.6F, base_target_height - eye_duck * 0.45F) +
         kTargetAhead * std::tan(pitch);
@@ -16738,6 +16745,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         if (world_result.player_recovered)
                         {
                             rt.aim_forward = rt.spawn_aim_forward;
+                            rt.opposite_shoulder_blend = 0.0F;
                             rt.locked_npc_index.reset();
                         }
                         else if (debug_target_held_)
@@ -17171,6 +17179,28 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         rt.cover_peek_shoulder_blend +
                             (peek_target - rt.cover_peek_shoulder_blend) * stance_step,
                         0.0F, 1.0F);
+                    if (diagnostic_scene_presentation_ != nullptr && rt.mission_world != nullptr &&
+                        (rt.mission_world->used_pop_player_spawn() ||
+                         rt.iso_actor_mesh_handle.valid()))
+                    {
+                        const auto wslot =
+                            LoadoutSlotToWeaponArrayIndex(rt.session.loadout.active_slot);
+                        float updated_opposite_blend = 0.0F;
+                        static_cast<void>(BuildNonSandboxThirdPersonFollowCamera(
+                            rt.session.character.position, rt.aim_forward, rt.player_aiming,
+                            diagnostic_scene_presentation_->level_scene_bounds,
+                            kLevelSceneAspectRatio, &rt.mission_world->collision_bvh(),
+                            &diagnostic_scene_presentation_->camera_geometry, rt.aim_camera_blend,
+                            rt.slot_weapon_archetypes[wslot], rt.camera_stance_height_offset,
+                            rt.cover_peek_shoulder_blend, rt.recoil_kick_state,
+                            /*allow_opposite_shoulder=*/true, rt.opposite_shoulder_blend,
+                            std::clamp(dt_seconds * 8.0F, 0.0F, 1.0F), &updated_opposite_blend));
+                        rt.opposite_shoulder_blend = updated_opposite_blend;
+                    }
+                    else
+                    {
+                        rt.opposite_shoulder_blend = 0.0F;
+                    }
                     const auto travel = gameplay::MeasurePlayerTravel(accepted_motion[0],
                         accepted_motion[1], dt_seconds, fx, fy,
                         kTacticalBaseMoveSpeed * kTacticalSprintSpeedScale);
@@ -20849,7 +20879,9 @@ std::optional<asset::SceneCameraIR> OmegaApp::MountedFollowCamera(
         scene.level_scene_bounds, kLevelSceneAspectRatio, &rt->mission_world->collision_bvh(),
         &scene.camera_geometry, rt->aim_camera_blend, rt->slot_weapon_archetypes[slot],
         rt->camera_stance_height_offset, rt->cover_peek_shoulder_blend, rt->recoil_kick_state,
-        /*allow_opposite_shoulder=*/!for_sight);
+        /*allow_opposite_shoulder=*/!for_sight,
+        for_sight ? 0.0F : rt->opposite_shoulder_blend,
+        /*opposite_shoulder_step=*/0.0F);
 }
 
 std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCamera(
@@ -30123,6 +30155,7 @@ void OmegaApp::FinalizeNonSandboxCheckpointRestore(
         rt.aim_forward = *rt.session_checkpoint->mounted_aim;
     rt.checkpoint_prompt_open = false;
     rt.aim_camera_blend = 0.0F;
+    rt.opposite_shoulder_blend = 0.0F;
     rt.recoil_kick_state = {};
     rt.player_reload_anim_remaining_seconds = 0.0F;
     rt.npc_visual_reload_states.clear();

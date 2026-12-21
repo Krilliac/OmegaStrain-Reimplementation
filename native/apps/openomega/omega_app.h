@@ -1907,6 +1907,7 @@ private:
             float aim_camera_blend = 0.0F;
             float camera_stance_height_offset = 0.0F;
             float cover_peek_shoulder_blend = 0.0F;
+            float opposite_shoulder_blend = 0.0F;
             std::optional<std::size_t> locked_npc_index{};
             WaypointTransition waypoint_transition{};
             std::string active_level_code{};

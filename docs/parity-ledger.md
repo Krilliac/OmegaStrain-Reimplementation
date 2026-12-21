@@ -800,15 +800,39 @@ calculation, cover peeking and spawn evaluation retain their old paths.
 
 At the same ten input samples on the landing, projected player visibility
 rose from one to nine. The fully blocked and open control angles were
-unchanged. This is a hard switch and can still be noticeable near the
-cutoff. No claim of matching original camera timing is made.
+unchanged. A follow-up smoothing pass (`ResolveSmoothedOppositeShoulder` in
+`mounted_camera_geometry.h` plus `opposite_shoulder_blend` on
+`NonSandboxTacticalRuntime`) adds arm hysteresis (`+0.65` units) and bounded
+per-tick blending (`dt * 8.0`) while revalidating physical collision,
+render-only visual geometry, `[base_eye, candidate]` segment clearance, and
+6-axis `0.55`-unit near-plane clearance on every tick. Zero-step render calls
+(`MountedFollowCamera`) evaluate read-only at the stored blend without
+advancing state, and aiming, cover peeking, pre-shot sight calculation
+(`for_sight=true`), checkpoint restore, fall recovery, and spawn selection
+bypass or reset the blend unchanged. After fixing two blocking review items
+(zero-step read-only monotonicity and return-segment clearance) plus a
+test-pillar triangle slope, independent read-only review returned PASS and
+Release verified `omega_mounted_camera_tests`, `omega_textured_level_scene_tests`,
+seven additional Release runtime/gameplay/GPU tests, and 18/18 mounted
+checkpoint replays (`mission_checkpoint_disc_tests`, `17/17` disc UI screens,
+`0` errors). No claim of matching original camera timing is made.
 
 The dark opening beside the mall storefront is separate. Disabling alpha
 cutout, disabling foreground fading and submitting all environment batches
 did not cover the sampled region. With the sky removed, the clear color
 was visible. Correcting the diagnostic's horizontal projection for the
 mounted view confirmed rays through that region missed both geometry
-indices. The cause is unresolved.
+indices. Direct read-only inspection of `TORONTO1/DATA.POP` and `DATA.HOG`
+established that all `374/374` `TER:` cells complete their VIF walks with zero
+unknown commands or early stops, `INL:` maps 1:1 to `TER:` (`p1=ordinal`,
+`p2=zone`), and the `26/27/5/6` `+FLT_MAX/-FLT_MAX` sentinel batches in cells
+`68`, `101`, `212`, and `232` hold only zero-area 3-vertex dummy padding.
+Those four mall cells genuinely terminate at `y = -131.02` with no southern
+`TER:` neighbor, while `DATA.POP` `GOB:` (`364` placed instances) and
+`OBJECTS.HOG` (`60` archives, including `GLASS_PathMall.vum`, `Door_pmallA/B`,
+and `GLASS_PathMallFrontA/B/C/E`) are not yet decoded or rendered and
+per-zone `p2` visibility culling is not yet implemented. No geometry was
+invented.
 
 ### Short patrols and lower floors
 
@@ -1383,8 +1407,8 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
-| 2026-12-21 | Stairway view | The player vanished against a diagonal side wall. Free RAM below 2 GB stopped the first final build attempt. | Verified a clear opposite shoulder and retained suppression at the blocked angle. Resumed serially after memory recovered. |
-| 2026-12-21 | Storefront | A dark gap persisted in the lower mall. Initial sample rays used the wrong horizontal orientation. | Open. Corrected the diagnostic and checked the full batch list, clipping, sky and alpha controls. |
+| 2026-12-21 | Stairway view | The player vanished against a diagonal side wall. Free RAM below 2 GB stopped the first final build attempt. Follow-up smoothing review flagged two blocking items (zero-step render evaluation advancing blend non-monotonically; omitted `[base_eye, blended]` segment check on return ramp) and one sloping test-pillar triangle in `mounted_camera_tests.cpp`. | Verified a clear opposite shoulder and retained suppression at the blocked angle, then added clearance-revalidated hysteresis and per-tick smoothing. Resolved all review findings with dedicated regression tests; independent read-only review returned PASS, Release `omega_mounted_camera_tests`, `omega_textured_level_scene_tests`, 7 core/GPU suites, and `mission_checkpoint_disc_tests` (18/18 replays, 17/17 disc UI) passed. |
+| 2026-12-21 | Storefront | A dark gap persisted in the lower mall. Initial sample rays used the wrong horizontal orientation. | Diagnosed (open for `GOB:`/`OBJECTS.HOG` & zone PVS work). Verified all 374/374 `TORONTO1` `TER:` VIF walks complete cleanly, sentinel batches in cells 68/101/212/232 are degenerate 3-vertex dummies, `INL:` is 1:1 with `TER:` (`p1=ordinal, p2=zone`), cells end at `y=-131.02` with no south `TER:` neighbor, and `GOB:` (364 records) + `OBJECTS.HOG` (60 archives, e.g. `GLASS_PathMall.vum`) are not yet decoded/rendered. |
 | 2026-12-21 | Patrol turns | Guards reversed on every step. A diagnostic reused a local variable name and the first test observer was in sight range. | Renamed the local and moved the observer out of range. Ten failing assertions passed after the movement correction. Confirmed the result in the mounted mall. |
 | 2026-12-21 | Patrol verification | The lower route search used a height limit that excluded the mall. The first install folder already existed. | Expanded the diagnostic range, replayed both flights on foot and ran the six installation checks in a fresh folder. |
 | 2026-12-21 | Guard range | A guard upstairs appeared only 6 m away. The first build treated the numeric roster ID as optional. | Corrected the ID check. Rebuilt the app and verified projected range, high contrast and unchanged controls. |

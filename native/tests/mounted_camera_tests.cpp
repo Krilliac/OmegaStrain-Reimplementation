@@ -314,6 +314,108 @@ void OppositeShoulderClearance()
     const auto visual = MountedCameraGeometry::Build(std::array{face}, surfaces, 1U);
     Check(!visual.empty() && !candidate(*corner, side, &visual),
         "render-only obstacles also veto an opposite shoulder");
+
+    using omega::app::ResolveSmoothedOppositeShoulder;
+    constexpr float min_arm = 3.4F;
+    // Pinched right-shoulder entry keeps the actor visible immediately (>= min_arm)
+    // while advancing smoothly toward the full opposite shoulder across clear ticks.
+    const auto entered = ResolveSmoothedOppositeShoulder(
+        *corner, nullptr, body, shoulder, head, eye, side, 0.6F, -0.8F, 0.5F, min_arm, 0.0F, 0.25F);
+    const float entered_arm = std::hypot(entered.eye.x - shoulder.x, entered.eye.y - shoulder.y);
+    const auto settled = ResolveSmoothedOppositeShoulder(*corner, nullptr, body, shoulder, head,
+        eye, side, 0.6F, -0.8F, 0.5F, min_arm, entered.blend, 0.25F);
+    const auto immediate = ResolveSmoothedOppositeShoulder(
+        *corner, nullptr, body, shoulder, head, eye, side, 0.6F, -0.8F, 0.5F, min_arm, 0.0F, 1.0F);
+    Check(entered.blend > 0.0F && entered.blend < 1.0F && entered_arm >= min_arm &&
+            settled.blend == 1.0F && settled.eye == *open &&
+            immediate.blend == 1.0F && immediate.eye == *open,
+        "tight side pinch enters smoothly outside suppression radius and settles on opposite shoulder");
+
+    // Hysteresis holds the opposite shoulder while the right arm remains inside
+    // the exit margin beside the side wall (preventing boundary chatter).
+    const CollisionTriangle hysteresis_wall{{-3.5F, -20, -10}, {-3.5F, 20, -10}, {-3.5F, 0, 20}};
+    const auto wide_corner = BuildSpatialBvh(std::array{hysteresis_wall});
+    Check(wide_corner.has_value(), "build wider side wall for hysteresis check");
+    if (wide_corner)
+    {
+        const Float3IR hysteresis_eye{
+            shoulder.x - 0.6F * 3.6F, shoulder.y + 0.8F * 3.6F, shoulder.z + 1.8F};
+        const auto held = ResolveSmoothedOppositeShoulder(*wide_corner, nullptr, body, shoulder,
+            head, hysteresis_eye, side, 0.6F, -0.8F, 0.5F, min_arm, 1.0F, 0.25F);
+        Check(held.blend == 1.0F && held.eye == *open,
+            "hysteresis holds opposite shoulder within exit margin beside side wall");
+        // Verify that a fresh entry at the same distance (prev=0) stays on the right shoulder.
+        const auto fresh = ResolveSmoothedOppositeShoulder(*wide_corner, nullptr, body, shoulder,
+            head, hysteresis_eye, side, 0.6F, -0.8F, 0.5F, min_arm, 0.0F, 0.25F);
+        Check(fresh.blend == 0.0F && fresh.eye == hysteresis_eye,
+            "hysteresis band does not trigger opposite shoulder from ordinary right view");
+        // If wall_normal clears inside the hysteresis band, fall through to smooth return.
+        const auto hyst_return = ResolveSmoothedOppositeShoulder(*wide_corner, nullptr, body,
+            shoulder, head, hysteresis_eye, {}, 0.6F, -0.8F, 0.5F, min_arm, 1.0F, 0.25F);
+        Check(std::fabs(hyst_return.blend - 0.75F) < 1e-5F && hyst_return.eye != hysteresis_eye &&
+                hyst_return.eye != *open,
+            "cleared side wall inside hysteresis band ramps smoothly back to right shoulder");
+    }
+
+    // Once the right shoulder opens past the hysteresis margin, the eye ramps
+    // smoothly back across clear ticks toward the ordinary right-shoulder eye.
+    const Float3IR open_right_eye{shoulder.x - 0.6F * 6.0F, shoulder.y + 0.8F * 6.0F, shoulder.z + 2.4F};
+    const auto empty_wall = BuildSpatialBvh(std::array{CollisionTriangle{{50, -20, -10}, {50, 20, -10}, {50, 0, 20}}});
+    Check(empty_wall.has_value(), "build distant non-blocking wall");
+    if (empty_wall)
+    {
+        const auto step1 = ResolveSmoothedOppositeShoulder(
+            *empty_wall, nullptr, body, shoulder, head, open_right_eye, {}, 0.6F, -0.8F, 0.5F, min_arm, 1.0F, 0.25F);
+        const auto step2 = ResolveSmoothedOppositeShoulder(
+            *empty_wall, nullptr, body, shoulder, head, open_right_eye, {}, 0.6F, -0.8F, 0.5F, min_arm, step1.blend, 0.25F);
+        const auto step4 = ResolveSmoothedOppositeShoulder(
+            *empty_wall, nullptr, body, shoulder, head, open_right_eye, {}, 0.6F, -0.8F, 0.5F, min_arm, 0.25F, 0.25F);
+        Check(std::fabs(step1.blend - 0.75F) < 1e-5F && std::fabs(step2.blend - 0.50F) < 1e-5F &&
+                step4.blend == 0.0F && step4.eye == open_right_eye &&
+                step1.eye != open_right_eye && step1.eye != *open,
+            "returning to open right shoulder ramps smoothly across ticks");
+
+        // Revalidation vetoes a mid-return eye that would clip a visual obstacle,
+        // snapping cleanly back to the verified right-shoulder eye.
+        const auto vetoed_return = ResolveSmoothedOppositeShoulder(
+            *empty_wall, &visual, body, shoulder, head, open_right_eye, {}, 0.6F, -0.8F, 0.5F, min_arm, 1.0F, 0.25F);
+        Check(vetoed_return.blend == 0.0F && vetoed_return.eye == open_right_eye,
+            "visual obstacle during return ramp snaps safely to right shoulder");
+    }
+
+    // Read-only zero-step evaluation must never advance blend from 0 or past
+    // an intermediate blend, staying monotonic with a subsequent small step.
+    const auto zero_from_rest = ResolveSmoothedOppositeShoulder(
+        *corner, nullptr, body, shoulder, head, eye, side, 0.6F, -0.8F, 0.5F, min_arm, 0.0F, 0.0F);
+    const auto zero_at_mid = ResolveSmoothedOppositeShoulder(*corner, nullptr, body, shoulder, head,
+        eye, side, 0.6F, -0.8F, 0.5F, min_arm, entered.blend, 0.0F);
+    const auto small_step = ResolveSmoothedOppositeShoulder(*corner, nullptr, body, shoulder, head,
+        eye, side, 0.6F, -0.8F, 0.5F, min_arm, 0.0F, 0.1333F);
+    Check(zero_from_rest.blend == 0.0F && zero_from_rest.eye == eye &&
+            zero_at_mid.blend == entered.blend && zero_at_mid.eye == entered.eye &&
+            zero_from_rest.blend <= small_step.blend,
+        "zero-step evaluation stays read-only and monotonic with positive ticks");
+
+    // NaN wall normal is rejected rather than passing fabs(z) <= 0.2F.
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    Check(!candidate(*corner, {1.0F, 0.0F, nan_val}), "nonfinite wall normal z is rejected");
+
+    // Corner wall intersecting [base_eye, blended] while clear of body/shoulder/head
+    // rays and 6-axis near-plane probes must still veto the return ramp.
+    const Float3IR wide_base_eye{-5.72F, 5.71F, 6.6F};
+    const std::array<CollisionTriangle, 2> corner_pillar{{
+        {{-2.0F, 4.44F, -10.0F}, {-2.0F, 6.0F, -10.0F}, {-2.0F, 4.44F, 20.0F}},
+        {{-2.0F, 6.0F, -10.0F}, {-2.0F, 6.0F, 20.0F}, {-2.0F, 4.44F, 20.0F}},
+    }};
+    const auto pillar_bvh = BuildSpatialBvh(corner_pillar);
+    Check(pillar_bvh.has_value(), "build return-segment corner pillar");
+    if (pillar_bvh)
+    {
+        const auto corner_veto = ResolveSmoothedOppositeShoulder(*pillar_bvh, nullptr, body,
+            shoulder, head, wide_base_eye, {}, 0.6F, -0.8F, 0.5F, min_arm, 1.0F, 0.26F);
+        Check(corner_veto.blend == 0.0F && corner_veto.eye == wide_base_eye,
+            "corner wall crossing return segment [base_eye, blended] vetoes return ramp");
+    }
 }
 
 void GeometryOwnsSources()
