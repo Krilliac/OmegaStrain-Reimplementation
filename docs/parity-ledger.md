@@ -294,8 +294,37 @@ to a range of -2.074 to 0.470 in model space. Crouched aim also exchanged
 the lead foot. In a second run the legs continued during pistol aim and
 reload in Training. The overlay left the 13 upper local transforms
 unchanged in the sampled poses. This changes visual pose selection only.
-Directional strafing, cadence relative to speed and foot placement on
-slopes remain open.
+Foot placement on slopes remains open.
+
+### Directional movement
+
+The mounted player can load up to seven extra 21-track clips after the
+base action set. Named actors and Create Agent retain their previous
+limits. For upright reverse, left, right and running and for crouched
+reverse, left and right, choose the cycle from accepted planar travel
+relative to player facing. Measure before snapping to cover. A blocked
+step returns to idle and suppresses the step cue. Diagonal hysteresis
+reduces switching near walls. Carry normalized phase between clips and
+cap playback at 2.5 cycles per second. The cadence and thresholds are
+estimates. Exact foot locking at full speed remains open.
+
+The Toronto replay previously used the forward walk for both strafes
+and reverse. The new samples used three distinct directional cycles.
+At 3.424 and 3.664 seconds the agent slid left along the obstacle with
+forward held and the legs switched from run to left strafe. At 1.648
+seconds in Training the rightward movement input was still held
+and the legs had returned to idle at contact. The upper pose retained
+its 13 local transforms. The first directional pass shifted the torso
+because a moving boot changed the center of the skinned bounds.
+
+For players with the directional bank and an animated root inside the
+horizontal bounds, use the root to center the body and weapon together.
+Keep the vertical floor at the lowest skinned vertex. Across all 16
+Toronto samples, grip ranges on X and Y went from 0.463 and 0.502 model
+units to zero at the recorded precision. The height range stayed at
+0.472. Position, upper action and mission time matched the original
+trace. This covers steady rifle aim. Extreme poses can fall back to the
+bounds center. The muzzle can still intersect the side of the ambulance.
 
 ### Rifle support hand
 
@@ -600,6 +629,9 @@ runs on every available level.
 
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
+| 2026-12-20 | Directional movement | Forward-only cycle for reverse and lateral travel. The first build hit C2678 on a const span. Low RAM stopped a rebuild and a later cmd invocation exceeded the input limit. | Made the local span assignable, waited for headroom, shortened PATH for the process and built serially. Release and isolated install passed. Review requested transition coverage. Added and passed phase, blocked and missing-direction cases. |
+| 2026-12-20 | Strafe framing | A moving foot changes the model bounds and shifts the rendered shoulder and grip despite a steady aim pose. | Centered on the root horizontally and preserved the floor. Confirmed on 16 samples. |
+| 2026-12-20 | Close-range aiming | A diagonal camera shows the muzzle going into the ambulance during the wall slide. | Open. Check weapon clearance and the shot origin together. |
 | 2026-12-20 | Walking aim | Upper-only clips left legs fixed. Review found a torso could inherit a replaced hip and a missing optional stride could discard the crouched stance. | Added a full parent check, stationary fallback, separate stride clock and regression cases for both review findings. The reviewer rechecked and passed. |
 | 2026-12-20 | Support arm | Review found abrupt correction loss between poses. A measurement build used an obsolete scratch header. The dependency gate caught a content-service include in the solver. | Blend both clip endpoints and test mixed elbow weights. Recompiled the measurement against the current header and verified eight pose samples. Use the runtime pose interface for skinning types. |
 | 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |

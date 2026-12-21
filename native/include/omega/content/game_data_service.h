@@ -535,7 +535,8 @@ public:
 
     // [any worker thread after Open(); thread-safe]
     // Decodes mounted actor data (.SKL -> .SKEL/.BON/.SKM/.TDX + up to 8 .SKA clips).
-    // Gameplay players may reserve one additional crouched stride.
+    // Gameplay players may also reserve a crouched stride and up to seven
+    // directional or running cycles (16 clips maximum).
     // Empty model_stem selects a player variant. Bodies 0 and 1 prefer complete
     // front-end presets with numbered face materials for alternate heads.
     // Other bodies, fallback and explicit names resolve against level and shared data.

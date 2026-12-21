@@ -457,10 +457,12 @@ namespace detail
 // Mounted players have a small, validated role table. Generic clips and
 // incomplete mounts retain the normal stance and locomotion fallbacks.
 [[nodiscard]] inline std::size_t SelectPlayerClipIndex(
-    const std::span<const asset::CookedAnimationClipIR> clips,
+    std::span<const asset::CookedAnimationClipIR> clips,
     const content::PlayerClipSlots& slots, const ActorClipQuery& query) noexcept
 {
     using Role = content::PlayerClipRole;
+    if (slots.stride_begin && *slots.stride_begin < clips.size())
+        clips = clips.first(*slots.stride_begin);
     if (std::none_of(slots.indices.begin(), slots.indices.end(),
             [](const auto& index) { return index.has_value(); }))
         return SelectActorClipIndex(clips, query);
@@ -1033,12 +1035,51 @@ inline constexpr std::array<std::size_t, 8> kPlayerLegJoints{1, 3, 4, 6, 7, 11, 
     return mask == expected;
 }
 
+struct PlayerTravel
+{
+    float forward = 0.0F;
+    float right = 0.0F;
+    float speed = 0.0F;
+};
+
+// Use only the accepted planar movement of this physics step. Ignore tiny
+// contact corrections and discontinuities larger than a plausible step.
+[[nodiscard]] inline PlayerTravel MeasurePlayerTravel(float dx, float dy, float dt,
+    float fx, float fy, float max_speed) noexcept
+{
+    if (!(dt > 0.0F && dt <= 0.25F && max_speed > 0.0F) ||
+        !std::isfinite(max_speed) || !std::isfinite(fx) || !std::isfinite(fy))
+        return {};
+    const float speed = std::hypot(dx, dy) / dt;
+    if (!(speed > 0.35F && speed <= max_speed * 1.1F + 0.35F))
+        return {};
+    return {(dx * fx + dy * fy) / dt, (dx * fy - dy * fx) / dt, speed};
+}
+
+[[nodiscard]] inline content::PlayerClipRole StrideRole(const PlayerTravel& travel,
+    bool low, const content::PlayerClipSlots& slots, std::size_t previous) noexcept
+{
+    using Role = content::PlayerClipRole;
+    const auto left = low ? Role::CrouchLeft : Role::Left;
+    const auto right = low ? Role::CrouchRight : Role::Right;
+    const bool lateral = slots.Find(left) == previous || slots.Find(right) == previous;
+    // A small hysteresis band keeps sliding diagonally along a wall from
+    // alternating clips on every simulation step.
+    if (std::fabs(travel.right) > std::fabs(travel.forward) * (lateral ? 0.85F : 1.15F))
+        return travel.right < 0.0F ? left : right;
+    if (travel.forward < 0.0F)
+        return low ? Role::CrouchReverse : Role::Reverse;
+    if (!low && travel.speed >= (slots.Find(Role::Run) == previous ? 8.0F : 10.0F))
+        return Role::Run;
+    return low ? Role::CrouchMove : Role::Move;
+}
+
 // Keep the stride running when only the upper action changes. When
 // returning to a full-body walk, resume that same point in the cycle.
 [[nodiscard]] inline bool StepPlayerLegPose(ActorPoseBlendState& legs,
     ActorPoseBlendState& upper, std::span<const asset::CookedAnimationClipIR> clips,
     const content::PlayerClipSlots& slots, const bool moving, const bool crouching,
-    const float dt) noexcept
+    const float dt, const PlayerTravel travel = {}) noexcept
 {
     using Role = content::PlayerClipRole;
     const auto active = upper.active_clip_index;
@@ -1060,6 +1101,15 @@ inline constexpr std::array<std::size_t, 8> kPlayerLegJoints{1, 3, 4, 6, 7, 11, 
     const auto usable = [&]() {
         return donor && *donor < clips.size() && HasPlayerTracks(clips[*donor], true);
     };
+    const bool stride = moving && travel.speed > 0.0F && std::isfinite(travel.speed) &&
+        (split || slots.Find(Role::Move) == active || slots.Find(Role::CrouchMove) == active);
+    if (stride)
+    {
+        const auto fallback = donor;
+        donor = slots.Find(StrideRole(travel, crouching, slots, legs.active_clip_index));
+        if (!usable())
+            donor = fallback;
+    }
     if (split && moving && !usable())
         donor = slots.Find(crouching ? Role::Crouch : Role::Idle);
     if (!usable())
@@ -1067,10 +1117,35 @@ inline constexpr std::array<std::size_t, 8> kPlayerLegJoints{1, 3, 4, 6, 7, 11, 
         legs = {};
         return false;
     }
+
+    const auto was = legs.active_clip_index;
+    const auto time = legs.active_time_seconds;
+    const bool initialized = legs.initialized;
     StepActorPoseBlend(legs, *donor, dt);
-    if (!split)
+    if (stride && initialized && std::isfinite(dt) && dt > 0.0F &&
+        slots.Find(Role::Idle) != *donor && slots.Find(Role::Crouch) != *donor)
+    {
+        // Approximate ground travel per cycle in actor units. Cap cadence
+        // independently of movement physics and keep the fade in real time.
+        const float distance = slots.Find(Role::Run) == *donor ? 4.0F : 3.2F;
+        const float cycles = std::clamp(travel.speed / distance, 0.15F, 2.5F);
+        const float period = clips[*donor].duration_seconds;
+        float phase = 0.0F;
+        if (was < clips.size() && (slots.Find(Role::Move) == was ||
+                slots.Find(Role::CrouchMove) == was ||
+                (slots.stride_begin && was >= *slots.stride_begin)))
+        {
+            const float old_period = clips[was].duration_seconds;
+            if (old_period > 0.0F)
+                phase = detail::WrapClipTimeSeconds(time, old_period) / old_period;
+        }
+        legs.active_time_seconds = std::fmod(phase + dt * cycles, 1.0F) * period;
+    }
+    if (!split && active == *donor)
         upper.active_time_seconds = legs.active_time_seconds;
-    return split || (upper.has_previous && partial(upper.previous_clip_index));
+    return split || active != *donor ||
+        (legs.has_previous && legs.previous_clip_index != upper.previous_clip_index) ||
+        (upper.has_previous && partial(upper.previous_clip_index));
 }
 
 inline void ApplyPlayerLegPose(const asset::SkeletonIR& skeleton,

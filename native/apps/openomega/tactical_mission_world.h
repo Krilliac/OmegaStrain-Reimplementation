@@ -316,6 +316,8 @@ struct TacticalWorldStepResult final
     bool player_hit_enemy = false;
     bool player_eliminated_enemy = false;
     bool player_stepped_on_ground = false;
+    // Accepted motion before cover snapping. Never carry across frames.
+    std::array<float, 2> player_travel{};
     bool player_jumped = false;
     bool player_landed = false;
     float player_landing_speed = 0.0F;
@@ -1053,6 +1055,9 @@ public:
         }
         last_player_position_ = session.character.position;
 
+        result.player_travel = {
+            session.character.position.x - pre_step_character.position.x,
+            session.character.position.y - pre_step_character.position.y};
         // 2. Tactical cover snap / release.
         UpdatePlayerCover(session, input, toggle_cover_pressed, result);
         last_player_position_ = session.character.position;

@@ -4446,6 +4446,7 @@ struct EvaluatedIsoActorBundleMesh
             }
         }
         std::optional<asset::Matrix4x4IR> raw_hand_grip{};
+        std::optional<std::array<float, 2>> player_origin;
         std::optional<support_hand::Arm> support;
 
         if (model.skeleton.has_value() && !model.skeleton->joints.empty() &&
@@ -4591,6 +4592,17 @@ struct EvaluatedIsoActorBundleMesh
                 else
                     anim_global[j] = anim_local[j];
                 skin_palette[j] = MultiplyMat4(anim_global[j], inv_bind_global[j]);
+            }
+
+            // A stride can move either boot beyond the shoulders. Center
+            // the mounted player on the animated root so this cannot pull
+            // the torso and weapon sideways. Keep the floor at the lowest
+            // skinned vertex and use the same anchor across action changes.
+            if (clip && bundle.player_clips.stride_begin && joint_count == 21U &&
+                !model.skeleton->joints[0].parent_index)
+            {
+                const auto& root = anim_global[0].row_major;
+                player_origin = std::array{root[3], root[7]};
             }
 
             // Pick the distal right-hand leaf bone among humanoid arm joints [17..20].
@@ -4791,8 +4803,11 @@ struct EvaluatedIsoActorBundleMesh
         const float bind_max_extent = std::max(
             {bind_max_x - bind_min_x, bind_max_y - bind_min_y, bind_max_z - bind_min_z});
 
-        const float cx = 0.5F * (min_x + max_x);
-        const float cy = 0.5F * (min_y + max_y);
+        const bool anchored = player_origin &&
+            (*player_origin)[0] >= min_x && (*player_origin)[0] <= max_x &&
+            (*player_origin)[1] >= min_y && (*player_origin)[1] <= max_y;
+        const float cx = anchored ? (*player_origin)[0] : 0.5F * (min_x + max_x);
+        const float cy = anchored ? (*player_origin)[1] : 0.5F * (min_y + max_y);
         const float extent_x = max_x - min_x;
         const float extent_y = max_y - min_y;
         const float extent_z = max_z - min_z;
@@ -16366,6 +16381,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     bool hit_npc_this_step = false;
                     bool defeated_npc_this_step = false;
                     bool stepped_on_ground = false;
+                    std::array<float, 2> accepted_motion{};
                     std::uint32_t current_objective_mask = 0U;
                     auto apply_transient_player_recoil = [&]() noexcept {
                         float kick = rt.session.ActiveWeaponRecoilKickRadians();
@@ -16405,6 +16421,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         defeated_npc_this_step =
                             world_result.defeated_npc || world_result.player_eliminated_enemy;
                         stepped_on_ground = world_result.player_stepped_on_ground;
+                        accepted_motion = world_result.player_travel;
                         current_objective_mask = world_result.active_checkpoint_mask;
                         if (world_result.player_result.fired)
                         {
@@ -16759,7 +16776,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                     }
                     else
                     {
+                        const auto previous = rt.session.character.position;
                         const TacticalStepResult step_result = rt.session.Step(tactical_input);
+                        accepted_motion = {rt.session.character.position.x - previous.x,
+                            rt.session.character.position.y - previous.y};
                         fired_this_step = step_result.fired;
                         if (step_result.fired)
                         {
@@ -16861,11 +16881,12 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                         rt.cover_peek_shoulder_blend +
                             (peek_target - rt.cover_peek_shoulder_blend) * stance_step,
                         0.0F, 1.0F);
-                    const bool player_moving =
-                        (std::fabs(tactical_input.move_forward) > 0.05F ||
-                         std::fabs(tactical_input.move_right) > 0.05F ||
-                         std::hypot(rt.session.character.velocity.x,
-                             rt.session.character.velocity.y) > 0.25F);
+                    const auto travel = gameplay::MeasurePlayerTravel(accepted_motion[0],
+                        accepted_motion[1], dt_seconds, fx, fy,
+                        kTacticalBaseMoveSpeed * kTacticalSprintSpeedScale);
+                    const bool player_moving = travel.speed > 0.0F &&
+                        (forward != 0.0F || right != 0.0F);
+                    stepped_on_ground = stepped_on_ground && player_moving;
                     rt.footstep_cooldown_seconds =
                         std::max(0.0F, rt.footstep_cooldown_seconds - dt_seconds);
                     if (stepped_on_ground)
@@ -16963,7 +16984,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             const bool layer_legs = gameplay::StepPlayerLegPose(
                                 rt.leg_pose_blend, rt.iso_actor_pose_blend,
                                 rt.iso_actor_bundle->clips, rt.iso_actor_bundle->player_clips,
-                                query.moving, query.crouching, dt_seconds);
+                                query.moving, query.crouching, dt_seconds, travel);
                             const std::size_t clip_count = rt.iso_actor_bundle->clips.size();
                             const std::size_t safe_active_idx =
                                 (rt.iso_actor_pose_blend.active_clip_index < clip_count)
@@ -24919,6 +24940,10 @@ std::expected<void, std::string> OmegaApp::StepSandbox3DSimulationOnly(
                 ? static_cast<float>(std::clamp(horiz_dist / denom, 0.0, 1.0))
                 : 0.0F;
         sandbox.player_walk_blend = target_blend;
+        const auto heading = SandboxPlayerForward(sandbox.player_yaw);
+        sandbox.player_travel = gameplay::MeasurePlayerTravel(static_cast<float>(move_dx),
+            static_cast<float>(move_dy), safe_anim_dt, heading.x, heading.y,
+            step_params.move_speed);
         sandbox.player_anim_time =
             std::fmod(sandbox.player_anim_time + safe_anim_dt, 1000.0F);
         sandbox.player_skin_dirty = true;
@@ -26936,7 +26961,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                                      .archetype
                                : sandbox.sidecar_slot_weapon_archetypes[active_slot_idx]);
                 const auto query = gameplay::ActorClipQuery{
-                    .moving = sandbox.player_walk_blend > 0.25F,
+                    .moving = sandbox.iso_actor_bundle->player_clips.stride_begin
+                        ? sandbox.player_travel.speed > 0.0F : sandbox.player_walk_blend > 0.25F,
                     .crouching = sandbox.player_crouch_blend > 0.5F,
                     .aiming_or_firing = sandbox.player_aim_blend > 0.5F,
                     .reloading = sandbox.player_reload_anim_remaining_seconds > 0.0F,
@@ -26952,7 +26978,7 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                 const bool layer_legs = gameplay::StepPlayerLegPose(
                     sandbox.leg_pose_blend, sandbox.iso_player_pose_blend,
                     sandbox.iso_actor_bundle->clips, sandbox.iso_actor_bundle->player_clips,
-                    query.moving, query.crouching, blend_step_dt);
+                    query.moving, query.crouching, blend_step_dt, sandbox.player_travel);
                 const std::size_t clip_count = sandbox.iso_actor_bundle->clips.size();
                 const std::size_t safe_active_idx =
                     (sandbox.iso_player_pose_blend.active_clip_index < clip_count)
@@ -28751,6 +28777,7 @@ std::expected<void, std::string> OmegaApp::ApplySandboxCheckpoint(
     sandbox.player_reload_anim_remaining_seconds = 0.0F;
     sandbox.iso_player_pose_blend = {};
     sandbox.leg_pose_blend = {};
+    sandbox.player_travel = {};
     muzzle_flash_remaining_seconds_ = 0.0F;
     for (std::size_t v = 0U; v < sandbox.npc_actor_variant_count; ++v)
     {

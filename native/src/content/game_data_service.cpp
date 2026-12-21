@@ -70,6 +70,21 @@ namespace
     return Role::Count;
 }
 
+// Use complete movement stems for the directional bank. Several backward
+// labels actually describe a lateral cycle, and other matches are stunts.
+[[nodiscard]] PlayerClipRole DirectionalRole(std::string_view stem) noexcept
+{
+    using Role = PlayerClipRole;
+    if (stem == "WALK_COMBAT_BACKWARDS") return Role::Reverse;
+    if (stem == "SLOW_STRAFE_LEFT") return Role::Left;
+    if (stem == "FAST_STRAFE_RIGHT") return Role::Right;
+    if (stem == "COMBAT_RUN") return Role::Run;
+    if (stem == "CROUCHING_WALK_BACKWARDS") return Role::CrouchReverse;
+    if (stem == "BACKWARDS_CROUCH_STRAFE_LEFT") return Role::CrouchLeft;
+    if (stem == "CROUCHING_WALK_RIGHT_STRAFE") return Role::CrouchRight;
+    return Role::Count;
+}
+
 constexpr std::string_view kExpectedBootExecutable = "SCUS_972.64";
 constexpr std::string_view kExpectedBootValue = "CDROM0:\\SCUS_972.64;1";
 constexpr std::string_view kOpeningMovieArchiveGamePath = "ZMEDIA/ZMOVIES.HOG";
@@ -5958,8 +5973,10 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             std::vector<std::uint8_t> ska_invalid(ska_refs.size(), std::uint8_t{0U});
             auto try_load_ska_index = [&](const std::size_t si,
                                           const bool require_upright,
-                                          const bool crouch_stride = false) -> bool {
-                const auto limit = kMaxActorClips + (crouch_stride ? 1U : 0U);
+                                          const bool crouch_stride = false,
+                                          const bool directional = false) -> bool {
+                const auto limit = directional ? PlayerClipSlots::count :
+                    kMaxActorClips + (crouch_stride ? 1U : 0U);
                 if (bundle.clips.size() >= limit || si >= ska_refs.size() ||
                     ska_selected[si] != 0U || ska_invalid[si] != 0U)
                 {
@@ -5991,6 +6008,9 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                 {
                     return false;
                 }
+                if (directional && (clip_joint_count != 21U ||
+                        ska->active_bone_indices.size() != 21U))
+                    return false;
                 ska_selected[si] = 1U;
                 const std::string clip_name =
                     sref.stem.empty() ? ("actor_clip_" + std::to_string(bundle.clips.size()))
@@ -6009,12 +6029,13 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             if (model_stem.empty() && clip_source == ActorClipSource::Gameplay)
             {
                 using Role = PlayerClipRole;
-                static_assert(PlayerClipSlots::count == kMaxActorClips + 1U);
-                std::array<std::vector<std::size_t>, PlayerClipSlots::count> candidates;
+                constexpr auto base_roles = static_cast<std::size_t>(Role::Reverse);
+                static_assert(base_roles == kMaxActorClips + 1U);
+                std::array<std::vector<std::size_t>, base_roles> candidates;
                 for (std::size_t si = 0; si < ska_refs.size(); ++si)
                 {
                     const Role role = PlayerRoleForStem(ska_refs[si].stem);
-                    if (role != Role::Count)
+                    if (role < Role::Reverse)
                         candidates[static_cast<std::size_t>(role)].push_back(si);
                 }
                 for (std::size_t i = 0; i < candidates.size(); ++i)
@@ -6103,6 +6124,26 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                         if (bundle.clips.size() >= kMaxActorClips)
                             break;
                         (void)try_load_ska_index(si, false);
+                    }
+                }
+            }
+
+            // Append, never displace a base action. One validated stride per
+            // direction, for anonymous mounted gameplay players only.
+            if (model_stem.empty() && clip_source == ActorClipSource::Gameplay &&
+                bundle.player_clips.Find(PlayerClipRole::Move))
+            {
+                const auto base_count = bundle.clips.size();
+                for (std::size_t si = 0; si < ska_refs.size(); ++si)
+                {
+                    const auto role = DirectionalRole(ska_refs[si].stem);
+                    if (role == PlayerClipRole::Count || bundle.player_clips.Find(role))
+                        continue;
+                    if (try_load_ska_index(si, false, false, true))
+                    {
+                        bundle.player_clips.stride_begin = base_count;
+                        bundle.player_clips.indices[static_cast<std::size_t>(role)] =
+                            bundle.clips.size() - 1U;
                     }
                 }
             }

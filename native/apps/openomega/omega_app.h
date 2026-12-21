@@ -1605,6 +1605,7 @@ private:
         // Transient player .SKA blend & sidecar .GUN telemetry strictly outside
         // SandboxCheckpoint / ComputeSandboxSceneId so checkpoint determinism is untouched.
         gameplay::ActorPoseBlendState iso_player_pose_blend{};
+        gameplay::PlayerTravel player_travel{};
         gameplay::ActorPoseBlendState leg_pose_blend{};
         std::size_t active_player_clip_index = 0U;
         float last_step_dt_seconds = 1.0F / 60.0F;

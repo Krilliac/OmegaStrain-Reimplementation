@@ -441,9 +441,13 @@ void TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors()
         "using gadget medkit heals session back to full HP after NPC return fire");
 
     // Verify ground step flag triggers when moving on ground.
+    const auto previous_y = session.character.position.y;
     const TacticalWorldStepResult move_step = world.StepWorld(
         session, TacticalStepInput{.move_forward = 1.0F, .step_ms = 16U},
         {-1.0F, 0.0F, 0.0F}, false);
+    Check(move_step.player_travel[1] > 0.1F &&
+              std::fabs(move_step.player_travel[1] - (session.character.position.y - previous_y)) < 1e-4F,
+        "mounted travel reports this step's actual accepted displacement");
     Check(move_step.player_stepped_on_ground,
         "moving on ground sets player_stepped_on_ground");
 
@@ -627,6 +631,59 @@ void TestPlayerLegLayer()
     slots.indices[static_cast<std::size_t>(Role::RifleAim)] = 2U;
     slots.indices[static_cast<std::size_t>(Role::Crouch)] = 3U;
     slots.indices[static_cast<std::size_t>(Role::CrouchMove)] = 4U;
+    const auto sample = [](float x, float y) {
+        return MeasurePlayerTravel(x, y, 0.1F, 0, 1, 40);
+    };
+    const auto direction = [&](float x, float y, bool crouch = false) {
+        return StrideRole(sample(x, y), crouch, slots, 0);
+    };
+    Check(direction(0, 0.5F) == Role::Move && direction(0, -0.5F) == Role::Reverse &&
+              direction(-0.5F, 0) == Role::Left && direction(0.5F, 0) == Role::Right &&
+              direction(0, 2) == Role::Run && direction(0, -1, true) == Role::CrouchReverse &&
+              direction(-1, 0, true) == Role::CrouchLeft && direction(1, 0, true) == Role::CrouchRight,
+        "signed displacement chooses the matching upright or crouched direction");
+    Check(sample(0, 0).speed == 0 && sample(0, 0.005F).speed == 0 &&
+              sample(50, 50).speed == 0 && sample(NAN, 0).speed == 0 &&
+              StrideRole(MeasurePlayerTravel(0, 1, 0.1F, 1, 0, 40), false, slots, 0) == Role::Left,
+        "blocked motion, jitter and teleports are rejected and direction uses player axes");
+    slots.indices[static_cast<std::size_t>(Role::Left)] = 4U;
+    Check(StrideRole(sample(-0.5F, 0.5F), false, slots, 4) == Role::Left &&
+              direction(-0.5F, 0.5F) == Role::Move,
+        "diagonal travel retains the prior axis within the hysteresis band");
+    {
+        ActorPoseBlendState action{}, lower{};
+        StepActorPoseBlend(action, 2U, 0.1F);
+        const auto walk = [&](float x, float y) {
+            const auto travel = sample(x, y);
+            return StepPlayerLegPose(lower, action, clips, slots,
+                travel.speed > 0.0F, false, 0.1F, travel);
+        };
+        Check(walk(0, 0.32F) && walk(0, 0.32F) && lower.active_clip_index == 1U,
+            "aim starts with a forward leg cycle");
+        const float phase = lower.active_time_seconds / clips[1].duration_seconds;
+        Check(walk(-0.32F, 0) && lower.active_clip_index == 4U &&
+                  std::fabs(lower.active_time_seconds / clips[4].duration_seconds -
+                            (phase + 0.1F)) < 0.001F,
+            "a lateral donor of a different length advances from the same normalized phase");
+        std::array<Matrix4x4IR, 21> lateral_pose{};
+        lateral_pose.fill(kIdentityMatrix4x4IR);
+        ApplyPlayerLegPose(rig, clips, lower, lateral_pose);
+        Check(lateral_pose[4].row_major[3] > 0 && lateral_pose[20] == kIdentityMatrix4x4IR &&
+                  action.active_clip_index == 2U && walk(0, 0) && lower.active_clip_index == 0U,
+            "lateral motion retains aimed wrists and blocked movement returns legs to idle");
+        Check(walk(0.32F, 0) && lower.active_clip_index == 1U,
+            "missing right stride falls back to the base walking cycle");
+    }
+    slots.indices[static_cast<std::size_t>(Role::Left)].reset();
+    const auto clock_at = [&](float speed) {
+        ActorPoseBlendState action{}, lower{};
+        StepActorPoseBlend(action, 2, 0.1F);
+        for (int n = 0; n < 2; ++n)
+            (void)StepPlayerLegPose(lower, action, clips, slots, true, false, 0.1F, {speed, 0, speed});
+        return lower.active_time_seconds;
+    };
+    Check(clock_at(1) < clock_at(4) && clock_at(15) == clock_at(40),
+        "stride playback tracks speed with a bounded maximum");
     const ActorClipQuery low{.moving = true, .crouching = true};
     Check(SelectPlayerClipIndex(clips, slots, low) == 4U &&
               SelectPlayerClipIndex(clips, slots, {.crouching = true}) == 3U,
