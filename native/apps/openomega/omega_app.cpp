@@ -5497,7 +5497,7 @@ struct HeldWeaponDrawBinding final
     case MissionNpcAnimPose::Downed:
         return 4U;
     case MissionNpcAnimPose::PeekAimFire:
-        return 3U;
+        return npc.is_moving() ? 6U : 3U;
     case MissionNpcAnimPose::CrouchCover:
         return 2U;
     case MissionNpcAnimPose::Idle:
@@ -17378,12 +17378,11 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                             if (variant.bundle->clips.empty())
                                 continue;
 
-                            std::array<bool, 6U> bucket_used{
-                                false, false, false, false, false, false};
-                            std::array<bool, 6U> bucket_moving{
-                                false, false, false, false, false, false};
-                            std::array<std::size_t, 6U> bucket_weapon_slot{
-                                0U, 0U, 0U, 0U, 0U, 0U};
+                            // Keep a walking shooter separate from a stationary
+                            // guard even when they share one uploaded model.
+                            std::array<bool, 7U> bucket_used{};
+                            std::array<bool, 7U> bucket_moving{};
+                            std::array<std::size_t, 7U> bucket_weapon_slot{};
                             if (rt.mission_world != nullptr)
                             {
                                 const auto& npcs = rt.mission_world->npcs();
@@ -17419,7 +17418,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 }
                             }
                             if (!bucket_used[0U] && !bucket_used[1U] && !bucket_used[2U] &&
-                                !bucket_used[3U] && !bucket_used[4U] && !bucket_used[5U])
+                                !bucket_used[3U] && !bucket_used[4U] && !bucket_used[5U] && !bucket_used[6U])
                             {
                                 bucket_used[0U] = true;
                             }
@@ -17430,7 +17429,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                          IsoNpcModelVariant::kMaxExtraPoseSlots);
                             const bool any_alive_bucket =
                                 bucket_used[0U] || bucket_used[1U] || bucket_used[2U] ||
-                                bucket_used[3U] || bucket_used[5U];
+                                bucket_used[3U] || bucket_used[5U] || bucket_used[6U];
                             const bool reserve_downed_slot =
                                 bucket_used[4U] && any_alive_bucket && (max_slots >= 2U);
                             const std::size_t alive_slot_cap =
@@ -17438,13 +17437,13 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
 
                             std::array<std::uint8_t, 4U> slot_primary_bucket{0U, 0U, 0U, 0U};
                             std::size_t slots_allocated = 0U;
-                            variant.bucket_to_slot = {0U, 0U, 0U, 0U, 0U, 0U};
+                            variant.bucket_to_slot = {};
 
                             // Allocate dedicated pose slots to active alive buckets first
-                            // (Reloading, PeekAim, CrouchCover, PatrolPhaseA, PatrolPhaseB) so
+                            // (Reloading, PeekAim, MovingAim, CrouchCover, PatrolPhaseA, PatrolPhaseB) so
                             // alive NPCs never share or freeze onto the Downed pose slot (b==4U).
-                            constexpr std::array<std::uint8_t, 5U> kAlivePriority{
-                                5U, 3U, 2U, 0U, 1U};
+                            constexpr std::array<std::uint8_t, 6U> kAlivePriority{
+                                5U, 3U, 6U, 2U, 0U, 1U};
                             for (const std::uint8_t b : kAlivePriority)
                             {
                                 if (!bucket_used[b])
@@ -17506,10 +17505,10 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 const std::uint8_t b = slot_primary_bucket[s];
                                 const bool b_downed = (b == 4U);
                                 const bool b_reloading = (b == 5U);
-                                const bool b_aiming = (b == 3U);
+                                const bool b_aiming = (b == 3U || b == 6U);
                                 const bool b_crouching = (b == 2U);
                                 const bool b_moving = b_reloading ? false : bucket_moving[b];
-                                const std::size_t clip_idx = gameplay::SelectActorClipIndex(
+                                std::size_t clip_idx = gameplay::SelectActorClipIndex(
                                     variant.bundle->clips,
                                     gameplay::ActorClipQuery{
                                         .moving = b_moving,
@@ -17521,6 +17520,22 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                             static_cast<std::uint8_t>(
                                                 rt.slot_weapon_archetypes[bucket_weapon_slot[b]])),
                                     });
+                                gameplay::ActorPoseBlendState stride{};
+                                if (b == 6U)
+                                {
+                                    const auto& bundle = *variant.bundle;
+                                    const auto walk = gameplay::SelectActorClipIndex(
+                                        bundle.clips, {.moving = true});
+                                    if (bundle.model.skeleton &&
+                                        gameplay::HasPlayerHierarchy(*bundle.model.skeleton))
+                                    {
+                                        stride.initialized = true;
+                                        stride.active_clip_index = walk;
+                                        stride.active_time_seconds = variant.anim_time;
+                                    }
+                                    else
+                                        clip_idx = walk;
+                                }
                                 const asset::CookedAnimationClipIR& clip =
                                     variant.bundle->clips[clip_idx];
                                 const float period =
@@ -17581,7 +17596,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         *host_, dst_gpu, *variant.bundle, &clip, eval_time,
                                         kIsoActorNativeHeight, nullptr,
                                         variant.actor_gpu.textures,
-                                        npc_from_clip, npc_from_time, npc_blend_alpha))
+                                        npc_from_clip, npc_from_time, npc_blend_alpha,
+                                        {}, stride.initialized ? &stride : nullptr))
                                 {
                                     variant.slot_clip_indices[s] = clip_idx;
                                     variant.slot_eval_times[s] = eval_time;

@@ -512,6 +512,34 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Mounted guard poses
+
+A Training guard played a backward combat jog while aiming in place,
+then switched to a casual walk while its shot was still visible. All
+three Training model variants had selected an interaction for idle and
+a jog for aiming. These were the first matching words in the catalog.
+
+The loader now prefers distinct validated gameplay actions before
+filling duplicate roles. Named actors stay within eight clips. Only
+the player gets the player role table and additional strides. The
+generic selector also recognizes firing and shoulder poses so that
+a pistol shot can win over a rifle combat clip for a sidearm.
+
+When a guard steps forward while maintaining aim, it uses a separate
+moving aim bucket. On the recognized 21-joint hierarchy, the walking
+clip drives the legs and the selected combat clip drives the upper
+body. Other rigs fall back to walking. The existing four GPU pose slots
+per model still apply, so overflow can share poses. Cover, reload and
+downed poses retain their respective handling.
+
+The matched hallway run kept all 20 recorded gameplay samples unchanged.
+At 1280 by 896 the rifle tip moved from row 499 to row 404 in the first
+firing capture. The walking layer changed the moving frames and left
+the stationary control frame pixel-identical. The observed walking clip
+had complete tracks for the 21-joint rig. Other skeletons and sparse
+animation sets still need separate coverage. These checks do not
+establish console animation timing.
+
 ### Guard pursuit and close-camera fire
 
 In the Training replay a guard with clear sight, no cover assignment
@@ -1126,7 +1154,10 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
-| 2026-12-21 | Guard firing pose | In the hallway the guard lowers its weapon while a just-fired tracer still extends toward the player. | Open. Check the transition from standing fire to a moving pose during cooldown. |
+| 2026-12-21 | Shared guard model | The idle two-guard probe did not trigger moving aim. The second guard remained about 80 units away. | Inconclusive for simultaneous aiming. Stationary and moving rifle poses were captured separately in the hallway. |
+| 2026-12-21 | Guard shot origin | The guard holds the rifle up but the incoming tracer can still start below the barrel. | Open. Compare the fixed simulation offset with the posed weapon tip without changing hit logic. |
+| 2026-12-21 | Pose diagnostics | Memory preflight deferred the first probe. | Resolved. The probe and builds ran serially after memory recovered. |
+| 2026-12-21 | Guard firing pose | In the hallway the guard lowers its weapon while a just-fired tracer still extends toward the player. | Resolved for the Training rifle guard. Three new assertions failed before the fix. The first candidate lacked a stride for moving aim. Review caught it and the revised implementation separates moving and stationary aim. |
 | 2026-12-21 | Engagement verification | MSVC rejected a test coordinate type (C2664) and a moved camera flag fell out of scope (C2065). Listing CTest cases in a read-only shell could not open its temporary log. | Resolved. Initialized the array explicitly, shared the camera flag across draw passes, and ran CTest with writable build logs. |
 | 2026-12-21 | Training window | At the opening opposite the sixth guard the muzzle flash appears without a visible weapon. | Resolved. The new close-camera draw-list regression failed on the original renderer. With shooter tracking, the camera hides the local effects and keeps incoming shots. |
 | 2026-12-21 | Distant pursuit | An uncovered Training guard held aim at about 79 units with clear sight and idle weapon timers beyond the 28-unit weapon range. | Resolved. Four pursuit checks failed before the fix. A first attempt to close immediately to 24 units broke the existing 26-unit suppressive-fire case. Closing during cooldown passes both suites. |

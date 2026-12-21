@@ -441,6 +441,7 @@ void TestUncoveredChasingNpcClosesToEffectiveFireRange()
             "a visible uncovered chasing guard advances instead of aiming from beyond weapon range");
         bool reached = false, no_distant_fire = !first.npc_fired;
         bool suppressed = false, advanced_during_cooldown = false;
+        bool aimed_while_advancing = true;
         for (int step = 0; step < 80; ++step)
         {
             const auto result = world.StepWorld(session, TacticalStepInput{.step_ms = 50U}, {-1, 0, 0}, false);
@@ -453,7 +454,10 @@ void TestUncoveredChasingNpcClosesToEffectiveFireRange()
                 if (result.npc_fired && !result.player_hit)
                     suppressed = true;
                 if (suppressed && npc.weapon.cooldown_seconds > 0.0F && npc.horizontal_speed() > 0.25F)
+                {
                     advanced_during_cooldown = true;
+                    aimed_while_advancing &= npc.anim_pose() == MissionNpcAnimPose::PeekAimFire;
+                }
             }
             if (range <= kMissionNpcDirectHitRange)
             {
@@ -464,6 +468,8 @@ void TestUncoveredChasingNpcClosesToEffectiveFireRange()
         Check(no_distant_fire, "pursuit never fires while outside the twenty-eight-unit weapon gate");
         Check(suppressed && advanced_during_cooldown && reached,
             "the guard fires suppressively, advances during cooldown and reaches direct-hit distance");
+        Check(advanced_during_cooldown && aimed_while_advancing,
+            "a guard closing the gap with a live aim timer keeps the firing pose");
         bool stopped = false, engaged = false;
         if (reached)
         {
@@ -1466,6 +1472,17 @@ void TestActorPoseClipSelectionAndCrossfadeBlend()
               SelectActorClipIndex(clips, ActorClipQuery{.reloading = true, .weapon_stance = ActorWeaponStance::Sidearm}) == 5U &&
               SelectActorClipIndex(clips, ActorClipQuery{.aiming_or_firing = true, .downed = true}) == 6U,
         "SelectActorClipIndex picks stance-matched idle/move/crouch/aim/reload/downed clips");
+
+    const std::array<CookedAnimationClipIR, 3U> standing{{
+        make_clip("stand_idle", 0.0F, 0.0F),
+        make_clip("rifle_held_at_shoulder_combat", 0.0F, 0.1F),
+        make_clip("stand_pistol_firing", 0.0F, 0.2F),
+    }};
+    Check(SelectActorClipIndex(standing, {.aiming_or_firing = true,
+              .weapon_stance = ActorWeaponStance::Sidearm}) == 2U &&
+              SelectActorClipIndex(standing, {.aiming_or_firing = true,
+                  .weapon_stance = ActorWeaponStance::Rifle}) == 1U,
+        "a firing label identifies a sidearm action even beside a rifle combat clip");
 
     // Shortest-path slerp across antipodal quaternions stays unit-length without flipping.
     const std::array<float, 4U> q_pos{0.0F, 0.0F, 0.0F, 1.0F};

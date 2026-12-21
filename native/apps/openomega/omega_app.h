@@ -1951,7 +1951,7 @@ private:
                 UploadedIsoActorGpu actor_gpu{};
                 std::array<UploadedIsoActorGpu, kMaxExtraPoseSlots> extra_pose_gpus{};
                 std::size_t pose_slot_count = 1U;
-                std::array<std::uint8_t, 6U> bucket_to_slot{0U, 0U, 0U, 0U, 0U, 0U};
+                std::array<std::uint8_t, 7U> bucket_to_slot{};
                 std::array<std::size_t, 4U> slot_clip_indices{0U, 0U, 0U, 0U};
                 std::array<float, 4U> slot_eval_times{-1.0F, -1.0F, -1.0F, -1.0F};
                 std::array<gameplay::ActorPoseBlendState, 4U> slot_pose_blends{};

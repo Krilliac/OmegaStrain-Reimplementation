@@ -6023,10 +6023,11 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             if (has_creation_idle && try_load_ska_index(0U, false))
                 return bundle;
 
-            // Reserve distinct actions before the legacy duplicate-role fill.
-            // Keep archive order within each preference tier, including fallback
-            // after an incompatible skeleton or malformed clip.
-            if (model_stem.empty() && clip_source == ActorClipSource::Gameplay)
+            // Reserve distinct actions for gameplay actors before filling
+            // duplicate roles. Broad name matching can give a standing guard
+            // a backward jog for aim and a grab for idle. Only the player
+            // publishes a role table or adds strides beyond the base bank.
+            if (clip_source == ActorClipSource::Gameplay)
             {
                 using Role = PlayerClipRole;
                 constexpr auto base_roles = static_cast<std::size_t>(Role::Reverse);
@@ -6038,7 +6039,9 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                     if (role < Role::Reverse)
                         candidates[static_cast<std::size_t>(role)].push_back(si);
                 }
-                for (std::size_t i = 0; i < candidates.size(); ++i)
+                const bool player = model_stem.empty();
+                const auto role_count = player ? candidates.size() : kMaxActorClips;
+                for (std::size_t i = 0; i < role_count; ++i)
                 {
                     const auto role = static_cast<Role>(i);
                     const auto preferred = [&](const std::size_t si) {
@@ -6056,7 +6059,7 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                     };
                     const bool upright = role != Role::Crouch && role != Role::CrouchAim &&
                         role != Role::Downed && role != Role::CrouchMove;
-                    auto& slot = bundle.player_clips.indices[i];
+                    std::optional<std::size_t> slot;
                     for (const bool require_upright : {true, false})
                     {
                         if (slot || (require_upright && !upright))
@@ -6071,6 +6074,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
                                     try_load_ska_index(si, require_upright, role == Role::CrouchMove))
                                 {
                                     slot = bundle.clips.size() - 1U;
+                                    if (player)
+                                        bundle.player_clips.indices[i] = slot;
                                     break;
                                 }
                             }

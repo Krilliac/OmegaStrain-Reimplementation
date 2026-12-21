@@ -270,8 +270,12 @@ struct MissionNpcEntry final
             return peeking_from_cover ? MissionNpcAnimPose::PeekAimFire
                                       : MissionNpcAnimPose::CrouchCover;
         }
+        // A guard can advance between shots while maintaining aim. A
+        // cooldown alone also survives loss of sight and must not keep
+        // a searching guard in the firing pose.
         if (is_moving())
-            return MissionNpcAnimPose::Patrol;
+            return std::isfinite(weapon.aim_seconds) && weapon.aim_seconds > 0.0F
+                ? MissionNpcAnimPose::PeekAimFire : MissionNpcAnimPose::Patrol;
         if (ai.state == gameplay::NpcState::Alerted ||
             ai.state == gameplay::NpcState::Chasing || firing())
         {

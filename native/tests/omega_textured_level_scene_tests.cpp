@@ -1922,7 +1922,7 @@ struct OmegaAppTestAccess final
         return (npc_index < states.size()) ? states[npc_index].reload_remaining_seconds : 0.0F;
     }
 
-    [[nodiscard]] static std::optional<std::array<std::uint8_t, 6U>>
+    [[nodiscard]] static std::optional<std::array<std::uint8_t, 7U>>
     NonSandboxNpcVariantBucketToSlot(const OmegaApp& app, const std::size_t variant_index) noexcept
     {
         if (!HasNonSandboxTacticalRuntime(app))

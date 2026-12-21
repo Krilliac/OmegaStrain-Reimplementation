@@ -4767,6 +4767,16 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
             Check(named && preview && !named->player_clips.Find(Role::Idle) &&
                       !preview->player_clips.Find(Role::Idle),
                 "named actors and ambiguous preview fallback bypass player reservations");
+            const auto named_has = [&](std::string_view name) {
+                return named && std::any_of(named->clips.begin(), named->clips.end(),
+                    [name](const auto& clip) { return clip.clip_name == name; });
+            };
+            Check(named && named->clips.size() <= 8U &&
+                      named_has("RIFLE_AIM") && named_has("STAND_PISTOL_FIRING") &&
+                      named_has("STAND_IDLE_FREE") && named_has("CROUCH_IDLE") &&
+                      !named_has("KNIFE_STAND_GRAB") && !named_has("COMBAT_JOG_BACKWARDS") &&
+                      !named->player_clips.Find(Role::RifleAim),
+                "named gameplay actors keep valid aim and idle actions ahead of stunts and duplicate idles");
         }
         actions.push_back({"CROUCHING_WALK_A.SKA", Bytes("malformed")});
         auto invalid_joint = make_idle(0.1F);

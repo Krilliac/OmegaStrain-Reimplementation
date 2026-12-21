@@ -297,8 +297,8 @@ namespace detail
         "dead", "death", "die", "fall"};
     static constexpr std::array<std::string_view, 4U> kReloadKeys{
         "reload", "reloading", "clip", "mag"};
-    static constexpr std::array<std::string_view, 5U> kAimKeys{
-        "aim", "fire", "shoot", "combat", "ready"};
+    static constexpr std::array<std::string_view, 7U> kAimKeys{
+        "aim", "fire", "firing", "shoot", "combat", "ready", "held_at_shoulder"};
     static constexpr std::array<std::string_view, 4U> kWeaponAimFallbackKeys{
         "gun", "rifle", "pistol", "weapon"};
     static constexpr std::array<std::string_view, 3U> kCrouchKeys{
