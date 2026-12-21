@@ -450,6 +450,23 @@ matched byte for byte against the previous build, including 24 gameplay
 frames. All eight shots submitted a tracer and a flash. These samples
 measure command counts and image equality, not frame times.
 
+### Training route and foreground NPCs
+
+A new standalone agent used 49 keyboard input segments through Training,
+without editing the player position or mission state. The first zone
+changed BREACH to NEUTRALIZE. Reaching the supply item raised reserve
+ammo from 120 to 135, completed the bonus and left 100 health. These
+stages come from the native graph built from provisional placements.
+The route does not establish original tutorial scripting.
+
+At the obstacle-course doorway an NPC helmet filled the follow view.
+Textured body and weapon draws now fade together between the camera
+and the visible player. A matched replay kept the same position, aim,
+health, stage and nearby wall distances at all 50 gameplay samples.
+Only one sampled frame differed. Ten body draws used alpha blending
+there, leaving the player visible. Untextured parts stay opaque, and
+the vertical and eye-plane boundaries can still change abruptly.
+
 ### Mounted rifle fire
 
 The simulation still chooses the shot endpoint. The player rifle now
@@ -858,6 +875,8 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Training camera | An NPC crossed the camera and hid the player at the doorway. | Improved in the matched replay using a foreground fade. The remaining 49 gameplay samples matched byte for byte. |
+| 2026-12-20 | Local Training diagnostic | The first capture rejected its stop command after all frames. Low memory delayed the rebuild. | Corrected the command delimiter, waited for memory and rebuilt serially. The replay exited cleanly and verified the slot record. |
 | 2026-12-20 | Crouched support wrist | The crouched hand pointed along the rifle. First attempts could drop the wrist turn or elbow shift during transitions. | Improved with independent wrist blending and bounded partial reach. The fingers are rigid and close-ups can still show gaps. |
 | 2026-12-20 | Stance text | The CROUCH label covered the hands during aimed fire. | Moved CROUCH and COVER to the right on the standard HUD. Added checks for the center and both corner clusters. |
 | 2026-12-20 | Mounted V shortcut | The mounted input upgrade omitted the V binding available in the sandbox. Both replayed shots behaved like hip fire. | Resolved by adding the non-conflicting binding. Both trigger states and endpoints matched aimed fire. |

@@ -9534,6 +9534,18 @@ void TestMountedDrawBudget()
 {
     using namespace omega::app::mounted_draw;
     using Point = omega::asset::Float3IR;
+    const auto opacity = [](Point feet, float height = 5.26F) {
+        return ForegroundOpacity({0, 0, 5}, {0, 8, 3.2F}, feet, height);
+    };
+    Check(opacity({0, 2, 0}) < 0.1F && opacity({0, 2, 0}) > 0.0F &&
+              opacity({1.35F, 2, 0}) > opacity({0, 2, 0}) &&
+              opacity({1.35F, 2, 0}) < 1.0F && opacity({0, 7, 0}) < 1.0F,
+        "a foreground actor fades gradually at the edge of the follow view");
+    Check(opacity({0, 8, 0}) == 1.0F && opacity({0, 12, 0}) == 1.0F &&
+              opacity({0, -2, 0}) == 1.0F && opacity({2, 2, 0}) == 1.0F &&
+              opacity({0, 2, 8}) == 1.0F && opacity({0, 2, 0}, 2.0F) == 1.0F &&
+              opacity({NAN, 2, 0}) == 1.0F && ForegroundOpacity({}, {}, {}, 5) == 1.0F,
+        "actors outside the camera corridor and invalid views retain their material opacity");
     constexpr std::size_t capacity = omega::runtime::kMaximumRenderMeshDrawsPerFrame;
     constexpr std::size_t largest = std::numeric_limits<std::size_t>::max();
     Check(CanFitActor(capacity - 7U, 4U, true, 2U) &&

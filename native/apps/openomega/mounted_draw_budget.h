@@ -55,6 +55,28 @@ struct BatchBounds
         (shadow && Visible(quad, *shadow));
 }
 
+// Fade an intervening actor only in the corridor from the follow eye
+// to the local player's chest. Preserve targets beyond the player,
+// characters on other floors, and the player's immediate neighbours.
+[[nodiscard]] inline float ForegroundOpacity(asset::Float3IR eye, asset::Float3IR chest,
+    asset::Float3IR feet, float height) noexcept
+{
+    const float dx = chest.x - eye.x, dy = chest.y - eye.y;
+    const float length = std::hypot(dx, dy);
+    if (!(length > 1.0F && height > 0.0F && std::isfinite(length) && std::isfinite(height)))
+        return 1.0F;
+    const float x = feet.x - eye.x, y = feet.y - eye.y;
+    const float along = (x * dx + y * dy) / length;
+    const float lateral = std::fabs(x * dy - y * dx) / length;
+    const float z = eye.z + (chest.z - eye.z) * (along / length);
+    if (!(along >= 0.0F && along < length && lateral < 1.8F &&
+          z >= feet.z && z <= feet.z + height + 0.35F))
+        return 1.0F;
+    const float side = std::clamp((1.8F - lateral) / 0.9F, 0.0F, 1.0F);
+    const float depth = std::clamp((length - along - 0.5F) / 1.5F, 0.0F, 1.0F);
+    return 1.0F - 0.92F * side * depth;
+}
+
 [[nodiscard]] constexpr std::size_t Limit(std::size_t reserved) noexcept
 {
     constexpr auto capacity = runtime::kMaximumRenderMeshDrawsPerFrame;

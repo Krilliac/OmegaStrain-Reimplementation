@@ -21211,10 +21211,32 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                     }
                     if (!can_draw(*npc_gpu, weapon_draw.has_value(), effect_slots + live_pickups))
                         continue;
+                    const auto first_part = mesh_commands.size();
                     emit_actor_gpu_parts(*npc_gpu, *npc_clip, textured_tint, untextured_tint,
                         npc_feet, npc_yaw, npc_textures);
                     if (weapon_draw)
                         mesh_commands.push_back(*weapon_draw);
+                    if (active_follow_camera && local_player_clip)
+                    {
+                        const auto& player = rt.session.character.position;
+                        const asset::Float3IR chest{player.x, player.y,
+                            player.z - foot_offset + kMissionActorTorsoTargetHeightAboveFeet};
+                        const float opacity = mounted_draw::ForegroundOpacity(
+                            eye, chest, npc_feet, npc_gpu->pose_bounds.maximum.z * z_scale);
+                        if (opacity < 1.0F)
+                        {
+                            // Stage all affected materials together before the
+                            // existing back-to-front transparency pass.
+                            for (auto& draw : std::span{mesh_commands}.subspan(first_part))
+                            {
+                                if (!draw.texture.valid())
+                                    continue;
+                                if (draw.blend_mode == runtime::RenderMeshBlendMode::OpaqueCutout)
+                                    draw.blend_mode = runtime::RenderMeshBlendMode::AlphaBlend;
+                                draw.color.alpha = static_cast<std::uint8_t>(draw.color.alpha * opacity + 0.5F);
+                            }
+                        }
+                    }
                     drawn_npcs[npc_drawn++] = npc_idx;
                 }
             }
