@@ -9421,17 +9421,53 @@ void TestSupportHand()
               BlendWeight(true, false, 1.0F) == 0.0F &&
               BlendWeight(false, false, 0.5F) == 0.0F,
         "support follows aim entry, stance changes and aim release");
-    const Point l{-0.5F, 0, 0}, r{0.5F, 0, 0}, tip{0, 3, 0.15F};
-    const auto lowered = LowerRifle(l, r, tip, 1.5F, 1);
-    const auto entering = LowerRifle(l, r, tip, 1.5F, 0.5F);
-    Check(!LowerRifle(l, r, tip, 4, 1) && !LowerRifle(l, r, tip, 1, 0) &&
-              !LowerRifle(r, r, tip, 1, 1) && !LowerRifle(l, r, tip, NAN, 1),
+    const Point pivot{0.05F, -0.1F, 1.1F}, tip{0.2F, 3, 2.2F};
+    Check(!TurnRifle(pivot, tip, 4, 0, 1) && !TurnRifle(pivot, tip, 1, 0, 0) &&
+              !TurnRifle(pivot, pivot, 1, 0, 1) && !TurnRifle(pivot, tip, NAN, 0, 1),
         "no clearance correction in open space or for invalid inputs");
-    Check(lowered && entering && std::fabs(lowered->Rotate(tip).y - 1.5F) < 0.001F &&
-              lowered->Rotate(tip).z < 0 && entering->Rotate(tip).y > 1.5F &&
-              entering->Rotate(tip).y < 3.0F && lowered->Rotate(l) == l &&
-              std::fabs(Length(lowered->Rotate(tip)) - Length(tip)) < 0.001F,
-        "shoulder rotation clears a wall, blends with aim and preserves reach");
+    for (const float lateral : {-0.65F, 0.0F, 0.65F})
+    {
+        const auto turn = TurnRifle(pivot, tip, 1.5F, lateral, 1);
+        const auto entering = TurnRifle(pivot, tip, 1.5F, lateral, 0.5F);
+        Check(turn && entering, "a close wall produces a torso turn");
+        if (turn && entering)
+        {
+            const auto radial = Sub(tip, pivot);
+            const auto moved = Add(pivot, turn->Rotate(radial));
+            const auto partial = Add(pivot, entering->Rotate(radial));
+            Check(std::fabs(moved.y + lateral * moved.x - 1.5F) < 0.001F &&
+                      partial.y + lateral * partial.x > 1.5F &&
+                      std::fabs(Length(Sub(moved, pivot)) - Length(radial)) < 0.001F &&
+                      std::fabs(moved.z - tip.z) < 0.001F &&
+                      (lateral == 0 || lateral * moved.x < 0),
+                "a blended turn clears either wall angle without losing muzzle height or reach");
+        }
+    }
+    const Point before{0.001F, 3, 2}, after{-0.001F, 3, 2};
+    const auto first = TurnRifle({}, before, 1.5F, 0, 1);
+    const auto held = TurnRifle({}, after, 1.5F, 0, 1, first ? first->axis.z : 0.0F);
+    const auto fresh = TurnRifle({}, after, 1.5F, 0, 1);
+    Check(first && held && fresh && first->axis.z * fresh->axis.z < 0.0F &&
+              Length(Sub(first->Rotate(before), held->Rotate(after))) < 0.005F &&
+              !TurnRifle({}, after, 4, 0, 1, held->axis.z),
+        "wall contact retains the chosen side across center and releases in open space");
+    const Point offset_tip{1, 3, 2};
+    const auto edge = TurnRifle({}, offset_tip, 2.999F, 0, 1, 0.1F, 0.016F);
+    Check(edge.has_value(), "the retained turn remains active up to the edge of the wall");
+    if (edge)
+    {
+        float prior = edge->axis.z;
+        for (int step = 0; step < 9; ++step)
+        {
+            const auto unwind = TurnRifle({}, offset_tip, 3.0F, 0, 1, prior, 0.016F);
+            const float next = unwind ? unwind->axis.z : 0.0F;
+            Check(next >= 0.0F && next <= prior &&
+                      std::asin(prior) - std::asin(next) <= 0.1601F,
+                "leaving a wall smoothly unwinds the retained side without flipping");
+            prior = next;
+        }
+        Check(prior == 0.0F, "the side lock fully releases after backing away");
+    }
     const std::array<Point, 4> sleeve{{
         {0.8F, 0.20F, -0.18F}, {1.4F, 0.20F, -0.18F},
         {0.8F, 0.40F, 0.02F}, {1.4F, 0.40F, 0.02F},

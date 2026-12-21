@@ -83,30 +83,45 @@ struct Clearance
 {
     Point tip{}; // Wrist space
     float forward_limit = 0.0F; // Actor units relative to the animated root
+    float lateral = 0.0F; // Local wall plane: y + lateral*x <= forward_limit
+    float previous_turn = 0.0F;
+    float elapsed_seconds = 0.0F;
 };
 
-// Rotate both arm chains about their shared shoulder line. This preserves
-// both sockets and the relative position of the two hands on the rifle.
-[[nodiscard]] inline std::optional<Bend> LowerRifle(
-    Point left, Point right, Point tip, float limit, float weight) noexcept
+// Turn the torso toward the open side of a wall. Unlike pitching the arms
+// about the shoulders, this keeps the muzzle at its animated height and
+// both wrists fixed relative to the upper body throughout a crouch.
+[[nodiscard]] inline std::optional<Bend> TurnRifle(
+    Point pivot, Point tip, float limit, float lateral, float weight,
+    float previous_turn = 0.0F, float elapsed_seconds = 0.0F) noexcept
 {
-    const auto line = Sub(right, left);
-    const float width = Length(line);
-    if (!(width > 0.01F && line.x > width * 0.5F && tip.y > limit &&
-            weight > 0.0F && weight <= 1.0F) || !std::isfinite(limit))
+    if (!(weight > 0.0F && weight <= 1.0F && std::isfinite(previous_turn) &&
+            std::isfinite(limit) && std::isfinite(lateral)))
         return {};
-    const auto axis = Scale(line, 1.0F / width);
-    const auto center = Add(right, Scale(axis, Dot(Sub(tip, right), axis)));
-    const auto radial = Sub(tip, center);
-    // After lowering by angle a, forward reach is y*cos(a) + z*sin(a).
-    const float y = radial.y;
-    const float z = -Cross(axis, radial).y;
-    const float radius = std::hypot(y, z);
-    if (!(y > 0.01F && std::isfinite(radius)))
+    const auto radial = Sub(tip, pivot);
+    const float extent = limit - pivot.y - lateral * pivot.x;
+    const float reach = radial.y + lateral * radial.x;
+    const float tangent = radial.x - lateral * radial.y;
+    const float radius = std::hypot(reach, tangent);
+    if (!std::isfinite(radius))
         return {};
-    const float angle = weight * std::clamp(std::atan2(z, y) +
-        std::acos(std::clamp((limit - center.y) / radius, -1.0F, 1.0F)), 0.0F, 1.40F);
-    return Bend{Scale(axis, -std::sin(angle)), 1.0F / (1.0F + std::cos(angle))};
+    // The projected reach after yaw a is reach*cos(a) + tangent*sin(a).
+    // Select the nearer side on entry and keep it until the torso unwinds.
+    const float side = std::copysign(1.0F, previous_turn == 0.0F ? -tangent : previous_turn);
+    float angle = 0.0F;
+    if (extent > 0.0F && reach > extent && radius > 0.01F)
+        angle = weight * std::clamp(std::acos(extent / radius) +
+            std::atan2(side * tangent, reach), 0.0F, 1.25F);
+    // Respond immediately to an obstruction but unwind over up to 125 ms.
+    // This also covers a retained turn whose tangent changed sign.
+    if (previous_turn != 0.0F && elapsed_seconds > 0.0F)
+    {
+        const float prior = std::asin(std::min(1.0F, std::fabs(previous_turn)));
+        angle = std::max(angle, prior - 10.0F * elapsed_seconds);
+    }
+    if (!(angle > 0.0F))
+        return {};
+    return Bend{{0.0F, 0.0F, side * std::sin(angle)}, 1.0F / (1.0F + std::cos(angle))};
 }
 
 struct Solution

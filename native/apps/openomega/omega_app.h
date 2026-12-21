@@ -958,6 +958,8 @@ public:
         ActorUpperBounds upper_body_bounds{};
         bool active_clip_is_crouch = false;
         float hand_unit_scale = 1.0F;
+        // Signed sine of the active obstruction turn, reset on a clear pose.
+        float rifle_turn = 0.0F;
 
         [[nodiscard]] bool valid() const noexcept { return !parts.empty(); }
         [[nodiscard]] asset::Matrix4x4IR GripFor(bool wrist_local) const noexcept;

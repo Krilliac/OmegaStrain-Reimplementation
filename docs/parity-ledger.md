@@ -340,17 +340,26 @@ to the displayed path. The effect retains its distance cap in open space.
 The forward component of the tracer endpoint at the ambulance was 1.791
 units after the change. The unspread reference ray hit at 1.798.
 
-The primary rifle uses its measured tip and a short group of collision
-rays near the player. Both arms pivot together around the shoulder line
-when the weapon needs room. This requires the known 21-joint player
-hierarchy and wrist-local fore-end. The six standing contact samples
-cleared the surface. All twelve open-space views including withdrawal
-matched the original captures byte for byte.
+The primary rifle uses its measured tip and four short collision rays.
+The nearest usable wall normal defines a plane in the player's horizontal
+frame. Rotate the validated spine subtree around its base to clear that
+plane. The torso and weapon turn together while the hips and legs keep
+their animation. The previously uploaded pose supplies the turn side to
+prevent a near-head-on sign flip. Release is limited to ten radians per
+second when the wall recedes. None of this changes the damage ray.
 
-This is an inferred presentation adjustment. A lowered barrel can point
-away from the gameplay shot ray. The four probes do not cover every edge,
-stance or obstacle. NPCs, remote peers and sandbox shots retain their
-own presentation paths.
+The earlier shoulder rotation cleared the ambulance but put the crouched
+muzzle 0.337 units below the player's foot plane. The road was lower there
+so the tip still cleared the ground by 0.492. An upward alternative made
+the stock pass through the head and was rejected. With the sideways turn,
+the crouched muzzle stays 2.302 units above the foot plane at the curb.
+Fourteen matched views away from contact, including withdrawal and a
+stationary crouch, were byte-identical to the previous build.
+
+This is an inferred presentation adjustment. The barrel may turn away
+from the gameplay shot ray. A single local plane and a capped turn cannot
+guarantee clearance at corners, on steep surfaces or during every blend.
+NPCs, remote peers and sandbox shots retain their own presentation paths.
 
 ### Rifle support hand
 
@@ -659,8 +668,11 @@ runs on every available level.
 | 2026-12-20 | Strafe framing | A moving foot changes the model bounds and shifts the rendered shoulder and grip despite a steady aim pose. | Centered on the root horizontally and preserved the floor. Confirmed on 16 samples. |
 | 2026-12-20 | Close-range aiming | A diagonal camera shows the muzzle going into the ambulance during the wall slide. | Fixed the sampled rifle intersection and truncated the visual shot at the resolved impact. Other poses and edge cases remain open. |
 | 2026-12-20 | Shoulder check | Review caught an incorrect parent for joint 13. The first build fixed the tracer but reproduced the full barrel overlap. | Shared the player hierarchy check and tested the accepted and rejected shoulder paths. Re-review passed. |
-| 2026-12-20 | Crouch near a curb | A second replay placed the lowered barrel by the knee and pavement. Ten barrel rays clear the collision mesh, but the tip is partly obscured in the diagonal view. | Open. Check ground clearance and knee overlap before applying the same strategy to other weapons. |
-| 2026-12-20 | Close-quarters aim alignment | The rendered barrel lowers while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |
+| 2026-12-20 | Crouch near a curb | A second replay placed the lowered barrel by the knee and pavement. Ten barrel rays clear the collision mesh, but the tip is partly obscured in the diagonal view. | Replaced downward pitch with horizontal torso rotation. Verified tip heights relative to the feet and local ground. No general knee collision solver is implied. |
+| 2026-12-20 | Raised rifle trial | Pitching upward cleared the floor but put the stock through the agent’s head. | Rejected after checking gameplay and diagonal views. |
+| 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Open. The curb run passed. Check the first interpolated pose against the wall plane and inspect missed ground probes separately. |
+| 2026-12-20 | Obstruction turn continuity | Review found a direction flip around the centerline, then a snap when the retained turn ended. | Kept the last uploaded side and bounded the return rate. Added sign-crossing and exit tests. Re-review passed. |
+| 2026-12-20 | Close-quarters aim alignment | The rendered barrel turns aside while the simulated shot continues along the aiming direction. | Open. Verify the intended firing behavior before changing shot selection. |
 | 2026-12-20 | Walking aim | Upper-only clips left legs fixed. Review found a torso could inherit a replaced hip and a missing optional stride could discard the crouched stance. | Added a full parent check, stationary fallback, separate stride clock and regression cases for both review findings. The reviewer rechecked and passed. |
 | 2026-12-20 | Support arm | Review found abrupt correction loss between poses. A measurement build used an obsolete scratch header. The dependency gate caught a content-service include in the solver. | Blend both clip endpoints and test mixed elbow weights. Recompiled the measurement against the current header and verified eight pose samples. Use the runtime pose interface for skinning types. |
 | 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |

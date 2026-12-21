@@ -4136,6 +4136,7 @@ struct EvaluatedIsoActorBundleMesh
     OmegaApp::ActorUpperBounds upper_body_bounds{};
     std::optional<asset::Matrix4x4IR> hand_grip_transform{};
     float hand_unit_scale = 1.0F;
+    float rifle_turn = 0.0F;
 };
 
 [[nodiscard]] asset::Matrix4x4IR MultiplyMat4(
@@ -4449,6 +4450,7 @@ struct EvaluatedIsoActorBundleMesh
         std::optional<asset::Matrix4x4IR> raw_hand_grip{};
         std::optional<std::array<float, 2>> player_origin;
         std::optional<support_hand::Arm> support;
+        float rifle_turn = 0.0F;
 
         if (model.skeleton.has_value() && !model.skeleton->joints.empty() &&
             model.skin_influences.has_value() &&
@@ -4657,16 +4659,24 @@ struct EvaluatedIsoActorBundleMesh
                     weight > 0.0F)
                 {
                     using namespace support_hand;
-                    if (clearance.forward_limit > 0.0F && player_origin &&
+                    if ((clearance.forward_limit > 0.0F || clearance.previous_turn != 0.0F) &&
+                        player_origin &&
                         gameplay::HasPlayerHierarchy(*model.skeleton))
                     {
-                        const Point pivot = ExtractTranslationOrZero(anim_global[15]);
-                        const auto bend = LowerRifle(ExtractTranslationOrZero(anim_global[13]),
-                            pivot, TransformPointMat4(*raw_hand_grip, clearance.tip),
-                            (*player_origin)[1] + clearance.forward_limit, weight);
+                        const Point pivot = ExtractTranslationOrZero(anim_global[2]);
+                        const auto bend = TurnRifle(pivot,
+                            TransformPointMat4(*raw_hand_grip, clearance.tip),
+                            clearance.forward_limit > 0.0F ? (*player_origin)[1] +
+                                clearance.forward_limit + clearance.lateral * (*player_origin)[0]
+                                : std::numeric_limits<float>::max(),
+                            clearance.lateral, weight, clearance.previous_turn,
+                            clearance.elapsed_seconds);
                         if (bend)
                         {
-                            for (const auto j : {13U, 15U, 17U, 18U, 19U, 20U})
+                            rifle_turn = bend->axis.z;
+                            // The validated spine subtree excludes both hips and the root.
+                            for (const auto j : {2U, 5U, 8U, 9U, 10U, 13U, 14U, 15U,
+                                     17U, 18U, 19U, 20U})
                             {
                                 auto& m = anim_global[j].row_major;
                                 for (std::size_t col = 0; col < 4; ++col)
@@ -5016,6 +5026,7 @@ struct EvaluatedIsoActorBundleMesh
         result.sample_vertex = skinned_positions[std::min(
             kSandboxSkinnedSampleVertexIndex, skinned_positions.size() - 1U)];
         result.hand_grip_transform = normalized_hand_grip;
+        result.rifle_turn = rifle_turn;
         // The sandbox cancels its world scale at draw time. Express this
         // ratio in native units for both paths, independent of pose height.
         if (raw_hand_grip && bind_max_extent > 1.0e-4F)
@@ -5218,6 +5229,7 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
         gpu.hand_unit_scale = evaluated->hand_unit_scale;
+        gpu.rifle_turn = evaluated->rifle_turn;
         gpu.upper_body_bounds = evaluated->upper_body_bounds;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
@@ -5521,6 +5533,7 @@ struct HeldWeaponDrawBinding final
         gpu.total_triangles = evaluated->total_triangles;
         gpu.hand_grip_transform = evaluated->hand_grip_transform;
         gpu.hand_unit_scale = evaluated->hand_unit_scale;
+        gpu.rifle_turn = evaluated->rifle_turn;
         gpu.upper_body_bounds = evaluated->upper_body_bounds;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
@@ -17042,6 +17055,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                         : kMissionPlayerStandingMuzzleHeightAboveFeet;
                                     // Probe the center and the right shoulder, including the
                                     // lower edge of the weapon during a moving stance.
+                                    clearance = {*rifle.rifle_tip, 0.0F, 0.0F,
+                                        rt.iso_actor_gpu.rifle_turn, dt_seconds};
                                     float reach = 5.0F;
                                     for (const float side : {0.0F, 0.65F})
                                         for (const float dz : {0.0F, -0.5F})
@@ -17049,12 +17064,19 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                             const asset::Float3IR start{pos.x + fy * side,
                                                 pos.y - fx * side,
                                                 pos.z - kMissionPlayerColliderRadius + height + dz};
-                                            if (const auto hit = bvh.Raycast(start, {fx, fy, 0}, reach))
-                                                reach = std::min(reach, hit->distance);
+                                            const auto hit = bvh.Raycast(start, {fx, fy, 0}, reach);
+                                            if (!hit || hit->distance >= reach)
+                                                continue;
+                                            const auto n = hit->normal;
+                                            const float forward_dot = n.x * fx + n.y * fy;
+                                            if (std::fabs(forward_dot) < 0.15F)
+                                                continue;
+                                            reach = hit->distance;
+                                            const float lateral = (n.x * fy - n.y * fx) / forward_dot;
+                                            const float limit = reach + lateral * side - 0.12F;
+                                            clearance.forward_limit = std::max(0.05F, limit) / units;
+                                            clearance.lateral = lateral;
                                         }
-                                    if (reach < 5.0F)
-                                        clearance = {*rifle.rifle_tip,
-                                            std::max(0.05F, reach - 0.12F) / units};
                                 }
                             }
                             if (ReuploadIsoActorMeshesTransactional(
