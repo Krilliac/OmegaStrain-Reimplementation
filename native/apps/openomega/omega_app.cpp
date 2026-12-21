@@ -4134,6 +4134,7 @@ struct EvaluatedIsoActorBundleMesh
     std::uint32_t total_triangles = 0U;
     asset::Float3IR sample_vertex{};
     OmegaApp::ActorUpperBounds upper_body_bounds{};
+    mounted_draw::BatchBounds pose_bounds{};
     std::optional<asset::Matrix4x4IR> hand_grip_transform{};
     float hand_unit_scale = 1.0F;
     float rifle_turn = 0.0F;
@@ -4882,6 +4883,8 @@ struct EvaluatedIsoActorBundleMesh
         // Accumulate it in the existing normalization pass without storing vertices.
         const float shoulder_z = 0.76F * extent_z * norm_scale;
         OmegaApp::ActorUpperBounds upper{};
+        // Include the feet and hands after all skin and grip corrections.
+        mounted_draw::BatchBounds posed{};
         bool have_upper = false;
         for (asset::Float3IR& p : skinned_positions)
         {
@@ -4890,6 +4893,7 @@ struct EvaluatedIsoActorBundleMesh
             p.z = (p.z - min_z) * norm_scale;
             if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
                 return std::nullopt;
+            posed.IncludeFinite(p);
             if (p.z >= shoulder_z)
             {
                 if (!have_upper)
@@ -5040,6 +5044,7 @@ struct EvaluatedIsoActorBundleMesh
 
         EvaluatedIsoActorBundleMesh result{};
         result.upper_body_bounds = upper;
+        result.pose_bounds = posed;
         result.sample_vertex = skinned_positions[std::min(
             kSandboxSkinnedSampleVertexIndex, skinned_positions.size() - 1U)];
         result.hand_grip_transform = normalized_hand_grip;
@@ -5248,6 +5253,7 @@ void ReleaseIsoActorGpu(SdlGpuHost* const host,
         gpu.hand_unit_scale = evaluated->hand_unit_scale;
         gpu.rifle_turn = evaluated->rifle_turn;
         gpu.upper_body_bounds = evaluated->upper_body_bounds;
+        gpu.pose_bounds = evaluated->pose_bounds;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         if (out_sample != nullptr)
@@ -5552,6 +5558,7 @@ struct HeldWeaponDrawBinding final
         gpu.hand_unit_scale = evaluated->hand_unit_scale;
         gpu.rifle_turn = evaluated->rifle_turn;
         gpu.upper_body_bounds = evaluated->upper_body_bounds;
+        gpu.pose_bounds = evaluated->pose_bounds;
         gpu.active_clip_is_crouch =
             clip != nullptr && IsCrouchAnimationClipName(clip->clip_name);
         committed = true;
@@ -20810,6 +20817,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     const std::size_t effect_slots = shot_slots +
         (tactical && tactical->mission_world && tactical->mission_world->active_throwable_count()
             ? tactical->visual_throwable_count : 0U);
+    constexpr float kMountedShadowRadius = 1.9F;
     constexpr std::size_t max_drawn_npcs = kMaxMissionNpcs;
     std::array<std::size_t, max_drawn_npcs> drawn_npcs{};
     std::size_t npc_drawn = 0U;
@@ -21016,9 +21024,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         }
                     }
                 }
-                if (npc_gpu == nullptr || !npc_gpu->valid() ||
-                    !can_draw(*npc_gpu, npc.health.alive && npc_gpu->hand_grip_transform.has_value(),
-                        effect_slots + live_pickups))
+                if (npc_gpu == nullptr || !npc_gpu->valid())
                     continue;
                 const float npc_yaw = std::atan2(npc.facing.x, npc.facing.y);
                 const bool apply_crouch_squash =
@@ -21050,13 +21056,10 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                 if (const auto npc_clip = runtime::ComposeObjectToClip(
                         oriented_camera, npc_world))
                 {
-                    emit_actor_gpu_parts(
-                        *npc_gpu, *npc_clip, textured_tint, untextured_tint,
-                        npc_feet, npc_yaw, npc_textures);
-                    if (npc.health.alive &&
-                        presentation.player_weapon_count > 0U &&
-                        npc_gpu->hand_grip_transform.has_value() &&
-                        mesh_commands.size() < runtime::kMaximumRenderMeshDrawsPerFrame)
+                    std::optional<runtime::RenderMeshDrawCommand> weapon_draw;
+                    mounted_draw::BatchBounds weapon_bounds{};
+                    if (npc.health.alive && presentation.player_weapon_count > 0U &&
+                        npc_gpu->hand_grip_transform.has_value())
                     {
                         const std::size_t npc_slot = gameplay::SelectNpcHeldWeaponSlotIndex(
                             npc_idx, presentation.player_weapon_count, npc.in_cover);
@@ -21087,7 +21090,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                             if (const auto npc_weapon_clip =
                                     runtime::ComposeObjectToClip(oriented_camera, npc_weapon_world))
                             {
-                                mesh_commands.push_back(runtime::RenderMeshDrawCommand{
+                                weapon_bounds = held.weapon->mesh_bounds;
+                                weapon_draw = runtime::RenderMeshDrawCommand{
                                     .mesh = held.weapon->mesh,
                                     .object_to_clip = *npc_weapon_clip,
                                     .color = held.weapon->texture.valid()
@@ -21098,10 +21102,31 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                                     .world_origin = ExtractTranslationOrZero(npc_weapon_world),
                                     .normal_yaw_radians =
                                         ExtractHorizontalYawFromMat4(npc_weapon_world, npc_yaw),
-                                });
+                                };
                             }
                         }
                     }
+                    if (under_pressure)
+                    {
+                        std::optional<asset::Matrix4x4IR> shadow;
+                        if (npc.health.alive && graphics_settings_.actor_contact_shadows)
+                        {
+                            if (const auto projected = runtime::ComposeObjectToClip(oriented_camera,
+                                    MakeDirectionalShadowTransform(npc_feet, kMountedShadowRadius,
+                                        presentation.scene_atmosphere.key_light_direction)))
+                                shadow = *projected;
+                        }
+                        if (!mounted_draw::VisibleActor(npc_gpu->pose_bounds, *npc_clip,
+                                weapon_bounds, weapon_draw ? &*weapon_draw : nullptr,
+                                shadow ? &*shadow : nullptr))
+                            continue;
+                    }
+                    if (!can_draw(*npc_gpu, weapon_draw.has_value(), effect_slots + live_pickups))
+                        continue;
+                    emit_actor_gpu_parts(*npc_gpu, *npc_clip, textured_tint, untextured_tint,
+                        npc_feet, npc_yaw, npc_textures);
+                    if (weapon_draw)
+                        mesh_commands.push_back(*weapon_draw);
                     drawn_npcs[npc_drawn++] = npc_idx;
                 }
             }
@@ -21378,7 +21403,6 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
         EnsureContactShadowResources(presentation))
     {
         const auto& rt = *presentation.tactical_runtime;
-        constexpr float kMountedShadowRadius = 1.9F;
         const asset::Float3IR key_dir = presentation.scene_atmosphere.key_light_direction;
         auto emit_contact_shadow = [&](const asset::Float3IR& feet_pos) noexcept {
             if (mesh_commands.size() >= runtime::kMaximumRenderMeshDrawsPerFrame)
@@ -34377,6 +34401,7 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                                 : std::nullopt,
                             .rifle_tip = muzzle ? std::optional{muzzle->center} : std::nullopt,
                             .rifle_tip_radius = muzzle ? muzzle->radius : 0.0F,
+                            .mesh_bounds = mounted_draw::MeasureBatch(positions),
                             .archetype = wm.archetype,
                         };
                 }
@@ -34396,6 +34421,7 @@ void OmegaApp::LoadPlayerWeaponsForPresentation(
                         .mesh = *uploaded,
                         .texture = {},
                         .procedural = true,
+                        .mesh_bounds = mounted_draw::MeasureBatch(rifle.positions),
                         .archetype = content::WeaponMeshArchetype::Carbine,
                     };
             }

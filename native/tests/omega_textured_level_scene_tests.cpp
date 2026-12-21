@@ -9500,6 +9500,21 @@ void TestMountedDrawBudget()
         "partly clipped actors and zero-size bounds touching a plane remain visible");
     auto outside_transform = identity;
     outside_transform.row_major[3U] = 10.0F;
+    omega::runtime::RenderMeshDrawCommand weapon{};
+    weapon.object_to_clip = outside_transform;
+    Check(!VisibleActor(centered, outside_transform, centered, &weapon, &outside_transform) &&
+              !VisibleActor(centered, outside_transform, {}, nullptr, nullptr),
+        "a whole actor group outside the clip volume needs no commands");
+    Check(VisibleActor(centered, identity, centered, &weapon, &outside_transform) &&
+              VisibleActor(centered, outside_transform, centered, &weapon, &identity),
+        "either the body or its contact shadow can keep the group visible");
+    weapon.object_to_clip = identity;
+    Check(VisibleActor(centered, outside_transform, centered, &weapon, nullptr),
+        "the held mesh can enter the view while the body is offscreen");
+    weapon.object_to_clip = outside_transform;
+    Check(VisibleActor({}, outside_transform, centered, &weapon, nullptr) &&
+              VisibleActor(centered, outside_transform, {}, &weapon, nullptr),
+        "unknown pose or weapon bounds retain the group");
     const std::array<Point, 1> nonfinite{{{NAN, 0.0F, 0.5F}}};
     const std::array<Point, 2> partially_nonfinite{{{0.0F, 0.0F, 0.5F}, {0.0F, INFINITY, 0.5F}}};
     Check(Visible(MeasureBatch({}), outside_transform) &&

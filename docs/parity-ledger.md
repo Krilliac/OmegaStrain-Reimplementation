@@ -417,8 +417,8 @@ mission limit of 24. Each actor must fit with its weapon before its
 first part is emitted. Later passes retain room for active throwables,
 tracers and the flash. NPC and peer shadows follow submitted actors.
 
-All six Toronto samples now submitted 24 complete NPCs within 687 to
-710 commands. Per frame, 335 to 357 of 654 source environment batches
+Before the actor visibility pass, six Toronto samples submitted 24
+complete NPCs within 687 to 710 commands. Per frame, 335 to 357 of 654 source environment batches
 were submitted. Matching mesh handles and camera matrices confirmed all
 omitted batches were outside the view according to the bounds test.
 Both shots submitted one flash and one tracer. Tracer pixels were visible
@@ -426,6 +426,29 @@ in the gameplay captures. All twelve Training images matched the baseline
 byte for byte. These are submission counts, not an assertion that every
 character or flash is visible from every camera. A fully occupied scene
 can still lack room for additional objects.
+
+### Mounted actor visibility
+
+When a frame could exceed capacity, the renderer checks the full
+normalized pose, held mesh and enabled contact shadow independently
+against the camera. A group stays eligible if any member might be
+visible. Invalid bounds retain the group. Pose bounds follow successful
+uploads and include corrected hand positions. The renderer still
+reserves room for live effects and admits complete actors only.
+
+At the wall-facing Toronto shot, the draw count fell from 768 to 751
+and shadow submissions rose from 3 to 19. Restoring all six omitted
+NPCs (77 body meshes and six weapons) changed zero RGB pixels, both
+with scene geometry and against the sky alone. At the right-facing
+shot, 492 draws fell to 192. Restoring all 24 NPCs (252 body meshes,
+24 weapons and 24 shadows) changed zero pixels in both comparisons.
+The local player changed over 130,000 pixels in each positive control.
+
+The forward shot used 453 commands instead of 710. Training retained
+the same 168 to 170 commands. All 48 capture pairs at 1280 by 896
+matched byte for byte against the previous build, including 24 gameplay
+frames. All eight shots submitted a tracer and a flash. These samples
+measure command counts and image equality, not frame times.
 
 ### Standing aim visibility
 
@@ -761,6 +784,9 @@ runs on every available level.
 | 2026-12-20 | Head-on crouch transition | At a forced perpendicular heading the first crouch frame had a minimum barrel margin of -0.0128 units. Seven of twenty frames lacked ten valid walkable-ground samples. | Resolved on the recorded approach. Rim and tilt handling kept all sampled gaps nonnegative. Probing from above the curb yielded all 200 ground measurements. |
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
+| 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Mounted muzzle placement | In two rotation samples the flash origin projected about 105 and 115 pixels from the uploaded rifle tip at 1280 by 896. | Open. Check the presentation origin separately from hit resolution. |
+| 2026-12-20 | Camera rotation check | The local budget check expected at least one submitted NPC in each view. The right-facing shot submitted zero. | Investigated separately. Replaying every missing body, weapon and shadow changed zero pixels, including against an empty sky. The positive control changed over 130,000 pixels. |
 | 2026-12-20 | Toronto mesh capacity | Six samples reached the 768-command limit with 654 environment commands. Only nine of eleven parts of the ninth NPC were submitted. Two shots had active tracer and flash state but neither mesh appeared in the list. | Resolved on the recorded Toronto and Training routes. All NPCs submitted complete and both shots retained their effects. |
 | 2026-12-20 | Light scene draw order | Unconditional environment culling broke 18 scene checks, including small scenes without a visible batch. | Restricted culling to capacity pressure. Original checks and a new saturated-shot test passed. |
 | 2026-12-20 | Test inventory | A sandboxed CTest listing could not write its temporary log. | Read the generated test catalog and ran the suite with log access. |

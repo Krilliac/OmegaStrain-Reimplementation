@@ -957,6 +957,7 @@ public:
         // Menu edits can change the selected variant before replacing live geometry.
         std::optional<std::uint32_t> player_variant;
         ActorUpperBounds upper_body_bounds{};
+        mounted_draw::BatchBounds pose_bounds{};
         bool active_clip_is_crouch = false;
         float hand_unit_scale = 1.0F;
         // Signed sine of the active obstruction turn, reset on a clear pose.
@@ -975,6 +976,7 @@ public:
         std::optional<asset::Float3IR> fore_end;
         std::optional<asset::Float3IR> rifle_tip;
         float rifle_tip_radius = 0.0F;
+        mounted_draw::BatchBounds mesh_bounds{};
         [[nodiscard]] static bool UsesWristSpace(bool standalone_exact_rig,
             const asset::Float3IR& low, const asset::Float3IR& high) noexcept;
         content::WeaponMeshArchetype archetype = content::WeaponMeshArchetype::Unknown;
