@@ -2014,13 +2014,13 @@ void TestFiringNpcMuzzlePosAndObjectiveStageLabels()
             {
                 if (world.npcs()[1].in_cover && !world.npcs()[1].peeking_from_cover)
                     saw_hide_nullopt = !step.firing_npc_muzzle_pos.has_value();
-                Check(!step.firing_npc_muzzle_pos.has_value(),
-                    "non-firing step keeps firing_npc_muzzle_pos at std::nullopt");
+                Check(!step.firing_npc_muzzle_pos && !step.firing_npc_index,
+                    "non-firing steps report neither a muzzle nor a shooter");
             }
             else if (!saw_peek_muzzle)
             {
                 saw_peek_muzzle = step.firing_npc_muzzle_pos.has_value() &&
-                                  world.npcs()[1].peeking_from_cover;
+                                  step.firing_npc_index == 1U && world.npcs()[1].peeking_from_cover;
                 if (step.firing_npc_muzzle_pos.has_value())
                 {
                     recorded_muzzle = *step.firing_npc_muzzle_pos;

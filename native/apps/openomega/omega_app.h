@@ -1989,6 +1989,8 @@ private:
                 MountedShooter shooter = MountedShooter::Player;
                 // Follows this beam through compaction until the first rendered pose.
                 bool pending_rifle_muzzle = false;
+                std::optional<std::size_t> pending_npc_index{};
+                bool pending_npc_flash = false;
             };
             MountedShooter flash_shooter = MountedShooter::Player;
             static constexpr std::size_t kMaxNonSandboxTracers = 8U;
@@ -2633,7 +2635,8 @@ private:
     void SpawnNonSandboxTracer(
         DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
         const asset::Float3IR& start, const asset::Float3IR& end,
-        bool hit_target, MountedShooter shooter) noexcept;
+        bool hit_target, MountedShooter shooter,
+        std::optional<std::size_t> npc_index = std::nullopt) noexcept;
     void LoadSandboxNpcActorVariants(
         DiagnosticScenePresentation& presentation) noexcept;
     void LoadSandboxSidecarWeaponCurves(

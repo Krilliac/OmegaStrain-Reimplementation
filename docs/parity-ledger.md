@@ -512,6 +512,29 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Incoming rifle fire
+
+The mission step identifies the first firing guard alongside the existing
+simulation muzzle. That index travels with the incoming tracer until the
+first validated draw list. The renderer projects the tip of that guard's
+submitted primary rifle and checks both the path to the tip and the path
+onward to the original endpoint. A wall, missing tip, sidearm or omitted
+draw leaves the simulation position in place. The index is transient and
+does not change the save format. Multiple guard shots in a single step
+still produce one representative incoming tracer.
+
+The first visible hallway tracer and flash started within 0.001 pixel of
+the projected tip. One frame later the guard had moved, leaving a 2.40
+pixel gap in the matched capture, down from 53.25. The beam stayed fixed
+in world space as the guard kept moving. When both sides fired, the
+player retained the shared flash. Seventy paired samples across four
+Training sequences matched on all recorded gameplay fields.
+
+Moving aim now selects a named upright stride with complete joint tracks.
+The tests reject a crouch, a backward jog and incomplete or duplicate
+tracks. The Release checks covered 18 selected tests, six isolated install
+checks with GPU smoke and checkpoint replay on all 18 mounted levels.
+
 ### Mounted guard poses
 
 A Training guard played a backward combat jog while aiming in place,
@@ -1154,8 +1177,9 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
-| 2026-12-21 | Shared guard model | The idle two-guard probe did not trigger moving aim. The second guard remained about 80 units away. | Inconclusive for simultaneous aiming. Stationary and moving rifle poses were captured separately in the hallway. |
-| 2026-12-21 | Guard shot origin | The guard holds the rifle up but the incoming tracer can still start below the barrel. | Open. Compare the fixed simulation offset with the posed weapon tip without changing hit logic. |
+| 2026-12-21 | Shared guard model | The idle two-guard probe did not trigger moving aim. The second guard remained about 80 units away. | Resolved with one alerting shot. Two same-model guards used distinct walking and stationary aim slots on consecutive frames. |
+| 2026-12-21 | Incoming fire checks | The first comparison sampled a moving rifle 32 ms after the beam appeared. MSVC also rejected the scout fixture point type. | Captured every frame at emission, then verified the frozen world origin. Passed an explicit coordinate array to the patrol setup. |
+| 2026-12-21 | Guard shot origin | The guard holds the rifle up but the incoming tracer can still start below the barrel. | Resolved. The rendered regression failed before the fix. The first visible flash and beam now match the posed muzzle within 0.001 pixel in the hallway. |
 | 2026-12-21 | Pose diagnostics | Memory preflight deferred the first probe. | Resolved. The probe and builds ran serially after memory recovered. |
 | 2026-12-21 | Guard firing pose | In the hallway the guard lowers its weapon while a just-fired tracer still extends toward the player. | Resolved for the Training rifle guard. Three new assertions failed before the fix. The first candidate lacked a stride for moving aim. Review caught it and the revised implementation separates moving and stationary aim. |
 | 2026-12-21 | Engagement verification | MSVC rejected a test coordinate type (C2664) and a moved camera flag fell out of scope (C2065). Listing CTest cases in a read-only shell could not open its temporary log. | Resolved. Initialized the array explicitly, shared the camera flag across draw passes, and ran CTest with writable build logs. |

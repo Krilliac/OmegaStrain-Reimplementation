@@ -383,6 +383,8 @@ struct TacticalWorldStepResult final
     bool mission_just_completed = false;
     std::uint32_t active_checkpoint_mask = 0U;
     std::optional<asset::Float3IR> firing_npc_muzzle_pos{};
+    // Same first firing guard as the simulation muzzle, for this step only.
+    std::optional<std::size_t> firing_npc_index{};
 
     [[nodiscard]] bool operator==(const TacticalWorldStepResult&) const = default;
 };
@@ -4961,6 +4963,7 @@ private:
                 if (!result.firing_npc_muzzle_pos.has_value() &&
                     IsFiniteFloat3(npc.character.position))
                 {
+                    result.firing_npc_index = npc_idx;
                     result.firing_npc_muzzle_pos = asset::Float3IR{
                         .x = npc.character.position.x,
                         .y = npc.character.position.y,

@@ -1063,6 +1063,26 @@ inline constexpr std::array<std::size_t, 8> kPlayerLegJoints{1, 3, 4, 6, 7, 11, 
     return mask == expected;
 }
 
+// The generic movement selector may return a positional fallback. Only
+// explicitly upright locomotion with a complete rig can donate leg tracks.
+[[nodiscard]] inline std::optional<std::size_t> SelectNpcAimStride(
+    std::span<const asset::CookedAnimationClipIR> clips) noexcept
+{
+    static constexpr std::array<std::string_view, 4> move{"walk", "run", "jog", "move"};
+    static constexpr std::array<std::string_view, 13> exclude{
+        "dead", "death", "die", "fall", "prone", "crawl", "crouch",
+        "duck", "kneel", "backward", "strafe", "turn", "ladder"};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        const auto& clip = clips[i];
+        if (clip.joint_count == 21U && HasPlayerTracks(clip, true) &&
+            detail::ContainsAnyAsciiInsensitive(clip.clip_name, move) &&
+            !detail::ContainsAnyAsciiInsensitive(clip.clip_name, exclude))
+            return i;
+    }
+    return std::nullopt;
+}
+
 struct PlayerTravel
 {
     float forward = 0.0F;

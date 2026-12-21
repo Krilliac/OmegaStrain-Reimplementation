@@ -1199,6 +1199,16 @@ void TestPlayerLegLayer()
               !legs.has_previous, "partial aimed crouch retains its legs without a moving donor");
     Check(SelectPlayerClipIndex(clips, slots, low) == 3U,
         "missing crouch walk retains the original crouch");
+    clips[0].clip_name = "backward_jog";
+    clips[1].clip_name = "crouch_walk";
+    clips[2].clip_name = "walk_sparse";
+    Check(!SelectNpcAimStride(clips),
+        "a positional fallback, wrong stance or partial skeleton cannot drive moving aim");
+    clips[4].clip_name = "WALK_CASUAL";
+    Check(SelectNpcAimStride(clips) == 4U,
+        "a complete upright walk after a sparse clip drives the guard's legs");
+    clips[4].tracks.back().joint_index = 3;
+    Check(!SelectNpcAimStride(clips), "duplicate tracks cannot replace a missing joint");
     clips[2].tracks.back().joint_index = 7;
     Check(!HasPlayerTracks(clips[2], false),
         "unrelated thirteen-track clips cannot override legs");

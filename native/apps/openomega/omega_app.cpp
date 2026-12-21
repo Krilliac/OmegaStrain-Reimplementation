@@ -16797,7 +16797,7 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 }
                             }
                             SpawnNonSandboxTracer(rt, npc_origin, player_target,
-                                world_result.player_hit, MountedShooter::Npc);
+                                world_result.player_hit, MountedShooter::Npc, world_result.firing_npc_index);
                         }
                         if (world_result.player_hit)
                         {
@@ -17524,17 +17524,17 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 if (b == 6U)
                                 {
                                     const auto& bundle = *variant.bundle;
-                                    const auto walk = gameplay::SelectActorClipIndex(
-                                        bundle.clips, {.moving = true});
-                                    if (bundle.model.skeleton &&
+                                    const auto walk = gameplay::SelectNpcAimStride(bundle.clips);
+                                    if (walk && bundle.model.skeleton &&
                                         gameplay::HasPlayerHierarchy(*bundle.model.skeleton))
                                     {
                                         stride.initialized = true;
-                                        stride.active_clip_index = walk;
+                                        stride.active_clip_index = *walk;
                                         stride.active_time_seconds = variant.anim_time;
                                     }
                                     else
-                                        clip_idx = walk;
+                                        clip_idx = gameplay::SelectActorClipIndex(
+                                            bundle.clips, {.moving = true});
                                 }
                                 const asset::CookedAnimationClipIR& clip =
                                     variant.bundle->clips[clip_idx];
@@ -21032,6 +21032,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             if (tactical->tracers[i].pending_rifle_muzzle)
                 pending = &tactical->tracers[i];
     auto flash_origin = muzzle_flash_world_pos_;
+    std::array<std::optional<asset::Float3IR>,
+        DiagnosticScenePresentation::NonSandboxTacticalRuntime::kMaxNonSandboxTracers> npc_origins{};
     // Hide the local muzzle and beam with the weapon when the camera
     // retracts. Incoming fire and the brief illumination remain visible.
     const bool active_follow_camera = tactical && !presentation.active_pop_camera_index &&
@@ -21288,6 +21290,7 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         oriented_camera, npc_world))
                 {
                     std::optional<runtime::RenderMeshDrawCommand> weapon_draw;
+                    std::optional<asset::Float3IR> rifle_tip;
                     mounted_draw::BatchBounds weapon_bounds{};
                     if (npc.health.alive && presentation.player_weapon_count > 0U &&
                         npc_gpu->hand_grip_transform.has_value())
@@ -21322,6 +21325,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                                     runtime::ComposeObjectToClip(oriented_camera, npc_weapon_world))
                             {
                                 weapon_bounds = held.weapon->mesh_bounds;
+                                if (rt.tracer_count && npc_slot == 0U && held.weapon->rifle_tip)
+                                    rifle_tip = TransformPointMat4(npc_weapon_world, *held.weapon->rifle_tip);
                                 weapon_draw = runtime::RenderMeshDrawCommand{
                                     .mesh = held.weapon->mesh,
                                     .object_to_clip = *npc_weapon_clip,
@@ -21359,6 +21364,22 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
                         npc_feet, npc_yaw, npc_textures);
                     if (weapon_draw)
                         mesh_commands.push_back(*weapon_draw);
+                    // Only a submitted weapon may supply an origin. The shooter
+                    // index refers to the mission roster, not the sorted draw order.
+                    if (rifle_tip)
+                    {
+                        for (std::size_t ti = 0; ti < rt.tracer_count; ++ti)
+                        {
+                            const auto& beam = rt.tracers[ti];
+                            if (beam.pending_npc_index != npc_idx ||
+                                !CanAnchorRifleShot(rt.mission_world->collision_bvh(),
+                                    beam.start, beam.end, *rifle_tip))
+                                continue;
+                            npc_origins[ti] = *rifle_tip;
+                            if (beam.pending_npc_flash)
+                                flash_origin = *rifle_tip;
+                        }
+                    }
                     if (active_follow_camera && local_player_clip)
                     {
                         const auto& player = rt.session.character.position;
@@ -21607,7 +21628,8 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
             if (!visible_shot(beam.shooter))
                 continue;
             if (const auto beam_xform = MakeTracerTransform(
-                    &beam == pending ? flash_origin : beam.start, beam.end, TracerMesh::MountedCube))
+                    &beam == pending ? flash_origin : npc_origins[ti].value_or(beam.start),
+                    beam.end, TracerMesh::MountedCube))
             {
                 if (const auto tracer_clip =
                         runtime::ComposeObjectToClip(oriented_camera, *beam_xform))
@@ -21732,8 +21754,21 @@ std::expected<void, std::string> OmegaApp::ApplyTexturedLevelSceneCameraTo(
     {
         pending->start = flash_origin;
         pending->pending_rifle_muzzle = false;
-        muzzle_flash_world_pos_ = flash_origin;
     }
+    if (tactical)
+    {
+        // Consume the first rendered pose even on fallback. A later camera
+        // refresh or weapon change must not pull a shot along with its owner.
+        for (std::size_t ti = 0; ti < tactical->tracer_count; ++ti)
+        {
+            auto& beam = tactical->tracers[ti];
+            if (npc_origins[ti])
+                beam.start = *npc_origins[ti];
+            beam.pending_npc_index.reset();
+            beam.pending_npc_flash = false;
+        }
+    }
+    muzzle_flash_world_pos_ = flash_origin;
     presentation.camera = effective_camera;
     presentation.local_player_clip = local_player_clip;
     presentation.draw_list = presentation.staged_draw_list_scratch;
@@ -35350,13 +35385,17 @@ bool OmegaApp::EnsureNonSandboxTracerMesh(
 void OmegaApp::SpawnNonSandboxTracer(
     DiagnosticScenePresentation::NonSandboxTacticalRuntime& rt,
     const asset::Float3IR& start, const asset::Float3IR& end,
-    const bool hit_target, const MountedShooter shooter) noexcept
+    const bool hit_target, const MountedShooter shooter,
+    const std::optional<std::size_t> npc_index) noexcept
 {
     const bool local = shooter == MountedShooter::Player;
     // Local fire takes priority in the shared flash slot. An incoming
     // beam must not change its owner or steal a pending rifle pose.
-    if (local || muzzle_flash_remaining_seconds_ <= 0.0F)
+    const bool owns_flash = local || muzzle_flash_remaining_seconds_ <= 0.0F;
+    if (owns_flash)
     {
+        for (std::size_t i = 0; i < rt.tracer_count; ++i)
+            rt.tracers[i].pending_npc_flash = false;
         muzzle_flash_remaining_seconds_ = 0.12F;
         muzzle_flash_world_pos_ = start;
         rt.flash_shooter = shooter;
@@ -35372,6 +35411,8 @@ void OmegaApp::SpawnNonSandboxTracer(
         .shooter = shooter,
         .pending_rifle_muzzle = local && rt.mission_world &&
             rt.session.loadout.active_slot == gameplay::LoadoutSlot::Primary,
+        .pending_npc_index = local ? std::nullopt : npc_index,
+        .pending_npc_flash = !local && owns_flash && npc_index.has_value(),
     };
     if (rt.tracer_count < rt.tracers.size())
     {
