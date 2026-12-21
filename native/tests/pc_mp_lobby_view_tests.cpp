@@ -712,6 +712,48 @@ void TestEnhancedTacticalHudSubRectsAndStates()
               PixelAtU8(proj_on_frame, kW, 320U, 20U)[3U] == 0U,
         "on-screen projected objective renders glowing amber diamond without touching top band");
 
+    using enhanced_tactical_hud_detail::SetObjectiveRange;
+    auto height = proj_on;
+    SetObjectiveRange(height, 6.0F, 18.0F, true);
+    Check(height.objective_distance_meters == 19U &&
+              height.objective_elevation == ObjectiveElevation::Above,
+        "guard range accounts for the storey above the player");
+    SetObjectiveRange(height, 0.0F, -18.0F, true);
+    Check(height.objective_distance_meters == 18U &&
+              height.objective_elevation == ObjectiveElevation::Below,
+        "a guard directly below cannot read as zero range");
+    SetObjectiveRange(height, 12.0F, 18.0F, false);
+    Check(height.objective_distance_meters == 12U &&
+              height.objective_elevation == ObjectiveElevation::Level,
+        "zone distance remains horizontal and clears the guard cue");
+    height.vanilla_style = true;
+    SetObjectiveRange(height, 12.0F, 18.0F, true);
+    Check(height.objective_distance_meters == 12U &&
+              height.objective_elevation == ObjectiveElevation::Level,
+        "disc readout retains its horizontal distance");
+    height.vanilla_style = false;
+    for (float dz : {-5.99F, 0.0F, 5.99F, std::numeric_limits<float>::quiet_NaN()})
+    {
+        SetObjectiveRange(height, 10.0F, dz, true);
+        Check(height.objective_elevation == ObjectiveElevation::Level,
+            "small or invalid height differences do not add a cue");
+    }
+    for (bool hc : {false, true})
+    {
+        height.high_contrast = hc;
+        std::vector<std::uint8_t> above(kBytes), below(kBytes);
+        SetObjectiveRange(height, 8.0F, 6.0F, true);
+        RasterizeEnhancedHudPanelRgba8(above, kW, kH, height, TestGlyph);
+        SetObjectiveRange(height, 8.0F, -6.0F, true);
+        RasterizeEnhancedHudPanelRgba8(below, kW, kH, height, TestGlyph);
+        Check(height.objective_distance_meters == 10U &&
+                  height.objective_elevation == ObjectiveElevation::Below && above != below &&
+                  std::equal(above.begin(), above.begin() + 191U * kW * 4U, below.begin()) &&
+                  std::equal(above.begin() + 205U * kW * 4U, above.end(),
+                      below.begin() + 205U * kW * 4U),
+            "opposite elevations at equal range change only the distance pill");
+    }
+
     EnhancedTacticalHudData proj_clamped = data;
     proj_clamped.has_projected_objective = true;
     proj_clamped.projected_objective_clamped = true;
@@ -750,8 +792,10 @@ void TestEnhancedTacticalHudSubRectsAndStates()
         lower.has_projected_objective = true;
         lower.projected_objective_clamped = true;
         lower.projected_objective_y = 304.0F;
+        for (const auto elevation : {ObjectiveElevation::Level, ObjectiveElevation::Below})
         for (const auto x : {74U, 91U, 120U, 576U, 604U})
         {
+            lower.objective_elevation = elevation;
             lower.projected_objective_x = static_cast<float>(x);
             std::vector<std::uint8_t> frame(kBytes);
             RasterizeEnhancedHudPanelRgba8(frame, kW, kH, lower, TestGlyph);

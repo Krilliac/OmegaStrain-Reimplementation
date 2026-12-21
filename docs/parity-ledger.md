@@ -574,6 +574,24 @@ mask 23, 100 health, 20 armor and 5/110 ammunition. The player could
 move again. The subsequent west passage run reached the native trigger
 on supported ground.
 
+### Guard range across floors
+
+On the first Carthage street the marker at a doorway read 6 m while
+the guard was 17.95 units above the agent. The horizontal separation
+was 5.88 units. The Enhanced HUD now shows 19 m, the rounded straight
+line between their collider centers. The marker includes an up or down
+arrow at a vertical separation of six units or more. This threshold
+keeps small steps and ordinary jumps from adding a direction cue.
+The existing screen-edge chevron still shows bearing. This is a PC
+navigation aid and does not estimate walking distance or visibility.
+
+Guard selection, the radar, zone distances and VanillaDisc retain
+their existing behavior. Nine matched street captures preserved all
+logged gameplay samples. The same-floor and VanillaDisc control frames
+were pixel-identical. A change of target at the same rounded 54 m
+cleared the elevation cue. A new process restored 22 living guards,
+ten hits from ten shots, 92 armor and 20/120 ammunition.
+
 ### Mounted mission labels and guard fire
 
 The first three campaign codes resolve directly in the mounted front-end
@@ -1316,6 +1334,8 @@ runs on every available level.
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
 | 2026-12-21 | Target lock | Training showed red brackets through a solid wall. Reacquisition could even select a guard behind the camera. | Resolved in the mounted PC runtime. A shared shot trace and a camera visibility check replaced the sticky nearest-guard selection. Matched replays verified release and reacquisition. |
+| 2026-12-21 | Guard range | A guard upstairs appeared only 6 m away. The first build treated the numeric roster ID as optional. | Corrected the ID check. Rebuilt the app and verified projected range, high contrast and unchanged controls. |
+| 2026-12-21 | Street traversal | The local route search could not reach the upstairs guard directly from the doorway. | Open. The side street provided access to another guard. A search limit does not prove the upstairs target is unreachable. |
 | 2026-12-21 | Campaign labels | Internal codes appeared as names. Several long names clipped during the first display pass. | Looked up titles in the mounted table. Checked the revised pause, list and debrief captures. |
 | 2026-12-21 | Guard fire | The first fixture used the wrong position type. The corrected fixture reproduced armor damage through a low wall. | Tested blocked and clear shots, including two shooters on the same step. |
 | 2026-12-21 | Campaign route | A Training-only height cutoff rejected the first campaign start in the local route probe. | Revised the diagnostic relative to the current start and replayed the approach through movement inputs. |

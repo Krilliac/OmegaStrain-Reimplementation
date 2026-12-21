@@ -62,6 +62,13 @@ enum class EnhancedHudWeaponSilhouette : std::uint8_t
     Gadget = 5U,
 };
 
+enum class ObjectiveElevation : std::uint8_t
+{
+    Level,
+    Above,
+    Below,
+};
+
 struct EnhancedTacticalHudData
 {
     std::string_view level_code;
@@ -76,6 +83,7 @@ struct EnhancedTacticalHudData
     std::uint32_t objectives_completed = 0U;
     std::uint32_t objectives_total = 0U;
     std::uint32_t objective_distance_meters = 0U;
+    ObjectiveElevation objective_elevation = ObjectiveElevation::Level;
     float objective_bearing_radians = 0.0F;
     char objective_bearing_arrow = '^';
     bool has_objective_target = false;
@@ -115,6 +123,27 @@ struct EnhancedTacticalHudData
 
 namespace enhanced_tactical_hud_detail
 {
+// A guard can stand directly upstairs. Use the same center-to-center
+// distance as guard selection, independent of camera pitch and pose.
+// Zone radii and the VanillaDisc readout remain horizontal.
+inline void SetObjectiveRange(EnhancedTacticalHudData& data, const float horizontal,
+    const float height_delta, const bool guard) noexcept
+{
+    data.objective_elevation = ObjectiveElevation::Level;
+    float distance = horizontal;
+    if (guard && !data.vanilla_style && std::isfinite(height_delta))
+    {
+        distance = std::hypot(horizontal, height_delta);
+        // Leave small ramps, stance changes and ordinary jumps unmarked.
+        constexpr float elevation_threshold = 6.0F;
+        if (std::fabs(height_delta) >= elevation_threshold)
+            data.objective_elevation = height_delta > 0.0F
+                ? ObjectiveElevation::Above : ObjectiveElevation::Below;
+    }
+    data.objective_distance_meters = std::isfinite(distance)
+        ? static_cast<std::uint32_t>(std::clamp(distance + 0.5F, 0.0F, 9999.0F)) : 0U;
+}
+
 // The label ends 24 HUD pixels below the diamond. Leave a further
 // seven pixels above the silhouette and stay below the top banner.
 [[nodiscard]] inline float WaypointYAboveActor(float y, float top) noexcept
@@ -1353,7 +1382,8 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
         dist_txt.AppendU32(data.objective_distance_meters);
         dist_txt.AppendChar('M');
         const float dw = MeasureIpcaTextWidth(dist_txt.View(), 7.5F, 0.11F);
-        const float pill_w = std::max(28.0F, dw + 10.0F);
+        const float arrow_w = data.objective_elevation == ObjectiveElevation::Level ? 0.0F : 10.0F;
+        const float pill_w = std::max(28.0F, dw + 10.0F + arrow_w);
         const float pill_h = 12.5F;
         const float pill_x = std::clamp(ox - pill_w * 0.5F, 8.0F,
             std::max(8.0F, static_cast<float>(width) - pill_w - 8.0F));
@@ -1386,7 +1416,19 @@ inline void RasterizeEnhancedHudPanelRgba8(std::span<std::uint8_t> rgba8_out,
             FillRoundedRectAa(s, pill_x, pill_y, pill_w, pill_h, 2.5F,
                 fade(data.high_contrast ? Rgba8{0U, 0U, 0U, 236U} : Rgba8{8U, 18U, 34U, 200U}),
                 fade(WithAlpha(amber_core, 210U)), 1.0F);
-            DrawIpcaTextRgba8(s, dist_txt.View(), pill_x + (pill_w - dw) * 0.5F, pill_y + 2.5F,
+            const float content_x = pill_x + (pill_w - dw - arrow_w) * 0.5F;
+            if (arrow_w > 0.0F)
+            {
+                // The separate edge chevron still points toward the target.
+                const float dir = data.objective_elevation == ObjectiveElevation::Above ? -1.0F : 1.0F;
+                const float x = content_x + 3.0F;
+                const float mid = pill_y + pill_h * 0.5F;
+                const float tip = mid + dir * 3.6F;
+                DrawLineAa(s, x, mid - dir * 3.2F, x, tip, 1.5F, cyan);
+                DrawLineAa(s, x - 3.0F, mid, x, tip, 1.5F, cyan);
+                DrawLineAa(s, x + 3.0F, mid, x, tip, 1.5F, cyan);
+            }
+            DrawIpcaTextRgba8(s, dist_txt.View(), content_x + arrow_w, pill_y + 2.5F,
                 7.5F, fade(data.high_contrast ? p.ink : p.gold), 0.11F, false);
         };
 

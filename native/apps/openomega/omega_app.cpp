@@ -39906,8 +39906,8 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
                     else if (forward_dot < 0.0F)
                         arrow = 'V';
                     data.has_objective_target = true;
-                    data.objective_distance_meters = static_cast<std::uint32_t>(
-                        std::clamp(dist + 0.5F, 0.0F, 9999.0F));
+                    enhanced_tactical_hud_detail::SetObjectiveRange(data, dist,
+                        target.z - rt.session.character.position.z, waypoint->npc_id != 0U);
                     data.objective_bearing_arrow = arrow;
                     data.objective_bearing_radians =
                         normalize_angle(std::atan2(dx, dy) - player_yaw);
@@ -40402,6 +40402,7 @@ void OmegaApp::RefreshEnhancedTacticalHud() noexcept
         mix(data.bonus_completed);
         mix(data.bonus_total);
         mix(data.objective_distance_meters);
+        mix(static_cast<std::uint8_t>(data.objective_elevation));
         mix(static_cast<std::uint8_t>(data.objective_bearing_arrow));
         const float clamped_bearing = std::isfinite(data.objective_bearing_radians)
             ? std::clamp(data.objective_bearing_radians, -kPi, kPi)
