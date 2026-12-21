@@ -603,6 +603,28 @@ void TestMountedSightConvergence()
                   world.npcs()[0].health.hitpoints < 100.0F,
             "the converged player ray still resolves the first NPC in front of the sight point");
     }
+    for (const float x : {3.0F, 9.0F, 11.0F})
+    {
+        TacticalMissionWorld world;
+        wall(world, 4.0F);
+        world.AddPatrolNpc({x, 0, 2.4F}, {x, 0, 2.4F});
+        const auto shot = fire(world, {x, 0, 4});
+        const bool visible = x < 4.0F;
+        Check(shot.hit_npc == visible && shot.player_shot &&
+                  near(shot.player_shot->end.x, visible ? x : 4.0F) &&
+                  (world.npcs()[0].health.hitpoints < 100.0F) == visible,
+            "a wall protects a torso behind it even when the hit sphere crosses the wall");
+    }
+    {
+        TacticalMissionWorld world;
+        wall(world, 4.0F);
+        world.AddPatrolNpc({8, 0, 2.4F}, {8, 0, 2.4F});
+        world.AddPatrolNpc({3, 0, 2.4F}, {3, 0, 2.4F});
+        const auto shot = fire(world, {8, 0, 4});
+        Check(shot.hit_npc && near(world.npcs()[0].health.hitpoints, 100.0F) &&
+                  world.npcs()[1].health.hitpoints < 100.0F,
+            "a hidden sphere protruding toward the muzzle cannot mask a visible guard");
+    }
     for (const auto point : {Float3IR{-1, 3, 4},
              Float3IR{0, 0, 4}, Float3IR{2, std::numeric_limits<float>::quiet_NaN(), 0}})
     {

@@ -234,6 +234,17 @@ int main()
             Check(!r.hit, "an occluding triangle blocks the hitscan");
         }
 
+        // The ray reaches x=1 before the plane x+y=1.5, but the first
+        // target's centre is hidden. The second centre is visible.
+        {
+            const std::array<CollisionTriangle, 1> angled{CollisionTriangle{
+                .a = {-8.5F, 10, -10}, .b = {11.5F, -10, -10}, .c = {1.5F, 0, 10}}};
+            const std::array<Float3IR, 2> close{Float3IR{1, 1, 0}, Float3IR{1.25F, -1, 0}};
+            const auto r = ResolveHitscan(origin, forward, close, both_alive, 2.0F, 10.0F, angled);
+            Check(r.hit && r.target == 1U && Near(r.distance, 1.25F),
+                "a hidden overlapping sphere cannot shield a visible target at a slanted wall");
+        }
+
         // A wall BEHIND both targets does not block anything.
         {
             const std::array<CollisionTriangle, 1> walls{Wall(30.0F)};
@@ -274,7 +285,7 @@ int main()
                 Float3IR{.x = 6.0F, .y = 0.0F, .z = 0.0F}};
             const HitscanResult front = ResolveHitscan(origin, forward, ahead,
                 live, 20.0F, 100.0F, no_walls);
-            Check(front.hit && front.target == 0U,
+            Check(front.hit && front.target == 0U && Near(front.distance, 6.0F),
                 "an enemy ahead is still hit when its hit sphere contains the "
                 "muzzle");
         }

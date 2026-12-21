@@ -3984,14 +3984,24 @@ private:
                 alive[i] = !npcs_[i].defeated && npcs_[i].health.alive;
             }
 
-            const gameplay::HitscanResult hit = gameplay::ResolveHitscan(
-                shot_origin,
-                aim_dir,
-                std::span<const asset::Float3IR>(positions.data(), count),
-                std::span<const bool>(alive.data(), count),
-                kMissionNpcHitRadius,
-                effective_max_range,
-                {});
+            // A broad hit sphere can protrude through a thin wall. Check
+            // the selected torso and retry without it if a wall hides it.
+            gameplay::HitscanResult hit{};
+            for (;;)
+            {
+                hit = gameplay::ResolveHitscan(
+                    shot_origin,
+                    aim_dir,
+                    std::span<const asset::Float3IR>(positions.data(), count),
+                    std::span<const bool>(alive.data(), count),
+                    kMissionNpcHitRadius,
+                    effective_max_range,
+                    {});
+                if (!hit.hit || hit.target >= count ||
+                    !IsSegmentOccludedByBvh(shot_origin, positions[hit.target]))
+                    break;
+                alive[hit.target] = false;
+            }
 
             if (hit.hit && hit.target < count)
             {

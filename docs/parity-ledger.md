@@ -512,6 +512,24 @@ covered the recorded position, facing, patrol direction, velocity, AI,
 health, weapon and cover fields. The original encounter took five hits
 and changed the waypoint from 22 m to 118 m with eight survivors.
 
+### Shots at close cover
+
+A six-unit hit sphere could reach through a wall. In the opposite case,
+the muzzle could lie inside the sphere and the exit point could fall
+behind the wall, shielding an exposed guard. The shared hit resolver now
+uses the point of closest approach when the muzzle is inside a forward
+target. Mounted play also checks the line from the muzzle to the selected
+torso. If the level blocks that segment, the resolver skips the guard
+and considers the next candidate. Review also identified an oblique wall
+case in the shared triangle-based resolver used by the sandbox. Both
+the impact point and the target centre must have a clear line of sight.
+
+In the controlled shot test, a wall at x=4 protected the targets at x=9
+and x=11. The exposed target at x=3 took 22 damage. With the wall removed
+all three took 22 damage. A second test put a hidden guard at x=8 and a
+visible one at x=3. Only the visible guard took damage. The mounted check
+uses torso visibility, so it does not model hits on individual exposed limbs.
+
 ### Mounted rifle fire
 
 The simulation still chooses the shot endpoint. The player rifle now
@@ -920,7 +938,7 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
-| 2026-12-20 | Near-wall shot | With a wall at x=4 a target at x=9 took 22 damage while one at x=3 took none. Without the wall both took 22. | Open. Reproduced with a controlled mounted sight probe. |
+| 2026-12-20 | Near-wall shot | With a wall at x=4 a target at x=9 took 22 damage while one at x=3 took none. Without the wall both took 22. | Fixed. Six controlled shots, the two-guard case and three Release test suites passed. |
 | 2026-12-20 | NPC checkpoint continuity | Three guards diverged between F7 and a restart from the same Training checkpoint. | Fixed in mounted v3. Nine NPCs matched at all three replay times. |
 | 2026-12-20 | Mounted checkpoint progress | Loading a standalone slot discarded the objective mask. Saving away from the first trigger exposed a Stage 2 to Stage 1 regression. | Fixed for current and legacy mounted graphs. Verified an old save, a new save and a cross-level load. |
 | 2026-12-20 | Mounted checkpoint view | F7 kept the intervening look direction. Restarting used the spawn angle. | New checkpoints restore saved yaw and pitch independently of spawn yaw. Older slots never stored the direction. |
