@@ -2371,63 +2371,76 @@ void TestLoadSkinnedActorBundleSynthetic()
     };
 
     // Synthetic 1-chunk SKM (4 verts, 2 tris, bone 1 -> reg 140)
-    std::vector<std::byte> skm_chunk;
-    auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num, const std::uint16_t imm) {
-        push_u32(skm_chunk, static_cast<std::uint32_t>(imm) |
-                                (static_cast<std::uint32_t>(num) << 16U) |
-                                (static_cast<std::uint32_t>(cmd) << 24U));
+    auto build_skm = [&](const std::array<std::array<std::int16_t, 3>, 4>& pts) {
+        std::vector<std::byte> skm_chunk;
+        auto push_vif = [&](const std::uint8_t cmd, const std::uint8_t num,
+                            const std::uint16_t imm) {
+            push_u32(skm_chunk, static_cast<std::uint32_t>(imm) |
+                                    (static_cast<std::uint32_t>(num) << 16U) |
+                                    (static_cast<std::uint32_t>(cmd) << 24U));
+        };
+        push_vif(0x6CU, 1U, 117U);
+        push_f32(skm_chunk, 0.0F);
+        push_f32(skm_chunk, 1.0F);
+        push_f32(skm_chunk, -1.0F);
+        push_f32(skm_chunk, 16.0F);
+        push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
+        push_u16(skm_chunk, 0U);
+        push_u16(skm_chunk, 4U);
+        push_u16(skm_chunk, 140U);
+        push_u16(skm_chunk, 0U);
+        push_u16(skm_chunk, 4U);
+        push_u16(skm_chunk, 4U);
+        push_u16(skm_chunk, 1U);
+        push_u16(skm_chunk, 3U);
+        push_vif(0x05U, 0U, 1U);
+        push_vif(0x6DU, 8U, 0x4004U);
+        for (const auto& p : pts)
+        {
+            push_u16(skm_chunk,
+                     static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
+            push_u16(skm_chunk,
+                     static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
+            push_u16(skm_chunk,
+                     static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
+            push_u16(skm_chunk, 32768U);
+            push_u16(skm_chunk, 32768U);
+            push_u16(skm_chunk, 32768U);
+            push_u16(skm_chunk, 32768U);
+            push_u16(skm_chunk, 33024U);
+        }
+        push_vif(0x05U, 0U, 0U);
+        push_vif(0x6EU, 1U, 80U);
+        push_u8(skm_chunk, 0x80U);
+        push_u8(skm_chunk, 0x81U);
+        push_u8(skm_chunk, 0x02U);
+        push_u8(skm_chunk, 0x03U);
+        push_vif(0x14U, 0U, 0U);
+        while ((skm_chunk.size() % 16U) != 0U || skm_chunk.size() < 64U)
+            push_u32(skm_chunk, 0U);
+
+        std::vector<std::byte> out_skm;
+        push_u8(out_skm, 1U);
+        push_u8(out_skm, 3U);
+        push_u8(out_skm, static_cast<std::uint8_t>(skm_chunk.size() / 16U));
+        push_u8(out_skm, 4U);
+        while ((out_skm.size() % 16U) != 0U)
+            push_u8(out_skm, 0U);
+        out_skm.insert(out_skm.end(), skm_chunk.begin(), skm_chunk.end());
+        return out_skm;
     };
-    push_vif(0x6CU, 1U, 117U);
-    push_f32(skm_chunk, 0.0F);
-    push_f32(skm_chunk, 1.0F);
-    push_f32(skm_chunk, -1.0F);
-    push_f32(skm_chunk, 16.0F);
-    push_vif(0x6DU, 2U, static_cast<std::uint16_t>(0x4000U | 102U));
-    push_u16(skm_chunk, 0U);
-    push_u16(skm_chunk, 4U);
-    push_u16(skm_chunk, 140U);
-    push_u16(skm_chunk, 0U);
-    push_u16(skm_chunk, 4U);
-    push_u16(skm_chunk, 4U);
-    push_u16(skm_chunk, 1U);
-    push_u16(skm_chunk, 3U);
-    push_vif(0x05U, 0U, 1U);
-    push_vif(0x6DU, 8U, 0x4004U);
-    const std::array<std::array<std::int16_t, 3>, 4> pts{{
+    const auto skm_file = build_skm({{
         {0, 0, 0},
         {256, 0, 0},
         {0, 256, 0},
         {256, 256, 0},
-    }};
-    for (const auto& p : pts)
-    {
-        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[0]) + 32768));
-        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[1]) + 32768));
-        push_u16(skm_chunk, static_cast<std::uint16_t>(static_cast<std::int32_t>(p[2]) + 32768));
-        push_u16(skm_chunk, 32768U);
-        push_u16(skm_chunk, 32768U);
-        push_u16(skm_chunk, 32768U);
-        push_u16(skm_chunk, 32768U);
-        push_u16(skm_chunk, 33024U);
-    }
-    push_vif(0x05U, 0U, 0U);
-    push_vif(0x6EU, 1U, 80U);
-    push_u8(skm_chunk, 0x80U);
-    push_u8(skm_chunk, 0x81U);
-    push_u8(skm_chunk, 0x02U);
-    push_u8(skm_chunk, 0x03U);
-    push_vif(0x14U, 0U, 0U);
-    while ((skm_chunk.size() % 16U) != 0U || skm_chunk.size() < 64U)
-        push_u32(skm_chunk, 0U);
-
-    std::vector<std::byte> skm_file;
-    push_u8(skm_file, 1U);
-    push_u8(skm_file, 3U);
-    push_u8(skm_file, static_cast<std::uint8_t>(skm_chunk.size() / 16U));
-    push_u8(skm_file, 4U);
-    while ((skm_file.size() % 16U) != 0U)
-        push_u8(skm_file, 0U);
-    skm_file.insert(skm_file.end(), skm_chunk.begin(), skm_chunk.end());
+    }});
+    const auto tall_skm_file = build_skm({{
+        {0, 0, 0},
+        {256, 0, 0},
+        {0, 0, 256},
+        {256, 0, 256},
+    }});
 
     // Synthetic 21-bone .SKEL
     std::vector<std::byte> skel_file;
@@ -2596,6 +2609,62 @@ void TestLoadSkinnedActorBundleSynthetic()
             const auto missing = service->LoadSkinnedActorBundle("MINSK", "NO_SUCH_ACTOR");
             Check(!missing && missing.error().code == GameDataErrorCode::MissingRequiredFile,
                   "LoadSkinnedActorBundle returns MissingRequiredFile for unknown model_stem");
+        }
+
+        // When both a flat SKL (ranked first) and a vertically continuous SKL exist, Pass B
+        // automatic selection still prefers the vertically continuous SKL while preserving
+        // explicit stem lookup for the flat SKL.
+        const std::string tall_skl_text =
+            "HERO_BON\r\n"
+            "PRESET0\r\n"
+            "TALL_BODY\r\n"
+            "HUMANOID.SKEL\r\n"
+            "TALL_BODY\r\n"
+            "HERO_TEX\r\n"
+            "TALL_BODY\r\n"
+            "HERO_TEX\r\n"
+            "TALL_BODY\r\n"
+            "HERO_TEX\r\n"
+            "TALL_BODY\r\n"
+            "HERO_TEX\r\n";
+        std::vector<std::byte> tall_skl_file;
+        for (const char ch : tall_skl_text)
+            tall_skl_file.push_back(static_cast<std::byte>(ch));
+        const bool wrote_pref = write_file(
+            root / "GAMEDATA" / "MINSK" / "DATA.HOG",
+            build_hog({{"AAA_FLAT.SKL", skl_file},
+                       {"ZZZ_TALL.SKL", tall_skl_file},
+                       {"HERO_BODY.SKM", skm_file},
+                       {"TALL_BODY.SKM", tall_skm_file}}));
+        Check(wrote_pref, "Pass B preference fixture written to temp dir");
+        if (wrote_pref)
+        {
+            const auto pref_service = GameDataService::Open(GameDataServiceConfig{.root = root});
+            Check(pref_service.has_value(), "GameDataService opens Pass B preference fixture");
+            if (pref_service)
+            {
+                const auto auto_pick = pref_service->LoadSkinnedActorBundle("MINSK");
+                const auto explicit_flat = pref_service->LoadSkinnedActorBundle("MINSK", "AAA_FLAT");
+                const auto near_bon = [](const float a, const float b) noexcept {
+                    const float d = a - b;
+                    return d > -1.0e-5F && d < 1.0e-5F;
+                };
+                const bool auto_has_bon =
+                    auto_pick.has_value() && auto_pick->model.skeleton.has_value() &&
+                    auto_pick->model.skeleton->joints.size() >= 2U &&
+                    near_bon(auto_pick->model.skeleton->joints[1].local_bind_transform.row_major[7],
+                             0.20F);
+                const bool auto_has_z =
+                    auto_pick.has_value() &&
+                    std::any_of(auto_pick->model.mesh.positions.begin(),
+                                auto_pick->model.mesh.positions.end(),
+                                [](const omega::asset::Float3IR& p) { return p.z > 0.0F; });
+                Check(auto_pick.has_value() && auto_pick->decoded_part_count == 4U &&
+                          auto_pick->total_triangles == 8U && auto_has_bon && auto_has_z &&
+                          explicit_flat.has_value() && explicit_flat->decoded_part_count == 3U &&
+                          explicit_flat->total_triangles == 6U,
+                      "LoadSkinnedActorBundle Pass B prefers vertically continuous SKL over flat SKL");
+            }
         }
     }
 

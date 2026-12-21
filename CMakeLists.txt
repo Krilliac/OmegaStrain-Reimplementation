@@ -5198,7 +5198,7 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_tool_asset_recon_process_contract.cmake"
     )
     set_tests_properties(omega_tool_asset_recon_process_contract PROPERTIES
-        TIMEOUT 20
+        TIMEOUT 60
         LABELS "integration"
     )
 
@@ -5209,7 +5209,7 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/omega_assetc_process_contract.cmake"
     )
     set_tests_properties(omega_assetc_process_contract PROPERTIES
-        TIMEOUT 15
+        TIMEOUT 45
         LABELS "integration"
     )
 

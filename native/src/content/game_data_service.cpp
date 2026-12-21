@@ -6962,15 +6962,24 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
             }
         }
         // Pass B: explicit target_stem lookup or general fallback across ranked .SKL manifests.
+        // Prefer vertically continuous figures during automatic fallback, but retain the first
+        // assembled .SKL rather than downgrading to a standalone .SKM without .BON scales.
+        std::optional<LoadedSkinnedActorBundle> first_assembled_skl;
         for (const std::size_t idx : skl_order)
         {
             const MemberRef& skl_ref = skl_refs[idx];
             if (!target_stem.empty() && skl_ref.stem != target_stem)
                 continue;
-            if (auto assembled = try_assemble_skl(skl_ref, false);
-                assembled && (!target_stem.empty() || has_vertical_coverage(*assembled)))
-                return std::move(*assembled);
+            if (auto assembled = try_assemble_skl(skl_ref, false))
+            {
+                if (!target_stem.empty() || has_vertical_coverage(*assembled))
+                    return std::move(*assembled);
+                if (!first_assembled_skl)
+                    first_assembled_skl = std::move(*assembled);
+            }
         }
+        if (first_assembled_skl)
+            return std::move(*first_assembled_skl);
 
         // 2. Fallback: standalone .SKM (matching target_stem when requested, else first valid).
         const auto fallback_skel = load_skeleton_by_name({});
