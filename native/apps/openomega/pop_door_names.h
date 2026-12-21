@@ -5,7 +5,7 @@
 
 namespace omega::app::pop_objects
 {
-[[nodiscard]] inline bool EqualsAsciiIgnoreCase(
+[[nodiscard]] constexpr bool EqualsAsciiIgnoreCase(
     const std::string_view a, const std::string_view b) noexcept
 {
     if (a.size() != b.size())
@@ -24,9 +24,14 @@ namespace omega::app::pop_objects
     return true;
 }
 
-[[nodiscard]] inline bool IsInteractiveGlassMallDoorName(
+[[nodiscard]] constexpr bool IsInteractiveGlassMallDoorName(
     const std::string_view name) noexcept
 {
     return EqualsAsciiIgnoreCase(name, "glass_malldoor.vum");
 }
+
+static_assert(EqualsAsciiIgnoreCase("GLASS_MallDoor.vum", "glass_malldoor.vum"));
+static_assert(!EqualsAsciiIgnoreCase("GLASS_MallDoor.vum", "glass_malldoor"));
+static_assert(IsInteractiveGlassMallDoorName("GLASS_MallDoor.vum"));
+static_assert(!IsInteractiveGlassMallDoorName("Door_DeconA.vum"));
 } // namespace omega::app::pop_objects
