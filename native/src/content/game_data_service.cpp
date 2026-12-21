@@ -41,6 +41,35 @@ namespace omega::content
 {
 namespace
 {
+// Mounted stems are normalized to upper case. Broad substring matching alone
+// lets a grab containing STAND or a backward jog containing COMBAT win by order.
+[[nodiscard]] PlayerClipRole PlayerRoleForStem(const std::string_view stem) noexcept
+{
+    using Role = PlayerClipRole;
+    const auto has = [stem](std::string_view token) { return stem.contains(token); };
+    if (has("DEATH") || has("DEAD") || stem.starts_with("DIE"))
+        return Role::Downed;
+    if (has("BACKWARD") || has("STRAFE") || has("TURN") || has("GRAB") ||
+        has("KNIFE") || has("PEEK") || has("THROW") || has("PRONE") ||
+        has("CRAWL") || has("LADDER") || has("HURT") || has("CLIMB"))
+        return Role::Count;
+    const bool crouch = has("CROUCH") || has("KNEEL") || has("DUCK");
+    const bool pistol = has("PISTOL") || has("SIDEARM") || has("HANDGUN");
+    if (has("RELOAD"))
+        return !crouch && !pistol ? Role::Reload : Role::Count;
+    if (has("WALK") || has("JOG") || has("RUN"))
+        return !crouch ? Role::Move : Role::Count;
+    if (has("AIM") || has("FIRING") || has("SHOOT") || has("HELD_AT_SHOULDER"))
+    {
+        if (crouch)
+            return Role::CrouchAim;
+        return pistol ? Role::SidearmAim : Role::RifleAim;
+    }
+    if (has("IDLE") && (crouch || stem.starts_with("STAND") || stem.starts_with("IDLE")))
+        return crouch ? Role::Crouch : Role::Idle;
+    return Role::Count;
+}
+
 constexpr std::string_view kExpectedBootExecutable = "SCUS_972.64";
 constexpr std::string_view kExpectedBootValue = "CDROM0:\\SCUS_972.64;1";
 constexpr std::string_view kOpeningMovieArchiveGamePath = "ZMEDIA/ZMOVIES.HOG";
@@ -5286,7 +5315,8 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::LoadSkin
         if (actor || actor.error().code != GameDataErrorCode::MissingRequiredFile)
             return actor;
     }
-    return impl_->LoadActorFromScopes(*normalized_level, model_stem, agent_variant_index, {});
+    return impl_->LoadActorFromScopes(
+        *normalized_level, model_stem, agent_variant_index, {}, clip_source);
 }
 
 std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::LoadActorFromScopes(
@@ -5970,6 +6000,59 @@ std::expected<LoadedSkinnedActorBundle, GameDataError> GameDataService::Impl::Lo
 
             if (has_creation_idle && try_load_ska_index(0U, false))
                 return bundle;
+
+            // Reserve distinct actions before the legacy duplicate-role fill.
+            // Keep archive order within each preference tier, including fallback
+            // after an incompatible skeleton or malformed clip.
+            if (model_stem.empty() && clip_source == ActorClipSource::Gameplay)
+            {
+                using Role = PlayerClipRole;
+                static_assert(PlayerClipSlots::count == kMaxActorClips);
+                std::array<std::vector<std::size_t>, PlayerClipSlots::count> candidates;
+                for (std::size_t si = 0; si < ska_refs.size(); ++si)
+                {
+                    const Role role = PlayerRoleForStem(ska_refs[si].stem);
+                    if (role != Role::Count)
+                        candidates[static_cast<std::size_t>(role)].push_back(si);
+                }
+                for (std::size_t i = 0; i < candidates.size(); ++i)
+                {
+                    const auto role = static_cast<Role>(i);
+                    const auto preferred = [&](const std::size_t si) {
+                        const std::string_view stem = ska_refs[si].stem;
+                        switch (role)
+                        {
+                        case Role::Move: return stem.starts_with("WALK");
+                        case Role::RifleAim: return stem.contains("SHOULDER") && stem.contains("COMBAT");
+                        case Role::CrouchAim: return stem.contains("RIFLE");
+                        case Role::Reload: return stem.contains("RIFLE");
+                        case Role::Idle: return stem.starts_with("STAND_IDLE");
+                        default: return true;
+                        }
+                    };
+                    const bool upright = role != Role::Crouch && role != Role::CrouchAim &&
+                        role != Role::Downed;
+                    auto& slot = bundle.player_clips.indices[i];
+                    for (const bool require_upright : {true, false})
+                    {
+                        if (slot || (require_upright && !upright))
+                            continue;
+                        for (const bool first : {true, false})
+                        {
+                            if (slot)
+                                break;
+                            for (const auto si : candidates[i])
+                            {
+                                if (preferred(si) == first && try_load_ska_index(si, require_upright))
+                                {
+                                    slot = bundle.clips.size() - 1U;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Pass 1: pick one locomotion clip per role (idle, walk/run, crouch, aim, downed).
             // Standing roles (0, 1, 3) require upright frame-0 FK posture first, falling back

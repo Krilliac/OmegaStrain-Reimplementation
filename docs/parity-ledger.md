@@ -249,6 +249,27 @@ with mouse capture released. The displayed weapon pose remains a separate
 issue. The available animation set included a backward jog in the aim
 slot and an interaction in the standing slot.
 
+### Mounted player animation selection
+
+The anonymous gameplay loader reserves space for idle, movement, crouch,
+rifle aim, downed, sidearm aim, reload and crouched aim within the existing
+eight-clip budget. It records decoded indices only after validation and
+uses the existing upright check and fallback. The original passes fill
+unused slots. Named actors and the creation preview bypass reservations,
+including when the preview has to retry the shared catalog.
+
+Initial and live player presentation use the role indices. More specific
+combined movement and crouch aim clips take precedence. Reload uses the
+existing stance-aware selector. Missing roles retain the generic fallback.
+These are native selection heuristics. The limited set does not cover
+every movement, weapon or reload combination.
+
+A Toronto deployment on a disposable profile selected a standing idle,
+shouldered rifle, two-handed pistol, crouched idle, crouched rifle,
+rifle reload and forward walk. Releasing aim and stopping both selected
+the standing idle. The same 18 captures matched byte for byte after the
+review fixes. The support hand still needs a weapon alignment check.
+
 ### Native callsign entry
 
 Accepting Name previously left the editor unchanged. The native overlay
@@ -534,7 +555,8 @@ runs on every available level.
 | Date | Item | What failed | Status |
 | --- | --- | --- | --- |
 | 2026-12-20 | Mounted look | Vertical input was unused. Target zoom worked without mouse steering. | Wired pitch and local mouse look. Verified pitch, tracer elevation, zero-step accumulation and focus release. |
-| 2026-12-20 | Standing and aim clips | Stationary targeting looked sideways with the rifle lowered. The first matching combat clip was a backward jog. | Open. Verify pose selection against mounted standing, crouch and weapon-specific clips. |
+| 2026-12-20 | Standing and aim clips | Stationary targeting looked sideways with the rifle lowered. The first matching combat clip was a backward jog. | Corrected player role reservations and checked 13 Toronto gameplay views, including aim release. |
+| 2026-12-20 | Pose coverage | Initial review caught moving aim and specific reloads being overridden. A synthetic archive borrowed temporary filenames and lost its role clips. | Added competing-action tests and stable fixture names. The reviewer rechecked selection and the corrected content suite passed. |
 | 2026-12-20 | Mounted waypoint | The marker covered the agent at spawn and while walking. Its label crossed the radar after turning. An initial test command had a malformed filter. The dependency gate rejected a spatial mesh include, so the pose bounds now use a local pair of points. | Added pose clearance, lower-edge label placement and same-frame projection. Nine Release checks passed. Corrected the filter and reran all three affected suites with the turn and visibility assertions. |
 | 2026-12-20 | Training opening | Facing a wall, W moved backward relative to the view. The first short-arm trial hid the actor. Four hallway checks failed with a visual-only fixture and unbound turning. | Shared the actor visibility limit, added physical camera clearance to the fixture and wired J/L in mounted play. |
 | 2026-12-20 | New agent destination | Alphabetical start, title fallback after valid load, and a review finding that keyboard Next used a different order from mouse Next. | Added starting choice, guarded standalone simulation and one training exit rule. Rechecked both routes across process restarts. |

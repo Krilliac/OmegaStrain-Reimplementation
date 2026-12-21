@@ -13,6 +13,7 @@
 #include "omega/content/front_end_screen_bundle.h"
 #include "omega/content/level_render_bridge.h"
 #include "omega/content/model_member_source.h"
+#include "omega/content/player_clip_roles.h"
 #include "omega/retail/pop_game_objects_decoder.h"
 #include "omega/retail/sub_script_decoder.h"
 #include "omega/retail/vum_visual_geometry_decoder.h"
@@ -187,6 +188,7 @@ struct LoadedSkinnedActorBundle
     std::vector<asset::Float3IR> part_normals;
     // Only an unshared, matching hair binding on a complete creation preset.
     std::optional<std::size_t> creation_hair_slot;
+    PlayerClipSlots player_clips{};
 };
 
 enum class WeaponMeshArchetype : std::uint8_t

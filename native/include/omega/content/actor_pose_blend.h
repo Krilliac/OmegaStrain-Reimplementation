@@ -2,6 +2,7 @@
 
 #include "omega/asset/cooked_asset_container.h"
 #include "omega/asset/model_ir.h"
+#include "omega/content/player_clip_roles.h"
 
 #include <algorithm>
 #include <array>
@@ -451,6 +452,69 @@ namespace detail
         return *relaxed;
     }
     return 0U;
+}
+
+// Mounted players have a small, validated role table. Generic clips and
+// incomplete mounts retain the normal stance and locomotion fallbacks.
+[[nodiscard]] inline std::size_t SelectPlayerClipIndex(
+    const std::span<const asset::CookedAnimationClipIR> clips,
+    const content::PlayerClipSlots& slots, const ActorClipQuery& query) noexcept
+{
+    using Role = content::PlayerClipRole;
+    if (std::none_of(slots.indices.begin(), slots.indices.end(),
+            [](const auto& index) { return index.has_value(); }))
+        return SelectActorClipIndex(clips, query);
+    const auto valid = [&](Role role) {
+        auto index = slots.Find(role);
+        if (index && *index >= clips.size())
+            index.reset();
+        return index;
+    };
+    const auto state = ClassifyActorLocomotionState(query);
+    if (state == ActorLocomotionState::Reload)
+    {
+        // The reservation guarantees space for a reload. The generic matcher
+        // already prefers a matching weapon and crouch over a standing reload.
+        return SelectActorClipIndex(clips, query);
+    }
+    if (state == ActorLocomotionState::Aim && (query.moving || query.crouching))
+    {
+        // A combined pose takes precedence over the stationary reservation.
+        static constexpr std::array<std::string_view, 7> aim{
+            "aim", "fire", "firing", "shoot", "combat", "ready", "held_at_shoulder"};
+        static constexpr std::array<std::string_view, 3> crouch{"crouch", "duck", "kneel"};
+        static constexpr std::array<std::string_view, 4> move{"walk", "run", "move", "jog"};
+        static constexpr std::array<std::string_view, 9> exclude{
+            "dead", "death", "die", "fall", "prone", "crawl", "crouch", "duck", "kneel"};
+        const auto stance = detail::StanceKeywords(query.weapon_stance);
+        const auto combo = query.crouching
+            ? detail::FindMatchingClipIndexBoth(clips, aim, crouch, stance,
+                  std::span{exclude}.first<6>())
+            : detail::FindMatchingClipIndexBoth(clips, aim, move, stance, exclude);
+        if (combo)
+            return *combo;
+    }
+    Role role = Role::Idle;
+    switch (state)
+    {
+    case ActorLocomotionState::Downed: role = Role::Downed; break;
+    case ActorLocomotionState::Aim:
+        if (query.crouching)
+            role = Role::CrouchAim;
+        else if (query.weapon_stance == ActorWeaponStance::Sidearm)
+            role = Role::SidearmAim;
+        else if (query.weapon_stance != ActorWeaponStance::Gadget)
+            role = Role::RifleAim;
+        else
+            return SelectActorClipIndex(clips, query);
+        break;
+    case ActorLocomotionState::Crouch: role = Role::Crouch; break;
+    case ActorLocomotionState::Move: role = Role::Move; break;
+    default: break;
+    }
+    if (const auto selected = valid(role))
+        return *selected;
+    return SelectActorClipIndex(clips, query);
 }
 
 // Compact zero-heap crossfade state between two animation clips.

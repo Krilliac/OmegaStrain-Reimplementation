@@ -4723,6 +4723,53 @@ void RunWave30ModularActorWeaponAndBnkTests(const std::int64_t nonce)
     Check(check_hair("2HAIR_A", "TEX1", false), "mismatched hair material stays opaque");
     Check(WriteBytes(frontend / "MALE.SKL", face_preset), "restore complete face fixture");
 
+    // A crowded catalog must leave space for distinct player actions. The
+    // first standing-looking name is an interaction and the first aim is broken.
+    {
+        using Role = omega::content::PlayerClipRole;
+        std::vector<HogMember> actions{
+            {"KNIFE_STAND_GRAB.SKA", make_idle(0.1F)},
+            {"BACKWARDS_CROUCH_STRAFE.SKA", make_idle(0.1F)},
+            {"COMBAT_JOG_BACKWARDS.SKA", make_idle(0.1F)},
+            {"STAND_RIFLE_AIM.SKA", Bytes("bad clip")},
+        };
+        // HogMember borrows the name through serialization.
+        for (const auto* name : {"IDLE_0.SKA", "IDLE_1.SKA", "IDLE_2.SKA", "IDLE_3.SKA",
+                 "IDLE_4.SKA", "IDLE_5.SKA", "IDLE_6.SKA", "IDLE_7.SKA", "IDLE_8.SKA",
+                 "IDLE_9.SKA", "STAND_IDLE_FREE.SKA", "WALK_FORWARD.SKA", "CROUCH_IDLE.SKA",
+                 "RIFLE_AIM.SKA", "DEATH.SKA", "STAND_PISTOL_FIRING.SKA",
+                 "RELOAD_RIFLE_STAND.SKA", "CROUCH_RIFLE_AIM.SKA"})
+            actions.push_back({name, make_idle(0.1F)});
+        Check(WriteBytes(root / "GAMEDATA" / "COMMON" / "ACTIONS.HOG", MakeHog(actions)),
+            "player role archive writes");
+        auto catalog = omega::content::GameDataService::Open({.root = root});
+        Check(catalog.has_value(), "player role archive mounts");
+        if (catalog)
+        {
+            const auto player = catalog->LoadSkinnedActorBundle("MINSK");
+            const auto matches = [&](Role role, std::string_view name) {
+                if (!player)
+                    return false;
+                const auto index = player->player_clips.Find(role);
+                return index && *index < player->clips.size() &&
+                    player->clips[*index].clip_name == name;
+            };
+            Check(player && player->clips.size() == 8U && matches(Role::Idle, "STAND_IDLE_FREE") &&
+                      matches(Role::Move, "WALK_FORWARD") && matches(Role::Crouch, "CROUCH_IDLE") &&
+                      matches(Role::RifleAim, "RIFLE_AIM") && matches(Role::Downed, "DEATH") &&
+                      matches(Role::SidearmAim, "STAND_PISTOL_FIRING") &&
+                      matches(Role::Reload, "RELOAD_RIFLE_STAND") &&
+                      matches(Role::CrouchAim, "CROUCH_RIFLE_AIM"),
+                "eight validated roles survive duplicate idles and a malformed rifle action");
+            const auto named = catalog->LoadSkinnedActorBundle("MINSK", "A_AGENT1");
+            const auto preview = catalog->LoadSkinnedActorBundle("MINSK", {}, 0U,
+                omega::content::ActorClipSource::CreationPreview);
+            Check(named && preview && !named->player_clips.Find(Role::Idle) &&
+                      !preview->player_clips.Find(Role::Idle),
+                "named actors and ambiguous preview fallback bypass player reservations");
+        }
+    }
+
     // Omit a required part which is still available under the same shared name.
     std::erase_if(creation_parts, [](const auto& part) { return part.name == "SA_SHR.SKM"; });
     const bool incomplete = WriteBytes(frontend / "PARTS.HOG", MakeHog(creation_parts));

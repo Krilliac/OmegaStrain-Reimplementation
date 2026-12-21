@@ -590,6 +590,58 @@ void TestConfigureWeaponSpecsAndCadenceCooldown()
         "reloading resets fire_cooldown_seconds to 0.0");
 }
 
+void TestMountedPlayerClips()
+{
+    using omega::content::PlayerClipRole;
+    using omega::gameplay::ActorClipQuery;
+    using omega::gameplay::ActorWeaponStance;
+    std::array<omega::asset::CookedAnimationClipIR, 8> clips{};
+    clips[0].clip_name = "stand_rifle_combat";
+    clips[1].clip_name = "idle";
+    clips[7].clip_name = "rifle_reload";
+    omega::content::PlayerClipSlots slots{};
+    for (std::size_t i = 0; i < clips.size(); ++i)
+        slots.indices[i] = (i + 1U) % clips.size();
+    const auto selects = [&](ActorClipQuery query, PlayerClipRole expected) {
+        return omega::gameplay::SelectPlayerClipIndex(clips, slots, query) == slots.Find(expected);
+    };
+    Check(selects({.weapon_stance = ActorWeaponStance::Rifle}, PlayerClipRole::Idle) &&
+              selects({.moving = true}, PlayerClipRole::Move) &&
+              selects({.crouching = true}, PlayerClipRole::Crouch) &&
+              selects({.aiming_or_firing = true, .weapon_stance = ActorWeaponStance::Rifle},
+                  PlayerClipRole::RifleAim) &&
+              selects({.aiming_or_firing = true, .weapon_stance = ActorWeaponStance::Sidearm},
+                  PlayerClipRole::SidearmAim) &&
+              selects({.crouching = true, .aiming_or_firing = true}, PlayerClipRole::CrouchAim) &&
+              selects({.aiming_or_firing = true, .reloading = true}, PlayerClipRole::Reload) &&
+              selects({.reloading = true, .downed = true}, PlayerClipRole::Downed),
+        "mounted actions use validated indices and return to idle when aim releases");
+    clips[2].clip_name = "walk_aim_rifle";
+    clips[3].clip_name = "crouch_aim_pistol";
+    clips[4].clip_name = "stand_pistol_reload";
+    clips[5].clip_name = "crouch_reload_rifle";
+    clips[6].clip_name = "crouch_rifle_held_at_shoulder";
+    slots.indices[static_cast<std::size_t>(PlayerClipRole::CrouchAim)] = 6U;
+    const auto choose = [&](ActorClipQuery query) {
+        return omega::gameplay::SelectPlayerClipIndex(clips, slots, query);
+    };
+    Check(choose({.moving = true, .aiming_or_firing = true,
+                     .weapon_stance = ActorWeaponStance::Rifle}) == 2U &&
+              choose({.crouching = true, .aiming_or_firing = true,
+                         .weapon_stance = ActorWeaponStance::Sidearm}) == 3U &&
+              choose({.crouching = true, .aiming_or_firing = true,
+                         .weapon_stance = ActorWeaponStance::Rifle}) == 6U &&
+              choose({.reloading = true, .weapon_stance = ActorWeaponStance::Sidearm}) == 4U &&
+              choose({.crouching = true, .reloading = true,
+                         .weapon_stance = ActorWeaponStance::Rifle}) == 5U,
+        "combined movement, weapon and crouch matches override reserved standing actions");
+    slots.indices[0] = clips.size();
+    Check(omega::gameplay::SelectPlayerClipIndex(clips, slots, {}) ==
+              omega::gameplay::SelectActorClipIndex(clips, {}) &&
+              omega::gameplay::SelectPlayerClipIndex({}, slots, {}) == 0U,
+        "missing or invalid player roles retain the generic selector fallback");
+}
+
 void TestActorPoseClipSelectionAndCrossfadeBlend()
 {
     using omega::asset::CookedAnimationClipIR;
@@ -1737,6 +1789,7 @@ int main()
     TestRecordMissionCompletionPersistence();
     TestSessionUnderNpcReturnFireGadgetRecoveryAndTelemetryAccessors();
     TestConfigureWeaponSpecsAndCadenceCooldown();
+    TestMountedPlayerClips();
     TestActorPoseClipSelectionAndCrossfadeBlend();
     TestGunRecoilKickAudioCooldownAndDebriefPartition();
     TestSpatialAudioMixAndEmitterSelection();

@@ -9594,8 +9594,8 @@ OmegaApp::BuildSandbox3DScenePresentation(
         }
         if (sandbox.iso_actor_bundle.has_value())
         {
-            const std::size_t init_clip_idx = SelectIsoActorClipIndex(
-                sandbox.iso_actor_bundle->clips, false, false, false);
+            const std::size_t init_clip_idx = gameplay::SelectPlayerClipIndex(
+                sandbox.iso_actor_bundle->clips, sandbox.iso_actor_bundle->player_clips, {});
             const asset::CookedAnimationClipIR* first_clip =
                 !sandbox.iso_actor_bundle->clips.empty()
                     ? &sandbox.iso_actor_bundle->clips[init_clip_idx]
@@ -16870,8 +16870,8 @@ OmegaApp::RunLoopResult OmegaApp::RunLoop(
                                 active_slot_idx = 2U;
                             const content::WeaponMeshArchetype active_arch =
                                 rt.slot_weapon_archetypes[active_slot_idx];
-                            const std::size_t target_clip_idx = gameplay::SelectActorClipIndex(
-                                rt.iso_actor_bundle->clips,
+                            const std::size_t target_clip_idx = gameplay::SelectPlayerClipIndex(
+                                rt.iso_actor_bundle->clips, rt.iso_actor_bundle->player_clips,
                                 gameplay::ActorClipQuery{
                                     .moving = player_moving,
                                     .crouching = player_crouching,
@@ -23070,7 +23070,7 @@ void OmegaApp::InitializeNonSandboxTacticalRuntime(
                     active_level_code, {}, active_agent_variant_index_))
             {
                 const std::size_t init_clip_idx =
-                    SelectIsoActorClipIndex(actor_bundle->clips, false, false, false);
+                    gameplay::SelectPlayerClipIndex(actor_bundle->clips, actor_bundle->player_clips, {});
                 const asset::CookedAnimationClipIR* first_clip =
                     !actor_bundle->clips.empty() ? &actor_bundle->clips[init_clip_idx] : nullptr;
                 if (auto uploaded_gpu = UploadIsoActorGpu(
@@ -26850,8 +26850,8 @@ std::expected<void, std::string> OmegaApp::RefreshSandbox3DDrawList()
                                ? diagnostic_scene_presentation_->player_weapons[active_slot_idx]
                                      .archetype
                                : sandbox.sidecar_slot_weapon_archetypes[active_slot_idx]);
-                const std::size_t target_clip_idx = gameplay::SelectActorClipIndex(
-                    sandbox.iso_actor_bundle->clips,
+                const std::size_t target_clip_idx = gameplay::SelectPlayerClipIndex(
+                    sandbox.iso_actor_bundle->clips, sandbox.iso_actor_bundle->player_clips,
                     gameplay::ActorClipQuery{
                         .moving = sandbox.player_walk_blend > 0.25F,
                         .crouching = sandbox.player_crouch_blend > 0.5F,
@@ -32562,7 +32562,7 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             if (!actor_bundle)
                 return false;
             const std::size_t init_clip_idx =
-                SelectIsoActorClipIndex(actor_bundle->clips, false, false, false);
+                gameplay::SelectPlayerClipIndex(actor_bundle->clips, actor_bundle->player_clips, {});
             const asset::CookedAnimationClipIR* first_clip =
                 !actor_bundle->clips.empty() ? &actor_bundle->clips[init_clip_idx] : nullptr;
             auto uploaded_gpu = UploadIsoActorGpu(
@@ -32640,7 +32640,7 @@ bool OmegaApp::ApplyPlayerAgentVariantLive(const std::uint32_t variant_index) no
             if (!actor_bundle)
                 return false;
             const std::size_t init_clip_idx =
-                SelectIsoActorClipIndex(actor_bundle->clips, false, false, false);
+                gameplay::SelectPlayerClipIndex(actor_bundle->clips, actor_bundle->player_clips, {});
             const asset::CookedAnimationClipIR* first_clip =
                 !actor_bundle->clips.empty() ? &actor_bundle->clips[init_clip_idx] : nullptr;
             const float sandbox_target_height =
