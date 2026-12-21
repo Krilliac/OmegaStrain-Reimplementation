@@ -767,6 +767,12 @@ Center screen (in **both** `VanillaDisc` and `CustomIpca` / WCAG styles):
   caption confirmation and cancelling cleanly on window focus loss or
   controller disconnect.
 
+Mounted mission saves now keep the current objectives and look direction.
+Older mounted slots recover objective progress from their saved checkpoint
+bits. They do not contain a look direction. Saving again writes the new
+tactical payload, which older builds cannot read. Use a different slot if
+you need to keep a save for an earlier build.
+
 ### Co-Op LAN Lobby (`Shift+F2`) & Live Squad Telemetry
 
 - Press **Shift+F2** (or select **Co-Op LAN** in the Pause Menu) to toggle the

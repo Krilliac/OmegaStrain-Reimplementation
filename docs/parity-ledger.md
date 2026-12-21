@@ -467,6 +467,31 @@ Only one sampled frame differed. Ten body draws used alpha blending
 there, leaving the player visible. Untextured parts stay opaque, and
 the vertical and eye-plane boundaries can still change abruptly.
 
+### Restoring mounted mission progress
+
+A fresh Training agent completed BREACH and collected one supply item.
+Saving inside the original trigger hid a disk-load problem because the
+next game tick could activate the same trigger again. Saving outside
+the zone reproduced the loss. The checkpoint bits went from 17 to 16
+and the player returned to BREACH with the bonus and ammo intact.
+
+The OOTAC01 tactical payload now uses version 2 when a mounted view is
+present. It carries the aim direction independently of spawn yaw, the
+mission graph snapshot including its topology fingerprint, and trigger
+identities and flags. The destination world validates the graph before
+publication. The in-session checkpoint also carries the saved look
+direction. Sandbox records retain their separate format.
+
+For version 1 slots, the loader replays saved checkpoint bits against
+a reset copy of the destination graph. The current mounted bonus has
+no prerequisites and is replayed first. Legacy slots cannot recover an
+unstored view or exact node timings. The same older Training slot now
+restores NEUTRALIZE and bonus 1/1 outside the trigger. Saving again,
+turning, moving, restoring via F7 and reopening in a separate process
+retained the new view, stage and ammo. Nine malformed test records left
+the live state unchanged. A mismatched Training graph also left an
+active Toronto scene intact before a valid cross-level load succeeded.
+
 ### Mounted rifle fire
 
 The simulation still chooses the shot endpoint. The player rifle now
@@ -875,6 +900,8 @@ runs on every available level.
 | 2026-12-20 | Standing rifle sightline | Training body pixels obscured the center near the side wall. A memory stop prevented the first build. | Rebuilt serially after memory recovered. The baseline check reproduced the overlap and the revised build passed at unchanged camera and wrist transforms. |
 | 2026-12-20 | Curb comparison baseline | A strict comparison against the older pre-strafe trace differed at touch and slide. | Both differences matched the immediate pre-elbow wrist, bore, scale and floor readings at those positions. Shot records and eight crouched views stayed identical. |
 | 2026-12-20 | Local capture report | An encoding mismatch dropped draw counts from the comparison caption. | Resolved by loading the template as UTF-8 and checking each caption. |
+| 2026-12-20 | Mounted checkpoint progress | Loading a standalone slot discarded the objective mask. Saving away from the first trigger exposed a Stage 2 to Stage 1 regression. | Fixed for current and legacy mounted graphs. Verified an old save, a new save and a cross-level load. |
+| 2026-12-20 | Mounted checkpoint view | F7 kept the intervening look direction. Restarting used the spawn angle. | New checkpoints restore saved yaw and pitch independently of spawn yaw. Older slots never stored the direction. |
 | 2026-12-20 | Training camera | An NPC crossed the camera and hid the player at the doorway. | Improved in the matched replay using a foreground fade. The remaining 49 gameplay samples matched byte for byte. |
 | 2026-12-20 | Local Training diagnostic | The first capture rejected its stop command after all frames. Low memory delayed the rebuild. | Corrected the command delimiter, waited for memory and rebuilt serially. The replay exited cleanly and verified the slot record. |
 | 2026-12-20 | Crouched support wrist | The crouched hand pointed along the rifle. First attempts could drop the wrist turn or elbow shift during transitions. | Improved with independent wrist blending and bounded partial reach. The fingers are rigid and close-ups can still show gaps. |

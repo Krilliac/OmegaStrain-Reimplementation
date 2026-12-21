@@ -5616,6 +5616,13 @@ struct HeldWeaponDrawBinding final
     }
 }
 
+[[nodiscard]] bool ValidMountedAim(const std::array<float, 3>& aim) noexcept
+{
+    const float length = std::hypot(aim[0], aim[1], aim[2]);
+    return std::isfinite(length) && std::fabs(length - 1.0F) < 0.001F &&
+        std::fabs(aim[2]) <= std::sin(kMountedPitchLimit) + 0.0001F;
+}
+
 [[nodiscard]] std::optional<std::vector<std::byte>> EncodeTacticalWorldSnapshotBlob(
     const TacticalWorldSnapshot& snap) noexcept
 {
@@ -5632,11 +5639,12 @@ struct HeldWeaponDrawBinding final
             push_u32(std::bit_cast<std::uint32_t>(std::isfinite(v) ? v : 0.0F));
         };
 
-        // Magic "OOTAC01\0" + version 1
+        // Mounted saves include the camera direction and mission graph.
+        // Keep the original v1 layout for snapshots without a mounted view.
         constexpr std::array<char, 8U> kMagic{'O', 'O', 'T', 'A', 'C', '0', '1', '\0'};
         for (const char c : kMagic)
             push_u8(static_cast<std::uint8_t>(c));
-        push_u32(1U);
+        push_u32(snap.mounted_aim ? 2U : 1U);
 
         push_f32(snap.character.position.x);
         push_f32(snap.character.position.y);
@@ -5712,13 +5720,48 @@ struct HeldWeaponDrawBinding final
             (std::isfinite(snap.total_damage_taken) && snap.total_damage_taken > 0.0F)
                 ? snap.total_damage_taken
                 : 0.0F;
-        if (clean_cooldown > 0.0F || snap.shots_hit > 0U || snap.npcs_neutralized > 0U ||
+        if (snap.mounted_aim || clean_cooldown > 0.0F || snap.shots_hit > 0U || snap.npcs_neutralized > 0U ||
             clean_dmg > 0.0F)
         {
             push_f32(clean_cooldown);
             push_u32(snap.shots_hit);
             push_u32(snap.npcs_neutralized);
             push_f32(clean_dmg);
+        }
+
+        if (snap.mounted_aim)
+        {
+            if (!ValidMountedAim(*snap.mounted_aim) || snap.triggers.size() > kMaxMissionTriggers)
+                return std::nullopt;
+            for (float value : *snap.mounted_aim)
+                push_f32(value);
+            const auto& graph = snap.mission_checkpoint;
+            if (graph.node_count > gameplay::kMaxMissionObjectives ||
+                graph.checkpoint_mask != snap.active_checkpoint_mask)
+                return std::nullopt;
+            const auto push_u64 = [&](std::uint64_t value) {
+                push_u32(static_cast<std::uint32_t>(value));
+                push_u32(static_cast<std::uint32_t>(value >> 32U));
+            };
+            push_u32(graph.schema_version);
+            push_u32(graph.node_count);
+            push_u64(graph.topology_fingerprint);
+            push_u32(graph.active_mask);
+            push_u32(graph.completed_mask);
+            push_u32(graph.failed_mask);
+            push_u32(graph.active_phase);
+            push_u8(static_cast<std::uint8_t>(graph.outcome));
+            push_u8(static_cast<std::uint8_t>(graph.failure_reason));
+            push_u64(std::bit_cast<std::uint64_t>(graph.mission_elapsed_seconds));
+            for (std::size_t i = 0; i < graph.node_count; ++i)
+                push_u64(std::bit_cast<std::uint64_t>(graph.node_elapsed_seconds[i]));
+            push_u32(static_cast<std::uint32_t>(snap.triggers.size()));
+            for (const auto& trigger : snap.triggers)
+            {
+                push_u32(trigger.objective_id);
+                push_u32(trigger.zone_id);
+                push_u8(trigger.triggered ? 1U : 0U);
+            }
         }
 
         if (out.size() > persistence::kMaxPcSaveCheckpointBlobBytes)
@@ -5732,7 +5775,8 @@ struct HeldWeaponDrawBinding final
 }
 
 [[nodiscard]] bool ApplyTacticalWorldSnapshotBlob(
-    const std::span<const std::byte> blob, TacticalWorldSnapshot& snap) noexcept
+    const std::span<const std::byte> blob, TacticalWorldSnapshot& snap,
+    const TacticalMissionWorld* destination = nullptr) noexcept
 {
     if (blob.size() < 12U || blob.size() > persistence::kMaxPcSaveCheckpointBlobBytes)
         return false;
@@ -5772,10 +5816,11 @@ struct HeldWeaponDrawBinding final
             return false;
     }
     std::uint32_t version = 0U;
-    if (!read_u32(version) || version != 1U)
+    if (!read_u32(version) || (version != 1U && version != 2U))
         return false;
 
     TacticalWorldSnapshot decoded = snap;
+    decoded.mounted_aim.reset();
     std::uint8_t grounded = 0U;
     std::uint8_t alive = 0U;
     std::uint8_t completed = 0U;
@@ -5796,10 +5841,6 @@ struct HeldWeaponDrawBinding final
     {
         return false;
     }
-    // Preserve decoded.active_checkpoint_mask in lockstep with decoded.mission_checkpoint
-    // so TacticalMissionWorld::RestoreCheckpoint's graph/mask invariant always holds even
-    // when loading an earlier save after advancing a mission trigger.
-    static_cast<void>(saved_checkpoint_mask);
     decoded.character.grounded = (grounded != 0U);
     decoded.health.alive = (alive != 0U);
     decoded.mission_completed = (completed != 0U);
@@ -5939,6 +5980,69 @@ struct HeldWeaponDrawBinding final
             decoded.total_damage_taken = saved_damage_taken;
         }
     }
+    if (version == 2U)
+    {
+        auto& aim = decoded.mounted_aim.emplace();
+        for (float& v : aim)
+            if (!read_f32(v))
+                return false;
+        if (!ValidMountedAim(aim))
+            return false;
+        const auto read_u64 = [&](std::uint64_t& value) {
+            std::uint32_t lo{}, hi{};
+            if (!read_u32(lo) || !read_u32(hi))
+                return false;
+            value = (static_cast<std::uint64_t>(hi) << 32U) | lo;
+            return true;
+        };
+        const auto read_time = [&](double& value) {
+            std::uint64_t bits{};
+            if (!read_u64(bits))
+                return false;
+            value = std::bit_cast<double>(bits);
+            return std::isfinite(value) && value >= 0.0;
+        };
+        gameplay::MissionCheckpointSnapshot graph{};
+        std::uint8_t outcome{}, failure{};
+        if (!read_u32(graph.schema_version) || graph.schema_version != gameplay::kMissionCheckpointSchemaVersion ||
+            !read_u32(graph.node_count) || graph.node_count > gameplay::kMaxMissionObjectives ||
+            !read_u64(graph.topology_fingerprint) || !read_u32(graph.active_mask) ||
+            !read_u32(graph.completed_mask) || !read_u32(graph.failed_mask) ||
+            !read_u32(graph.active_phase) || !read_u8(outcome) || !read_u8(failure) ||
+            !read_time(graph.mission_elapsed_seconds))
+            return false;
+        graph.outcome = static_cast<gameplay::MissionOutcome>(outcome);
+        graph.failure_reason = static_cast<gameplay::MissionFailureReason>(failure);
+        if (!gameplay::IsValidMissionOutcome(graph.outcome) ||
+            !gameplay::IsValidMissionFailureReason(graph.failure_reason))
+            return false;
+        for (std::size_t i = 0; i < graph.node_count; ++i)
+            if (!read_time(graph.node_elapsed_seconds[i]))
+                return false;
+
+        std::uint32_t count{};
+        if (!read_u32(count) || count > kMaxMissionTriggers ||
+            (destination && (count != decoded.triggers.size() ||
+                decoded.has_mission_graph != (graph.node_count != 0U))))
+            return false;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            std::uint32_t objective{}, zone{};
+            std::uint8_t triggered{};
+            if (!read_u32(objective) || !read_u32(zone) || !read_u8(triggered) || triggered > 1U)
+                return false;
+            if (i < decoded.triggers.size() && decoded.triggers[i].objective_id == objective &&
+                decoded.triggers[i].zone_id == zone)
+                decoded.triggers[i].triggered = triggered != 0U;
+            else if (destination)
+                return false;
+        }
+        graph.checkpoint_mask = saved_checkpoint_mask;
+        decoded.active_checkpoint_mask = saved_checkpoint_mask;
+        decoded.mission_checkpoint = graph;
+    }
+    else if (destination && !destination->RestoreLegacyObjectives(decoded, saved_checkpoint_mask))
+        return false;
     if (cursor != blob.size())
         return false;
     snap = std::move(decoded);
@@ -24203,7 +24307,7 @@ bool OmegaApp::RestoreCandidateSlot(DiagnosticScenePresentation& candidate,
     {
         auto& rt = *candidate.tactical_runtime;
         auto snapshot = rt.mission_world->CaptureCheckpoint(rt.session);
-        if (!ApplyTacticalWorldSnapshotBlob(saved.checkpoint_blob, snapshot) ||
+        if (!ApplyTacticalWorldSnapshotBlob(saved.checkpoint_blob, snapshot, rt.mission_world.get()) ||
             !rt.mission_world->RestoreCheckpoint(rt.session, snapshot))
             return false;
         rt.session_checkpoint = std::move(snapshot);
@@ -29906,6 +30010,7 @@ std::expected<void, std::string> OmegaApp::CaptureNonSandboxCheckpoint()
     }
     auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
     rt.session_checkpoint = rt.mission_world->CaptureCheckpoint(rt.session);
+    rt.session_checkpoint->mounted_aim = rt.aim_forward;
     ++rt.checkpoint_captures;
     if (native_persistence_ != nullptr)
         static_cast<void>(SaveToPcSlot(0U, "QUICKSAVE"));
@@ -29927,6 +30032,8 @@ void OmegaApp::FinalizeNonSandboxCheckpointRestore(
         return;
     auto& rt = *presentation.tactical_runtime;
     ++rt.checkpoint_restores;
+    if (rt.session_checkpoint && rt.session_checkpoint->mounted_aim)
+        rt.aim_forward = *rt.session_checkpoint->mounted_aim;
     rt.checkpoint_prompt_open = false;
     rt.aim_camera_blend = 0.0F;
     rt.recoil_kick_state = {};
@@ -32847,7 +32954,8 @@ std::expected<void, std::string> OmegaApp::SavePcSlotWithName(
         diagnostic_scene_presentation_->tactical_runtime->mission_world != nullptr)
     {
         const auto& rt = *diagnostic_scene_presentation_->tactical_runtime;
-        const TacticalWorldSnapshot snap = rt.mission_world->CaptureCheckpoint(rt.session);
+        auto snap = rt.mission_world->CaptureCheckpoint(rt.session);
+        snap.mounted_aim = rt.aim_forward;
         auto blob = EncodeTacticalWorldSnapshotBlob(snap);
         if (!blob)
             return std::unexpected(std::string{"failed to encode tactical save snapshot"});
@@ -33210,7 +33318,7 @@ std::expected<void, std::string> OmegaApp::LoadFromPcSlot(const std::uint8_t slo
         {
             auto& rt = rt_initial;
             auto restored = rt.mission_world->CaptureCheckpoint(rt.session);
-            if (!ApplyTacticalWorldSnapshotBlob(record.checkpoint_blob, restored))
+            if (!ApplyTacticalWorldSnapshotBlob(record.checkpoint_blob, restored, rt.mission_world.get()))
                 return std::unexpected(std::string{"PC save slot snapshot payload is invalid"});
             bool appearance_ok = true;
             if (!rt.mission_world->RestoreCheckpointIf(rt.session, restored, [&]() noexcept {

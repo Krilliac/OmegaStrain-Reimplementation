@@ -6753,6 +6753,8 @@ void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
             "CloseSaveSlotsPanel releases panel texture cleanly with zero leaks");
 
         // Move player and save via F6 (CaptureNonSandboxCheckpoint -> Disk Slot 0).
+        Check(Access::SetNonSandboxAimForward(app, {0.8F, 0.48F, 0.36F}),
+            "set a distinct angled look before capturing the mission");
         Access::SetNonSandboxPlayerPosition(app, omega::asset::Float3IR{.x = 9.5F, .y = -4.25F, .z = 4.0F});
         Check(app.CaptureNonSandboxCheckpoint().has_value(),
             "Wave 23 F6 CaptureNonSandboxCheckpoint writes disk Slot 0 QUICKSAVE");
@@ -6787,6 +6789,13 @@ void TestWave23PcSaveSlotsMultiPartIsoActorAndBlendPromotion(
                   std::fabs(restored_session->character.position.x - 9.5F) < 0.05F &&
                   std::fabs(restored_session->character.position.y + 4.25F) < 0.05F,
             "cross-restart F7 restores persisted player coordinates accurately");
+        const std::array<float, 3> saved_aim{0.8F, 0.48F, 0.36F};
+        Check(Access::NonSandboxAimForward(app) == saved_aim,
+            "a fresh session restores saved yaw and pitch instead of spawn yaw");
+        Check(Access::SetNonSandboxAimForward(app, {0, -1, 0}) &&
+                  app.RestoreNonSandboxCheckpoint() &&
+                  Access::NonSandboxAimForward(app) == saved_aim,
+            "the session copy retains the saved view after an intervening turn");
 
         const auto step_one = [&]() {
             Access::SetNextRunElapsedOverride(app, settings.frame.simulation_step);
@@ -8786,6 +8795,46 @@ void TestWave30ModularCreateAgentGunBnkAndIpcaDebrief(
                       std::fabs(side->spec.fire_interval_seconds - 0.24F) < 1.0e-3F &&
                       std::fabs(side->spec.effective_range - 240.0F) < 1.0e-3F,
                 "Wave 30 Primary (carbine 2.40m) and Sidearm (pistol 1.40m) specs match decoded .GUN curves");
+        }
+
+        {
+            omega::app::TacticalGameplaySession session{};
+            session.Initialize({0, 0, omega::app::kMissionPlayerColliderRadius});
+            omega::app::TacticalMissionWorld world;
+            world.AddPatrolNpc({60, 60, 2}, {60, 70, 2});
+            world.ConfigureDefaultMissionGraph({0, 0, 0}, {80, 0, 0});
+            auto initial = world.CaptureCheckpoint(session);
+            static_cast<void>(world.StepWorld(session, {.step_ms = 16U}, {0, 1, 0}, false));
+            auto advanced = world.CaptureCheckpoint(session);
+            advanced.mounted_aim = std::array<float, 3>{0.8F, 0.48F, 0.36F};
+            const auto bytes = Access::EncodeTacticalWorldSnapshotBlob(advanced);
+            auto loaded = initial;
+            Check(advanced.active_checkpoint_mask == 1U && bytes &&
+                      Access::ApplyTacticalWorldSnapshotBlob(*bytes, loaded) &&
+                      loaded.mission_checkpoint == advanced.mission_checkpoint &&
+                      loaded.mounted_aim == advanced.mounted_aim &&
+                      loaded.triggers == advanced.triggers &&
+                      world.RestoreCheckpoint(session, loaded) &&
+                      world.active_objective_stage_label() == "NEUTRALIZE",
+                "disk mission graph and triggered zone restore before the first tick");
+            if (bytes && !bytes->empty())
+            {
+                auto truncated = *bytes;
+                truncated.pop_back();
+                const auto prior = loaded;
+                Check(!Access::ApplyTacticalWorldSnapshotBlob(truncated, loaded) && loaded == prior,
+                    "truncated mounted view and mission data cannot replace a valid snapshot");
+            }
+            advanced.mounted_aim = std::array<float, 3>{0, 0, 0};
+            Check(!Access::EncodeTacticalWorldSnapshotBlob(advanced),
+                "zero-length mounted view is rejected");
+            auto legacy = initial;
+            Check(world.RestoreLegacyObjectives(legacy, 1U) &&
+                      legacy.triggers.front().triggered && legacy.active_checkpoint_mask == 1U &&
+                      world.RestoreLegacyObjectives(legacy, 0U) &&
+                      !legacy.triggers.front().triggered && legacy.active_checkpoint_mask == 0U &&
+                      !world.RestoreLegacyObjectives(legacy, 2U),
+                "legacy masks advance or rewind triggers and reject missing prerequisite bits");
         }
 
         // Verify OOTAC01 optional Wave 30 telemetry tail round-trip + fail-closed validation.

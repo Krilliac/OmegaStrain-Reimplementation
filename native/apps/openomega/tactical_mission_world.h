@@ -291,6 +291,8 @@ struct TacticalWorldSnapshot final
     std::optional<std::uint32_t> active_pop_cover_box_index{};
     bool has_mission_graph = false;
     gameplay::MissionCheckpointSnapshot mission_checkpoint{};
+    // The app owns the live look direction. The spawn yaw is separate.
+    std::optional<std::array<float, 3>> mounted_aim{};
     std::vector<MissionNpcEntry> npcs;
     std::vector<MissionTriggerEntry> triggers;
     std::vector<MissionPickupState> pickups;
@@ -1174,13 +1176,53 @@ public:
             return 0U;
         }
 
-        const std::uint32_t initial_completed = mission_graph_->CompletedMask();
+        const auto count = ApplyObjectiveMask(*mission_graph_, triggers_, shared_mask);
+        if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
+            session.mission_completed = true;
+        return count;
+    }
+
+    // Earlier PC slots stored only the objective bits. Rebuild from the
+    // destination's initial graph rather than the live player's progress.
+    [[nodiscard]] bool RestoreLegacyObjectives(TacticalWorldSnapshot& snap,
+        std::uint32_t mask) const noexcept
+    {
+        if (!mission_graph_)
+            return mask == 0U && !snap.has_mission_graph;
+        if (!snap.has_mission_graph)
+            return false;
+        auto graph = *mission_graph_;
+        graph.Reset();
+        for (auto& trigger : snap.triggers)
+            trigger.triggered = false;
+        // Optional nodes must be replayed before the final required node
+        // closes the graph to further notifications.
+        std::uint32_t bonus = 0;
+        for (const auto& node : graph.Nodes())
+            if (!node.required && node.checkpoint_bit)
+                bonus |= 1U << *node.checkpoint_bit;
+        ApplyObjectiveMask(graph, snap.triggers, mask & bonus);
+        ApplyObjectiveMask(graph, snap.triggers, mask);
+        if (graph.CheckpointMask() != mask)
+            return false;
+        if (!snap.health.alive)
+            graph.NotifyPlayerDefeated();
+        snap.mission_checkpoint = graph.CaptureCheckpoint();
+        snap.active_checkpoint_mask = mask;
+        return true;
+    }
+
+private:
+    static std::size_t ApplyObjectiveMask(gameplay::MissionGraphRuntime& graph,
+        std::span<MissionTriggerEntry> triggers, std::uint32_t shared_mask) noexcept
+    {
+        const std::uint32_t initial_completed = graph.CompletedMask();
         for (std::size_t pass = 0U; pass < gameplay::kMaxMissionObjectives; ++pass)
         {
             bool progressed = false;
             const std::span<const gameplay::MissionObjectiveNode> nodes =
-                mission_graph_->Nodes();
-            const std::uint32_t active_mask = mission_graph_->ActiveMask();
+                graph.Nodes();
+            const std::uint32_t active_mask = graph.ActiveMask();
             const std::size_t node_count =
                 std::min(nodes.size(), gameplay::kMaxMissionObjectives);
 
@@ -1202,24 +1244,24 @@ public:
                 switch (nodes[i].kind)
                 {
                 case gameplay::MissionObjectiveKind::ReachZone:
-                    completed_now = mission_graph_->NotifyZoneReached(nodes[i].target_id);
+                    completed_now = graph.NotifyZoneReached(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::EliminateGroup:
-                    completed_now = mission_graph_->NotifyGroupEliminated(nodes[i].target_id);
+                    completed_now = graph.NotifyGroupEliminated(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::Interact:
-                    completed_now = mission_graph_->NotifyInteracted(nodes[i].target_id);
+                    completed_now = graph.NotifyInteracted(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::OptionalBonus:
                     completed_now =
-                        mission_graph_->NotifyOptionalBonusCompleted(nodes[i].target_id);
+                        graph.NotifyOptionalBonusCompleted(nodes[i].target_id);
                     break;
                 case gameplay::MissionObjectiveKind::SurviveTimer:
                     if (nodes[i].time_limit_seconds > 0.0F)
                     {
-                        const std::uint32_t before = mission_graph_->CompletedMask();
-                        (void)mission_graph_->Step(nodes[i].time_limit_seconds);
-                        if ((mission_graph_->CompletedMask() & ~before) != 0U)
+                        const std::uint32_t before = graph.CompletedMask();
+                        (void)graph.Step(nodes[i].time_limit_seconds);
+                        if ((graph.CompletedMask() & ~before) != 0U)
                             completed_now = 1U;
                     }
                     break;
@@ -1227,7 +1269,7 @@ public:
                 if (completed_now > 0U)
                 {
                     progressed = true;
-                    for (MissionTriggerEntry& trigger : triggers_)
+                    for (MissionTriggerEntry& trigger : triggers)
                     {
                         if (trigger.objective_id == nodes[i].id)
                             trigger.triggered = true;
@@ -1236,20 +1278,18 @@ public:
             }
 
             if (!progressed ||
-                mission_graph_->Outcome() != gameplay::MissionOutcome::InProgress)
+                graph.Outcome() != gameplay::MissionOutcome::InProgress)
             {
                 break;
             }
         }
 
-        if (mission_graph_->Outcome() == gameplay::MissionOutcome::Succeeded)
-            session.mission_completed = true;
-
         const std::uint32_t newly_completed =
-            mission_graph_->CompletedMask() & ~initial_completed;
+            graph.CompletedMask() & ~initial_completed;
         return static_cast<std::size_t>(std::popcount(newly_completed));
     }
 
+public:
     // [simulation thread; zero-alloc] Spawns a visual/audio-only replicated
     // remote co-op throwable (zero damage, zero splash radius).
     [[nodiscard]] std::optional<gameplay::ProjectileHandle> SpawnRemoteThrowable(
